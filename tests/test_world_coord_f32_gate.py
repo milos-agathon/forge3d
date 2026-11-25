@@ -621,8 +621,8 @@ def _undo_vacuum_inventory(sites):
     return prior
 
 
-def _pre_resurgam_inventory():
-    sites = _current_production_inventory()
+def _pre_resurgam_inventory(sites=None):
+    sites = _current_production_inventory() if sites is None else sites
     transition = _ledger_data()["resurgam"]
     assert (len(sites), _inventory_digest(sites)) == (
         transition["result_count"], transition["result_digest"],
@@ -640,7 +640,14 @@ def _pre_resurgam_inventory():
 
 
 def _pre_vacuum_inventory():
-    return _undo_vacuum_inventory(_undo_alpha_inventory(_pre_resurgam_inventory()))
+    return _undo_vacuum_inventory(
+        _undo_alpha_inventory(_pre_resurgam_inventory(_main_production_inventory()))
+    )
+
+
+def _main_production_inventory():
+    """The current tree with this branch's shadow-only transition removed."""
+    return _undo_studio_branch_transition(_current_production_inventory())
 
 
 def _undo_littera_delivery(sites):
@@ -729,12 +736,12 @@ def _undo_splat_env_map_transition(sites):
 def _undo_studio_branch_transition(sites):
     """Restore the two shadow files to their main-side inventory.
 
-    This branch rewrote the viewer relief LUT and the shadow-setup cascade
-    loop. Every added site narrows a bounded screen-space operand — the u8
-    colour interpolation and its [0, 1] domain ratio, the cascade-index ratio,
-    the u32 grid constant, and the render-frame dimensions — none narrows an
-    absolute world coordinate. Reviewed and recorded 2026-11-13 (see the
-    ``terrain_shadow_relief_lut`` ledger record).
+    This branch rewrote the shadow-setup cascade loop and the per-cascade
+    terrain parameters. Every added site narrows a bounded operand — the
+    cascade-index ratio and the ``SHADOW_GRID_RES`` u32 constant — none
+    narrows an absolute world coordinate, and Anchor stays the sole
+    production world-position narrowing owner. Reviewed and recorded
+    2026-11-13 (see the ``terrain_shadow_relief_lut`` ledger record).
     """
     files = _ledger_data()["terrain_shadow_relief_lut"]["files"]
     by_file = {}
@@ -757,9 +764,7 @@ def conversion_inventory():
     ``test_terrain_shadow_relief_lut_is_reviewed_inventory_transition`` and
     ``test_splat_fused_env_map_inventory_transition_is_exact``.
     """
-    return _undo_splat_env_map_transition(
-        _undo_studio_branch_transition(_raw_conversion_inventory())
-    )
+    return _undo_splat_env_map_transition(_raw_conversion_inventory())
 
 
 def _inventory_digest(sites) -> str:
@@ -1325,7 +1330,7 @@ def test_splat_fused_inventory_transition_is_exact():
 def test_viewer_terrain_grid_axes_inventory_transition_is_exact():
     transition = _ledger_data()["viewer_terrain_grid_axes"]
     assert transition["review"]
-    sites = _undo_studio_branch_transition(_grid_axes_conversion_inventory())
+    sites = _grid_axes_conversion_inventory()
     assert (len(sites), _inventory_digest(sites)) == (
         transition["result_count"], transition["result_digest"],
     )
@@ -1354,7 +1359,7 @@ def test_viewer_terrain_grid_axes_inventory_transition_is_exact():
 def test_viewer_terrain_clip_planes_inventory_transition_is_exact():
     transition = _ledger_data()["viewer_terrain_clip_planes"]
     assert transition["review"]
-    sites = _undo_studio_branch_transition(_scanned_conversion_inventory())
+    sites = _scanned_conversion_inventory()
     assert (len(sites), _inventory_digest(sites)) == (
         transition["result_count"], transition["result_digest"],
     )
@@ -1389,7 +1394,7 @@ def test_splat_fused_env_map_inventory_transition_is_exact():
     assert combined["review"]
     # The studio branch's own relief-LUT increment sits on top of the combined
     # freeze; it comes off before the comparison (see `terrain_shadow_relief_lut`).
-    sites = _undo_studio_branch_transition(_raw_conversion_inventory())
+    sites = _raw_conversion_inventory()
     assert (len(sites), _inventory_digest(sites)) == (
         combined["result_count"], combined["result_digest"],
     )
@@ -1437,8 +1442,7 @@ def test_terrain_shadow_relief_lut_is_reviewed_inventory_transition():
         "src/terrain/renderer/shadows/render.rs",
         "src/terrain/renderer/shadows/setup.rs",
     }
-    sites = _raw_conversion_inventory()
-    # The merged tree carries exactly the recorded sites.
+    sites = _current_production_inventory()
     assert (len(sites), _inventory_digest(sites)) == (
         record["result_count"], record["result_digest"],
     )
@@ -1447,11 +1451,11 @@ def test_terrain_shadow_relief_lut_is_reviewed_inventory_transition():
     assert (len(base), _inventory_digest(base)) == (
         record["base_count"], record["base_digest"],
     )
-    # The restored base is the combined env-map freeze verbatim: same sites,
-    # same digest, same count — the two records describe the same tree.
-    combined = _ledger_data()["nephele_splat_env_map_2026_10_30"]
+    # The restored base is the current main-side production inventory: the
+    # RESURGAM record's result. The two records describe the same tree.
+    resurgam = _ledger_data()["resurgam"]
     assert (record["base_count"], record["base_digest"]) == (
-        combined["result_count"], combined["result_digest"],
+        resurgam["result_count"], resurgam["result_digest"],
     )
     # Every added site is in the two shadow files, and none narrows a world
     # coordinate or touches the Anchor.
@@ -2169,7 +2173,7 @@ def test_autochiron_inventory_transition_is_exact():
     assert (transition["base_count"], transition["base_digest"]) == (
         main["result_count"], main["result_digest"],
     )
-    sites = _undo_studio_branch_transition(_scanned_with_autochiron())
+    sites = _scanned_with_autochiron()
     assert (len(sites), _inventory_digest(sites)) == (
         transition["result_count"], transition["result_digest"],
     )
@@ -2226,7 +2230,7 @@ def test_rust_lifetimes_do_not_hide_conversions_between_signatures():
 def test_vacuum_inventory_transition_rejects_unreviewed_sites():
     import pytest
 
-    sites = _undo_alpha_inventory(_pre_resurgam_inventory())
+    sites = _undo_alpha_inventory(_pre_resurgam_inventory(_main_production_inventory()))
     _undo_vacuum_inventory(sites)
     changed = "src/terrain/masked_height.rs"
     index = next(i for i, site in enumerate(sites) if site[0] == changed)
@@ -2246,7 +2250,7 @@ def test_vacuum_inventory_transition_rejects_unreviewed_sites():
 def test_alpha_inventory_transition_rejects_unreviewed_sites():
     import pytest
 
-    sites = _pre_resurgam_inventory()
+    sites = _pre_resurgam_inventory(_main_production_inventory())
     _undo_vacuum_inventory(_undo_alpha_inventory(sites))
     changed = "src/viewer/terrain/overlay/stack/composite.rs"
     index = next(i for i, site in enumerate(sites) if site[0] == changed)
