@@ -10,7 +10,7 @@ pub use procedural::{
     MaterializationBand, MaterializationPlan,
 };
 pub use store::{
-    write_packed_store, MemoryPageStore, MmapPageStore, PackedPage, PageBytes, PageFormat, PageKey,
+    write_packed_store, CategoricalPage, MemoryPageStore, MmapPageStore, PackedPage, PageBytes, PageFormat, PageKey,
     StoreManifest, StoreMetadata, VirtualTextureStore, HEIGHT_FAMILY,
 };
 

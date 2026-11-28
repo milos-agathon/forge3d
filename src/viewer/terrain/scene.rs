@@ -306,6 +306,7 @@ pub struct ViewerTerrainScene {
     /// Depth from the latest single-sample offscreen render, retained so the
     /// viewer can fill only uncovered pixels with the computed sky.
     pub(super) snapshot_depth_texture: Option<TrackedTexture>,
+    pub(super) snapshot_class_texture: Option<TrackedTexture>,
     pub terrain: Option<ViewerTerrainData>,
     /// PBR+POM rendering configuration (opt-in, default off)
     pub pbr_config: super::pbr_renderer::ViewerTerrainPbrConfig,
@@ -321,6 +322,7 @@ pub struct ViewerTerrainScene {
     pub(super) media_light_transmittance_fallback_view: Option<wgpu::TextureView>,
     /// PBR pipeline (created lazily when PBR mode enabled)
     pub pbr_pipeline: Option<wgpu::RenderPipeline>,
+    pub(super) class_id_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub(super) pbr_bind_group_layout: Option<wgpu::BindGroupLayout>,
     pub(super) pbr_uniform_buffer: Option<TrackedBuffer>,
     pub(super) pbr_bind_group: Option<wgpu::BindGroup>,

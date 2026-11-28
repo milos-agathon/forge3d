@@ -19,6 +19,7 @@ pub struct AovFrame {
     visibility_depth: Option<[crate::core::resource_tracker::TrackedTexture; 2]>,
     interactive_surface_kind: Option<crate::core::resource_tracker::TrackedTexture>,
     building_ids: Option<crate::core::resource_tracker::TrackedTexture>,
+    class_indices: Option<crate::core::resource_tracker::TrackedTexture>,
     width: u32,
     height: u32,
 }
@@ -194,6 +195,7 @@ impl AovFrame {
             visibility_depth: None,
             interactive_surface_kind: None,
             building_ids: None,
+            class_indices: None,
             width,
             height,
         }
@@ -220,6 +222,11 @@ impl AovFrame {
         kind: crate::core::resource_tracker::TrackedTexture,
     ) -> Self {
         self.interactive_surface_kind = Some(kind);
+        self
+    }
+
+    pub(crate) fn with_class_indices(mut self) -> Self {
+        self.class_indices = self.source_id_texture.take();
         self
     }
 
@@ -488,11 +495,30 @@ impl AovFrame {
         Ok(Some(array.into_pyarray_bound(py)))
     }
 
+    /// Co-written categorical palette indices, with zero for nodata/background.
+    fn _class_indices<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray2<u32>>> {
+        let texture = self.class_indices.as_ref().ok_or_else(|| {
+            PyRuntimeError::new_err("Categorical identity is unavailable for this frame")
+        })?;
+        self.read_identity_texture(py, texture)
+    }
+
     /// C01 internal co-written batch IDs: 0 terrain/sky, batch index + 1 otherwise.
     fn _building_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray2<u32>>> {
         let texture = self.building_ids.as_ref().ok_or_else(|| {
             PyRuntimeError::new_err("Building identity was not requested for this frame")
         })?;
+        self.read_identity_texture(py, texture)
+    }
+}
+
+#[cfg(feature = "extension-module")]
+impl AovFrame {
+    fn read_identity_texture<'py>(
+        &self,
+        py: Python<'py>,
+        texture: &wgpu::Texture,
+    ) -> PyResult<Bound<'py, numpy::PyArray2<u32>>> {
         let data = py
             .allow_threads(|| {
                 crate::core::hdr::read_r32uint_texture(
@@ -509,7 +535,11 @@ impl AovFrame {
                 .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
         Ok(array.into_pyarray_bound(py))
     }
+}
 
+#[cfg(feature = "extension-module")]
+#[pymethods]
+impl AovFrame {
     /// VERITAS: per-pixel VT source-id map as a `(H, W)` uint32 array.
     /// `0` is `SOURCE_ID_NONE` (no attribution); nonzero values are the
     /// stable ids recorded in the provenance manifest's `source_table`.

@@ -55,6 +55,8 @@ pub struct TerrainScene {
     pub(super) coarse_ao_texture: Option<TrackedTexture>,
     pub(super) coarse_ao_view: Option<wgpu::TextureView>,
     pub(super) detail_normal_fallback_view: wgpu::TextureView,
+    pub(super) _categorical_fallback_texture: TrackedTexture,
+    pub(super) categorical_fallback_view: wgpu::TextureView,
     pub(super) detail_normal_sampler: wgpu::Sampler,
     pub(super) height_ao_fallback_view: wgpu::TextureView,
     pub(super) height_ao_sampler: wgpu::Sampler,

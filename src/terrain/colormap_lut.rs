@@ -12,6 +12,8 @@ pub struct ColormapLUT {
     pub format: wgpu::TextureFormat,
     /// Authored bytes identify radiance changes without reading the GPU image.
     pub(crate) content_hash: [u8; 32],
+    #[cfg(feature = "extension-module")]
+    pub(crate) categorical: Option<crate::terrain::categorical_raster::CategoricalRaster>,
 }
 
 impl ColormapLUT {
@@ -96,6 +98,8 @@ impl ColormapLUT {
             sampler,
             format,
             content_hash,
+            #[cfg(feature = "extension-module")]
+            categorical: None,
         }
     }
 
@@ -192,6 +196,8 @@ impl ColormapLUT {
             sampler,
             format,
             content_hash: <sha2::Sha256 as sha2::Digest>::digest(data).into(),
+            #[cfg(feature = "extension-module")]
+            categorical: None,
         })
     }
 
@@ -287,6 +293,8 @@ impl ColormapLUT {
                 sampler,
                 format,
                 content_hash: <sha2::Sha256 as sha2::Digest>::digest(&palette).into(),
+                #[cfg(feature = "extension-module")]
+                categorical: None,
             },
             format_name,
         ))
@@ -414,6 +422,8 @@ impl ColormapLUT {
                 sampler,
                 format,
                 content_hash: <sha2::Sha256 as sha2::Digest>::digest(&combined_data).into(),
+                #[cfg(feature = "extension-module")]
+                categorical: None,
             },
             format_name,
         ))

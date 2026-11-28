@@ -28,6 +28,55 @@ pub(crate) fn read_sampling_raster(path: impl AsRef<Path>) -> GisResult<LoadedRa
     Ok(loaded)
 }
 
+pub(crate) struct CategoricalTiff {
+    pub values: Vec<i64>,
+    pub width: usize,
+    pub height: usize,
+    pub nodata: Option<i64>,
+    pub explicit_mask: Option<Vec<bool>>,
+}
+
+pub(crate) fn read_categorical_tiff(path: &Path) -> GisResult<CategoricalTiff> {
+    let info = read_raster_info(path)?;
+    if info.band_count != 1 {
+        return Err(GisError::InvalidShape("categorical overlays require one TIFF band".into()));
+    }
+    let width = info.width as usize;
+    let height = info.height as usize;
+    let (values, nodata, explicit_mask) = if info.dtype_per_band[0] == "int64" {
+        let mut decoder = Decoder::new(BufReader::new(File::open(path)?))?;
+        let DecodingResult::I64(values) = decoder.read_image()? else {
+            return Err(GisError::InvalidRaster("expected signed 64-bit TIFF samples".into()));
+        };
+        let nodata = super::raster_tags::signed64_nodata(&mut decoder)?;
+        let mask = super::raster_mask::read_explicit_mask(path, &mut decoder, 1)?;
+        (values, nodata, mask)
+    } else {
+        let loaded = decode_raster(path, true)?;
+        let values = match loaded.array.data {
+            RasterData::U8(values) => values.into_iter().map(i64::from).collect(),
+            RasterData::U16(values) => values.into_iter().map(i64::from).collect(),
+            RasterData::I16(values) => values.into_iter().map(i64::from).collect(),
+            RasterData::U32(values) => values.into_iter().map(i64::from).collect(),
+            RasterData::I32(values) => values.into_iter().map(i64::from).collect(),
+            _ => return Err(GisError::UnsupportedDType("categorical overlays require an integer TIFF band".into())),
+        };
+        let nodata = loaded.info.nodata_per_band[0].and_then(integral_i64_marker);
+        (values, nodata, loaded.explicit_mask)
+    };
+    if width.checked_mul(height) != Some(values.len())
+        || explicit_mask.as_ref().is_some_and(|mask| mask.len() != values.len())
+    {
+        return Err(GisError::InvalidShape("categorical TIFF shape differs from its samples or mask".into()));
+    }
+    Ok(CategoricalTiff { values, width, height, nodata, explicit_mask })
+}
+
+pub(crate) fn integral_i64_marker(value: f64) -> Option<i64> {
+    (value.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&value))
+        .then_some(value as i64)
+}
+
 pub(crate) fn decode_raster(path: &Path, with_mask: bool) -> GisResult<LoadedRaster> {
     let info = read_raster_info(path)?;
     let file = File::open(path)?;

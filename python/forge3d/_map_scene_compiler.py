@@ -50,7 +50,6 @@ from ._map_scene_validation import (
     _unsupported_feature_diagnostic,
     _unsupported_layer_type_diagnostic,
     _unsupported_output_format_diagnostic,
-    _virtual_texture_report_from_metadata,
 )
 from .diagnostics import (
     Diagnostic,
@@ -389,6 +388,7 @@ def _validate_with_projection(
         _mapscene_thematic_surface,
         _styled_raster_result,
         _mapscene_effective_camera_mode,
+        _mapscene_vt_settings,
         _metadata_resolution,
         _path_to_str,
         _preset_override_diagnostic,
@@ -474,10 +474,12 @@ def _validate_with_projection(
         total_memory += terrain_memory
         memory_known = True
 
-    vt_report = _virtual_texture_report_from_metadata(terrain.metadata)
-    if vt_report is not None:
+    vt_settings = _mapscene_vt_settings(recipe)
+    if vt_settings is not None:
+        from .terrain_params import validate_terrain_vt_support
+
         _merge_report(
-            vt_report,
+            validate_terrain_vt_support(vt_settings, layer_id="terrain.vt"),
             diagnostics=diagnostics,
             layer_summaries=layer_summaries,
             supported_features=supported_features,

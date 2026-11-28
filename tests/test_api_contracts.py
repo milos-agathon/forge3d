@@ -47,6 +47,16 @@ def test_d02_native_raster_overlay_constructor_registered():
         assert name in f3d.__all__ and hasattr(f3d, name)
 
 
+def test_categoria_native_bridge_registered():
+    from inspect import signature
+
+    native = get_native_module()
+    assert signature(native.OverlayLayer._from_categorical_ids).parameters["mip_levels"].default is None
+    assert signature(native.OverlayLayer._from_categorical_ids).parameters["streamed"].default is False
+    assert callable(native.AovFrame._class_indices)
+    assert signature(native.hybrid_render_terrain_reference).parameters["_categorical_albedo"].default is None
+
+
 def test_rgba_text_label_boundary_is_registered_and_stubbed():
     from pathlib import Path
 

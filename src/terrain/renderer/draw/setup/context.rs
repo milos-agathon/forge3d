@@ -85,6 +85,14 @@ impl PreparedMaterials {
         }
     }
 
+    pub(in crate::terrain::renderer) fn categorical_view(&self) -> Option<&wgpu::TextureView> {
+        self.overlay_binding.lut.as_ref()?.categorical.as_ref()?.view()
+    }
+
+    pub(in crate::terrain::renderer) fn has_categorical(&self) -> bool {
+        self.overlay_binding.lut.as_ref().is_some_and(|lut| lut.categorical.is_some())
+    }
+
     pub(in crate::terrain::renderer) fn material_normal_view(&self) -> &wgpu::TextureView {
         &self.material_maps.normal_view
     }

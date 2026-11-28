@@ -147,6 +147,7 @@ impl TerrainScene {
                     if params.camera_mode.ends_with(super::interactive::REGISTERED_RASTER) { 1.0 } else { 0.0 },
                     0.0,
                 ],
+                categorical_dimensions: [0; 4],
             },
             lut: None,
         };
@@ -158,6 +159,10 @@ impl TerrainScene {
                     binding.uniform.params0 = [0.0, 1.0, overlay_ref.strength_value(), 0.0];
                     binding.uniform.params1[0] = 1.0;
                     binding.uniform.params6[3] = 1.0;
+                    if let Some(source) = &lut.categorical {
+                        binding.uniform.params7[3] = if source.store().is_some() { 2.0 } else { 1.0 };
+                        binding.uniform.categorical_dimensions[..2].copy_from_slice(&source.dimensions);
+                    }
                     binding.lut = Some(lut);
                     break;
                 }

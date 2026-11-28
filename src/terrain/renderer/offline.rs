@@ -507,7 +507,7 @@ impl TerrainScene {
             render_targets.internal_height,
             1,
             super::aov::AOV_ALL_BITS,
-            false,
+            None,
         )?;
         let beauty_accumulation = crate::terrain::AccumulationBuffer::new(
             self.device.as_ref(),
@@ -778,6 +778,7 @@ impl TerrainScene {
                 &state.materials.shading_buffer,
                 state.materials.colormap_view(),
                 state.materials.colormap_sampler(),
+                state.materials.categorical_view(),
                 &state.materials.overlay_buffer,
                 state.materials.detail_normal_view.as_ref(),
                 &height_curve_view,
@@ -813,6 +814,7 @@ impl TerrainScene {
                 &state.materials.shading_buffer,
                 state.materials.colormap_view(),
                 state.materials.colormap_sampler(),
+                state.materials.categorical_view(),
                 &state.materials.overlay_buffer,
                 state.materials.detail_normal_view.as_ref(),
                 &height_curve_view,

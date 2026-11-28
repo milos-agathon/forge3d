@@ -21,6 +21,8 @@ struct Uniforms {
     overlay_params: vec4<f32>,
     render_origin_xz: vec2<f32>, // append-only ABI offset 240
     render_span_xz: vec2<f32>,   // append-only ABI offset 248
+    categorical_extent: vec4<f32>,
+    categorical: vec4<f32>, // width, height, opacity, enabled
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -44,6 +46,8 @@ struct Uniforms {
 @group(0) @binding(15) var brdfLUT: texture_2d<f32>;
 @group(0) @binding(16) var canonical_light_transmittance: texture_3d<f32>;
 @group(0) @binding(17) var surface_cloudlight: texture_2d<f32>;
+@group(0) @binding(18) var categorical_ids: texture_2d<u32>;
+@group(0) @binding(19) var categorical_palette: texture_2d<f32>;
 
 fn same_medium_direct_transmittance(world: vec3<f32>) -> vec3<f32> {
     if u.lens_params.w <= 0.5 {
@@ -706,8 +710,29 @@ fn terrain_view_depth(world_pos: vec3<f32>) -> f32 {
     return max((u.view_proj * vec4<f32>(world_pos, 1.0)).w, 0.1);
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+struct TerrainFragment {
+    @location(0) color: vec4<f32>,
+    @location(1) class_index: u32,
+};
+
+fn terrain_fragment(in: VertexOutput) -> TerrainFragment {
+    var class_index = 0u;
+    var class_color = vec4<f32>(0.0);
+    if u.overlay_params.x > 0.5 && u.categorical.w > 0.5 {
+        let extent = u.categorical_extent;
+        let dims = u.categorical.xy;
+        let cell_position = (in.uv - extent.xy) * dims / (extent.zw - extent.xy);
+        let footprint = max(length(dpdxCoarse(cell_position)), length(dpdyCoarse(cell_position)));
+        if all(cell_position >= vec2<f32>(0.0)) && all(cell_position <= dims) {
+            let mip = u32(min(floor(log2(max(1.0, footprint))), f32(textureNumLevels(categorical_ids) - 1u)));
+            let cell = min(vec2<u32>(cell_position), vec2<u32>(dims) - vec2<u32>(1u));
+            class_index = textureLoad(categorical_ids, vec2<i32>(cell >> vec2<u32>(mip)), i32(mip)).r;
+            let palette_width = textureDimensions(categorical_palette).x;
+            let palette_cell = vec2<i32>(i32(class_index % palette_width), i32(class_index / palette_width));
+            class_color = textureLoad(categorical_palette, palette_cell, 0);
+            class_color.a *= u.categorical.z;
+        }
+    }
     if (textureLoad(heightmap,viewer_height_node(in.uv),0).g > 0.5) { discard; }
     let sun_intensity = u.lighting.x;
     let ambient_strength = u.lighting.y;
@@ -733,15 +758,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         } else if tech == 5u {
             tech_color = vec3<f32>(1.0, 0.0, 1.0); // Magenta = MSM
         }
-        return vec4<f32>(tech_color, 1.0);
+        return TerrainFragment(vec4<f32>(tech_color, 1.0), 0u);
     }
     
     // Debug mode 34 - Show cascade_count status (Green=has cascades, Red=no cascades)
     if csm_uniforms.debug_mode == 34u {
         if csm_uniforms.cascade_count > 0u {
-            return vec4<f32>(0.0, 1.0, 0.0, 1.0); // Green = cascades available
+            return TerrainFragment(vec4<f32>(0.0, 1.0, 0.0, 1.0), 0u); // Green = cascades available
         } else {
-            return vec4<f32>(1.0, 0.0, 0.0, 1.0); // Red = no cascades
+        return TerrainFragment(vec4<f32>(1.0, 0.0, 0.0, 1.0), 0u); // Red = no cascades
         }
     }
     
@@ -750,15 +775,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let normal = compute_normal(in.uv);
         let view_depth = terrain_view_depth(in.world_pos);
         let shadow_val = calculate_csm_shadow(in.world_pos, normal, view_depth);
-        return vec4<f32>(shadow_val, shadow_val, shadow_val, 1.0);
+        return TerrainFragment(vec4<f32>(shadow_val, shadow_val, shadow_val, 1.0), 0u);
     }
     
     // Debug mode 36 - Check if shadow passes ran (technique_reserved[0] == 1.0)
     if csm_uniforms.debug_mode == 36u {
         if csm_uniforms.technique_reserved.x > 0.5 {
-            return vec4<f32>(0.0, 1.0, 0.0, 1.0); // Green = shadow passes ran
+            return TerrainFragment(vec4<f32>(0.0, 1.0, 0.0, 1.0), 0u); // Green = shadow passes ran
         } else {
-            return vec4<f32>(1.0, 0.0, 0.0, 1.0); // Red = shadow passes did NOT run
+        return TerrainFragment(vec4<f32>(1.0, 0.0, 0.0, 1.0), 0u); // Red = shadow passes did NOT run
         }
     }
     
@@ -776,7 +801,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let receiver_depth = ndc.z;
         
         // Visualize light-space coords: R=u, G=v, B=depth
-        return vec4<f32>(shadow_uv.x, shadow_uv.y, receiver_depth, 1.0);
+        return TerrainFragment(vec4<f32>(shadow_uv.x, shadow_uv.y, receiver_depth, 1.0), 0u);
     }
     
     // Debug mode 38 - Sample shadow map and show result with depth info
@@ -794,7 +819,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // Sample shadow map using comparison sampler (returns 0 or 1)
         let shadow_result = textureSampleCompare(shadow_maps, shadow_sampler, shadow_uv, i32(cascade_idx), receiver_depth);
         
-        return vec4<f32>(shadow_result, receiver_depth, f32(cascade_idx) / 4.0, 1.0);
+        return TerrainFragment(vec4<f32>(shadow_result, receiver_depth, f32(cascade_idx) / 4.0, 1.0), 0u);
     }
     
     // Check if below water level
@@ -827,9 +852,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let overlay_preserve_colors = u.pbr_params.w > 0.5;
 
     // Sample overlay texture for solid check and blending
-    let overlay = textureSample(overlay_tex, overlay_sampler, in.uv);
+    var overlay = textureSample(overlay_tex, overlay_sampler, in.uv);
+    if u.categorical.w > 0.5 {
+        overlay = class_color;
+    }
     let overlay_alpha = overlay.a * overlay_opacity;
     let solid_background = overlay_enabled && solid_surface && overlay_alpha <= 0.01;
+    let visible_class = overlay_enabled && overlay_alpha > 0.01 && class_index != 0u;
     
     // When solid=false and overlay is enabled, discard fragments where overlay alpha is low
     // This hides the base surface outside the region of interest (like rayshader solid=FALSE)
@@ -1050,5 +1079,19 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         color = u.background.rgb;
     }
 
-    return vec4<f32>(color, 1.0);
+    if visible_class && overlay_preserve_colors && !linear_hdr_output {
+        color = mix(color, class_color.rgb, clamp(overlay_alpha, 0.0, 1.0));
+    }
+
+    return TerrainFragment(vec4<f32>(color, 1.0), select(0u, class_index, visible_class));
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return terrain_fragment(in).color;
+}
+
+@fragment
+fn fs_with_class_id(in: VertexOutput) -> TerrainFragment {
+    return terrain_fragment(in);
 }

@@ -14,6 +14,7 @@
 //                 src/path_tracing/hybrid_compute/terrain_heightfield.rs
 
 use super::terrain_checkpoint::{StateResource, TerrainCheckpoint};
+use super::terrain_categorical::{category_kernel, TerrainCategoricalAlbedo};
 use super::terrain_heightfield::{AlbedoSampling, TerrainPtScene};
 use super::*;
 use crate::core::atmosphere::AETHER_RADIOMETRIC_SCALE_MAX;
@@ -841,6 +842,12 @@ pub struct TerrainReferenceOutput {
     pub gpu_resource_bytes: u64,
 }
 
+struct TerrainReferenceRun {
+    output: TerrainReferenceOutput,
+    dispatch: (u32, u32),
+    class_indices: Option<Vec<u32>>,
+}
+
 /// Accumulates the byte sizes of every GPU resource this render creates so the
 /// `gpu_resource_bytes` diagnostic can report the working set. The actual
 /// global-memory-tracker and allocation-ledger lifecycle is owned by the
@@ -1223,11 +1230,11 @@ impl HybridPathTracer {
         if let Some(scene) = &desc.sdf_scene {
             let source = super::sdf_scene::specialize(scene)?;
             return Self::new_with_source(source)?
-                .render_terrain_reference_inner(desc, None, None)
-                .map(|(out, _)| out);
+                .render_terrain_reference_inner(desc, None, None, None)
+                .map(|run| run.output);
         }
-        self.render_terrain_reference_inner(desc, None, None)
-            .map(|(out, _)| out)
+        self.render_terrain_reference_inner(desc, None, None, None)
+            .map(|run| run.output)
     }
 
     pub(crate) fn render_terrain_reference_recoverable(
@@ -1249,7 +1256,27 @@ impl HybridPathTracer {
             desc,
             checkpoint,
             Some(on_frame),
-        )
+            None,
+        ).map(|run| (run.output, run.dispatch))
+    }
+
+    pub(crate) fn render_terrain_reference_categorical(
+        desc: &TerrainReferenceDesc,
+        albedo: &TerrainCategoricalAlbedo,
+    ) -> Result<(TerrainReferenceOutput, Vec<u32>), RenderError> {
+        validate_desc(desc)?;
+        if desc.albedo_map.is_some() {
+            return Err(RenderError::Render("categorical albedo cannot be combined with an RGBA albedo map".into()));
+        }
+        let source = match &desc.sdf_scene {
+            Some(scene) => super::sdf_scene::specialize(scene)?,
+            None => crate::shader_sources::hybrid_kernel(),
+        };
+        let categorical_source = category_kernel(source.clone(), albedo.unlit)?;
+        let run = Self::new_with_source(source)?
+            .render_terrain_reference_inner(desc, None, None, Some((albedo, &categorical_source)))?;
+        let indices = run.class_indices.ok_or_else(|| RenderError::Render("traced categorical class output is unavailable".into()))?;
+        Ok((run.output, indices))
     }
 
     fn render_terrain_reference_inner(
@@ -1257,13 +1284,29 @@ impl HybridPathTracer {
         desc: &TerrainReferenceDesc,
         mut checkpoint: Option<TerrainCheckpoint>,
         mut on_frame: Option<&mut OnFrame>,
-    ) -> Result<(TerrainReferenceOutput, (u32, u32)), RenderError> {
+        categorical: Option<(&TerrainCategoricalAlbedo, &str)>,
+    ) -> Result<TerrainReferenceRun, RenderError> {
         let device = &try_ctx()?.device;
         let queue = &try_ctx()?.queue;
         let (width, height) = (desc.width, desc.height);
         validate_desc(desc)?;
         let (exposure, sun_intensity, sun_color, env_intensity) = uploaded_radiometry(desc);
         let mut tracked = TrackedGpu::new();
+        let categorical_resources = categorical.map(|(albedo, _)| albedo.upload(device, queue, desc)).transpose()?;
+        if let Some(resources) = categorical_resources.as_ref() {
+            let [source_width, source_height] = resources.ids.dimensions;
+            let (mut mip_width, mut mip_height) = (source_width.next_power_of_two(), source_height.next_power_of_two());
+            loop {
+                tracked.texture(mip_width, mip_height, wgpu::TextureFormat::R32Uint);
+                if mip_width == 1 && mip_height == 1 {
+                    break;
+                }
+                mip_width = (mip_width / 2).max(1);
+                mip_height = (mip_height / 2).max(1);
+            }
+            tracked.texture(resources.palette.texture.width(), resources.palette.texture.height(), resources.palette.format);
+            tracked.texture(width, height, wgpu::TextureFormat::R32Uint);
+        }
         let start = checkpoint
             .as_ref()
             .map_or_else(FrameProgress::default, |state| state.progress);
@@ -1700,10 +1743,7 @@ impl HybridPathTracer {
         let albedo_view = terrain_scene
             .albedo_texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let bg2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hybrid-pt-terrain-bg2"),
-            layout: &self.layouts.accum,
-            entries: &[
+        let bg2_entries = [
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: accum_buf.as_entire_binding(),
@@ -1744,7 +1784,11 @@ impl HybridPathTracer {
                     binding: 16,
                     resource: wgpu::BindingResource::TextureView(&albedo_view),
                 },
-            ],
+            ];
+        let bg2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hybrid-pt-terrain-bg2"),
+            layout: &self.layouts.accum,
+            entries: &bg2_entries,
         });
         let mut bg3_entries = vec![wgpu::BindGroupEntry {
             binding: 0,
@@ -1760,6 +1804,43 @@ impl HybridPathTracer {
             label: Some("hybrid-pt-terrain-bg3"),
             layout: &self.layouts.output,
             entries: &bg3_entries,
+        });
+        let categorical_dispatch = categorical.zip(categorical_resources.as_ref()).map(|((_, source), resources)| {
+            let accum_layout = Self::create_terrain_accum_layout(device, true);
+            let output_layout = Self::create_terrain_output_layout(device, true);
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("hybrid-pt-terrain-categorical-layout"),
+                bind_group_layouts: &[&self.layouts.uniforms, &self.layouts.scene, &accum_layout, &output_layout],
+                push_constant_ranges: &[],
+            });
+            let shader = crate::core::shader_registry::create_labeled_shader_module(device, "hybrid-pt-terrain-categorical-kernel", source);
+            let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(device, &wgpu::ComputePipelineDescriptor {
+                label: Some("hybrid-pt-terrain-categorical"),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: "main_terrain",
+            });
+            let ids = resources.ids.view().expect("traced albedo uses resident categorical IDs");
+            let mut input_entries = bg2_entries.to_vec();
+            input_entries.extend([
+                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(ids) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&resources.palette.view) },
+            ]);
+            let input = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hybrid-pt-terrain-categorical-input"),
+                layout: &accum_layout,
+                entries: &input_entries,
+            });
+            let output_view = resources.output.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut output_entries = bg3_entries.clone();
+            output_entries.retain(|entry| entry.binding != 6);
+            output_entries.push(wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&output_view) });
+            let output = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hybrid-pt-terrain-categorical-output"),
+                layout: &output_layout,
+                entries: &output_entries,
+            });
+            (pipeline, input, output)
         });
         let bg_gbuffer = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hybrid-pt-terrain-bg-gbuffer"),
@@ -1946,12 +2027,18 @@ impl HybridPathTracer {
                     label: Some("hybrid-pt-terrain-cpass"),
                     ..Default::default()
                 });
-                crate::core::shader_registry::record_shader_use("hybrid-pt-kernel");
-                cpass.set_pipeline(&self.pipeline_terrain);
+                let (pipeline, input, output) = if let Some((pipeline, input, output)) = categorical_dispatch.as_ref() {
+                    crate::core::shader_registry::record_shader_use("hybrid-pt-terrain-categorical-kernel");
+                    (pipeline, input, output)
+                } else {
+                    crate::core::shader_registry::record_shader_use("hybrid-pt-kernel");
+                    (&self.pipeline_terrain, &bg2, &bg3)
+                };
+                cpass.set_pipeline(pipeline);
                 cpass.set_bind_group(0, &bg0, &[]);
                 cpass.set_bind_group(1, &bg1, &[]);
-                cpass.set_bind_group(2, &bg2, &[]);
-                cpass.set_bind_group(3, &bg3, &[]);
+                cpass.set_bind_group(2, input, &[]);
+                cpass.set_bind_group(3, output, &[]);
                 cpass.dispatch_workgroups(wg_x, wg_y, 1);
             }
             if time_this_frame {
@@ -2262,6 +2349,10 @@ impl HybridPathTracer {
         let albedo = f16_bytes_to_rgb(&albedo_bytes, width, height);
         let normal = f16_bytes_to_rgb(&normal_bytes, width, height);
         let depth: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&depth_bytes).to_vec();
+        let class_indices = categorical_resources.as_ref().map(|resources|
+            crate::core::hdr::read_r32uint_texture(device, queue, &resources.output, width, height)
+                .map_err(RenderError::Render)
+        ).transpose()?;
 
         // --- Budget guardrail (hard): peak host-visible includes the staging
         // readbacks; the tracked working set was gated before rendering. ---
@@ -2305,8 +2396,8 @@ impl HybridPathTracer {
 
         let variance = luminance_variance.iter().copied().fold(0.0f32, f32::max);
 
-        Ok((
-            TerrainReferenceOutput {
+        Ok(TerrainReferenceRun {
+            output: TerrainReferenceOutput {
                 rgba,
                 albedo,
                 normal,
@@ -2330,8 +2421,9 @@ impl HybridPathTracer {
                 minmax_pyramid_bytes: terrain_scene.pyramid.byte_size,
                 gpu_resource_bytes,
             },
-            (start.frames, frames_dispatched),
-        ))
+            dispatch: (start.frames, frames_dispatched),
+            class_indices,
+        })
     }
 }
 

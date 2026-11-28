@@ -510,6 +510,8 @@ def test_sun_color_signature_stubs_and_native_order():
         ("albedo", ko, (0.6, 0.6, 0.6), "tuple[float, float, float]"),
         ("albedo_map", ko, None, "np.ndarray | None"),
         ("albedo_sampling", ko, None, "str | None"),
+        ("categorical_albedo", ko, None, "tuple[np.ndarray, CategoricalRasterStyle] | None"),
+        ("categorical_unlit", ko, False, "bool"),
         ("camera_model", ko, None, "str | None"),
         ("sensor_rect", ko, None, "tuple[float, float, float, float] | None"),
         ("full_width", ko, None, "int | None"),
@@ -554,8 +556,8 @@ def test_sun_color_signature_stubs_and_native_order():
     wrapper_stub[3] = ("camera", po, "...", "dict | None")
     wrapper_stub[4] = ("spacing", ko, "...", "Tuple[float, float]")
     wrapper_stub[6] = ("albedo", ko, "...", "Tuple[float, float, float]")
-    wrapper_stub[10] = ("sensor_rect", ko, "...", "Tuple[float, float, float, float] | None")
-    wrapper_stub[13] = ("pixel_offset", ko, "...", "Optional[Tuple[int, int]]")
+    wrapper_stub[12] = ("sensor_rect", ko, "...", "Tuple[float, float, float, float] | None")
+    wrapper_stub[15] = ("pixel_offset", ko, "...", "Optional[Tuple[int, int]]")
     path_stub = [
         (
             name,
@@ -626,6 +628,7 @@ def test_sun_color_signature_stubs_and_native_order():
         ("sdf_scene", po, None, ""),
         ("_on_progress", ko, None, ""),
         ("_checkpoint", ko, None, ""),
+        ("_categorical_albedo", ko, None, ""),
     ]
     psig = inspect.signature(hybrid_render_terrain_reference)
     assert _runtime_model(psig) == wrapper_runtime

@@ -100,7 +100,6 @@ from ._map_scene_validation import (
     _unsupported_feature_diagnostic,
     _unsupported_layer_type_diagnostic,
     _unsupported_output_format_diagnostic,
-    _virtual_texture_report_from_metadata,
 )
 from .diagnostics import (
     Diagnostic,
@@ -515,7 +514,14 @@ def _styled_raster_result(
     target_registration: str | None = None,
 ) -> Any:
     from .raster_registration import geotiff_registration, pixel_registration, require_compatible_registration
-    from .raster_style import BivariateRasterStyle
+    from .raster_style import BivariateRasterStyle, CategoricalRasterStyle
+
+    target = terrain_grid["registration"] if terrain_grid is not None else target_registration
+    if isinstance(layer.style, CategoricalRasterStyle):
+        from ._map_scene_rasters import categorical_overlay_indices
+
+        base, _ = categorical_overlay_indices(layer, terrain_grid, target)
+        return layer.style._result_from_indices(base)
 
     metadata = _metadata_dict(layer.metadata)
     conversion = metadata.get("registration_conversion")
@@ -549,7 +555,6 @@ def _styled_raster_result(
                 return aligned, terrain_grid["registration"]
         return source, registration
 
-    target = terrain_grid["registration"] if terrain_grid is not None else target_registration
     source, source_registration = load(layer.data, layer.path, metadata.get("registration"), target)
     if isinstance(layer.style, BivariateRasterStyle):
         secondary, _ = load(
@@ -559,20 +564,32 @@ def _styled_raster_result(
     return layer.style.apply(source)
 
 
-def _align_decoded_thematic(source: Mapping[str, Any], info: Mapping[str, Any],
-                            target: Mapping[str, Any]) -> Any:
+def _decoded_thematic_grid(info: Mapping[str, Any]) -> tuple[Any, Any]:
     transform = info.get("transform")
     authority = info.get("crs_authority")
     crs = info.get("crs_wkt")
     if not crs and authority and authority.get("name") and authority.get("code"):
         crs = f"{authority['name']}:{authority['code']}"
     if transform is None and not crs:
-        return source
+        return None, None
     if transform is None or not crs:
         raise ValueError("decoded thematic raster requires both CRS and affine for alignment")
 
     import numpy as np
     from affine import Affine
+    affine = Affine(*transform)
+    if not all(np.isfinite(transform)) or affine.determinant == 0:
+        raise ValueError("decoded thematic raster requires a finite, invertible affine")
+    return crs, affine
+
+
+def _align_decoded_thematic(source: Mapping[str, Any], info: Mapping[str, Any],
+                            target: Mapping[str, Any]) -> Any:
+    crs, affine = _decoded_thematic_grid(info)
+    if affine is None:
+        return source
+
+    import numpy as np
     from rasterio.warp import Resampling, reproject
     from .alignment import _affine_from_metadata
     from .raster_style import _single
@@ -580,9 +597,6 @@ def _align_decoded_thematic(source: Mapping[str, Any], info: Mapping[str, Any],
     values = _single(source)
     if values.shape != (info.get("height"), info.get("width")):
         raise ValueError("decoded thematic raster dimensions differ from its grid")
-    affine = Affine(*transform)
-    if not all(np.isfinite(transform)) or affine.determinant == 0:
-        raise ValueError("decoded thematic raster requires a finite, invertible affine")
     samples = values.astype(np.float64, copy=True)
     samples[~np.isfinite(samples)] = np.nan
     destination = np.full((target["height"], target["width"]), np.nan)
@@ -788,19 +802,31 @@ def _write_mapscene_aovs(
             raise RuntimeError("MapScene native AOV export requires a renderer AovFrame")
         arrays = _aov_arrays_for_rgba(recipe, rgba, output.aovs)
     else:
-        unsupported = sorted(set(output.aovs) - {"albedo", "normal", "depth"})
+        unsupported = sorted(set(output.aovs) - {"albedo", "normal", "depth", "class_id"})
         if unsupported:
             raise RuntimeError(
-                "MapScene native AOV export supports only albedo, normal, and depth; "
+                "MapScene native AOV export supports albedo, normal, depth, and class_id; "
                 f"unsupported: {', '.join(unsupported)}"
             )
         pixel_centres = _registered_screen_grid(recipe) is not None
         arrays = {
             name: _native_aov_array(aov_frame, name, rgba.shape[:2], pixel_centres=pixel_centres)
-            for name in output.aovs
+            for name in output.aovs if name != "class_id"
         }
     written: dict[str, str] = {}
     stem = target_path.with_suffix("")
+    if "class_id" in output.aovs:
+        import numpy as np
+        from ._map_scene_rasters import area_majority_layer
+        layer = area_majority_layer(recipe)
+        if aov_frame is None or layer is None:
+            raise RuntimeError("class_id requires an area-majority native categorical raster frame")
+        indices = _native_aov_array(aov_frame, "_class_indices", rgba.shape[:2],
+                                    pixel_centres=_registered_screen_grid(recipe) is not None)
+        class_ids = np.asarray([0, *layer.style.palette], dtype=np.int64)
+        path = stem.parent / f"{stem.name}_aov-class_id.npz"
+        np.savez(path, class_id=class_ids[indices], valid=indices != 0)
+        written["class_id"] = str(path)
     for name, array in arrays.items():
         path = stem.parent / f"{stem.name}_aov-{name}.exr"
         _write_exr_array(path, array, channel_prefix=name)
@@ -984,10 +1010,10 @@ def _mapscene_aov_settings(
     from .terrain_params import AovSettings
 
     requested = tuple(str(item).lower() for item in (output.aovs if output is not None else ()))
-    unsupported = sorted(set(requested) - {"albedo", "normal", "depth"})
+    unsupported = sorted(set(requested) - {"albedo", "normal", "depth", "class_id"})
     if unsupported:
         raise ValueError(
-            "MapScene native terrain AOVs support only albedo, normal, and depth; "
+            "MapScene native terrain AOVs support albedo, normal, depth, and class_id; "
             f"unsupported: {', '.join(unsupported)}"
         )
     enabled = bool(requested) or bool(force_guidance)
@@ -1435,7 +1461,7 @@ def _mapscene_clipmap_camera_mode(config: Mapping[str, Any] | None) -> str | Non
     return f"clipmap:{ring_count}:{ring_resolution}:{center_resolution}:{skirt_depth:g}:{morph_range:g}"
 
 
-def _mapscene_vt_settings(recipe: "SceneRecipe") -> Any | None:
+def _mapscene_vt_settings(recipe: "SceneRecipe", *, categorical_shape=None) -> Any | None:
     config = _mapscene_vt_config(recipe)
     if config is None:
         return None
@@ -1445,11 +1471,14 @@ def _mapscene_vt_settings(recipe: "SceneRecipe") -> Any | None:
     families = config.get("families") or config.get("layers") or ("albedo",)
     default_virtual_size = config.get("virtual_size_px")
     if default_virtual_size is None:
-        default_virtual_size = (
-            config.get("source_size", 512)
-            if bool(config.get("procedural_sources", False))
-            else (4096, 4096)
-        )
+        if categorical_shape is not None:
+            default_virtual_size = (categorical_shape[1], categorical_shape[0])
+        else:
+            default_virtual_size = (
+                config.get("source_size", 512)
+                if bool(config.get("procedural_sources", False))
+                else (4096, 4096)
+            )
     layers = []
     for item in families:
         layer_data = item if isinstance(item, Mapping) else {"family": item}
@@ -1476,12 +1505,13 @@ def _mapscene_vt_settings(recipe: "SceneRecipe") -> Any | None:
     if not layers:
         layers = [VTLayerFamily(family="albedo")]
 
+    default_levels = 8 if categorical_shape is None else (max(categorical_shape) - 1).bit_length() + 1
     return TerrainVTSettings(
         enabled=bool(config.get("enabled", True)),
         layers=layers,
         atlas_size=int(config.get("atlas_size", 4096)),
         residency_budget_mb=float(config.get("residency_budget_mb", 256.0)),
-        max_mip_levels=int(config.get("max_mip_levels", 8)),
+        max_mip_levels=int(config.get("max_mip_levels", default_levels)),
         use_feedback=bool(config.get("use_feedback", True)),
     )
 
@@ -1692,6 +1722,7 @@ def _build_mapscene_terrain_params(
     albedo_path: str | None = None,
     projection_only: bool = False,
     resident_raster: tuple[Any, dict[str, Any], str] | None = None,
+    categorical_evidence: dict[str, Any] | None = None,
 ) -> Any | None:
     try:
         import forge3d as f3d
@@ -1726,7 +1757,8 @@ def _build_mapscene_terrain_params(
     denoise_enabled = _mapscene_denoise_enabled(output)
     settings = _metadata_dict(recipe.lighting.settings)
     preset_name = settings.get("resolved_preset")
-    thematic = None
+    has_thematic = False
+    categorical_stream_shape = None
     overlays = []
     if not projection_only:
         if preset_name:
@@ -1753,16 +1785,42 @@ def _build_mapscene_terrain_params(
         authored_style = material_style(recipe)
         if authored_style is not None:
             authored_style.validate_scene(recipe)
-        if resident_raster is not None:
-            thematic = resident_raster[1]
+        from ._map_scene_rasters import area_majority_layer, categorical_overlay_indices, categorical_storage
+        categorical = area_majority_layer(recipe)
+        if categorical is not None:
+            import numpy as np
+            builder = getattr(f3d.OverlayLayer, "_from_categorical_ids", None)
+            if not callable(builder):
+                raise MapSceneNativeUnavailable(diagnostic_block(
+                    layer=str(categorical.layer_id), reason="categorical ID sampling requires rebuilt native bindings",
+                    required_native="OverlayLayer._from_categorical_ids"))
+            grid = _terrain_alignment_grid(recipe.terrain, fallback_shape=heightmap.shape)
+            classes, mip_levels = categorical_overlay_indices(
+                categorical, grid, grid["registration"] if grid else "area", evidence=categorical_evidence,
+            )
+            if classes.shape != heightmap.shape:
+                raise ValueError("shape_mismatch: thematic raster must match the terrain grid; align sources before styling")
+            palette = np.asarray([(0, 0, 0, 0), *categorical.style.palette.values()], dtype=np.uint8)
+            if categorical_storage(categorical) == "streamed":
+                vt = _mapscene_vt_config(recipe)
+                if vt is None or not vt.get("enabled", True):
+                    raise ValueError("streamed categorical storage requires enabled terrain virtual_texture settings")
+                categorical_stream_shape = classes.shape
+                overlay = builder(classes, palette, strength=categorical.opacity, mip_levels=mip_levels, streamed=True)
+            else:
+                overlay = builder(classes, palette, strength=categorical.opacity, mip_levels=mip_levels)
+            has_thematic = True
+        elif resident_raster is not None:
             overlay = resident_raster[0]
+            has_thematic = resident_raster[1] is not None
         else:
             thematic = _mapscene_thematic_surface(recipe, heightmap.shape)
-        if thematic is not None and resident_raster is None:
-            if not callable(getattr(f3d.OverlayLayer, "from_raster_rgba", None)):
-                raise MapSceneNativeUnavailable(diagnostic_block(layer="thematic", reason="native thematic terrain color source is unavailable; rebuild the bindings", required_native="OverlayLayer.from_raster_rgba"))
-            styled_layers = [layer for layer in recipe.layers if isinstance(layer, RasterOverlay) and layer.style is not None]
-            overlay = f3d.OverlayLayer.from_raster_rgba(thematic.rgba, strength=styled_layers[0].opacity if styled_layers else 1.0)
+            if thematic is not None:
+                if not callable(getattr(f3d.OverlayLayer, "from_raster_rgba", None)):
+                    raise MapSceneNativeUnavailable(diagnostic_block(layer="thematic", reason="native thematic terrain color source is unavailable; rebuild the bindings", required_native="OverlayLayer.from_raster_rgba"))
+                styled_layers = [layer for layer in recipe.layers if isinstance(layer, RasterOverlay) and layer.style is not None]
+                overlay = f3d.OverlayLayer.from_raster_rgba(thematic.rgba, strength=styled_layers[0].opacity if styled_layers else 1.0)
+                has_thematic = True
         overlays.append(overlay)
     azimuth, elevation = _sun_angles_from_direction(recipe.lighting.sun_direction)
     # sun_direction carries a compass azimuth (0 = north, 90 = east). The
@@ -1818,14 +1876,14 @@ def _build_mapscene_terrain_params(
         z_scale=float(settings.get("exaggeration") or 1.0),
         exposure=float(renderer_config.lighting.exposure),
         domain=domain,
-        albedo_mode=str(settings.get("albedo_mode") or ("mix" if thematic is not None else preset_albedo)),
+        albedo_mode=str(settings.get("albedo_mode") or ("mix" if has_thematic else preset_albedo)),
         colormap_strength=float(
-            (1.0 if thematic is not None else preset_colormap_strength)
+            (1.0 if has_thematic else preset_colormap_strength)
             if configured_colormap_strength is None
             else configured_colormap_strength
         ),
         hue_variation_strength=float(
-            (0.0 if thematic is not None else 0.08)
+            (0.0 if has_thematic else 0.08)
             if configured_hue_variation_strength is None
             else configured_hue_variation_strength
         ),
@@ -1862,7 +1920,7 @@ def _build_mapscene_terrain_params(
         clouds=_mapscene_cloud_settings(recipe),
         materials=_mapscene_material_settings(recipe),
         pom=_mapscene_pom_settings(settings),
-        vt=_mapscene_vt_settings(recipe),
+        vt=_mapscene_vt_settings(recipe, categorical_shape=categorical_stream_shape),
     )
     from ._map_scene_projection import needs_frame_visibility
     if needs_frame_visibility(recipe):
@@ -2217,14 +2275,28 @@ def _render_terrain_renderer_result_impl(
     output = recipe.output
     assert output is not None
     requested_effects = _mapscene_native_effects(recipe)
+    from ._map_scene_rasters import area_majority_layer, categorical_sampling_evidence
+    categorical = area_majority_layer(recipe)
+    if "class_id" in output.aovs and categorical is None:
+        raise ValueError("class_id requires CategoricalRasterStyle(display_sampling='area_majority')")
+    if categorical is not None and (
+        requested_effects or output.samples > 1 or _mapscene_denoise_enabled(output)
+        or output.hdr or output.format.lower() == "exr" or emit_provenance or resident_raster is not None
+    ):
+        raise MapSceneNativeUnavailable(diagnostic_block(
+            layer=str(categorical.layer_id),
+            reason="area-majority display sampling is available for one-shot terrain rendering",
+            required_native="one-shot terrain categorical raster",
+        ))
     if requested_effects and (int(output.width) < 64 or int(output.height) < 64):
         _mapscene_pipeline_block(
             requested_effects,
             "shared interactive effects require an output viewport of at least "
             f"64x64 pixels; requested {output.width}x{output.height}",
         )
-    render_size = ((int(output.width), int(output.height)) if requested_effects
+    render_size = ((int(output.width), int(output.height)) if requested_effects or categorical is not None
                    else (max(64, int(output.width)), max(64, int(output.height))))
+    categorical_evidence = categorical_sampling_evidence(categorical) if categorical is not None else None
     params = _build_mapscene_terrain_params(
         recipe,
         heightmap,
@@ -2233,6 +2305,7 @@ def _render_terrain_renderer_result_impl(
         nodata_height_below=nodata_height_below,
         chronos_frame_json=chronos_frame_json,
         albedo_path=albedo_path,
+        **({"categorical_evidence": categorical_evidence} if categorical_evidence is not None else {}),
         **({"resident_raster": resident_raster} if resident_raster is not None else {}),
     )
     if params is None:
@@ -2309,8 +2382,12 @@ def _render_terrain_renderer_result_impl(
             "denoiser_used": "none",
             "adaptive": False,
         }
-        thematic = _mapscene_thematic_surface(recipe, heightmap.shape)
-        if resident_raster is not None:
+        thematic = _mapscene_thematic_surface(recipe, heightmap.shape) if categorical is None else None
+        if categorical is not None:
+            metadata["thematic_backend"] = "native_terrain_categorical_ids"
+            metadata["thematic_legend"] = categorical.style.legend()
+            metadata["categorical_sampling"] = categorical_evidence
+        elif resident_raster is not None:
             metadata["thematic_backend"] = "native_terrain_rgba_cells"
             metadata["thematic_legend"] = resident_raster[1]
             metadata["raster_recipe_identity"] = resident_raster[2]
@@ -5011,8 +5088,9 @@ class RasterOverlay:
             "metadata": _metadata(self.metadata),
         }
         if self.style is not None:
-            from .raster_style import raster_values_to_dict
-            result.update(style=self.style.to_dict(), values=raster_values_to_dict(self.data),
+            from .raster_style import CategoricalRasterStyle, raster_values_to_dict
+            result.update(style=self.style.to_dict(), values=raster_values_to_dict(
+                              self.data, exact_integers=isinstance(self.style, CategoricalRasterStyle)),
                           secondary_path=_path_to_str(self.secondary_path), secondary_values=raster_values_to_dict(self.secondary_data))
         return result
 
@@ -5861,7 +5939,7 @@ class OutputSpec:
         if denoiser not in {"none", "off", "atrous", "oidn"}:
             raise ValueError("OutputSpec denoiser must be one of: none, off, atrous, oidn")
         self.denoiser = "none" if denoiser == "off" else denoiser
-        allowed_aovs = {"albedo", "normal", "depth"}
+        allowed_aovs = {"albedo", "normal", "depth", "class_id"}
         normalized_aovs = tuple(str(item).lower() for item in self.aovs or ())
         unknown = sorted(set(normalized_aovs) - allowed_aovs)
         if unknown:
@@ -6786,7 +6864,10 @@ class MapScene:
                 **({"raster_recipe": raster_recipe} if raster_recipe is not None else {}),
             )
         if certificate:
-            sha = _certificate._emit_current_render_certificate(certificate)
+            evidence = (self.last_render_metadata or {}).get("categorical_sampling")
+            sha = _certificate._emit_current_render_certificate(
+                certificate, **({"categorical_sampling": evidence} if evidence is not None else {}),
+            )
             if sha is not None:
                 self.last_render_metadata["certificate_payload_sha256"] = sha
         if cache is not None:
@@ -7062,6 +7143,7 @@ class MapScene:
             "thematic_backend",
             "frame_color_source",
             "thematic_legend",
+            "categorical_sampling",
             "raster_recipe_identity",
             "surface_visibility",
             "visibility_sampling",

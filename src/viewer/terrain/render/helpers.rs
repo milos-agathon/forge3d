@@ -422,12 +422,6 @@ impl ViewerTerrainScene {
             )?);
         }
 
-        // Write uniforms
-        if let Some(ref buf) = self.pbr_uniform_buffer {
-            self.queue
-                .write_buffer(buf, 0, bytemuck::cast_slice(&[*uniforms]));
-        }
-
         // Recreate bind group
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("terrain_viewer_pbr.sampler"),
@@ -450,6 +444,7 @@ impl ViewerTerrainScene {
                 }
             }
             stack.ensure_fallback_texture()?;
+            stack.ensure_categorical_fallback()?;
         }
 
         // Now borrow everything we need
@@ -490,6 +485,19 @@ impl ViewerTerrainScene {
         let overlay_view = overlay_stack
             .composite_view()
             .expect("overlay composite_view should exist after ensure_fallback_texture");
+        let categorical = overlay_stack.categorical_bindings();
+        let (ids_view, palette_view) = categorical.as_ref().map_or_else(
+            || (overlay_stack.categorical_fallback(), overlay_view),
+            |bindings| (bindings.ids, bindings.palette),
+        );
+        let mut uniforms = *uniforms;
+        if let Some(bindings) = categorical.as_ref() {
+            uniforms.categorical_extent = bindings.extent;
+            uniforms.categorical = [bindings.dimensions[0] as f32, bindings.dimensions[1] as f32, bindings.opacity, 1.0];
+        }
+        if let Some(ref buf) = self.pbr_uniform_buffer {
+            self.queue.write_buffer(buf, 0, bytemuck::bytes_of(&uniforms));
+        }
         // FORGE3D_TERRAIN_DRAPE_LINEAR=1 keeps the overlay's bilinear sampler in the
         // preserve-colours path (antialiased class edges; default stays nearest).
         let drape_linear = std::env::var("FORGE3D_TERRAIN_DRAPE_LINEAR")
@@ -696,6 +704,14 @@ impl ViewerTerrainScene {
                         resource: wgpu::BindingResource::TextureView(
                             media_cloudlight_view.as_ref().unwrap_or(ibl_brdf_view),
                         ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: wgpu::BindingResource::TextureView(ids_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 19,
+                        resource: wgpu::BindingResource::TextureView(palette_view),
                     },
                 ],
             }));

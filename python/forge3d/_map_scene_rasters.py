@@ -10,11 +10,45 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+def area_majority_layer(recipe):
+    from .map_scene import RasterOverlay
+    from .raster_style import CategoricalRasterStyle
+
+    return next((layer for layer in recipe.layers if isinstance(layer, RasterOverlay)
+                 and isinstance(layer.style, CategoricalRasterStyle)
+                 and layer.style.display_sampling == "area_majority"), None)
+
+
+def categorical_sampling_evidence(layer):
+    return {
+        "layer_id": str(layer.layer_id),
+        "policy": "area_majority",
+        "storage": categorical_storage(layer),
+        "version": 13,
+        "coverage": "valid original source cells independently at each level",
+        "georeferenced_alignment": "exact overlap for proven affine CRS operations; GDAL area-weighted warp otherwise",
+        "tie_break": "lowest class ID",
+        "priority_classes": list(layer.style.priority_classes),
+        "priority_min_coverage": layer.style.priority_min_coverage,
+        "priority_coverage_basis": "valid covered area",
+        "level_selection": "floor(log2(max(1, screen-pixel footprint in base categorical cells)))",
+        "nodata": "no valid coverage",
+        "edge_blending": False,
+    }
+
+
+def categorical_storage(layer):
+    storage = (layer.metadata or {}).get("categorical_storage", "resident")
+    if storage not in ("resident", "streamed"):
+        raise ValueError("categorical_storage must be 'resident' or 'streamed'")
+    return storage
+
+
 def raster_content_hashes(recipe):
     """Identify source bytes before cache lookup, including in-place edits."""
     from .map_scene import MapSceneNativeUnavailable, RasterOverlay
     from ._map_scene_validation import diagnostic_block
-    from .raster_style import BivariateRasterStyle, raster_values_to_dict
+    from .raster_style import BivariateRasterStyle, CategoricalRasterStyle, raster_values_to_dict
     from .terrain_materials import TerrainMaterialStyle
     from .geospatial_materials import MaterialRasterStyle
     identities = []
@@ -30,8 +64,9 @@ def raster_content_hashes(recipe):
         for role, source_path, data in sources:
             try:
                 digest = hashlib.sha256()
+                categorical = isinstance(layer.style, CategoricalRasterStyle)
                 if data is not None:
-                    payload = raster_values_to_dict(data)
+                    payload = raster_values_to_dict(data, exact_integers=categorical)
                     digest.update(json.dumps(payload, sort_keys=True, allow_nan=False,
                                              separators=(",", ":")).encode("utf-8"))
                 else:
@@ -47,6 +82,18 @@ def raster_content_hashes(recipe):
                     raise ValueError("compiled observation raster snapshot was modified")
                 if layer.style is not None:
                     identity["source"] = role
+                if categorical and layer.style.display_sampling == "area_majority":
+                    identity["categorical_sampling"] = categorical_sampling_evidence(layer)
+                    if data is None and path.suffix.lower() in (".tif", ".tiff"):
+                        # GeoTIFF file masks and PAM metadata can live beside the raster.
+                        for suffix in (".msk", ".aux.xml"):
+                            companion = path.with_name(path.name + suffix)
+                            if companion.is_file():
+                                companion_digest = hashlib.sha256()
+                                with companion.open("rb") as source:
+                                    while chunk := source.read(io.DEFAULT_BUFFER_SIZE):
+                                        companion_digest.update(chunk)
+                                identity[suffix] = companion_digest.hexdigest()
                 if role == "primary" and isinstance(layer.style, MaterialRasterStyle) and layer.style.recipe.has_surface_channels:
                     # Cached frames made before ordered channel composition may
                     # have omitted the raster maps, even for identical inputs.
@@ -61,15 +108,195 @@ def raster_content_hashes(recipe):
     return identities
 
 
+def _read_categorical_geotiff(path, *, alignment, unsupported_dtype=None):
+    from .alignment import _require_rasterio
+    from ._raster_sampling import read_band_validity
+    from .raster_registration import geotiff_registration
+
+    with _require_rasterio().open(path) as dataset:
+        if unsupported_dtype is not None and dataset.dtypes not in {("int64",), ("uint64",)}:
+            raise unsupported_dtype
+        if dataset.count != 1:
+            raise ValueError("shape_mismatch: thematic sources must be single-band")
+        if alignment and dataset.crs is None:
+            raise ValueError("source raster is missing CRS metadata")
+        registration = geotiff_registration(dataset)
+        values, valid = read_band_validity(dataset, 1, exact_integer_nodata=True)
+        return {"array": values, "mask": valid}, registration, dataset.crs, dataset.transform
+
+
+def categorical_overlay_indices(layer, target, target_registration, *, evidence=None):
+    """Read exact IDs and validity before aligning dense palette indices."""
+    import numpy as np
+
+    from .map_scene import _is_geotiff_path, _thematic_source
+    from ._categorical_coverage import aligned_priority_levels, categorical_crs, priority_rule
+    from .raster_registration import pixel_registration, require_compatible_registration
+
+    metadata = layer.metadata or {}
+    declared = metadata.get("registration")
+    info = None
+    src_crs = src_transform = None
+    geotiff = (layer.data is None and layer.path is not None
+               and _is_geotiff_path(Path(layer.path)) and Path(layer.path).is_file())
+    if geotiff and target is not None:
+        source, stored, src_crs, src_transform = _read_categorical_geotiff(layer.path, alignment=True)
+    else:
+        from collections.abc import Mapping
+        from .map_scene import _decoded_thematic_grid
+
+        try:
+            source = _thematic_source(layer.data, layer.path)
+        except TypeError as exc:
+            if not geotiff or not str(exc).startswith("UnsupportedDType:"):
+                raise
+            # Keep the native reader for its supported input types. Wide
+            # integer files also work on matching grids without an affine.
+            source, stored, _, _ = _read_categorical_geotiff(
+                layer.path, alignment=False, unsupported_dtype=exc,
+            )
+        else:
+            info = source.get("info") if isinstance(source, Mapping) else None
+            stored = info.get("registration") if isinstance(info, Mapping) else None
+            if target is not None and isinstance(info, Mapping):
+                src_crs, src_transform = _decoded_thematic_grid(info)
+
+    if stored is not None and declared is not None and pixel_registration(declared) != stored:
+        raise ValueError("thematic raster registration differs from its declaration")
+    registration = pixel_registration(stored if stored is not None else "area" if declared is None else declared)
+    if target_registration is not None:
+        require_compatible_registration(registration, target_registration, metadata.get("registration_conversion"))
+
+    indices = layer.style._display_indices(source)
+    if evidence is not None:
+        source_grid = (
+            indices.shape,
+            registration,
+            str(src_crs) if src_crs is not None else None,
+            tuple(float(value) or 0.0 for value in src_transform[:6]) if src_transform is not None else None,
+        )
+        digest = hashlib.sha256(json.dumps(source_grid, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+        digest.update(np.ascontiguousarray(indices, dtype="<u4"))
+        evidence["source_sha256"] = digest.hexdigest()
+        palette = json.dumps(list(layer.style.palette.items()), separators=(",", ":")).encode("utf-8")
+        evidence["palette_sha256"] = hashlib.sha256(palette).hexdigest()
+    priority, minimum = priority_rule(layer.style)
+
+    def aligned():
+        levels = list(aligned_priority_levels(indices, priority, minimum)) if priority else None
+        return indices, levels
+
+    if src_transform is None:
+        return aligned()
+    if info is not None and indices.shape != (info.get("height"), info.get("width")):
+        raise ValueError("decoded thematic raster dimensions differ from its grid")
+
+    from rasterio.crs import CRS
+    from rasterio.warp import Resampling, reproject
+    from .alignment import _affine_from_metadata
+
+    dst_transform = _affine_from_metadata(target["transform"])
+    shape = (target["height"], target["width"])
+    nearest = layer.style.display_sampling == "nearest"
+    parse_crs = CRS.from_user_input if nearest else categorical_crs
+    source_crs = parse_crs(src_crs)
+    terrain_crs = parse_crs(target["crs"])
+    same_crs = source_crs == terrain_crs
+    if indices.shape == shape and src_transform == dst_transform and same_crs:
+        return aligned()
+    warp = dict(src_transform=src_transform, src_crs=source_crs, dst_crs=terrain_crs)
+    if nearest:
+        destination = np.zeros(shape, dtype=np.uint32)
+        reproject(indices, destination, dst_transform=dst_transform, resampling=Resampling.nearest, **warp)
+        return destination, None
+    from ._categorical_coverage import affine_categorical_levels, affine_horizontal_crs, terrain_to_source_pixels
+
+    crs_affine = None if same_crs else affine_horizontal_crs(terrain_crs, source_crs)
+    if same_crs or crs_affine is not None:
+        relative = terrain_to_source_pixels(src_transform, dst_transform, crs_affine=crs_affine)
+        base, *mip_levels = affine_categorical_levels(indices, shape, relative, priority, minimum)
+        return base, mip_levels
+    base, *mip_levels = _warp_categorical_pyramid(indices, shape, dst_transform, warp, priority, minimum)
+    return base, mip_levels
+
+
+def _footprint_spans(length, block):
+    whole, remainder = divmod(length, block)
+    if whole:
+        yield slice(0, whole), 0, block
+    if remainder:
+        yield slice(whole, whole + 1), whole * block, remainder
+
+
+def _warp_categorical_pyramid(indices, shape, transform, warp, priority, minimum):
+    """Warp binary class coverage from the original grid for each terrain level."""
+    import numpy as np
+    from affine import Affine
+    from rasterio.warp import Resampling, reproject
+
+    height, width = shape
+    classes = np.unique(indices)
+    classes = classes[classes != 0]  # Coverage from nodata casts no vote.
+    for level in range((max(shape) - 1).bit_length() + 1):
+        block = 1 << level
+        result = np.zeros(((height + block - 1) // block, (width + block - 1) // block), dtype=np.uint32)
+        # Use smaller edge footprints so source outside the terrain cannot vote.
+        for rows, y, dy in _footprint_spans(height, block):
+            for columns, x, dx in _footprint_spans(width, block):
+                tile = result[rows, columns]
+                affine = transform * Affine.translation(x, y) * Affine.scale(dx, dy)
+                best = np.zeros(tile.shape, dtype=np.float64)
+                coverage = np.empty_like(best)
+                for class_index in classes:
+                    # Zeros are valid: normalizing all classes by the same support
+                    # preserves their area ordering. Sorted indices retain lowest-ID ties.
+                    coverage.fill(0)
+                    reproject((indices == class_index).astype(np.uint8), coverage,
+                              dst_transform=affine, resampling=Resampling.average, **warp)
+                    better = coverage > best
+                    best[better] = coverage[better]
+                    tile[better] = class_index
+                if priority:
+                    valid = np.zeros_like(best)
+                    reproject((indices != 0).astype(np.uint8), valid, dst_transform=affine,
+                              resampling=Resampling.average, **warp)
+                    # Overwrite lower priorities first so the listed first wins.
+                    for class_index in reversed(priority):
+                        coverage.fill(0)
+                        reproject((indices == class_index).astype(np.uint8), coverage, dst_transform=affine,
+                                  resampling=Resampling.average, **warp)
+                        covered = (coverage > 0) & (valid > 0)
+                        coverage[covered] /= valid[covered]
+                        tile[covered & (coverage >= minimum)] = class_index
+        yield result
+
+
 def raster_route_blocks(recipe):
     """Reject raster stacks whose order the single thematic pass cannot preserve."""
-    from .map_scene import RasterOverlay
+    from .map_scene import RasterOverlay, VectorOverlay
     from ._map_scene_validation import diagnostic_block
     layers = [layer for layer in recipe.layers if isinstance(layer, RasterOverlay)]
     styled = [layer for layer in layers if layer.style is not None]
     from .terrain_materials import TerrainMaterialStyle
     from .geospatial_materials import MaterialRasterStyle
     from .raster_style import CategoricalRasterStyle
+    categorical = area_majority_layer(recipe)
+    for layer in layers:
+        if (layer.metadata or {}).get("categorical_storage") == "streamed" and layer is not categorical:
+            return [diagnostic_block(
+                layer=str(layer.layer_id),
+                reason="streamed categorical storage requires a CategoricalRasterStyle with area_majority sampling",
+                required_native="terrain categorical VT albedo",
+            )]
+    if categorical is not None:
+        from ._map_scene_materials import physical_vector
+        physical_drapes = any(isinstance(layer, VectorOverlay) and physical_vector(layer) for layer in recipe.layers)
+        if len(layers) != 1 or isinstance(recipe.terrain.style, TerrainMaterialStyle) or physical_drapes:
+            return [diagnostic_block(
+                layer=str(categorical.layer_id),
+                reason="area-majority display sampling requires a single thematic raster without a material drape stack",
+                required_native="one-shot terrain categorical raster",
+            )]
     if (styled and len(styled) == len(layers) and
         any(isinstance(layer.style, MaterialRasterStyle) for layer in styled) and
         all(isinstance(layer.style, (TerrainMaterialStyle, MaterialRasterStyle, CategoricalRasterStyle)) for layer in styled)):

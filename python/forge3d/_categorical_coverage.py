@@ -1,0 +1,297 @@
+"""Full-resolution categorical coverage and deterministic winner selection."""
+
+from collections import defaultdict
+from fractions import Fraction
+from math import ceil, floor, lcm
+import re
+
+import numpy as np
+
+
+def priority_rule(style):
+    if not style.priority_classes:
+        return (), None
+    palette_indices = {class_id: index for index, class_id in enumerate(style.palette, start=1)}
+    return tuple(palette_indices[class_id] for class_id in style.priority_classes), style.priority_min_coverage
+
+
+def _coverage_winner(coverage, priority, minimum):
+    if priority and coverage:
+        valid = sum(coverage.values())
+        for index in priority:
+            if (area := coverage.get(index, 0)) and float(area / valid) >= minimum:
+                return index
+    return min(coverage, key=lambda index: (-coverage[index], index), default=0)
+
+
+def categorical_crs(definition):
+    from rasterio.crs import CRS
+
+    if isinstance(definition, str):
+        # PROJ can substitute EPSG:3857 for the standard Web Mercator name,
+        # losing custom parameters. WKT2 supplies the projection method and
+        # its arguments explicitly, so the display label can be neutralized.
+        definition = re.sub(
+            r'^(\s*PROJCRS\s*\[\s*)"WGS 84 / Pseudo-Mercator"(?=\s*,)',
+            r'\1"unnamed"', definition, count=1, flags=re.IGNORECASE,
+        )
+    return CRS.from_user_input(definition)
+
+
+def _projection_parameters(step):
+    parameters = dict(token.partition("=")[::2] for token in step.split())
+    if parameters.get("proj") == "utm" and "zone" in parameters:
+        zone = int(parameters.pop("zone"))
+        south = "south" in parameters
+        parameters.pop("south", None)
+        # Expand PROJ's UTM shorthand to its Transverse Mercator parameters.
+        parameters.update(proj="tmerc", lat_0="0", lon_0=str(6 * zone - 183),
+                          k="0.9996", x_0="500000", y_0="10000000" if south else "0")
+    return parameters
+
+
+def affine_horizontal_crs(terrain_crs, source_crs):
+    """Return exact (scale, x offset, y offset) for a proven affine CRS operation."""
+    from pyproj import CRS, Transformer
+    from pyproj.exceptions import ProjError
+
+    terrain, source = (CRS(crs.to_wkt(version="WKT2_2019")) for crs in (terrain_crs, source_crs))
+    projected = terrain_crs.is_projected and source_crs.is_projected
+    relaxed = False
+    try:
+        operation = Transformer.from_crs(terrain, source, always_xy=True, allow_ballpark=False)
+    except ProjError:
+        # Older Web Mercator definitions can describe the same projection
+        # with an unnamed sphere. Inspect that operation without admitting
+        # a ballpark conversion between two declared datums.
+        if not projected or not any(
+            getattr(crs.datum, "name", None) == "unknown" and crs.ellipsoid.inverse_flattening == 0
+            for crs in (terrain, source)
+        ):
+            return None
+        try:
+            operation = Transformer.from_crs(terrain, source, always_xy=True)
+        except ProjError:
+            return None
+        relaxed = True
+    definition = " ".join(token.lstrip("+") for token in operation.definition.split())
+    method, _, _ = definition.partition(" ")
+    zero = Fraction(0)
+    if method == "proj=noop" and not relaxed:
+        return Fraction(1), zero, zero
+    if not projected:
+        return None
+    source_unit = Fraction(str(source_crs.linear_units_factor[1]))
+    scale = Fraction(str(terrain_crs.linear_units_factor[1])) / source_unit
+    if method == "proj=unitconvert" and not relaxed:
+        return scale, zero, zero
+    header, *steps = definition.split(" step ")
+    if header != "proj=pipeline":
+        return None
+    if steps and steps[0].startswith("proj=unitconvert "):
+        steps.pop(0)
+    if steps and steps[-1].startswith("proj=unitconvert "):
+        steps.pop()
+    if len(steps) != 2:
+        return None
+    inverse, forward = map(_projection_parameters, steps)
+    if inverse.pop("inv", None) != "" or "inv" in forward:
+        return None
+    terrain_offset = [Fraction(inverse.pop(axis, "0")) for axis in ("x_0", "y_0")]
+    source_offset = [Fraction(forward.pop(axis, "0")) for axis in ("x_0", "y_0")]
+    if inverse.get("proj") == forward.get("proj") == "webmerc":
+        if relaxed and not (("R" in inverse and forward.get("ellps") == "WGS84")
+                            or ("R" in forward and inverse.get("ellps") == "WGS84")):
+            return None
+        for parameters, crs in ((inverse, terrain), (forward, source)):
+            # Web Mercator uses only the semimajor radius of the ellipsoid.
+            parameters["R"] = Fraction(parameters.get("R", str(crs.ellipsoid.semi_major_metre)))
+            parameters.pop("ellps", None)
+    elif relaxed:
+        return None
+    if inverse != forward:
+        return None
+    x, y = ((end - start) / source_unit for start, end in zip(terrain_offset, source_offset))
+    return scale, x, y
+
+
+def terrain_to_source_pixels(source, terrain, *, crs_affine=None):
+    """Map terrain corners to source pixels using the stored affine coefficients."""
+    source_values = tuple(source)[:6]
+    terrain_values = tuple(terrain)[:6]
+    if crs_affine is not None and crs_affine != (1, 0, 0):
+        # Normalize the affine's authored decimal coordinates before taking
+        # the exact intersection. Binary rounding during unit conversion or
+        # origin shifts can otherwise move a boundary by a last-place digit.
+        source_values = tuple(Fraction(str(value)) for value in source_values)
+        scale, offset_x, offset_y = crs_affine
+        terrain_values = [Fraction(str(value)) * scale for value in terrain_values]
+        terrain_values[2] += offset_x
+        terrain_values[5] += offset_y
+    a, b, c, d, e, f = map(Fraction, source_values)
+    determinant = a * e - b * d
+    if determinant == 0:
+        raise ValueError("categorical raster requires an invertible source affine")
+
+    dst_a, dst_b, dst_c, dst_d, dst_e, dst_f = map(Fraction, terrain_values)
+    if dst_a * dst_e == dst_b * dst_d:
+        raise ValueError("categorical raster requires an invertible terrain affine")
+    x = dst_c - c
+    y = dst_f - f
+    return (
+        (e * dst_a - b * dst_d) / determinant, (e * dst_b - b * dst_e) / determinant,
+        (e * x - b * y) / determinant,
+        (a * dst_d - d * dst_a) / determinant, (a * dst_e - d * dst_b) / determinant,
+        (a * y - d * x) / determinant,
+    )
+
+
+def _clip(polygon, axis, edge, direction):
+    """Clip a convex polygon to one side of a source-pixel grid line."""
+    if not polygon:
+        return []
+    result = []
+    previous = polygon[-1]
+    before = direction * (previous[axis] - edge)
+    for point in polygon:
+        after = direction * (point[axis] - edge)
+        if (before < 0 < after) or (after < 0 < before):
+            t = before / (before - after)
+            result.append(tuple(p + t * (q - p) for p, q in zip(previous, point)))
+        if after >= 0:
+            result.append(point)
+        previous, before = point, after
+    return result
+
+
+def _twice_area(polygon):
+    """Keep clipped and full-cell areas in the same units without rounding."""
+    return abs(sum(x * q - y * p for (x, y), (p, q) in zip(polygon, polygon[1:] + polygon[:1])))
+
+
+def _footprint_coverage(indices, footprint):
+    height, width = indices.shape
+    first_row = max(0, floor(min(y for _, y in footprint)))
+    last_row = min(height, ceil(max(y for _, y in footprint)))
+    coverage = defaultdict(int)
+    for row in range(first_row, last_row):
+        strip = _clip(_clip(footprint, 1, row, 1), 1, row + 1, -1)
+        if not strip:
+            continue
+        start = max(0, floor(min(x for x, _ in strip)))
+        stop = min(width, ceil(max(x for x, _ in strip)))
+        if start >= stop:
+            continue
+
+        # Convexity gives a run of whole cells from the intervals at the
+        # two strip edges. Only the remaining cells need polygon clipping.
+        top = [x for x, y in strip if y == row]
+        bottom = [x for x, y in strip if y == row + 1]
+        whole_start = whole_stop = start
+        if top and bottom:
+            whole_start = min(stop, max(start, ceil(max(min(top), min(bottom)))))
+            whole_stop = max(whole_start, min(stop, floor(min(max(top), max(bottom)))))
+            classes, counts = np.unique(indices[row, whole_start:whole_stop], return_counts=True)
+            for class_index, count in zip(classes, counts):
+                if class_index:
+                    coverage[int(class_index)] += 2 * int(count)
+
+        for left, right in ((start, whole_start), (whole_stop, stop)):
+            for column in range(left, right):
+                class_index = int(indices[row, column])
+                if class_index:
+                    cell = _clip(_clip(strip, 0, column, 1), 0, column + 1, -1)
+                    area = _twice_area(cell)
+                    if area:
+                        coverage[class_index] += area
+    return coverage
+
+
+def _level_grids(shape, start=0):
+    height, width = shape
+    for level in range(start, (max(shape) - 1).bit_length() + 1):
+        block = 1 << level
+        yield block, np.zeros(((height + block - 1) // block, (width + block - 1) // block), dtype=np.uint32)
+
+
+def aligned_priority_levels(indices, priority, minimum):
+    """Reduce blocks of original cells above the aligned base level."""
+    for block, result in _level_grids(indices.shape, start=1):
+        for row, column in np.ndindex(result.shape):
+            top, left = row * block, column * block
+            classes, counts = np.unique(indices[top:top + block, left:left + block], return_counts=True)
+            coverage = {int(index): int(count) for index, count in zip(classes, counts) if index}
+            result[row, column] = _coverage_winner(coverage, priority, minimum)
+        yield result
+
+
+def _axis_edges(scale, offset, source_size, terrain_size, step, denominator):
+    edges = [*range(0, terrain_size, step), terrain_size]
+    stride = int(scale * denominator)
+    origin = int(offset * denominator)
+    limit = source_size * denominator
+    ticks = np.fromiter(
+        (min(limit, max(0, origin + edge * stride)) for edge in edges),
+        dtype=np.int64, count=len(edges),
+    )
+    index, remainder = np.divmod(ticks, denominator)
+    return index, np.minimum(index + 1, source_size), remainder
+
+
+def _axis_categorical_levels(indices, shape, transform, denominators):
+    """Integrate axis-parallel rectangles in integer multiples of source-cell area."""
+    a, _, c, _, e, f = transform
+    dx, dy = denominators
+    height, width = indices.shape
+    classes = np.unique(indices)
+    classes = classes[classes != 0]
+    prefix = np.zeros((height + 1, width + 1), dtype=np.int64)
+    for step, result in _level_grids(shape):
+        x0, x1, rx = _axis_edges(a, c, width, shape[1], step, dx)
+        y0, y1, ry = _axis_edges(e, f, height, shape[0], step, dy)
+        best = np.zeros(result.shape, dtype=np.int64)
+
+        # The cumulative area at an arbitrary edge is bilinear inside a
+        # source cell. Integer edge residues keep that interpolation exact.
+        def at_rows(rows):
+            left = prefix[rows[:, None], x0]
+            right = prefix[rows[:, None], x1]
+            return left * dx + (right - left) * rx
+
+        for index in classes:
+            np.cumsum(indices == index, axis=0, dtype=np.int64, out=prefix[1:, 1:])
+            np.cumsum(prefix[1:, 1:], axis=1, out=prefix[1:, 1:])
+            lower, upper = at_rows(y0), at_rows(y1)
+            cumulative = lower * dy + (upper - lower) * ry[:, None]
+            covered = np.abs(np.diff(np.diff(cumulative, axis=1), axis=0))
+            better = covered > best
+            result[better] = index
+            best[better] = covered[better]
+        yield result
+
+
+def affine_categorical_levels(indices, shape, transform, priority=(), minimum=None):
+    """Reduce each terrain level independently against the original source."""
+    a, b, c, d, e, f = transform
+    if not (b or d or priority):
+        dx = lcm(a.denominator, c.denominator)
+        dy = lcm(e.denominator, f.denominator)
+        # The prefix can include the entire source, even for a tiny target
+        # footprint. Use arbitrary-precision overlap if its bound is too large.
+        if indices.size * dx * dy <= np.iinfo(np.int64).max:
+            yield from _axis_categorical_levels(indices, shape, transform, (dx, dy))
+            return
+
+    def source_corner(x, y):
+        return a * x + b * y + c, d * x + e * y + f
+
+    height, width = shape
+    for block, result in _level_grids(shape):
+        for row, column in np.ndindex(result.shape):
+            left, top = column * block, row * block
+            right, bottom = min(left + block, width), min(top + block, height)
+            footprint = [source_corner(x, y) for x, y in
+                         ((left, top), (right, top), (right, bottom), (left, bottom))]
+            coverage = _footprint_coverage(indices, footprint)
+            result[row, column] = _coverage_winner(coverage, priority, minimum)
+        yield result

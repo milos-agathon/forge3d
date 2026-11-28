@@ -58,7 +58,88 @@ diagnose explicitly. A thematic overlay can color a population height surface;
 it then supplies the color palette while the population style supplies height.
 Ordinary unstyled raster overlays keep their existing compositor and 3D block.
 
-Nearest-cell native sampling preserves class colors without palette blending.
+Nearest-cell native sampling is the default. A single categorical raster in a
+one-shot MapScene render can opt into
+`CategoricalRasterStyle(palette=palette, display_sampling="area_majority")`.
+Default alignment uses nearest-neighbour sampling. For area-majority sampling,
+each level counts valid coverage from the original categorical grid over
+successively doubled terrain footprints, clipped at the right and bottom
+bounds. Exact affine overlap applies when the CRS operation leaves horizontal
+coordinates unchanged, converts projected units, or changes a matching
+projection's false origin. This includes
+shifted, rotated and sheared grids and equivalent CRS descriptions with
+different axis metadata. Comparing distinct CRS descriptions uses PROJ from
+the `raster` extra. Other CRS operations use GDAL's area-weighted warp for
+each class and level. On already
+aligned grids, each cell contributes one vote. The class
+with the most coverage wins, with the lowest source ID breaking ties. A
+footprint with no valid coverage is nodata.
+
+Use `priority_classes` with `priority_min_coverage` to give selected palette
+classes precedence in this reduction. The fraction is between zero and one
+and is measured against valid covered area. The first listed class that is
+present and meets the minimum wins. The certificate records the list and
+the minimum fraction.
+
+The terrain shader chooses one level from the screen-pixel footprint and loads
+one integer class index. It looks up that index in the palette and co-writes it
+to the class-ID attachment when capturing AOVs. An opaque layer and palette
+retain their palette colours in the unlit view. The policy is recorded in the
+render metadata and in a requested render certificate, with hashes of the
+normalized source indices and the signed class-to-colour palette. The source
+hash includes the source grid and incorporates nodata through the reserved ID.
+
+Include `"class_id"` in `OutputSpec.aovs` to export
+`<image-stem>_aov-class_id.npz`. Its `class_id` array holds the original signed
+64-bit class IDs, and its boolean `valid` array identifies pixels with a class.
+The class-ID attachment shares the one-shot integer output slot with VT source
+IDs, so select one of those capture modes per frame.
+
+To stream a categorical overlay, set `RasterOverlay.metadata` to
+`{"categorical_storage": "streamed"}` and configure the terrain's
+`metadata["virtual_texture"]` with the albedo family. The renderer derives
+the virtual size and level count from the aligned grid unless they are
+explicitly configured. It pages integer class IDs into an `R32Uint` atlas
+and uses the same resident sample for the palette and class-ID export.
+When the full pyramid fits the residency and upload budgets, every level
+is available for the first draw. When a requested page is missing, the
+shader uses a resident coarser page from the same pyramid. The coarsest
+page is required before the pass is drawn. A cold render needs enough
+upload budget for that page.
+This configuration uses one categorical albedo source. Material VT sources,
+packed stores, and water reflections require a different render configuration.
+
+The interactive viewer accepts a `.categoria.json` overlay file containing
+`source`, the path to a one-band integer TIFF including signed 64-bit samples,
+and `style`, the dictionary
+from `CategoricalRasterStyle.to_dict()`. Load it with `viewer.load_overlay()`
+and set `preserve_colors=True` for the unlit palette. The viewer supports one
+raster overlay in this mode and uses its usual registration rules for GeoTIFF
+drapes. For a categorical GeoTIFF snapshot, the companion
+`<image-stem>_aov-class_id.tif` has source IDs in band 1 and validity in band 2.
+It writes signed 64-bit samples when the visible IDs require them.
+
+Use `categorical_albedo=(class_grid, style)` in
+`hybrid_render_terrain_reference()` to render a DEM-aligned categorical
+albedo. It selects the mip from the center ray's footprint and shares the
+sample between terrain albedo and the `class_id` and `class_valid` outputs.
+Set `categorical_unlit=True` to display the opaque palette directly. The
+traced render certificate records the priority rule and palette and source
+hashes.
+
+The [Swiss camera fixture](../../tests/fixtures/categoria/swiss_cameras.json)
+records the oblique and near-nadir tracks and their controlled aliasing
+comparison. The [controlled flyover record](../../tests/fixtures/categoria/alias_control_evidence.json)
+includes frame hashes, switch counts and per-class area shares. Run each side
+with its own staged extension and the same `--track`. The comparison saves
+the measured counts in `comparison.json` and exits with an error if a gate fails.
+
+```text
+python tests/test_categoria_gpu.py before artifacts/categoria/baseline --track oblique
+python tests/test_categoria_gpu.py after artifacts/categoria/candidate --track oblique
+python tests/test_categoria_gpu.py compare artifacts/categoria/candidate --baseline artifacts/categoria/baseline
+```
+
 Cells with zero alpha, including nodata, discard terrain fragments. Other alpha values and
 overlay opacity blend the palette into terrain albedo before native lighting.
 Lighting and tone mapping can change displayed RGB; `apply().rgba` is the exact

@@ -277,8 +277,8 @@ pub(super) struct TerrainAovTargets {
     pub(super) albedo: Option<AovAttachmentTarget>,
     pub(super) normal: Option<AovAttachmentTarget>,
     pub(super) depth: Option<AovAttachmentTarget>,
-    /// VERITAS: optional single-sample R32Uint per-pixel source-id target.
-    pub(super) source_id: Option<AovAttachmentTarget>,
+    /// Single-sample R32Uint per-pixel identity (VT source or categorical index).
+    pub(super) identity: Option<AovAttachmentTarget>,
 }
 
 impl TerrainAovTargets {
@@ -523,7 +523,7 @@ impl TerrainScene {
         height: u32,
         sample_count: u32,
         output_mask: u8,
-        include_source_id: bool,
+        identity_label: Option<&str>,
     ) -> Result<TerrainAovTargets> {
         Ok(TerrainAovTargets {
             albedo: (output_mask & AOV_ALBEDO_BIT != 0)
@@ -556,10 +556,8 @@ impl TerrainScene {
                     )
                 })
                 .transpose()?,
-            source_id: include_source_id
-                .then(|| {
-                    self.create_identity_attachment_target(width, height, "terrain.aov.source_id")
-                })
+            identity: identity_label
+                .map(|label| self.create_identity_attachment_target(width, height, label))
                 .transpose()?,
         })
     }
@@ -628,11 +626,10 @@ impl TerrainScene {
             aov_targets.normal.as_ref().map(aov_color_attachment),
             aov_targets.depth.as_ref().map(aov_color_attachment),
         ];
-        // VERITAS: 5th target — cleared to zeros (SOURCE_ID_NONE) so pixels
-        // no terrain fragment touches carry no attribution.
-        if let Some(source_id) = aov_targets.source_id.as_ref() {
+        // Zero is reserved for pixels where the terrain supplied no identity.
+        if let Some(identity) = aov_targets.identity.as_ref() {
             color_attachments.push(Some(wgpu::RenderPassColorAttachment {
-                view: &source_id.internal_view,
+                view: &identity.internal_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -1054,20 +1051,30 @@ impl TerrainScene {
             );
         }
 
-        // VERITAS: the source-id map must describe exactly the emitted image —
-        // R32Uint cannot be multisample-resolved and must not be rescaled, so
-        // unsupported configurations are explicit errors, never silent skips.
+        // R32Uint cannot be multisample-resolved or rescaled without losing
+        // exact attribution to the pixel, irrespective of the slot's owner.
         let aov_output_mask = requested_aov_output_mask(&decoded.aov);
         let want_source_id = decoded.aov.enabled && decoded.aov.source_id;
+        let want_class_id = materials.has_categorical();
+        if want_source_id && want_class_id {
+            return Err(anyhow!("categorical class IDs and VT source IDs cannot share a frame"));
+        }
+        let identity_label = if want_class_id {
+            Some("terrain.aov.class_id")
+        } else if want_source_id {
+            Some("terrain.aov.source_id")
+        } else {
+            None
+        };
         let want_building_id = decoded.aov.enabled && decoded.aov.building_id;
         if want_building_id && effective_msaa > 1 {
             return Err(anyhow!(
                 "building identity requires single-sample native reference rendering"
             ));
         }
-        if want_source_id && effective_msaa > 1 {
+        if let Some(label) = identity_label.filter(|_| effective_msaa > 1) {
             return Err(anyhow!(
-                "AOV source_id capture requires msaa_samples=1 (R32Uint targets cannot be multisample-resolved); got {effective_msaa}"
+                "{label} capture requires msaa_samples=1 (R32Uint targets cannot be multisample-resolved); got {effective_msaa}"
             ));
         }
 
@@ -1077,7 +1084,7 @@ impl TerrainScene {
             effective_msaa,
             render_format,
             aov_output_mask,
-            want_source_id,
+            identity_label.is_some(),
             needs_clipmap,
         )?;
         let render_targets = if presentation_enabled {
@@ -1099,9 +1106,9 @@ impl TerrainScene {
                 )
             })
             .transpose()?;
-        if want_source_id && render_targets.needs_scaling {
+        if let Some(label) = identity_label.filter(|_| render_targets.needs_scaling) {
             return Err(anyhow!(
-                "AOV source_id capture requires render_scale=1.0 (per-pixel attribution cannot be resampled)"
+                "{label} capture requires render_scale=1.0 (per-pixel attribution cannot be resampled)"
             ));
         }
         let aov_targets = self.create_aov_render_targets(
@@ -1109,7 +1116,7 @@ impl TerrainScene {
             render_targets.internal_height,
             effective_msaa,
             aov_output_mask,
-            want_source_id,
+            identity_label,
         )?;
 
         let mut encoder = self
@@ -1222,6 +1229,7 @@ impl TerrainScene {
             &materials.shading_buffer,
             materials.colormap_view(),
             materials.colormap_sampler(),
+            materials.categorical_view(),
             &materials.overlay_buffer,
             materials.detail_normal_view.as_ref(),
             &height_curve_view,
@@ -1252,6 +1260,7 @@ impl TerrainScene {
             &materials.shading_buffer,
             materials.colormap_view(),
             materials.colormap_sampler(),
+            materials.categorical_view(),
             &materials.overlay_buffer,
             materials.detail_normal_view.as_ref(),
             &height_curve_view,
@@ -1674,12 +1683,13 @@ impl TerrainScene {
             media_diagnostics_json,
             // VERITAS: needs_scaling is rejected above, so the internal
             // texture is already at the final output dimensions.
-            aov_targets.source_id.map(|target| target.internal_texture),
+            aov_targets.identity.map(|target| target.internal_texture),
             final_width,
             final_height,
         )
         .with_visibility_depth(visibility_depth)
         .with_building_ids(building_ids.map(|target| target.internal_texture));
+        let aov_frame = if want_class_id { aov_frame.with_class_indices() } else { aov_frame };
 
         let beauty_frame = crate::Frame::new(
             self.device.clone(),

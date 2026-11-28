@@ -49,33 +49,54 @@ impl HybridPathTracer {
     }
 
     pub(super) fn create_accum_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        Self::create_terrain_accum_layout(device, false)
+    }
+
+    pub(super) fn create_terrain_accum_layout(device: &wgpu::Device, categorical: bool) -> wgpu::BindGroupLayout {
+        let mut entries = vec![
+            storage_entry(0, false),
+            // PROMETHEUS terrain resources (dummy-bound for non-terrain
+            // renders): DEM height texture, min-max pyramid, terrain
+            // uniforms, Welford variance buffer, current-frame ReSTIR
+            // candidate reservoirs, env map, and the merged (prev)
+            // reservoirs from the temporal+spatial reuse chain.
+            sampled_texture_entry(1),
+            sampled_texture_entry(2),
+            uniform_entry(3),
+            storage_entry(4, false),
+            storage_entry(5, false),
+            sampled_texture_entry(6),
+            storage_entry(7, false),
+            uniform_entry(10),
+            sampled_texture_entry(16),
+        ];
+        if categorical {
+            let mut ids = sampled_texture_entry(17);
+            ids.ty = wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            };
+            entries.extend([ids, sampled_texture_entry(18)]);
+        }
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hybrid-pt-bgl2-accum"),
-            entries: &[
-                storage_entry(0, false),
-                // PROMETHEUS terrain resources (dummy-bound for non-terrain
-                // renders): DEM height texture, min-max pyramid, terrain
-                // uniforms, Welford variance buffer, current-frame ReSTIR
-                // candidate reservoirs, env map, and the merged (prev)
-                // reservoirs from the temporal+spatial reuse chain.
-                sampled_texture_entry(1),
-                sampled_texture_entry(2),
-                uniform_entry(3),
-                storage_entry(4, false),
-                storage_entry(5, false),
-                sampled_texture_entry(6),
-                storage_entry(7, false),
-                uniform_entry(10),
-                // Per-texel terrain albedo map (sampled only when the
-                // terrain.mips.y flag bit 1 is set; dummy-bound otherwise).
-                // Lives at 16 so the dense 0..9 binding range the shaders
-                // declare stays untouched.
-                sampled_texture_entry(16),
-            ],
+            entries: &entries,
         })
     }
 
     pub(super) fn create_output_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        Self::create_terrain_output_layout(device, false)
+    }
+
+    pub(super) fn create_terrain_output_layout(device: &wgpu::Device, categorical: bool) -> wgpu::BindGroupLayout {
+        // The terrain-only entry does not write emission. Its categorical
+        // variant exchanges that unused slot to stay within the same limit.
+        let emission_or_class = if categorical {
+            texture_entry(8, wgpu::TextureFormat::R32Uint)
+        } else {
+            texture_entry(6, wgpu::TextureFormat::Rgba16Float)
+        };
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hybrid-pt-bgl3-out"),
             entries: &[
@@ -85,7 +106,7 @@ impl HybridPathTracer {
                 texture_entry(3, wgpu::TextureFormat::R32Float),
                 texture_entry(4, wgpu::TextureFormat::Rgba16Float),
                 texture_entry(5, wgpu::TextureFormat::Rgba16Float),
-                texture_entry(6, wgpu::TextureFormat::Rgba16Float),
+                emission_or_class,
                 texture_entry(7, wgpu::TextureFormat::Rgba8Unorm),
             ],
         })

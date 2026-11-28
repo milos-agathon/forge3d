@@ -159,6 +159,253 @@ def test_style_bundle_canonical_parameters_results_legends(tmp_path, kind):
     json.dumps(original.recipe.to_dict(), allow_nan=False)
 
 
+def test_area_majority_style_identity_and_nodata():
+    from types import SimpleNamespace
+    from forge3d._map_scene_rasters import raster_content_hashes
+    from forge3d.raster_style import raster_style_from_dict
+
+    palette = {97: PALETTE[0][1], 0: PALETTE[0][0]}
+    nearest = f3d.CategoricalRasterStyle(palette, nodata=-1)
+    majority = f3d.CategoricalRasterStyle(palette, nodata=-1, display_sampling="area_majority")
+    assert "display_sampling" not in nearest.to_dict()
+    assert raster_style_from_dict(majority.to_dict()).to_dict() == majority.to_dict()
+    data = np.array([[97, -1, 0]], dtype=np.int64)
+    applied = majority.apply(data)
+    np.testing.assert_array_equal(applied.classes, [[2, 0, 1]])
+    np.testing.assert_array_equal(applied.valid_mask, [[True, False, True]])
+    np.testing.assert_array_equal(majority.apply(data[:, 1:2]).rgba, [[[0, 0, 0, 0]]])
+    signatures = []
+    for style in (nearest, majority):
+        layer = f3d.RasterOverlay("cover", data=data, style=style)
+        recipe = SimpleNamespace(terrain=None, layers=(layer,))
+        signatures.append(raster_content_hashes(recipe)[0])
+    assert signatures[0]["sha256"] == signatures[1]["sha256"]
+    assert signatures[1]["categorical_sampling"]["policy"] == "area_majority"
+    assert "categorical_sampling" not in signatures[0]
+
+
+@pytest.mark.parametrize("sampling", ["nearest", "area_majority"])
+def test_categorical_int64_masks_and_bundle_keep_distinct_classes(tmp_path, sampling):
+    low = 1 << 53
+    high = low + 1
+    palette = {low: PALETTE[0][0], high: PALETTE[0][1]}
+    style = f3d.CategoricalRasterStyle(palette, display_sampling=sampling)
+    values = np.array([[low, high, high], [high, low, low]], dtype=np.int64)
+    valid = np.array([[True, True, False], [True, False, True]])
+    masked = np.ma.array(values, mask=~valid)
+    plain = style.apply(values)
+    for source in (masked, {"array": values, "mask": valid}, np.ma.array(values, mask=False)):
+        result = style.apply(source)
+        np.testing.assert_array_equal(result.rgba[result.valid_mask], plain.rgba[result.valid_mask])
+        assert len(np.unique(result.classes[result.valid_mask])) == 2
+    nodata_style = f3d.CategoricalRasterStyle(palette, nodata=high, display_sampling=sampling)
+    np.testing.assert_array_equal(nodata_style.apply(values).valid_mask, values == low)
+
+    terrain = f3d.TerrainSource(data=np.zeros(values.shape, dtype=np.float32), crs="EPSG:3857")
+    original = scene(terrain, [f3d.RasterOverlay("cover", data=masked, style=style, crs=terrain.crs)])
+    bundle = tmp_path / "masked.forge3d"
+    original.save_bundle(bundle)
+    loaded = f3d.MapScene.load_bundle(bundle)
+    assert loaded.recipe.to_dict() == original.recipe.to_dict()
+    np.testing.assert_array_equal(style.apply(loaded.recipe.layers[0].data).classes,
+                                  style.apply(masked).classes)
+
+
+@pytest.mark.parametrize("reflected", [False, True])
+@pytest.mark.parametrize(("source_epsg", "target_crs"), [
+    (32632, "EPSG:32632"), (4326, "OGC:CRS84"), (4979, "EPSG:4326"),
+])
+def test_area_majority_uses_exact_clipped_affine_mip_coverage(reflected, source_epsg, target_crs):
+    from forge3d._map_scene_rasters import categorical_overlay_indices
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import Affine, from_origin
+
+    origin = (500000, 4200000) if source_epsg == 32632 else (-3, 4)
+    source_transform = from_origin(*origin, 1, 1)
+    target_transform = source_transform * Affine.translation(-0.75, 0.375) * Affine.scale(0.5)
+    if reflected:
+        target_transform *= Affine.translation(4, 0) * Affine.scale(-1, 1)
+    layer = f3d.RasterOverlay("cover", data={"array": np.array([[2, 2], [3, 2], [0, 2]], dtype=np.uint8), "info": {
+        "crs_authority": {"name": "EPSG", "code": source_epsg}, "width": 2, "height": 3,
+        "transform": tuple(source_transform),
+    }}, style=f3d.CategoricalRasterStyle({2: PALETTE[0][0], 3: PALETTE[0][1]},
+                                         nodata=0, display_sampling="area_majority"))
+    base, levels = categorical_overlay_indices(layer, {
+        "crs": target_crs, "width": 4, "height": 4, "transform": target_transform,
+    }, "area")
+    # The complete clipped footprint contains 9/8 square source cells of
+    # class 2 and one square source cell of class 3. Dense IDs are 1 and 2.
+    expected = [np.array([[0, 1, 1, 1], [0, 2, 2, 1], [0, 2, 2, 1], [0, 2, 2, 1]]),
+                np.array([[1, 1], [2, 2]]), np.array([[1]])]
+    for actual, reference in zip((base, *levels), expected, strict=True):
+        np.testing.assert_array_equal(actual, reference[:, ::-1] if reflected else reference)
+
+
+def test_area_majority_uses_original_coverage_at_every_terrain_level():
+    from forge3d._map_scene_rasters import categorical_overlay_indices
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import from_origin
+
+    crs = "EPSG:3857"
+    values = np.ones((8, 8), dtype=np.int16)
+    values[:6, :6] = 2
+    values[:4:2, :6] = 1
+    values[4:6, 4:6] = 0
+    layer = f3d.RasterOverlay("cover", data={"array": values, "info": {
+        "crs_authority": {"name": "EPSG", "code": 3857}, "width": 8, "height": 8,
+        "transform": tuple(from_origin(0, 8, 1, 1)),
+    }}, style=f3d.CategoricalRasterStyle({1: PALETTE[0][0], 2: PALETTE[0][1]},
+                                         nodata=0, display_sampling="area_majority"))
+    for x_offset in (0, 0.5):
+        target = {"crs": crs, "width": 3, "height": 3,
+                  "transform": from_origin(x_offset, 8, 2, 2)}
+        base, levels = categorical_overlay_indices(layer, target, "area")
+        for block, level in zip((1, 2, 4), (base, *levels), strict=True):
+            for row, col in np.ndindex(level.shape):
+                y0, y1 = 2 * row * block, min(2 * (row + 1) * block, 6)
+                x0, x1 = x_offset + 2 * col * block, x_offset + min(2 * (col + 1) * block, 6)
+                areas = {1: 0.0, 2: 0.0}
+                for y in range(y0, y1):
+                    for x in range(values.shape[1]):
+                        if values[y, x] in areas:
+                            areas[values[y, x]] += max(0.0, min(x + 1, x1) - max(x, x0))
+                winner = max(areas, key=areas.get)
+                assert level[row, col] == (winner if areas[winner] else 0)
+        if x_offset == 0:
+            assert base[2, 2] == 0
+            assert np.count_nonzero(base == 1) > np.count_nonzero(base == 2)
+            assert levels[-1].item() == 2
+
+
+def test_area_majority_counts_rotated_cell_overlap_and_resolves_exact_ties():
+    from forge3d._map_scene_rasters import categorical_overlay_indices
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import Affine, from_origin
+
+    crs = "EPSG:3857"
+    values = np.ones((8, 8), dtype=np.uint8)
+    values[3, 3] = 2
+    palette = {1: PALETTE[0][0], 2: PALETTE[0][1]}
+    layer = f3d.RasterOverlay("cover", data={"array": values, "info": {
+        "crs_authority": {"name": "EPSG", "code": 3857}, "width": 8, "height": 8,
+        "transform": tuple(Affine(1, 1, 0, 1, -1, 8)),
+    }}, style=f3d.CategoricalRasterStyle(palette, display_sampling="area_majority"))
+    target = {"crs": crs, "width": 2, "height": 2, "transform": from_origin(6, 9, 1, 1)}
+    # The class-2 diamond is inscribed in the 2x2 square. It cuts each
+    # cell exactly along a diagonal, so each overlap is one half.
+    base, levels = categorical_overlay_indices(layer, target, "area")
+    np.testing.assert_array_equal(base, [[1, 1], [1, 1]])
+    np.testing.assert_array_equal(levels[0], [[1]])
+
+    # The same projected geometry expressed in kilometres is still tied.
+    kilometres = ("+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 "
+                  "+k=1 +units=km +nadgrids=@null +wktext +no_defs +type=crs")
+    base, levels = categorical_overlay_indices(layer, {
+        **target, "crs": kilometres, "transform": from_origin(0.006, 0.009, 0.001, 0.001),
+    }, "area")
+    np.testing.assert_array_equal(base, [[1, 1], [1, 1]])
+    np.testing.assert_array_equal(levels[0], [[1]])
+
+    # Shifting east by 1/4 yields 11/16 and 9/32 class-2 coverage per
+    # left and right cell respectively. Their combined area is under half.
+    target["transform"] = from_origin(6.25, 9, 1, 1)
+    base, levels = categorical_overlay_indices(layer, target, "area")
+    np.testing.assert_array_equal(base, [[2, 1], [2, 1]])
+    np.testing.assert_array_equal(levels[0], [[1]])
+
+    # Moving the projection origin changes coordinate labels only. Test
+    # both the four exact ties and the coarsest footprint with 31/64 class 2.
+    for units, metres in (("m", 1), ("km", 1000)):
+        translated_crs = f"+proj=webmerc +R=6378137 +x_0=1000 +y_0=-250 +units={units} +type=crs"
+        for shift, expected in ((0, [[1, 1], [1, 1]]), (0.25, [[2, 1], [2, 1]])):
+            transform = from_origin((1006 + shift) / metres, -241 / metres, 1 / metres, 1 / metres)
+            base, levels = categorical_overlay_indices(layer, {
+                **target, "crs": translated_crs, "transform": transform,
+            }, "area")
+            np.testing.assert_array_equal(base, expected)
+            np.testing.assert_array_equal(levels[0], [[1]])
+
+    from pyproj import CRS
+
+    standard_wkt = CRS.from_epsg(3857).to_wkt()
+    custom_wkt = standard_wkt.removesuffix(',ID["EPSG",3857]]') + ']'
+    custom_wkt = custom_wkt.replace('PARAMETER["False easting",0,', 'PARAMETER["False easting",1000,', 1)
+    for wkt, origin in ((standard_wkt, 6), (custom_wkt, 1006)):
+        for shift, expected in ((0, [[1, 1], [1, 1]]), (0.25, [[2, 1], [2, 1]])):
+            base, levels = categorical_overlay_indices(layer, {
+                **target, "crs": wkt, "transform": from_origin(origin + shift, 9, 1, 1),
+            }, "area")
+            np.testing.assert_array_equal(base, expected)
+            np.testing.assert_array_equal(levels[0], [[1]])
+
+    # Cells touching the only valid source cell at a vertex have zero area.
+    layer.style = f3d.CategoricalRasterStyle(palette, nodata=1, display_sampling="area_majority")
+    target.update(width=3, height=3, transform=from_origin(6, 9, 1, 1))
+    base, levels = categorical_overlay_indices(layer, target, "area")
+    np.testing.assert_array_equal(base, [[2, 2, 0], [2, 2, 0], [0, 0, 0]])
+    np.testing.assert_array_equal(levels[0], [[2, 0], [0, 0]])
+    np.testing.assert_array_equal(levels[1], [[2]])
+
+
+@pytest.mark.parametrize(("epsg", "origin_y", "false_northing"), [(32632, 4200000, 0), (32732, 7000000, 10000000)])
+def test_area_majority_uses_exact_utm_false_origin_coverage(epsg, origin_y, false_northing):
+    from forge3d._map_scene_rasters import categorical_overlay_indices
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import Affine, from_origin
+
+    values = np.ones((8, 8), dtype=np.uint8)
+    values[3, 3] = 2
+    layer = f3d.RasterOverlay("cover", data={"array": values, "info": {
+        "crs_authority": {"name": "EPSG", "code": epsg}, "width": 8, "height": 8,
+        "transform": tuple(Affine(1, 1, 499994, 1, -1, origin_y + 8)),
+    }}, style=f3d.CategoricalRasterStyle({1: PALETTE[0][0], 2: PALETTE[0][1]}, display_sampling="area_majority"))
+    target_crs = (f"+proj=tmerc +lat_0=0 +lon_0=9 +k=0.9996 +x_0=501000 +y_0={false_northing + 750} "
+                  "+datum=WGS84 +units=m +type=crs")
+    for shift, expected in ((0, [[1, 1], [1, 1]]), (0.25, [[2, 1], [2, 1]])):
+        base, levels = categorical_overlay_indices(layer, {
+            "crs": target_crs, "width": 2, "height": 2,
+            "transform": from_origin(501000 + shift, origin_y + 759, 1, 1),
+        }, "area")
+        np.testing.assert_array_equal(base, expected)
+        np.testing.assert_array_equal(levels[-1], [[1]])
+
+
+def test_area_majority_priority_uses_full_valid_coverage_and_declared_order():
+    from forge3d._map_scene_rasters import categorical_overlay_indices, categorical_sampling_evidence
+
+    palette = {1: PALETTE[0][0], 2: PALETTE[0][1], 3: PALETTE[0][2], 4: PALETTE[1][0]}
+    values = np.array([[1, 1, 1, 1], [1, 2, 1, 3], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=np.int16)
+    for priorities, minimum, winner in (((4, 3, 2), 0, 3), ((3, 2), 0.125, 3), ((2, 3), 0.125, 2), ((3, 2), 0.25, 1)):
+        style = f3d.CategoricalRasterStyle(palette, nodata=0, display_sampling="area_majority",
+                                          priority_classes=priorities, priority_min_coverage=minimum)
+        style = raster_style_from_dict(style.to_dict())
+        layer = f3d.RasterOverlay("cover", data=values, style=style)
+        base, levels = categorical_overlay_indices(layer, None, "area")
+        np.testing.assert_array_equal(base, values)
+        np.testing.assert_array_equal(levels[0], [[2, 3], [0, 0]])
+        np.testing.assert_array_equal(levels[1], [[winner]])
+        sampling = categorical_sampling_evidence(layer)
+        assert sampling["priority_classes"] == list(priorities)
+        assert sampling["priority_min_coverage"] == minimum
+
+    # A caller may supply the quotient directly. Use the same binary64 ratio
+    # comparison as the streamed reducer at its inclusive boundary.
+    style = f3d.CategoricalRasterStyle(palette, nodata=0, display_sampling="area_majority",
+                                      priority_classes=(2,), priority_min_coverage=2/11)
+    values = np.array([[1, 1, 1, 1], [1, 2, 1, 2], [0, 1, 1, 1]], dtype=np.int16)
+    layer = f3d.RasterOverlay("cover", data=values, style=style)
+    _, levels = categorical_overlay_indices(layer, None, "area")
+    np.testing.assert_array_equal(levels[-1], [[2]])
+
+
 def test_style_serialization_and_public_exports():
     from forge3d import style
     for obj in (f3d.RasterHeightSurfaceStyle(2, "people"), bivariate(), f3d.CategoricalRasterStyle({1: PALETTE[0][0]})):
