@@ -1118,15 +1118,12 @@ def _source_pixel_outline(x, y, inverse):
     return pixels, spacing + np.max(np.spacing(np.abs(pixels)))
 
 
-def _regional_transverse_mercator_projection(crs, geographic, chart):
+def _regional_source_projection(crs, geographic, chart, region=None):
     from pyproj import CRS, Transformer
     from pyproj.aoi import AreaOfInterest
     from pyproj.exceptions import ProjError
     from pyproj.transformer import TransformerGroup
 
-    conversion = crs.coordinate_operation
-    if conversion is None or conversion.method_auth_name != "EPSG" or conversion.method_code != "9807":
-        return None
     usage = crs.area_of_use
     if usage is None and (authority := crs.to_authority()) is not None:
         # GeoTIFF can preserve the CRS identity while omitting its usage
@@ -1141,9 +1138,9 @@ def _regional_transverse_mercator_projection(crs, geographic, chart):
         operation = native
         areas = [usage.bounds]
         if not geographic.equals(crs.geodetic_crs, ignore_axis_order=True):
-            region = AreaOfInterest(*usage.bounds)
+            interest = AreaOfInterest(*(usage.bounds if region is None else region))
             regional = TransformerGroup(geographic, crs, always_xy=True, allow_ballpark=False,
-                                        area_of_interest=region).transformers
+                                        area_of_interest=interest).transformers
             if not regional or regional[0].area_of_use is None:
                 return None
             operation = regional[0]
@@ -1153,6 +1150,12 @@ def _regional_transverse_mercator_projection(crs, geographic, chart):
 
     meridian = geographic.prime_meridian
     meridian_degrees = meridian.longitude * meridian.unit_conversion_factor / radians(1)
+    source_longitude_unit = None
+    if crs.is_geographic:
+        longitude = next((axis for axis in crs.axis_info if axis.direction == "east"), None)
+        if longitude is None:
+            return None
+        source_longitude_unit = longitude.unit_conversion_factor
 
     def project(x, y):
         longitude = x * (chart.longitude_unit / radians(1)) + meridian_degrees
@@ -1168,9 +1171,11 @@ def _regional_transverse_mercator_projection(crs, geographic, chart):
         # The fixed operation also keeps the restored outline continuous.
         if operation is not native and not np.array_equal(projected, native.transform(x, y)):
             raise DiscontinuousFootprint("categorical footprint spans distinct datum operations")
+        if source_longitude_unit is not None and np.ptp(projected[0]) * source_longitude_unit >= pi:
+            raise DiscontinuousFootprint("categorical footprint leaves a continuous regional longitude chart")
         return projected
 
-    # The local projected coordinates have no longitude period.
+    # A single regional operation describes one coordinate chart.
     return None, project
 
 
@@ -1179,7 +1184,10 @@ def _projected_source_projection(crs, geographic, chart, source, shape):
 
     period = _cylindrical_x_period(crs)
     if period is None:
-        return _regional_transverse_mercator_projection(crs, geographic, chart)
+        conversion = crs.coordinate_operation
+        if conversion is not None and conversion.method_auth_name == "EPSG" and conversion.method_code == "9807":
+            return _regional_source_projection(crs, geographic, chart)
+        return None
     if not geographic.equals(crs.geodetic_crs, ignore_axis_order=True):
         return None
     conversion = crs.coordinate_operation
@@ -1264,24 +1272,10 @@ def _azimuthal_levels(indices, shape, source, terrain, chart, priority, minimum,
         yield result
 
 
-def _footprint_source_base(terrain, source, transform, shape):
-    """Use the terrain's geodetic chart if the original source uses the same coordinates."""
-    from pyproj import Transformer
-    from pyproj.aoi import AreaOfInterest
-    from pyproj.exceptions import ProjError
-
-    if source.is_projected:
-        return terrain.geodetic_crs
-    conversion = terrain.coordinate_operation
-    base = terrain.geodetic_crs
-    if (not source.is_geographic or base is None or base.equals(source, ignore_axis_order=True)
-            or conversion is None or conversion.method_auth_name != "EPSG"
-            or conversion.method_code not in ("9840", "1125", "1027", "9820")):
-        return source
-
+def _geographic_source_region(source, transform, shape):
     angular = {axis.direction: axis.unit_conversion_factor for axis in source.axis_info}
     if not {"east", "north"}.issubset(angular):
-        return source
+        return None
     height, width = shape
     corners = np.array([transform * p for p in ((0, 0), (width, 0), (width, height), (0, height))])
     corners *= np.array([angular["east"], angular["north"]]) / radians(1)
@@ -1290,8 +1284,16 @@ def _footprint_source_base(terrain, source, transform, shape):
     west, south = corners.min(axis=0)
     east, north = corners.max(axis=0)
     if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
-        return source
+        return None
+    return west, south, east, north
 
+
+def _geographic_datum_identity(base, source, region):
+    from pyproj import Transformer
+    from pyproj.aoi import AreaOfInterest
+    from pyproj.exceptions import ProjError
+
+    west, south, east, north = region
     # Compare the actual CRS operation for the complete source extent.
     # A single non-ballpark no-op leaves every source cell in the original
     # coordinates. A regional lookup or a nonidentity transform does not.
@@ -1299,13 +1301,12 @@ def _footprint_source_base(terrain, source, transform, shape):
     try:
         operation = Transformer.from_crs(base, source, always_xy=True, allow_ballpark=False, area_of_interest=region)
     except ProjError:
-        return source
+        return False
     method, _, _ = operation.definition.partition(" ")
     if method == "proj=noop" and operation.area_of_use is not None:
         left, bottom, right, top = operation.area_of_use.bounds
-        if left <= west and south >= bottom and east <= right and north <= top:
-            return base
-    return source
+        return left <= west and south >= bottom and east <= right and north <= top
+    return False
 
 
 def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, terrain_crs, priority, minimum):
@@ -1316,22 +1317,30 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
 
     source_crs = CRS(source_crs.to_wkt(version="WKT2_2019"))
     terrain_crs = CRS(terrain_crs.to_wkt(version="WKT2_2019"))
-    base_crs = _footprint_source_base(terrain_crs, source_crs, source, indices.shape)
+    base_crs = terrain_crs.geodetic_crs
     azimuthal = _azimuthal_chart(terrain_crs, base_crs) if base_crs is not None else None
+    orthographic = _orthographic_chart(terrain_crs, base_crs) if base_crs is not None else None
+    direct_source = source_crs.is_geographic and base_crs is not None and base_crs.equals(source_crs, ignore_axis_order=True)
+    source_projection = None
+    chart = azimuthal if azimuthal is not None else orthographic
+    if chart is not None and not direct_source:
+        if source_crs.is_projected:
+            source_projection = _projected_source_projection(source_crs, base_crs, chart, source, indices.shape)
+        elif source_crs.is_geographic:
+            region = _geographic_source_region(source_crs, source, indices.shape)
+            if region is not None:
+                direct_source = _geographic_datum_identity(base_crs, source_crs, region)
+                if not direct_source:
+                    source_projection = _regional_source_projection(source_crs, base_crs, chart, region=region)
     if azimuthal is not None:
-        projected_source = (_projected_source_projection(source_crs, base_crs, azimuthal, source, indices.shape)
-                            if source_crs.is_projected else None)
-        if source_crs.is_geographic or projected_source is not None:
-            yield from _azimuthal_levels(indices, shape, source, terrain, azimuthal, priority, minimum, projected_source)
+        if direct_source or source_projection is not None:
+            yield from _azimuthal_levels(indices, shape, source, terrain, azimuthal, priority, minimum, source_projection)
             return
     inverse = ~source
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
-    orthographic = _orthographic_chart(terrain_crs, base_crs) if base_crs is not None else None
-    orthographic_source = None
-    if orthographic is not None and source_crs.is_projected:
-        orthographic_source = _projected_source_projection(source_crs, base_crs, orthographic, source, indices.shape)
-        if orthographic_source is None:
-            orthographic = None
+    if not direct_source and source_projection is None:
+        orthographic = None
+    orthographic_source = source_projection if orthographic is not None else None
     equidistant_bound = _equidistant_exterior_bound(terrain_crs)
     x_period = None
     pole_latitudes = None
