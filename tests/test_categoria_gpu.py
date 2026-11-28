@@ -385,6 +385,7 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
     "orthographic-horizon", "oblique-orthographic", "ellipsoidal-orthographic",
     "azimuthal-equidistant-rim", "azimuthal-equal-area-rim", "ellipsoidal-azimuthal-equal-area-rim",
     "ellipsoidal-polar-equidistant-rim", "ellipsoidal-equidistant-exterior",
+    "ellipsoidal-equidistant-directional-rim",
 ])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
@@ -492,6 +493,12 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         source_transform = from_origin(-180, 3, 1, 1)
         source = np.ones((6, 10), dtype=np.uint8)
         expected = np.zeros((2, 2), dtype=np.uint8)
+    elif fixture == "ellipsoidal-equidistant-directional-rim":
+        crs = "+proj=aeqd +lat_0=0 +lon_0=0 +datum=WGS84 +units=km +type=crs"
+        transform = from_origin(19968, 10, 4, 10)
+        source_transform = from_origin(179.3, 0.00002, 0.025, 0.00002)
+        source = np.repeat(np.array([[1], [2]], dtype=np.uint8), 8, axis=1)
+        expected = np.array([[1, 0], [2, 0]])
     else:
         crs = "EPSG:32630"
         transform = Affine(81131.11606062943, 27043.705353543144, 527042.735836588,

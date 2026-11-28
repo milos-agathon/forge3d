@@ -83,10 +83,13 @@ different axis metadata. Comparing distinct CRS descriptions uses PROJ from
   geodetic CRS, terrain extending beyond a pole can be clipped to the
   source raster's finite latitude range before voting. When source and
   terrain share a geodetic CRS, EPSG:9840 orthographic footprints are clipped
-  at the visible horizon before voting. Spherical azimuthal equidistant,
-  ellipsoidal polar azimuthal equidistant, and spherical or ellipsoidal
-  Lambert azimuthal equal-area footprints are split along the central
-  meridian, preserving both poles and coverage at the antipodal rim.
+  at the visible horizon before voting. Azimuthal equidistant footprints
+  on spheres or centred at an ellipsoidal pole, and Lambert azimuthal
+  equal-area footprints on spheres and ellipsoids, are split along the
+  central meridian. This preserves the poles and coverage at the antipodal
+  rim. When both grids share a geodetic CRS, nonpolar azimuthal equidistant
+  footprints on oblate ellipsoids with second eccentricity squared below
+  one are clipped to the reach of shortest geodesics along each bearing.
   Ellipsoidal azimuthal equidistant footprints wholly beyond the
   half-meridian have no coverage. Other discontinuous footprints use GDAL's area-weighted warp
   for each class and level. On already

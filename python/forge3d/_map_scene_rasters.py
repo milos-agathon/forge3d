@@ -24,14 +24,14 @@ def categorical_sampling_evidence(layer):
         "layer_id": str(layer.layer_id),
         "policy": "area_majority",
         "storage": categorical_storage(layer),
-        "version": 28,
+        "version": 29,
         "coverage": "valid original source cells independently at each level",
         "georeferenced_alignment": (
             "exact overlap for proven affine CRS operations; source-area quadrature for supported rotated "
             "WGS84 to Web Mercator footprints; adaptive source-coordinate coverage for smooth nonlinear "
             "footprints, including geographic and supported cylindrical source wraps, enclosed geographic poles, "
             "poles on polar stereographic cell boundaries, finite cylindrical latitude support, "
-            "the EPSG:9840 orthographic horizon, spherical and ellipsoidal polar azimuthal equidistant rims, "
+            "the EPSG:9840 orthographic horizon, spherical, polar, and supported oblate azimuthal equidistant rims, "
             "and spherical or ellipsoidal Lambert azimuthal equal-area rims; "
             "ellipsoidal azimuthal equidistant footprints beyond the half-meridian have no coverage; "
             "GDAL area-weighted warp for discontinuities"

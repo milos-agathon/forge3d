@@ -752,6 +752,8 @@ class _AzimuthalChart(NamedTuple):
     polar_q: float
     meridian_geodesic: "Geod | None" = None
     meridian_length: float = 0.0
+    second_eccentricity_squared: float = 0.0
+    reduced_latitude_cosine: float = 0.0
 
 
 def _authalic_gap(sine_gap, eccentricity):
@@ -812,10 +814,18 @@ def _azimuthal_chart(terrain, source):
     latitude = params["8801"]
     eccentricity = polar_q = 0.0
     if not equal_area and terrain.ellipsoid.inverse_flattening:
-        if abs(latitude) != pi / 2:
-            return None
         geodesic = terrain.get_geod()
         length = _half_meridian(geodesic)
+        if abs(latitude) != pi / 2:
+            second_eccentricity_squared = (geodesic.a / geodesic.b) ** 2 - 1
+            # The bound on the rim's curvature used for edge intersections
+            # applies to oblate ellipsoids with positive e'^2 below one.
+            if not 0 < second_eccentricity_squared < 1:
+                return None
+            reduced_latitude = np.arctan2(geodesic.b * sin(latitude), geodesic.a * cos(latitude))
+            return _AzimuthalChart(origin, length / metres, params["8802"], latitude, longitude_unit,
+                                   latitude_unit, False, 0.0, 0.0, geodesic, length,
+                                   second_eccentricity_squared, cos(reduced_latitude))
         return _AzimuthalChart(origin, length / metres, params["8802"], latitude, longitude_unit,
                                latitude_unit, False, 0.0, 0.0, geodesic, length)
     radii = major * (2 if equal_area else pi) / metres
@@ -852,9 +862,117 @@ def _equidistant_exterior_bound(terrain):
     return _azimuthal_origin(params, metres), np.nextafter(radius / metres, np.inf)
 
 
+def _complete_elliptic_second_kind(parameter):
+    """Evaluate the complete elliptic integral E(m) by arithmetic-geometric mean."""
+    arithmetic = np.ones_like(parameter)
+    geometric = np.sqrt(1 - parameter)
+    correction = parameter / 2
+    weight = 1
+    while True:
+        difference = (arithmetic - geometric) / 2
+        following = arithmetic - difference
+        correction += weight * difference ** 2
+        if np.array_equal(arithmetic, following):
+            return (pi / 2) * (1 - correction) / following
+        geometric = np.minimum(following, np.sqrt(arithmetic * geometric))
+        arithmetic = following
+        weight *= 2
+
+
+def _equidistant_domain_ratio(x, y, chart):
+    """Return the distance in units of the shortest-geodesic rim along a ray."""
+    distance = np.hypot(x, y)
+    sine = np.divide(x, distance, out=np.zeros_like(distance), where=distance != 0)
+    k2 = chart.second_eccentricity_squared * (1 - (chart.reduced_latitude_cosine * sine) ** 2)
+    # Clairaut's relation determines k^2 from the initial azimuth. A
+    # shortest geodesic ends on the rim at auxiliary spherical arc pi.
+    # Its distance integral is 2b E(-k^2); transform to nonnegative m.
+    radius = (2 * chart.meridian_geodesic.b / chart.meridian_length * np.sqrt(1 + k2)
+              * _complete_elliptic_second_kind(k2 / (1 + k2)))
+    return distance / radius
+
+
+def _equidistant_edge_minimum(start, edge, chart):
+    # In polar coordinates the rim satisfies R'' <= e'^2 R, by
+    # differentiating the distance integral under the integral sign.
+    # R^2 + 2(R')^2 - RR'' is therefore positive for e'^2 < 1, making
+    # the domain convex. Its radial gauge is convex on each segment.
+    lower, upper = 0.0, 1.0
+    while True:
+        delta = (upper - lower) / 3
+        left, right = lower + delta, upper - delta
+        if not lower < left < right < upper:
+            return (lower + upper) / 2
+        probes = start + np.array([left, right])[:, None] * edge
+        first, second = _equidistant_domain_ratio(*probes.T, chart)
+        if first <= second:
+            upper = right
+        if first >= second:
+            lower = left
+
+
+def _equidistant_rim_crossing(start, edge, inside, outside, chart):
+    while True:
+        middle = (inside + outside) / 2
+        if middle == inside or middle == outside:
+            return start + outside * edge
+        if _equidistant_domain_ratio(*(start + middle * edge), chart) < 1:
+            inside = middle
+        else:
+            outside = middle
+
+
+def _equidistant_rim_outline(polygon, chart):
+    """Seed edge crossings with the direction-dependent geodesic rim."""
+    polygon = _clip(_clip(polygon, 1, -1, 1), 1, 1, -1)
+    if len(polygon) < 3 or not _twice_area(polygon):
+        return None
+    points = np.asarray(polygon)
+    nearest = np.maximum(np.maximum(points.min(axis=0), -points.max(axis=0)), 0)
+    if np.hypot(*nearest) >= 1:
+        return None
+    inside = _equidistant_domain_ratio(*points.T, chart) < 1
+    if inside.all():
+        return points
+    edges = np.roll(points, -1, axis=0) - points
+    vertices, intersects = [], False
+    for start, edge, first, last in zip(points, edges, inside, np.roll(inside, -1)):
+        vertices.append(start)
+        if first:
+            middle = 0.0
+        elif last:
+            middle = 1.0
+        else:
+            if not np.any(edge):
+                continue
+            middle = _equidistant_edge_minimum(start, edge, chart)
+            if _equidistant_domain_ratio(*(start + middle * edge), chart) >= 1:
+                continue
+        intersects = True
+        if not first:
+            vertices.append(_equidistant_rim_crossing(start, edge, middle, 0.0, chart))
+        if not last:
+            vertices.append(_equidistant_rim_crossing(start, edge, middle, 1.0, chart))
+    # A footprint enclosing its half of the domain may have no inward edge.
+    sides = edges[:, 1] * points[:, 0] - edges[:, 0] * points[:, 1]
+    if not intersects and not (np.all(sides >= 0) or np.all(sides <= 0)):
+        return None
+    return np.asarray(vertices)
+
+
 def _azimuthal_axis_poles(chart):
     poles = {}
     for sign in (-1, 1):
+        if chart.second_eccentricity_squared:
+            geodesic = chart.meridian_geodesic
+            distance = geodesic.inv(0., chart.central_lat, 0., sign * pi / 2, radians=True)[2]
+            if not distance:
+                continue
+            # The azimuth derivative of position at the pole is the
+            # equatorial radius times the cosine of the reduced latitude.
+            scale = geodesic.a * chart.reduced_latitude_cosine / distance
+            poles[sign * distance / chart.meridian_length] = sign, scale
+            continue
         angle = sign * pi / 2 - chart.central_lat
         if abs(angle) < pi:  # At a polar centre the opposite pole is the whole rim.
             row = sin(angle / 2) if chart.equal_area else angle / pi
@@ -866,7 +984,9 @@ def _azimuthal_axis_poles(chart):
 def _azimuthal_half_outlines(corners, chart, poles):
     polygon = list(map(tuple, (corners - chart.origin) / chart.radii))
     for sign in (-1, 1):
-        vertices = _unit_disk_outline(_clip(polygon, 0, 0, sign))
+        half = _clip(polygon, 0, 0, sign)
+        vertices = (_equidistant_rim_outline(half, chart) if chart.second_eccentricity_squared
+                    else _unit_disk_outline(half))
         if vertices is None:
             continue
         outline = []
@@ -883,7 +1003,48 @@ def _azimuthal_half_outlines(corners, chart, poles):
         yield np.asarray(outline[start:] + outline[:start]), sign
 
 
+def _ellipsoidal_equidistant_coordinates(points, chart):
+    x, y = np.abs(points[:, 0]), np.clip(points[:, 1], -1, 1)
+    rim = _equidistant_domain_ratio(x, y, chart) >= 1
+    if np.any(rim):
+        # Keep each half outline continuous by clamping easting along its
+        # horizontal ray. Points outside add no source area along the cut.
+        lower, upper = np.zeros_like(x[rim]), x[rim].copy()
+        rows = y[rim]
+        while True:
+            middle = (lower + upper) / 2
+            active = (middle > lower) & (middle < upper)
+            if not np.any(active):
+                break
+            inside = _equidistant_domain_ratio(middle, rows, chart) < 1
+            lower = np.where(active & inside, middle, lower)
+            upper = np.where(active & ~inside, middle, upper)
+        x[rim] = middle
+    longitude, latitude, _ = chart.meridian_geodesic.fwd(
+        np.zeros_like(x), np.full_like(x, chart.central_lat), np.arctan2(x, y),
+        np.hypot(x, y) * chart.meridian_length, radians=True,
+    )
+    latitude[rim] = -chart.central_lat
+    return np.abs(longitude), latitude
+
+
 def _azimuthal_source_coordinates(points, chart, poles, sign):
+    if chart.second_eccentricity_squared:
+        longitude, latitude = _ellipsoidal_equidistant_coordinates(points, chart)
+    else:
+        longitude, latitude = _circular_azimuthal_coordinates(points, chart)
+    for row, (hemisphere, tangent_scale) in poles.items():
+        markers = np.flatnonzero((points[:, 0] == 0) & (points[:, 1] == row))
+        if markers.size:
+            ends = points[[markers[0] - 1, markers[-1] + 1]] - [0, row]
+            limits = np.arctan2(tangent_scale * np.abs(ends[:, 0]), -hemisphere * ends[:, 1])
+            longitude[markers] = np.linspace(*limits, num=markers.size)
+            latitude[markers] = hemisphere * pi / 2
+    geodetic = _geodetic_latitudes(latitude, chart.eccentricity, chart.polar_q)
+    return (chart.central_lon + sign * longitude) / chart.longitude_unit, geodetic / chart.latitude_unit
+
+
+def _circular_azimuthal_coordinates(points, chart):
     x, y = points.T
     y = np.clip(y, -1, 1)
     extent = np.sqrt((1 - y) * (1 + y))
@@ -919,15 +1080,7 @@ def _azimuthal_source_coordinates(points, chart, poles, sign):
         north = s * cosine + c * y * spread
         longitude = np.arctan2(east, meridian)
         latitude = np.arctan2(north, np.hypot(east, meridian))
-    for row, (hemisphere, tangent_scale) in poles.items():
-        markers = np.flatnonzero((points[:, 0] == 0) & (points[:, 1] == row))
-        if markers.size:
-            ends = points[[markers[0] - 1, markers[-1] + 1]] - [0, row]
-            limits = np.arctan2(tangent_scale * np.abs(ends[:, 0]), -hemisphere * ends[:, 1])
-            longitude[markers] = np.linspace(*limits, num=markers.size)
-            latitude[markers] = hemisphere * pi / 2
-    geodetic = _geodetic_latitudes(latitude, chart.eccentricity, chart.polar_q)
-    return (chart.central_lon + sign * longitude) / chart.longitude_unit, geodetic / chart.latitude_unit
+    return longitude, latitude
 
 
 def _outline_touching_pole(lattice, terrain, pole_cell, pole):

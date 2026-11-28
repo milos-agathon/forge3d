@@ -707,6 +707,27 @@ def test_area_majority_equidistant_beyond_the_longest_shortest_geodesic_is_nodat
     np.testing.assert_array_equal(coarse, [[0]])
 
 
+def test_area_majority_oblate_equidistant_keeps_coverage_only_inside_the_directional_rim():
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import from_origin
+
+    geographic = categorical_crs("EPSG:4326")
+    projected = categorical_crs("+proj=aeqd +lat_0=0 +lon_0=0 +datum=WGS84 +units=m +type=crs")
+    source = from_origin(179.3, 0.00002, 0.025, 0.00002)
+    target = from_origin(19_968_000, 10_000, 4_000, 10_000)
+    values = np.repeat(np.array([[1], [2]], dtype=np.uint32), 8, axis=1)
+    base, coarse = nonlinear_categorical_levels(values, (2, 2), source, target, geographic, projected, (), None)
+    # Source coverage is north-south symmetric and the east edge of the
+    # projection crosses the left column, short of the half-meridian.
+    np.testing.assert_array_equal(base, [[1, 0], [2, 0]])
+    np.testing.assert_array_equal(coarse, [[1]])
+    _, preferred = nonlinear_categorical_levels(values, (2, 2), source, target, geographic, projected, (2,), 0.5)
+    np.testing.assert_array_equal(preferred, [[2]])
+
+
 def test_area_majority_zero_threshold_priority_still_requires_coverage():
     from forge3d._map_scene_rasters import categorical_overlay_indices
     from forge3d.alignment import _require_rasterio
