@@ -24,7 +24,7 @@ def categorical_sampling_evidence(layer):
         "layer_id": str(layer.layer_id),
         "policy": "area_majority",
         "storage": categorical_storage(layer),
-        "version": 14,
+        "version": 15,
         "coverage": "valid original source cells independently at each level",
         "georeferenced_alignment": (
             "exact overlap for proven affine CRS operations; source-area quadrature for supported rotated "
@@ -222,11 +222,20 @@ def categorical_overlay_indices(layer, target, target_registration, *, evidence=
         relative = terrain_to_source_pixels(src_transform, dst_transform, crs_affine=crs_affine)
         base, *mip_levels = affine_categorical_levels(indices, shape, relative, priority, minimum)
         return base, mip_levels
-    if source_crs == CRS.from_epsg(4326) and terrain_crs == CRS.from_epsg(3857):
-        covered = rotated_web_mercator_categorical_levels(indices, shape, src_transform, dst_transform, priority, minimum)
-        if covered is not None:
-            base, *mip_levels = covered
-            return base, mip_levels
+    if source_crs == CRS.from_epsg(4326) and (dst_transform.b or dst_transform.d):
+        from affine import Affine
+
+        mercator_crs = CRS.from_epsg(3857)
+        mercator_frame = (1, 0, 0) if terrain_crs == mercator_crs else affine_horizontal_crs(terrain_crs, mercator_crs)
+        if mercator_frame is not None:
+            scale, x, y = map(float, mercator_frame)
+            mercator_transform = Affine(scale, 0, x, 0, scale, y) * dst_transform
+            covered = rotated_web_mercator_categorical_levels(
+                indices, shape, src_transform, mercator_transform, priority, minimum,
+            )
+            if covered is not None:
+                base, *mip_levels = covered
+                return base, mip_levels
     base, *mip_levels = _warp_categorical_pyramid(indices, shape, dst_transform, warp, priority, minimum)
     return base, mip_levels
 

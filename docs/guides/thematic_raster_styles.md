@@ -69,9 +69,10 @@ coordinates unchanged, converts projected units, or changes a matching
 projection's false origin. This includes
 shifted, rotated and sheared grids and equivalent CRS descriptions with
 different axis metadata. Comparing distinct CRS descriptions uses PROJ from
-  the `raster` extra. Rotated EPSG:3857 terrain over an axis-aligned WGS84
+  the `raster` extra. Rotated Web Mercator terrain over an axis-aligned WGS84
   source grid uses numerical source-area integration within the longitude
-  wrap. Other CRS operations use GDAL's area-weighted warp for each class
+  wrap, including equivalent frames with different units or false origins.
+  Other CRS operations use GDAL's area-weighted warp for each class
   and level. On already
 aligned grids, each cell contributes one vote. The class
 with the most coverage wins, with the lowest source ID breaking ties. A

@@ -317,7 +317,8 @@ def test_categoria_geotiff_preserves_wide_nodata_and_explicit_mask(tmp_path, geo
 
 
 @pytest.mark.gpu_lane
-def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path):
+@pytest.mark.parametrize("terrain_units", [None, "m", "km"], ids=["standard", "offset-metres", "offset-kilometres"])
+def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, terrain_units):
     from math import asinh, pi, radians, tan
 
     from forge3d._map_scene_rasters import categorical_overlay_indices
@@ -341,8 +342,13 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path):
         dst.write(source, 1)
 
     palette = {1: (230, 30, 30, 255), 2: (20, 50, 230, 255)}
+    terrain_crs = "EPSG:3857"
+    if terrain_units is not None:
+        terrain_crs = f"+proj=webmerc +R=6378137 +x_0=1000 +y_0=750 +units={terrain_units} +type=crs"
+        units_per_metre = 1 if terrain_units == "m" else 0.001
+        transform = Affine.scale(units_per_metre) * Affine.translation(1000, 750) * transform
     scene = f3d.MapScene(
-        terrain=f3d.TerrainSource(data=np.zeros((2, 2), dtype=np.float32), crs="EPSG:3857",
+        terrain=f3d.TerrainSource(data=np.zeros((2, 2), dtype=np.float32), crs=terrain_crs,
                                  metadata={"width": 2, "height": 2, "transform": transform.to_gdal()}),
         layers=[f3d.RasterOverlay("cover", path=str(source_path), crs="EPSG:4326",
                  metadata={"crs_policy": "explicit_transform"},
@@ -363,7 +369,7 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path):
     counts = _palette_counts(rgba, ids, valid, palette)
     assert counts == {"valid": 4096, "matched": 4096, "mismatched": 0, "palette_without_id": 0}
     _, levels = categorical_overlay_indices(
-        scene.recipe.layers[0], {"crs": "EPSG:3857", "width": 2, "height": 2, "transform": transform}, "area",
+        scene.recipe.layers[0], {"crs": terrain_crs, "width": 2, "height": 2, "transform": transform}, "area",
     )
     # The four base winners tie by count, but class 1 covers 7.260916 square
     # degrees versus class 2's 3.670105 in the independent coarsest reference.
