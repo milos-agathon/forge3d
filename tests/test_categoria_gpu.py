@@ -381,7 +381,7 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
 @pytest.mark.gpu_lane
 @pytest.mark.parametrize("fixture", [
     "interior", "antimeridian", "projected-antimeridian", "world-mercator-antimeridian",
-    "equidistant-antimeridian", "equal-area-antimeridian", "pole",
+    "equidistant-antimeridian", "equal-area-antimeridian", "pole", "pole-boundary",
 ])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
@@ -427,6 +427,13 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         source = np.ones((4, 8), dtype=np.uint8)
         source[:, :3] = 2
         expected = np.ones((2, 2), dtype=np.int64)
+    elif fixture == "pole-boundary":
+        crs = "EPSG:3413"
+        transform = from_origin(-70000, 70000, 70000, 70000)
+        source_transform = from_origin(-45, 90, 90, 1)
+        source = np.tile(np.array([1, 1, 2, 2], dtype=np.uint8), (4, 1))
+        # The outer columns touch the source pole from opposite half planes.
+        expected = np.array([[2, 1], [2, 1]])
     else:
         crs = "EPSG:32630"
         transform = Affine(81131.11606062943, 27043.705353543144, 527042.735836588,

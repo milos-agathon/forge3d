@@ -574,6 +574,44 @@ def test_area_majority_enclosed_pole_votes_from_the_original_grid():
     np.testing.assert_array_equal(levels[0], [[1]])
 
 
+@pytest.mark.parametrize(("epsg", "longitude", "latitude", "row_step", "quadrants", "lower_half"), [
+    pytest.param(3413, -45, 90, -1, [[3, 2], [4, 1]], 1, id="north"),
+    pytest.param(3031, 0, -90, 1, [[4, 1], [3, 2]], 2, id="south"),
+])
+def test_area_majority_preserves_the_pole_on_a_vertex_or_edge(
+    epsg, longitude, latitude, row_step, quadrants, lower_half,
+):
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import Affine, from_origin
+
+    # These source bands are the four exact quadrants of polar stereographic.
+    # Rotation by one quadrant preserves source area and the lowest ID wins
+    # a tie around the full square or the two quadrants of its lower half.
+    values = np.tile(np.arange(1, 5, dtype=np.uint32), (4, 1))
+    source = Affine(90, 0, longitude, 0, row_step, latitude)
+    geographic = categorical_crs("EPSG:4326")
+    polar = categorical_crs(f"EPSG:{epsg}")
+    base, coarse = nonlinear_categorical_levels(
+        values, (2, 2), source, from_origin(-70000, 70000, 70000, 70000), geographic, polar, (), None,
+    )
+    np.testing.assert_array_equal(base, quadrants)
+    np.testing.assert_array_equal(coarse, [[1]])
+    rotated = Affine(70000, 70000, -140000, 70000, -70000, 0)
+    rotated_source = Affine(90, 0, longitude - 45 * row_step, 0, row_step, latitude)
+    base, coarse = nonlinear_categorical_levels(
+        values, (2, 2), rotated_source, rotated, geographic, polar, (), None,
+    )
+    np.testing.assert_array_equal(base, quadrants)
+    np.testing.assert_array_equal(coarse, [[1]])
+    base, = nonlinear_categorical_levels(
+        values, (1, 1), source, from_origin(-70000, 0, 140000, 70000), geographic, polar, (), None,
+    )
+    np.testing.assert_array_equal(base, [[lower_half]])
+
+
 def test_area_majority_priority_uses_full_valid_coverage_and_declared_order():
     from forge3d._map_scene_rasters import categorical_overlay_indices, categorical_sampling_evidence
 

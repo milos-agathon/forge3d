@@ -479,7 +479,7 @@ def _outline_boundary_classes(indices, outline, margin):
     return possible
 
 
-def _curved_footprint_class(indices, corners, project, priority, minimum):
+def _curved_footprint_class(indices, corners, project, priority, minimum, boundary_pole=None):
     # Bisect the terrain perimeter and sum the unsigned areas swept by
     # corresponding source chords. Alternating curvature cannot cancel here.
     previous_sweep = None
@@ -490,7 +490,7 @@ def _curved_footprint_class(indices, corners, project, priority, minimum):
         # Project the whole outline together so the domain check sees jumps
         # between original vertices and added points as well as between edges.
         refined_corners = np.stack((corners, midpoint), axis=1).reshape(-1, 2)
-        curve, closure, coordinate_spacing, period_step = project(refined_corners)
+        curve, closure, coordinate_spacing, period_step = project(refined_corners, boundary_pole)
         boundary, middle = curve[::2], curve[1::2]
         following = np.roll(boundary, -1, axis=0)
         if closure is not None:
@@ -578,8 +578,25 @@ def _split_geographic_edges(corners, longitude_period):
     ])
 
 
+def _outline_touching_pole(lattice, terrain, pole_cell, pole):
+    """Duplicate the pole to represent the two ends of its longitude arc."""
+    corners = []
+    for start, end in zip(lattice, lattice[1:] + lattice[:1]):
+        if start == pole_cell:
+            corners.extend((pole, pole))
+        else:
+            corners.append(terrain * start)
+            if end != pole_cell and all(min(a, b) <= p <= max(a, b) for a, b, p in zip(start, end, pole_cell)):
+                corners.extend((pole, pole))
+    # Keep the run of pole points away from the start of the open array.
+    if corners[0] == pole:
+        corners = corners[2:] + corners[:2]
+    return np.asarray(corners)
+
+
 def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, terrain_crs, priority, minimum):
     """Measure source-cell areas under smooth nonlinear CRS transformations."""
+    from affine import Affine
     from pyproj import CRS, Transformer
     from pyproj.enums import TransformDirection
 
@@ -607,6 +624,21 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
         if longitude is not None:
             terrain_period = 2 * pi / longitude.unit_conversion_factor
     inverse_terrain = ~terrain
+    boundary_poles = []
+    conversion = terrain_crs.coordinate_operation
+    if (pole_latitudes is not None and conversion is not None and conversion.method_auth_name == "EPSG"
+            and conversion.method_code in ("9810", "9829", "9830")):
+        # The finite pole of polar stereographic has a single projected
+        # position, independent of the longitude supplied to the inverse.
+        locations = np.column_stack(operation.transform(np.zeros(2), pole_latitudes,
+                                                        direction=TransformDirection.INVERSE))
+        quarter_turn = np.column_stack(operation.transform(np.full(2, x_period / 4), pole_latitudes,
+                                                           direction=TransformDirection.INVERSE))
+        for position, alternate, latitude in zip(locations, quarter_turn, pole_latitudes):
+            if np.isfinite(position).all() and np.array_equal(position, alternate):
+                pole = tuple(position)
+                frame = terrain_to_source_pixels(terrain, Affine.translation(*pole))
+                boundary_poles.append(((frame[2], frame[5]), pole, latitude))
 
     def transform_coordinates(points):
         x, y = operation.transform(*points.T)
@@ -614,9 +646,19 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
             raise DiscontinuousFootprint("categorical footprint leaves the projection domain")
         return x, y
 
-    def project(points):
+    def project(points, boundary_pole):
         nonlocal terrain_poles
         x, y = transform_coordinates(points)
+        if boundary_pole is not None:
+            pole, latitude, interior_longitude = boundary_pole
+            at_pole = np.flatnonzero(np.all(points == pole, axis=1))
+            # Unwrap both one-sided limits around the interior ray. The
+            # interior determines the correct half turn for a straight edge.
+            ends = x[[at_pole[0] - 1, at_pole[-1] + 1]]
+            half = x_period / 2
+            around_interior = interior_longitude + (ends - interior_longitude + half) % x_period - half
+            x[at_pole] = np.linspace(*around_interior, num=at_pole.size)
+            y[at_pole] = latitude
         closure = None
         if x_period is not None:
             closed = np.unwrap(np.r_[x, x[0]], period=x_period)
@@ -656,10 +698,21 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
         for row, col in np.ndindex(result.shape):
             top, left = row * step, col * step
             bottom, right = min(top + step, height), min(left + step, width)
-            corners = np.array([terrain * (x, y) for x, y in
-                                ((left, top), (right, top), (right, bottom), (left, bottom))])
+            lattice = ((left, top), (right, top), (right, bottom), (left, bottom))
+            boundary_pole = None
+            for (px, py), pole, latitude in boundary_poles:
+                if (left <= px <= right and top <= py <= bottom
+                        and (px in (left, right) or py in (top, bottom))):
+                    corners = _outline_touching_pole(lattice, terrain, (px, py), pole)
+                    interior_longitude, _ = operation.transform(*(
+                        terrain * ((left + right) / 2, (top + bottom) / 2)
+                    ))
+                    boundary_pole = pole, latitude, interior_longitude
+                    break
+            if boundary_pole is None:
+                corners = np.array([terrain * corner for corner in lattice])
             if terrain_period is not None and np.ptp(corners[:, 0]) >= terrain_period / 2:
                 transform_coordinates(corners)
                 corners = _split_geographic_edges(corners, terrain_period)
-            result[row, col] = _curved_footprint_class(indices, corners, project, priority, minimum)
+            result[row, col] = _curved_footprint_class(indices, corners, project, priority, minimum, boundary_pole)
         yield result

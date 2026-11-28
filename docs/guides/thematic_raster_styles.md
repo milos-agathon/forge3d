@@ -77,7 +77,9 @@ different axis metadata. Comparing distinct CRS descriptions uses PROJ from
   Mercator, Equidistant Cylindrical and Lambert Cylindrical Equal Area where a
   footprint crosses the projection seam. For these cylindrical sources, wide
   geographic footprints preserve their authored direction, including a full
-  turn. The alignment also closes geographic outlines that enclose a pole. Other discontinuities
+  turn. The alignment closes geographic outlines that enclose a pole and
+  preserves both longitude limits where a polar stereographic edge touches
+  a pole. Other discontinuities
   footprints use GDAL's area-weighted warp
   for each class and level. On already
 aligned grids, each cell contributes one vote. The class
