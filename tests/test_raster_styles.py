@@ -613,6 +613,58 @@ def test_area_majority_keeps_oblique_orthographic_horizon_and_pole(hemisphere, c
     np.testing.assert_array_equal(coarse, [[1]])
 
 
+@pytest.mark.parametrize(("projection", "radius_multiplier", "expected_base"), [
+    pytest.param("aeqd", np.pi, [[2, 2], [2, 2]], id="equidistant"),
+    pytest.param("laea", 2, [[2, 2], [1, 1]], id="equal-area"),
+])
+def test_area_majority_counts_source_coverage_across_spherical_azimuthal_rims(
+    projection, radius_multiplier, expected_base,
+):
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import from_origin
+
+    radius = 6378137 * radius_multiplier
+    source = from_origin(-180, 90, 30, 10)
+    target = from_origin(-radius / 2, 1.1 * radius, radius / 2, radius / 5)
+    geographic = categorical_crs("+proj=longlat +R=6378137 +type=crs")
+    projected = categorical_crs(f"+proj={projection} +lat_0=0 +lon_0=0 +R=6378137 +units=m +type=crs")
+    values = np.tile(np.where(np.arange(18) < 2, 1, 2).astype(np.uint32)[:, None], (1, 12))
+    # The source-cell reference includes valid coverage on both sides of
+    # the antimeridian even in cells extending beyond the circular domain.
+    base, coarse = nonlinear_categorical_levels(values, (2, 2), source, target, geographic, projected, (), None)
+    np.testing.assert_array_equal(base, expected_base)
+    np.testing.assert_array_equal(coarse, [[2]])
+
+
+@pytest.mark.parametrize(("projection", "radius_multiplier"), [
+    pytest.param("aeqd", np.pi, id="equidistant"),
+    pytest.param("laea", 2, id="equal-area"),
+])
+@pytest.mark.parametrize("latitude", [30, 90], ids=["oblique", "polar"])
+def test_area_majority_combines_both_azimuthal_halves_before_priority(projection, radius_multiplier, latitude):
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import from_origin
+
+    radius = 6378137 * radius_multiplier
+    source = from_origin(-180, 90, 30, 10)
+    target = from_origin(-2 * radius, 2 * radius, 4 * radius, 4 * radius)
+    geographic = categorical_crs("+proj=longlat +R=6378137 +type=crs")
+    projected = categorical_crs(f"+proj={projection} +lat_0={latitude} +lon_0=170 +R=6378137 +units=m +type=crs")
+    values = np.tile(np.repeat([1, 2], 6).astype(np.uint32), (18, 1))
+    # Each class covers exactly half of the original raster. The priority
+    # threshold is inclusive even when it is reached across both halves.
+    majority, = nonlinear_categorical_levels(values, (1, 1), source, target, geographic, projected, (), None)
+    preferred, = nonlinear_categorical_levels(values, (1, 1), source, target, geographic, projected, (2,), 0.5)
+    np.testing.assert_array_equal(majority, [[1]])
+    np.testing.assert_array_equal(preferred, [[2]])
+
+
 def test_area_majority_zero_threshold_priority_still_requires_coverage():
     from forge3d._map_scene_rasters import categorical_overlay_indices
     from forge3d.alignment import _require_rasterio

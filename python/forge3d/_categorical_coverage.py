@@ -162,7 +162,9 @@ def _clip(polygon, axis, edge, direction):
         after = direction * (point[axis] - edge)
         if (before < 0 < after) or (after < 0 < before):
             t = before / (before - after)
-            result.append(tuple(p + t * (q - p) for p, q in zip(previous, point)))
+            crossing = [p + t * (q - p) for p, q in zip(previous, point)]
+            crossing[axis] = edge
+            result.append(tuple(crossing))
         if after >= 0:
             result.append(point)
         previous, before = point, after
@@ -480,36 +482,41 @@ def _outline_boundary_classes(indices, outline, margin):
     return possible
 
 
-def _curved_footprint_class(indices, corners, project, priority, minimum, boundary_pole=None):
+def _curved_footprint_class(indices, pieces, project, priority, minimum):
     # Bisect the terrain perimeter and sum the unsigned areas swept by
     # corresponding source chords. Alternating curvature cannot cancel here.
     previous_sweep = None
     previous_tie = ()
     while True:
-        end = np.roll(corners, -1, axis=0)
-        midpoint = corners + (end - corners) / 2
-        # Project the whole outline together so the domain check sees jumps
-        # between original vertices and added points as well as between edges.
-        refined_corners = np.stack((corners, midpoint), axis=1).reshape(-1, 2)
-        curve, closure, coordinate_spacing, period_step = project(refined_corners, boundary_pole)
-        boundary, middle = curve[::2], curve[1::2]
-        following = np.roll(boundary, -1, axis=0)
-        if closure is not None:
-            following[-1] = closure[0]
-        chord = following - boundary
-        delta = middle - boundary
-        sweep = fsum(abs(chord[:, 0] * delta[:, 1] - chord[:, 1] * delta[:, 0])) / 2
-        refined = curve if closure is None else np.vstack((curve, closure))
         all_areas = defaultdict(list)
-        for outline in _source_outline_copies(refined, period_step, indices.shape):
-            for index, area in _polygon_coverage(indices, [tuple(point) for point in outline]).items():
-                all_areas[index].append(area)
+        refined_pieces = []
+        sampled_outlines = []
+        sweep = precision = 0.0
+        for corners, metadata in pieces:
+            end = np.roll(corners, -1, axis=0)
+            midpoint = corners + (end - corners) / 2
+            refined_corners = np.stack((corners, midpoint), axis=1).reshape(-1, 2)
+            refined_pieces.append((refined_corners, metadata))
+            curve, closure, coordinate_spacing, period_step = project(refined_corners, metadata)
+            boundary, middle = curve[::2], curve[1::2]
+            following = np.roll(boundary, -1, axis=0)
+            if closure is not None:
+                following[-1] = closure[0]
+            chord = following - boundary
+            delta = middle - boundary
+            sweep += fsum(abs(chord[:, 0] * delta[:, 1] - chord[:, 1] * delta[:, 0])) / 2
+            refined = curve if closure is None else np.vstack((curve, closure))
+            deviation = np.max(np.abs(delta - chord / 2))
+            sampled_outlines.append((refined, period_step, deviation))
+            for outline in _source_outline_copies(refined, period_step, indices.shape):
+                for index, area in _polygon_coverage(indices, [tuple(point) for point in outline]).items():
+                    all_areas[index].append(area)
+            # Account for one representable step of displacement along the
+            # entire outline, including a closure at a pole.
+            length = fsum(np.abs(np.roll(refined, -1, axis=0) - refined).ravel())
+            precision += coordinate_spacing * length
         coverage = {index: fsum(parts) for index, parts in all_areas.items()}
 
-        # An ordinate rounded by one representable step can change the area
-        # by at most that displacement times the outline length.
-        length = fsum(np.abs(np.roll(refined, -1, axis=0) - refined).ravel())
-        precision = coordinate_spacing * length
         rounded, tie = _rounded_vote(coverage, priority, minimum, precision)
         if sweep <= precision:
             return rounded
@@ -520,10 +527,10 @@ def _curved_footprint_class(indices, corners, project, priority, minimum, bounda
             # full last swept area as the residual estimate.
             candidates = priority
             if priority or not coverage:
-                deviation = np.max(np.abs(delta - chord / 2))
                 possible = set(coverage)
-                for outline in _source_outline_copies(refined, period_step, indices.shape, deviation):
-                    possible.update(_outline_boundary_classes(indices, outline, deviation))
+                for refined, period_step, deviation in sampled_outlines:
+                    for outline in _source_outline_copies(refined, period_step, indices.shape, deviation):
+                        possible.update(_outline_boundary_classes(indices, outline, deviation))
                 possible.discard(0)
                 if not coverage and not possible:
                     return 0
@@ -536,7 +543,7 @@ def _curved_footprint_class(indices, corners, project, priority, minimum, bounda
             # Require the same indistinguishable comparison on both outlines.
             if tie and tie == previous_tie:
                 return rounded
-        corners = refined_corners
+        pieces = refined_pieces
         previous_sweep = sweep
         previous_tie = tie
 
@@ -606,10 +613,10 @@ class _OrthographicChart(NamedTuple):
     northing_ratio: float
 
 
-def _orthographic_chart(terrain, source):
+def _projected_geodetic_parameters(terrain, source, methods):
     conversion = terrain.coordinate_operation
     if (not source.is_geographic or conversion is None or conversion.method_auth_name != "EPSG"
-            or conversion.method_code != "9840"
+            or conversion.method_code not in methods
             or not terrain.geodetic_crs.equals(source, ignore_axis_order=True)):
         return None
     params = {p.code: p.value * p.unit_conversion_factor for p in conversion.params}
@@ -617,9 +624,26 @@ def _orthographic_chart(terrain, source):
         return None
     linear_units = {axis.direction: axis.unit_conversion_factor for axis in terrain.axis_info}
     angular_units = {axis.direction: axis.unit_conversion_factor for axis in source.axis_info}
-    if not {"east", "north"}.issubset(linear_units) or not {"east", "north"}.issubset(angular_units):
+    if not {"east", "north"}.issubset(angular_units):
         return None
-    metres = np.array([linear_units["east"], linear_units["north"]])
+    axes = terrain.axis_info
+    if {"east", "north"}.issubset(linear_units):
+        metres = np.array([linear_units["east"], linear_units["north"]])
+    elif (conversion.method_code == "1027" and abs(params["8801"]) == pi / 2
+          and [axis.abbrev for axis in axes] == ["E", "N"]):
+        # Both EPSG polar axes can face away from the pole. The conventional
+        # projected coordinates are still easting followed by northing.
+        metres = np.array([axis.unit_conversion_factor for axis in axes])
+    else:
+        return None
+    return conversion.method_code, params, metres, angular_units["east"], angular_units["north"]
+
+
+def _orthographic_chart(terrain, source):
+    definition = _projected_geodetic_parameters(terrain, source, ("9840",))
+    if definition is None:
+        return None
+    _, params, metres, longitude_unit, latitude_unit = definition
     latitude = params["8801"]
     sin_centre = sin(latitude)
     cos_centre = 0.0 if abs(latitude) == pi / 2 else cos(latitude)
@@ -633,16 +657,12 @@ def _orthographic_chart(terrain, source):
                        / sqrt(1 - eccentricity_squared * sin_centre ** 2))
     origin = np.array([params["8806"], params["8807"] + centre_northing]) / metres
     radii = ellipsoid.semi_major_metre * np.array([1, northing_ratio]) / metres
-    return _OrthographicChart(origin, radii, params["8802"], angular_units["east"], angular_units["north"],
+    return _OrthographicChart(origin, radii, params["8802"], longitude_unit, latitude_unit,
                               sin_centre, cos_centre, polar_ratio, northing_ratio)
 
 
-def _orthographic_footprint(corners, chart, pole=None):
+def _unit_disk_outline(polygon):
     """Expose each intersection with the normalized visible disk to refinement."""
-    local = (corners - chart.origin) / chart.radii
-    if np.all(np.sum(local * local, axis=1) < 1):
-        return corners
-    polygon = list(map(tuple, local))
     polygon = _clip(_clip(polygon, 1, -1, 1), 1, 1, -1)
     if len(polygon) < 3 or not _twice_area(polygon):
         return None
@@ -667,7 +687,16 @@ def _orthographic_footprint(corners, chart, pole=None):
     centre_sides = edges[:, 1] * points[:, 0] - edges[:, 0] * points[:, 1]
     if not intersects and not (np.all(centre_sides >= 0) or np.all(centre_sides <= 0)):
         return None
-    vertices = np.asarray(vertices)
+    return np.asarray(vertices)
+
+
+def _orthographic_footprint(corners, chart, pole=None):
+    local = (corners - chart.origin) / chart.radii
+    if np.all(np.sum(local * local, axis=1) < 1):
+        return corners
+    vertices = _unit_disk_outline(list(map(tuple, local)))
+    if vertices is None:
+        return None
     result = vertices * chart.radii + chart.origin
     if pole is not None:
         local_pole = (pole - chart.origin) / chart.radii
@@ -708,6 +737,96 @@ def _orthographic_pole_longitudes(directions, chart):
     return (chart.central_lon + np.arctan2(x, meridian)) / chart.longitude_unit
 
 
+class _SphericalAzimuthalChart(NamedTuple):
+    origin: np.ndarray
+    radii: np.ndarray
+    central_lon: float
+    central_lat: float
+    longitude_unit: float
+    latitude_unit: float
+    equal_area: bool
+
+
+def _spherical_azimuthal_chart(terrain, source):
+    definition = _projected_geodetic_parameters(terrain, source, ("1125", "1027"))
+    if definition is None or terrain.ellipsoid.inverse_flattening:
+        return None
+    method, params, metres, longitude_unit, latitude_unit = definition
+    equal_area = method == "1027"
+    origin = np.array([params["8806"], params["8807"]]) / metres
+    radii = terrain.ellipsoid.semi_major_metre * (2 if equal_area else pi) / metres
+    return _SphericalAzimuthalChart(origin, radii, params["8802"], params["8801"],
+                                  longitude_unit, latitude_unit, equal_area)
+
+
+def _azimuthal_axis_poles(chart):
+    poles = {}
+    for sign in (-1, 1):
+        angle = sign * pi / 2 - chart.central_lat
+        if abs(angle) < pi:  # At a polar centre the opposite pole is the whole rim.
+            row = sin(angle / 2) if chart.equal_area else angle / pi
+            tangent_scale = 1 - row * row if chart.equal_area else np.sinc(row)
+            poles[row] = sign, tangent_scale
+    return poles
+
+
+def _azimuthal_half_outlines(corners, chart, poles):
+    polygon = list(map(tuple, (corners - chart.origin) / chart.radii))
+    for sign in (-1, 1):
+        vertices = _unit_disk_outline(_clip(polygon, 0, 0, sign))
+        if vertices is None:
+            continue
+        outline = []
+        for start, end in zip(vertices, np.roll(vertices, -1, axis=0)):
+            outline.append(start)
+            if start[0] == 0 and start[1] in poles:
+                outline.append(start)
+            if start[0] == end[0] == 0:
+                rows = (row for row in poles if min(start[1], end[1]) < row < max(start[1], end[1]))
+                for row in sorted(rows, reverse=end[1] < start[1]):
+                    outline.extend(((0, row), (0, row)))
+        # A pole's run of samples needs its neighbours on both sides.
+        start = next(i for i, (x, y) in enumerate(outline) if x != 0 or y not in poles)
+        yield np.asarray(outline[start:] + outline[:start]), sign
+
+
+def _azimuthal_source_coordinates(points, chart, poles, sign):
+    x, y = points.T
+    y = np.clip(y, -1, 1)
+    extent = np.sqrt((1 - y) * (1 + y))
+    # Each half maps into one geographic half of the sphere. Clamping
+    # easting sends the exterior to the rim without adding source area.
+    magnitude = np.abs(x)
+    rim = magnitude >= extent
+    x = np.minimum(magnitude, extent)
+    radius = np.minimum(np.hypot(x, y), 1)
+    if chart.equal_area:
+        cosine = np.where(rim, -1, 1 - 2 * radius * radius)
+        spread = np.where(rim, 0, 2 * np.sqrt((1 - radius) * (1 + radius)))
+    else:
+        cosine = np.where(rim, -1, np.cos(pi * radius))
+        spread = np.where(rim, 0, pi * np.sinc(radius))
+    if abs(chart.central_lat) == pi / 2:
+        hemisphere = copysign(1, chart.central_lat)
+        longitude = np.arctan2(x, -hemisphere * y)
+        latitude = hemisphere * (pi / 2 - np.arccos(cosine))
+    else:
+        s, c = sin(chart.central_lat), cos(chart.central_lat)
+        east = x * spread
+        meridian = c * cosine - s * y * spread
+        north = s * cosine + c * y * spread
+        longitude = np.arctan2(east, meridian)
+        latitude = np.arctan2(north, np.hypot(east, meridian))
+    for row, (hemisphere, tangent_scale) in poles.items():
+        markers = np.flatnonzero((points[:, 0] == 0) & (points[:, 1] == row))
+        if markers.size:
+            ends = points[[markers[0] - 1, markers[-1] + 1]] - [0, row]
+            limits = np.arctan2(tangent_scale * np.abs(ends[:, 0]), -hemisphere * ends[:, 1])
+            longitude[markers] = np.linspace(*limits, num=markers.size)
+            latitude[markers] = hemisphere * pi / 2
+    return (chart.central_lon + sign * longitude) / chart.longitude_unit, latitude / chart.latitude_unit
+
+
 def _outline_touching_pole(lattice, terrain, pole_cell, pole):
     """Duplicate the pole to represent the two ends of its longitude arc."""
     corners = []
@@ -724,6 +843,40 @@ def _outline_touching_pole(lattice, terrain, pole_cell, pole):
     return np.asarray(corners)
 
 
+def _source_pixel_outline(x, y, inverse):
+    pixels = np.column_stack(inverse * (x, y))
+    if not np.isfinite(pixels).all():
+        raise DiscontinuousFootprint("categorical footprint exceeds the source coordinate range")
+    # Propagate coordinate rounding through the inverse source affine.
+    sx = np.max(np.spacing(np.abs(x)))
+    sy = np.max(np.spacing(np.abs(y)))
+    spacing = max(abs(inverse.a) * sx + abs(inverse.b) * sy + np.spacing(abs(inverse.c)),
+                  abs(inverse.d) * sx + abs(inverse.e) * sy + np.spacing(abs(inverse.f)))
+    return pixels, spacing + np.max(np.spacing(np.abs(pixels)))
+
+
+def _spherical_azimuthal_levels(indices, shape, inverse, terrain, chart, priority, minimum):
+    poles = _azimuthal_axis_poles(chart)
+    period_step = (2 * pi / chart.longitude_unit) * np.array([inverse.a, inverse.d])
+
+    def project(points, sign):
+        x, y = _azimuthal_source_coordinates(points, chart, poles, sign)
+        pixels, spacing = _source_pixel_outline(x, y, inverse)
+        return pixels, None, spacing, period_step
+
+    height, width = shape
+    for step, result in _level_grids(shape):
+        for row, col in np.ndindex(result.shape):
+            left, top = col * step, row * step
+            right, bottom = min(left + step, width), min(top + step, height)
+            corners = np.array([terrain * corner for corner in ((left, top), (right, top),
+                                                                 (right, bottom), (left, bottom))])
+            pieces = list(_azimuthal_half_outlines(corners, chart, poles))
+            if pieces:
+                result[row, col] = _curved_footprint_class(indices, pieces, project, priority, minimum)
+        yield result
+
+
 def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, terrain_crs, priority, minimum):
     """Measure source-cell areas under smooth nonlinear CRS transformations."""
     from affine import Affine
@@ -732,9 +885,13 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
 
     source_crs = CRS(source_crs.to_wkt(version="WKT2_2019"))
     terrain_crs = CRS(terrain_crs.to_wkt(version="WKT2_2019"))
+    inverse = ~source
+    azimuthal = _spherical_azimuthal_chart(terrain_crs, source_crs)
+    if azimuthal is not None:
+        yield from _spherical_azimuthal_levels(indices, shape, inverse, terrain, azimuthal, priority, minimum)
+        return
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
     orthographic = _orthographic_chart(terrain_crs, source_crs)
-    inverse = ~source
     x_period = None
     pole_latitudes = None
     terrain_poles = None
@@ -836,16 +993,8 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
                 # Close along the enclosed latitude pole. Each shifted copy
                 # then contributes only the piece inside the source raster.
                 closure = np.array([inverse * (x_end, y[0]), inverse * (x_end, pole), inverse * (x[0], pole)])
-        pixels = np.column_stack(inverse * (x, y))
-        if not np.isfinite(pixels).all():
-            raise DiscontinuousFootprint("categorical footprint exceeds the source coordinate range")
-        # Source coordinates are rounded before the inverse affine subtracts
-        # the raster origin. Propagate that rounding through the pixel units.
-        sx = np.max(np.spacing(np.abs(x)))
-        sy = np.max(np.spacing(np.abs(y)))
-        spacing = max(abs(inverse.a) * sx + abs(inverse.b) * sy + np.spacing(abs(inverse.c)),
-                      abs(inverse.d) * sx + abs(inverse.e) * sy + np.spacing(abs(inverse.f)))
-        return pixels, closure, spacing + np.max(np.spacing(np.abs(pixels))), period_step
+        pixels, spacing = _source_pixel_outline(x, y, inverse)
+        return pixels, closure, spacing, period_step
 
     height, width = shape
     for step, result in _level_grids(shape):
@@ -884,5 +1033,5 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
             if terrain_period is not None and np.ptp(corners[:, 0]) >= terrain_period / 2:
                 transform_coordinates(corners)
                 corners = _split_geographic_edges(corners, terrain_period)
-            result[row, col] = _curved_footprint_class(indices, corners, project, priority, minimum, boundary_pole)
+            result[row, col] = _curved_footprint_class(indices, [(corners, boundary_pole)], project, priority, minimum)
         yield result
