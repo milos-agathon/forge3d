@@ -53,7 +53,10 @@ def test_categoria_native_bridge_registered():
     native = get_native_module()
     assert signature(native.OverlayLayer._from_categorical_ids).parameters["mip_levels"].default is None
     assert signature(native.OverlayLayer._from_categorical_ids).parameters["streamed"].default is False
+    assert signature(native.OverlayLayer._from_categorical_ids).parameters["temporal"].default is False
+    assert signature(native.OverlayLayer._from_categorical_ids).parameters["previous"].default is None
     assert callable(native.AovFrame._class_indices)
+    assert callable(native.AovFrame._class_history_sha256)
     assert signature(native.hybrid_render_terrain_reference).parameters["_categorical_albedo"].default is None
 
 

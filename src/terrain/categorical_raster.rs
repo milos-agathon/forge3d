@@ -1,6 +1,5 @@
 use ndarray::ArrayView2;
 use sha2::{Digest, Sha256};
-#[cfg(feature = "extension-module")]
 use std::sync::Arc;
 
 use super::categorical_pyramid::CategoricalPyramid;
@@ -12,6 +11,13 @@ use crate::core::resource_tracker::{
 pub(crate) struct CategoricalRaster {
     storage: CategoricalStorage,
     pub(crate) dimensions: [u32; 2],
+    pub(crate) history: Option<CategoricalHistory>,
+}
+
+pub(crate) const CATEGORICAL_HISTORY_VALID: u32 = 1 << 31;
+
+pub(crate) struct CategoricalHistory {
+    pub(crate) previous: Option<Arc<TrackedTexture>>,
 }
 
 enum CategoricalStorage {
@@ -125,6 +131,7 @@ impl CategoricalRaster {
                 view,
             },
             dimensions: [width as u32, height as u32],
+            history: None,
         })
     }
 
@@ -148,6 +155,7 @@ impl CategoricalRaster {
         Ok(Self {
             storage: CategoricalStorage::Streamed(Arc::new(store)),
             dimensions,
+            history: None,
         })
     }
 

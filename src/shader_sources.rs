@@ -708,6 +708,38 @@ pub(crate) fn terrain() -> String {
     assemble_parts(terrain_parts())
 }
 
+pub(crate) fn with_terrain_categorical_history(mut source: String) -> anyhow::Result<String> {
+    let history = include_str!("shaders/terrain_categorical_history.wgsl");
+    let replacements = [
+        (
+            "var class_index = 0u;",
+            "var class_index = 0u;\n    var categorical_base_valid = false;",
+        ),
+        (
+            "class_index = load_categorical_id(position, level);",
+            "let cell = min(vec2<u32>(max(position, vec2<f32>(0.0))), dims - vec2<u32>(1u));\n            \
+             categorical_base_valid = load_categorical_candidate(cell, 0u) != 0u;\n            \
+             class_index = select_categorical_history(cell, level, load_categorical_candidate(cell, level), \
+             categorical_base_valid, vec2<u32>(input.clip_position.xy));",
+        ),
+        (
+            "out.source_id = select(terrain_vt_albedo_source_id, class_index, is_categorical);",
+            "let history_flag = select(0u, CATEGORICAL_HISTORY_VALID, categorical_base_valid);\n    \
+             out.source_id = select(terrain_vt_albedo_source_id, class_index | history_flag, is_categorical);",
+        ),
+    ];
+    for (anchor, replacement) in replacements {
+        anyhow::ensure!(
+            source.matches(anchor).count() == 1,
+            "categorical history shader assembly requires exactly one anchor: {anchor}"
+        );
+        source = source.replacen(anchor, replacement, 1);
+    }
+    source.push('\n');
+    source.push_str(history);
+    Ok(source)
+}
+
 #[cfg(feature = "enable-globe")]
 pub(crate) fn orbis_globe_background() -> &'static str {
     include_str!("shaders/orbis_globe_background.wgsl")

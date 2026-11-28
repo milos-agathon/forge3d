@@ -9,6 +9,9 @@ import re
 import numpy as np
 
 
+_WEB_MERCATOR_RADIUS_METRES = 6378137
+
+
 def priority_rule(style):
     if not style.priority_classes:
         return (), None
@@ -327,7 +330,7 @@ def rotated_web_mercator_categorical_levels(indices, shape, source, terrain, pri
     height, width = indices.shape
     latitude_edges = source.f + source.e * np.arange(height + 1)
     longitude_bounds = (source.c, source.c + source.a * width)
-    radius = 6378137  # EPSG:3857 spherical radius in metres.
+    radius = _WEB_MERCATOR_RADIUS_METRES
     if (np.max(np.abs(latitude_edges)) >= 90 or max(map(abs, longitude_bounds)) > 180
             or any(abs((terrain * (x, y))[0]) > pi * radius for x in (0, shape[1]) for y in (0, shape[0]))):
         return None
@@ -542,23 +545,30 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     from pyproj import CRS, Transformer
     from pyproj.enums import TransformDirection
 
+    source_grid_crs = source_crs
     source_crs = CRS(source_crs.to_wkt(version="WKT2_2019"))
     terrain_crs = CRS(terrain_crs.to_wkt(version="WKT2_2019"))
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
     inverse = ~source
-    longitude_period = None
-    period_step = None
+    x_period = None
     pole_latitudes = None
     terrain_poles = None
     if source_crs.is_geographic:
         longitude = next((axis for axis in source_crs.axis_info if axis.direction in ("east", "west")), None)
         if longitude is None:
             raise DiscontinuousFootprint("categorical source has no horizontal longitude axis")
-        longitude_period = 2 * pi / longitude.unit_conversion_factor
-        period_step = longitude_period * np.array([inverse.a, inverse.d])
+        x_period = 2 * pi / longitude.unit_conversion_factor
         latitude = next((axis for axis in source_crs.axis_info if axis.direction in ("north", "south")), None)
         if latitude is not None:
             pole_latitudes = np.array([-1, 1]) * (pi / 2 / latitude.unit_conversion_factor)
+    elif source_crs.is_projected:
+        mercator = categorical_crs("EPSG:3857")
+        frame = (1, 0, 0) if source_grid_crs == mercator else affine_horizontal_crs(mercator, source_grid_crs)
+        if frame is not None:
+            # A footprint over the antimeridian crosses the easting seam
+            # even when the source grid coordinates are projected.
+            x_period = 2 * pi * _WEB_MERCATOR_RADIUS_METRES * float(frame[0])
+    period_step = None if x_period is None else x_period * np.array([inverse.a, inverse.d])
     inverse_terrain = ~terrain
 
     def project(points):
@@ -567,10 +577,10 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
         if not (np.isfinite(x).all() and np.isfinite(y).all()):
             raise DiscontinuousFootprint("categorical footprint leaves the projection domain")
         closure = None
-        if longitude_period is not None:
-            closed = np.unwrap(np.r_[x, x[0]], period=longitude_period)
+        if x_period is not None:
+            closed = np.unwrap(np.r_[x, x[0]], period=x_period)
             x = closed[:-1]
-            winding = round((closed[-1] - closed[0]) / longitude_period)
+            winding = round((closed[-1] - closed[0]) / x_period)
             if winding:
                 if abs(winding) != 1 or pole_latitudes is None:
                     raise DiscontinuousFootprint("categorical footprint has ambiguous polar winding")
@@ -585,7 +595,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
                 if np.count_nonzero(inside) != 1:
                     raise DiscontinuousFootprint("categorical footprint has no unique enclosed pole")
                 pole = pole_latitudes[inside].item()
-                x_end = x[0] + winding * longitude_period
+                x_end = x[0] + winding * x_period
                 # Close along the enclosed latitude pole. Each shifted copy
                 # then contributes only the piece inside the source raster.
                 closure = np.array([inverse * (x_end, y[0]), inverse * (x_end, pole), inverse * (x[0], pole)])

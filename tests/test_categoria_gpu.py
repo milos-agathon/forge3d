@@ -1,7 +1,9 @@
 """Physical MapScene proof and a replayable baseline flyover for CATEGORIA."""
 
+from contextlib import nullcontext
 import hashlib
 import json
+from math import pi
 import os
 from pathlib import Path
 import runpy
@@ -378,7 +380,7 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
 
 
 @pytest.mark.gpu_lane
-@pytest.mark.parametrize("fixture", ["interior", "antimeridian", "pole"])
+@pytest.mark.parametrize("fixture", ["interior", "antimeridian", "projected-antimeridian", "pole"])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
 
@@ -386,6 +388,7 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
     rasterio = _require_rasterio()
     from rasterio.transform import Affine, from_origin
 
+    source_crs = "EPSG:4326"
     if fixture == "antimeridian":
         from rasterio.warp import transform as transform_coordinates
 
@@ -395,6 +398,16 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         source_transform = from_origin(-180, 64, 0.5, 1)
         source = np.tile(np.where(np.arange(720) < 360, 2, 1).astype(np.uint8), (8, 1))
         expected = np.array([[1, 2], [1, 2]])
+    elif fixture == "projected-antimeridian":
+        crs = "EPSG:4326"
+        source_crs = "EPSG:3857"
+        transform = from_origin(178, 2, 2, 2)
+        width_in_metres = 2 * pi * 6378137
+        cell = width_in_metres / 360
+        source_transform = from_origin(-width_in_metres / 2, 6 * cell, cell, cell)
+        source = np.full((12, 360), 2, dtype=np.uint8)
+        source[:, :5] = source[:, -5:] = 1
+        expected = np.ones((2, 2), dtype=np.int64)
     elif fixture == "pole":
         crs = "EPSG:3413"
         transform = Affine(70000, 20000, -65000, 18000, -75000, 45000)
@@ -410,17 +423,17 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         y, x = np.indices((8, 8))
         source = np.where(x + y < 8, 2, 1).astype(np.uint8)
         expected = np.array([[2, 2], [2, 2]])
-    source_path = tmp_path / "wgs84-classes.tif"
+    source_path = tmp_path / "classes.tif"
     height, width = source.shape
     with rasterio.open(source_path, "w", driver="GTiff", width=width, height=height, count=1, dtype=source.dtype,
-                       crs="EPSG:4326", transform=source_transform) as dst:
+                       crs=source_crs, transform=source_transform) as dst:
         dst.write(source, 1)
 
     palette = {1: (230, 30, 30, 255), 2: (20, 50, 230, 255)}
     scene = f3d.MapScene(
         terrain=f3d.TerrainSource(data=np.zeros((2, 2), dtype=np.float32), crs=crs,
                                  metadata={"width": 2, "height": 2, "transform": transform.to_gdal()}),
-        layers=[f3d.RasterOverlay("cover", path=str(source_path), crs="EPSG:4326",
+        layers=[f3d.RasterOverlay("cover", path=str(source_path), crs=source_crs,
                  metadata={"crs_policy": "explicit_transform"},
                  style=f3d.CategoricalRasterStyle(palette, display_sampling="area_majority"))],
         camera=f3d.OrbitCamera(distance=150, azimuth_deg=-90, elevation_deg=60),
@@ -515,6 +528,56 @@ def test_categoria_certificate_binds_class_grid_and_palette(tmp_path, monkeypatc
     for frame in frames.values():
         np.testing.assert_array_equal(frame, frames["streamed", "baseline"])
     (tmp_path / "unsigned-payload-digests.json").write_text(json.dumps(digests, indent=2), encoding="utf-8")
+
+
+@pytest.mark.gpu_lane
+def test_categoria_ordered_history_certificate_and_reset(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from forge3d import certificate
+    from forge3d.map_scene import _shared_terrain_render_context
+
+    _adapter()
+    observed = []
+
+    def observe(payload):
+        observed.append(payload)
+        return payload
+
+    monkeypatch.setattr(certificate, "sign_certificate", observe)
+    palette = {11: (211, 31, 45, 255), 19: (35, 189, 63, 255)}
+    cells = np.full((128, 128), 19, dtype=np.int16)
+    cells[::2, ::2] = 11
+    cells[1::4, 1::4] = -1
+    scene = _scene(cells, palette, camera_mode="screen", size=64, policy="area_majority",
+                   camera={"distance": 150, "azimuth_deg": -90, "elevation_deg": 60})
+    with _shared_terrain_render_context():
+        first = _render(scene, tmp_path / "first.png", certificate=True, categorical_history=True)
+        first_ids, first_valid = _class_ids(scene)
+        first_hash = scene._categorical_history_frame._class_history_sha256()
+        next_frame = _render(scene, tmp_path / "next.png", certificate=True, categorical_history=True)
+        next_ids, next_valid = _class_ids(scene)
+        _render(scene, tmp_path / "standalone.png")
+        reset = _render(scene, tmp_path / "reset.png", certificate=True, categorical_history=True)
+        layer = scene.recipe.layers[0]
+        layer.data = np.where(cells > 0, cells + 100, cells)
+        layer.style = replace(layer.style, palette={key + 100: color for key, color in palette.items()},
+                              labels=None)
+        remapped = _render(scene, tmp_path / "remapped.png", certificate=True, categorical_history=True)
+        remapped_ids, remapped_valid = _class_ids(scene)
+
+    np.testing.assert_array_equal(next_frame, first)
+    np.testing.assert_array_equal(next_ids, first_ids)
+    np.testing.assert_array_equal(next_valid, first_valid)
+    np.testing.assert_array_equal(reset, first)
+    np.testing.assert_array_equal(remapped, first)
+    np.testing.assert_array_equal(remapped_valid, first_valid)
+    np.testing.assert_array_equal(remapped_ids[remapped_valid], first_ids[first_valid] + 100)
+    counts = _palette_counts(next_frame, next_ids, next_valid, palette)
+    assert counts["valid"] and counts["mismatched"] == counts["palette_without_id"] == 0
+    assert [payload["categorical_sampling"]["temporal_history"]["supplied_history_sha256"]
+            for payload in observed] == [None, first_hash, None, None]
+    assert all(payload["engine"]["wgsl_module_hashes"]["terrain_pbr_pom.aov.categorical_history.shader"]
+               for payload in observed)
 
 
 @pytest.mark.gpu_lane
@@ -735,6 +798,8 @@ def _flyover_fixture(track):
 
 def run_flyover(directory, mode, *, track="oblique"):
     """Render baseline (before patch) or all comparison modes (after patch)."""
+    from forge3d.map_scene import _shared_terrain_render_context
+
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     probe = _adapter()
@@ -777,24 +842,31 @@ def run_flyover(directory, mode, *, track="oblique"):
     for name, policy in configurations.items():
         ids_frames = []
         rgba_frames = []
-        for i, camera in enumerate([*flyover, far_view]):
-            scene = _scene(classes, palette, camera_mode=settings["camera_mode"], camera=camera, size=size, policy=policy)
-            path = directory / f"{name}-{i:02d}.png"
-            rgba = _render(scene, path)
-            seed = scene.last_render_metadata["aa_seed"]
-            assert manifest.setdefault("aa_seed", seed) == seed
-            rgba_frames.append(rgba)
-            if policy is None:
-                ids = _decoded_palette(rgba, palette)
-            else:
-                ids, valid = _class_ids(scene)
-                counts = _palette_counts(rgba, ids, valid, palette)
-                assert counts["valid"] and not counts["mismatched"] and not counts["palette_without_id"], counts
-                manifest.setdefault("palette_counts", []).append(counts)
-                manifest["render_evidence"] = scene.last_render_metadata["categorical_sampling"]
-                ids = np.where(valid, ids, -1)
-            assert np.any(ids != -1)
-            ids_frames.append(ids)
+        scene = None
+        with _shared_terrain_render_context() if policy is not None else nullcontext():
+            for i, camera in enumerate([*flyover, far_view]):
+                ordered = policy is not None and i < len(flyover)
+                if ordered and scene is not None:
+                    scene.recipe.camera = f3d.OrbitCamera(**camera)
+                else:
+                    scene = _scene(classes, palette, camera_mode=settings["camera_mode"], camera=camera, size=size, policy=policy)
+                path = directory / f"{name}-{i:02d}.png"
+                rgba = _render(scene, path, categorical_history=True) if ordered else _render(scene, path)
+                seed = scene.last_render_metadata["aa_seed"]
+                assert manifest.setdefault("aa_seed", seed) == seed
+                rgba_frames.append(rgba)
+                if policy is None:
+                    ids = _decoded_palette(rgba, palette)
+                else:
+                    ids, valid = _class_ids(scene)
+                    counts = _palette_counts(rgba, ids, valid, palette)
+                    assert counts["valid"] and not counts["mismatched"] and not counts["palette_without_id"], counts
+                    manifest.setdefault("palette_counts", []).append(counts)
+                    evidence_key = "motion_render_evidence" if ordered else "render_evidence"
+                    manifest[evidence_key] = scene.last_render_metadata["categorical_sampling"]
+                    ids = np.where(valid, ids, -1)
+                assert np.any(ids != -1)
+                ids_frames.append(ids)
         np.save(directory / f"{name}-ids.npy", np.stack(ids_frames), allow_pickle=False)
         np.save(directory / f"{name}-rgba.npy", np.stack(rgba_frames), allow_pickle=False)
     gradient = np.mgrid[:96, :96].sum(axis=0).astype(np.float32)
@@ -868,6 +940,8 @@ def compare_flyovers(before, after):
         "render_evidence": current["render_evidence"],
         "adapter": current["adapter"],
     }
+    if "motion_render_evidence" in current:
+        report["motion_render_evidence"] = current["motion_render_evidence"]
     (after / "comparison.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     assert default_mismatch == continuous_mismatch == 0, report
     assert new_changes < old_changes, report

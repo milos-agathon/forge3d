@@ -19,7 +19,8 @@ pub struct AovFrame {
     visibility_depth: Option<[crate::core::resource_tracker::TrackedTexture; 2]>,
     interactive_surface_kind: Option<crate::core::resource_tracker::TrackedTexture>,
     building_ids: Option<crate::core::resource_tracker::TrackedTexture>,
-    class_indices: Option<crate::core::resource_tracker::TrackedTexture>,
+    class_indices: Option<Arc<crate::core::resource_tracker::TrackedTexture>>,
+    class_history_source: Option<[u8; 32]>,
     width: u32,
     height: u32,
 }
@@ -196,6 +197,7 @@ impl AovFrame {
             interactive_surface_kind: None,
             building_ids: None,
             class_indices: None,
+            class_history_source: None,
             width,
             height,
         }
@@ -225,9 +227,21 @@ impl AovFrame {
         self
     }
 
-    pub(crate) fn with_class_indices(mut self) -> Self {
-        self.class_indices = self.source_id_texture.take();
+    pub(crate) fn with_class_indices(mut self, history_source: Option<[u8; 32]>) -> Self {
+        self.class_indices = self.source_id_texture.take().map(Arc::new);
+        self.class_history_source = history_source;
         self
+    }
+
+    pub(crate) fn categorical_history(
+        &self,
+        device: &Arc<wgpu::Device>,
+        source: [u8; 32],
+    ) -> Option<Arc<crate::core::resource_tracker::TrackedTexture>> {
+        if Arc::ptr_eq(&self.device, device) && self.class_history_source == Some(source) {
+            return self.class_indices.clone();
+        }
+        None
     }
 
     fn read_texture_rgba_f32(&self, texture: &wgpu::Texture) -> anyhow::Result<Vec<f32>> {
@@ -500,7 +514,31 @@ impl AovFrame {
         let texture = self.class_indices.as_ref().ok_or_else(|| {
             PyRuntimeError::new_err("Categorical identity is unavailable for this frame")
         })?;
+        if self.class_history_source.is_some() {
+            let mut data = self.read_identity_data(py, texture)?;
+            for index in &mut data {
+                *index &= !crate::terrain::categorical_raster::CATEGORICAL_HISTORY_VALID;
+            }
+            return self.identity_array(py, data);
+        }
         self.read_identity_texture(py, texture)
+    }
+
+    /// Digest the exact packed input to a later categorical history pass.
+    fn _class_history_sha256(&self, py: Python<'_>) -> PyResult<String> {
+        use sha2::{Digest, Sha256};
+
+        let (texture, source) = self.class_indices.as_ref().zip(self.class_history_source)
+            .ok_or_else(|| PyRuntimeError::new_err("Categorical history is unavailable for this frame"))?;
+        let data = self.read_identity_data(py, texture)?;
+        let mut digest = Sha256::new();
+        digest.update(self.width.to_le_bytes());
+        digest.update(self.height.to_le_bytes());
+        digest.update(source);
+        for value in data {
+            digest.update(value.to_le_bytes());
+        }
+        Ok(format!("{:x}", digest.finalize()))
     }
 
     /// C01 internal co-written batch IDs: 0 terrain/sky, batch index + 1 otherwise.
@@ -519,7 +557,11 @@ impl AovFrame {
         py: Python<'py>,
         texture: &wgpu::Texture,
     ) -> PyResult<Bound<'py, numpy::PyArray2<u32>>> {
-        let data = py
+        self.identity_array(py, self.read_identity_data(py, texture)?)
+    }
+
+    fn read_identity_data(&self, py: Python<'_>, texture: &wgpu::Texture) -> PyResult<Vec<u32>> {
+        py
             .allow_threads(|| {
                 crate::core::hdr::read_r32uint_texture(
                     &self.device,
@@ -529,7 +571,14 @@ impl AovFrame {
                     self.height,
                 )
             })
-            .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+            .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+    }
+
+    fn identity_array<'py>(
+        &self,
+        py: Python<'py>,
+        data: Vec<u32>,
+    ) -> PyResult<Bound<'py, numpy::PyArray2<u32>>> {
         let array =
             ndarray::Array2::from_shape_vec((self.height as usize, self.width as usize), data)
                 .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;

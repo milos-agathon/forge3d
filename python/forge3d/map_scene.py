@@ -735,6 +735,13 @@ class _MapSceneNativeRenderResult:
     contributing_tiles: list[dict[str, Any]] | None = None
 
 
+@dataclass
+class _CategoricalRenderHistory:
+    previous: Any | None
+    previous_sha256: str | None = None
+    current: Any | None = None
+
+
 def _aov_arrays_for_rgba(recipe: "SceneRecipe", rgba: Any, requested: Sequence[str]) -> dict[str, Any]:
     import numpy as np
 
@@ -1723,6 +1730,7 @@ def _build_mapscene_terrain_params(
     projection_only: bool = False,
     resident_raster: tuple[Any, dict[str, Any], str] | None = None,
     categorical_evidence: dict[str, Any] | None = None,
+    categorical_history: _CategoricalRenderHistory | None = None,
 ) -> Any | None:
     try:
         import forge3d as f3d
@@ -1794,6 +1802,14 @@ def _build_mapscene_terrain_params(
                 raise MapSceneNativeUnavailable(diagnostic_block(
                     layer=str(categorical.layer_id), reason="categorical ID sampling requires rebuilt native bindings",
                     required_native="OverlayLayer._from_categorical_ids"))
+            if categorical_history is not None and not callable(
+                getattr(getattr(f3d, "AovFrame", None), "_class_history_sha256", None)
+            ):
+                raise MapSceneNativeUnavailable(diagnostic_block(
+                    layer=str(categorical.layer_id),
+                    reason="categorical history requires rebuilt native bindings",
+                    required_native="AovFrame._class_history_sha256",
+                ))
             grid = _terrain_alignment_grid(recipe.terrain, fallback_shape=heightmap.shape)
             classes, mip_levels = categorical_overlay_indices(
                 categorical, grid, grid["registration"] if grid else "area", evidence=categorical_evidence,
@@ -1808,7 +1824,10 @@ def _build_mapscene_terrain_params(
                 categorical_stream_shape = classes.shape
                 overlay = builder(classes, palette, strength=categorical.opacity, mip_levels=mip_levels, streamed=True)
             else:
-                overlay = builder(classes, palette, strength=categorical.opacity, mip_levels=mip_levels)
+                history_inputs = ({"temporal": True, "previous": categorical_history.previous}
+                                  if categorical_history is not None else {})
+                overlay = builder(classes, palette, strength=categorical.opacity, mip_levels=mip_levels,
+                                  **history_inputs)
             has_thematic = True
         elif resident_raster is not None:
             overlay = resident_raster[0]
@@ -2210,6 +2229,7 @@ def _render_terrain_renderer_result(
     native_furniture_batches: Sequence[Mapping[str, Any]] | None = None,
     native_point_batches: Sequence[Mapping[str, Any]] | None = None,
     resident_raster: tuple[Any, dict[str, Any], str] | None = None,
+    categorical_history: _CategoricalRenderHistory | None = None,
 ) -> _MapSceneNativeRenderResult | None:
     from ._map_scene_rasters import terrain_raster_drape, material_surface_maps
 
@@ -2222,6 +2242,7 @@ def _render_terrain_renderer_result(
             native_vector_batches=native_vector_batches, native_furniture_batches=native_furniture_batches,
             native_point_batches=native_point_batches,
             **({"resident_raster": resident_raster} if resident_raster is not None else {}),
+            **({"categorical_history": categorical_history} if categorical_history is not None else {}),
         )
         if result is not None:
             from ._map_scene_materials import physical_vector
@@ -2254,6 +2275,7 @@ def _render_terrain_renderer_result_impl(
     native_furniture_batches: Sequence[Mapping[str, Any]] | None = None,
     native_point_batches: Sequence[Mapping[str, Any]] | None = None,
     resident_raster: tuple[Any, dict[str, Any], str] | None = None,
+    categorical_history: _CategoricalRenderHistory | None = None,
 ) -> _MapSceneNativeRenderResult | None:
     try:
         import forge3d as f3d
@@ -2275,8 +2297,10 @@ def _render_terrain_renderer_result_impl(
     output = recipe.output
     assert output is not None
     requested_effects = _mapscene_native_effects(recipe)
-    from ._map_scene_rasters import area_majority_layer, categorical_sampling_evidence
+    from ._map_scene_rasters import area_majority_layer, categorical_sampling_evidence, categorical_storage
     categorical = area_majority_layer(recipe)
+    if categorical_history is not None and (categorical is None or categorical_storage(categorical) != "resident"):
+        raise ValueError("categorical_history requires a resident area-majority raster")
     if "class_id" in output.aovs and categorical is None:
         raise ValueError("class_id requires CategoricalRasterStyle(display_sampling='area_majority')")
     if categorical is not None and (
@@ -2297,6 +2321,15 @@ def _render_terrain_renderer_result_impl(
     render_size = ((int(output.width), int(output.height)) if requested_effects or categorical is not None
                    else (max(64, int(output.width)), max(64, int(output.height))))
     categorical_evidence = categorical_sampling_evidence(categorical) if categorical is not None else None
+    if categorical_history is not None:
+        categorical_evidence["temporal_history"] = {
+            "rule": "retain the previous screen-pixel class if its source cell was valid and it still "
+                    "wins at a minifying level no coarser than the footprint level",
+            "fallback": "finest covered minifying level over valid source cells, footprint level elsewhere",
+            "coverage": "footprint level",
+            "reset": "first frame, changed aligned pyramid or palette, changed viewport or device",
+            "supplied_history_sha256": categorical_history.previous_sha256,
+        }
     params = _build_mapscene_terrain_params(
         recipe,
         heightmap,
@@ -2306,6 +2339,7 @@ def _render_terrain_renderer_result_impl(
         chronos_frame_json=chronos_frame_json,
         albedo_path=albedo_path,
         **({"categorical_evidence": categorical_evidence} if categorical_evidence is not None else {}),
+        **({"categorical_history": categorical_history} if categorical_history is not None else {}),
         **({"resident_raster": resident_raster} if resident_raster is not None else {}),
     )
     if params is None:
@@ -2349,7 +2383,8 @@ def _render_terrain_renderer_result_impl(
             if mode == "mesh:zup:north" and recipe.terrain.style is None:
                 from ._map_scene_projection import flat_ground_footprint_uv
                 flat_ground_footprint_uv(recipe, heightmap, params)
-        needs_aov = bool(output.aovs) or emit_provenance or unlit_albedo or visibility_required
+        needs_aov = (bool(output.aovs) or emit_provenance or unlit_albedo or visibility_required
+                     or categorical_history is not None)
         if requested_effects and int(output.bit_depth)!=8:
             _mapscene_pipeline_block(requested_effects,"interactive output uses RGBA8; the requested bit depth has no matching GPU output transform")
         if requested_effects:
@@ -4807,6 +4842,7 @@ def _render_native_offscreen_result(
     emit_provenance: bool = False,
     resident_raster: tuple[Any, dict[str, Any], str] | None = None,
     resident_grid_shape: tuple[int, int] | None = None,
+    categorical_history: _CategoricalRenderHistory | None = None,
 ) -> _MapSceneNativeRenderResult | None:
     if not isinstance(compiled, CompiledScenePlan):
         raise RuntimeError(
@@ -4859,6 +4895,8 @@ def _render_native_offscreen_result(
         render_kwargs: dict[str, Any] = {}
         if resident_raster is not None:
             render_kwargs["resident_raster"] = resident_raster
+        if categorical_history is not None:
+            render_kwargs["categorical_history"] = categorical_history
         if emit_provenance:
             render_kwargs["emit_provenance"] = True
         if nodata_height_below is not None:
@@ -6437,6 +6475,8 @@ class MapScene:
         self.last_render_backend: str | None = None
         self.last_render_metadata: dict[str, Any] | None = None
         self.last_bundle_path: str | None = None
+        self._categorical_history_frame: Any | None = None
+        self._categorical_history_identity: tuple[Any, ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "map_scene", "recipe": self.recipe.to_dict()}
@@ -6756,8 +6796,35 @@ class MapScene:
         certificate: "bool | str | os.PathLike[str]" = False,
         cache: "str | os.PathLike[str] | None" = None,
         raster_recipe: "RasterRecipe | None" = None,
+        categorical_history: bool = False,
     ) -> ValidationReport:
-        """Render the scene; ``cache`` holds path-free per-scene subfolders."""
+        """Render the scene; ``cache`` holds path-free per-scene subfolders.
+
+        For an ordered camera sequence, set ``categorical_history=True`` on
+        consecutive renders of the same resident area-majority scene. A
+        standalone render clears the sequence's history.
+        """
+        history = None
+        history_identity = None
+        if categorical_history:
+            from ._map_scene_rasters import area_majority_layer, categorical_storage
+
+            if cache is not None or raster_recipe is not None:
+                raise ValueError("categorical_history requires live renders without cache or a resident raster recipe")
+            layer = area_majority_layer(self.recipe)
+            if layer is None or categorical_storage(layer) != "resident":
+                raise ValueError("categorical_history requires a resident area-majority raster")
+            output = self.recipe.output
+            if output is None:
+                raise ValueError("categorical_history requires an output viewport")
+            history_identity = (layer.layer_id, tuple(layer.style.palette.items()), output.width, output.height)
+            previous = (self._categorical_history_frame
+                        if self._categorical_history_identity == history_identity else None)
+            previous_sha256 = previous._class_history_sha256() if certificate and previous is not None else None
+            history = _CategoricalRenderHistory(previous, previous_sha256)
+        else:
+            self._categorical_history_frame = None
+            self._categorical_history_identity = None
         if raster_recipe is not None and (cache is not None or emit_provenance or certificate
                                           or _mapscene_native_effects(self.recipe)
                                           or (self.recipe.output is not None and
@@ -6862,6 +6929,7 @@ class MapScene:
                 emit_provenance=emit_provenance,
                 provenance_signing_key=provenance_signing_key,
                 **({"raster_recipe": raster_recipe} if raster_recipe is not None else {}),
+                **({"categorical_history": history} if history is not None else {}),
             )
         if certificate:
             evidence = (self.last_render_metadata or {}).get("categorical_sampling")
@@ -6873,6 +6941,9 @@ class MapScene:
         if cache is not None:
             self.last_render_metadata = dict(self.last_render_metadata or {})
             self.last_render_metadata.update(cache_hit=False, bypass_reason=bypass_reason)
+        if history is not None:
+            self._categorical_history_frame = history.current
+            self._categorical_history_identity = history_identity
         return report
 
     def render_passes(
@@ -6945,6 +7016,7 @@ class MapScene:
         emit_provenance: bool = False,
         provenance_signing_key: bytes | None = None,
         raster_recipe: "RasterRecipe | None" = None,
+        categorical_history: _CategoricalRenderHistory | None = None,
     ) -> ValidationReport:
         output = self.recipe.output
         target = path or (output.path if output is not None else None)
@@ -6973,7 +7045,8 @@ class MapScene:
 
         if raster_recipe is None:
             native_result = _render_native_offscreen_result(
-                self.recipe, compiled, emit_provenance=emit_provenance
+                self.recipe, compiled, emit_provenance=emit_provenance,
+                **({"categorical_history": categorical_history} if categorical_history is not None else {}),
             )
         else:
             with raster_recipe._for_render(self.recipe) as resident:
@@ -6992,6 +7065,10 @@ class MapScene:
                     required_native=", ".join(required_native_symbols("terrain")),
                 )
             )
+        if categorical_history is not None:
+            if native_result.aov_frame is None:
+                raise RuntimeError("Native categorical rendering produced no history attachment")
+            categorical_history.current = native_result.aov_frame
         return self._finalize_native_result(
             str(target), compiled, native_result,
             emit_provenance=emit_provenance, provenance_signing_key=provenance_signing_key,

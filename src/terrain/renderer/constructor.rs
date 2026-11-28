@@ -839,6 +839,7 @@ impl TerrainScene {
             aov_pipeline_color_format: Mutex::new(color_format),
             aov_pipeline_output_mask: Mutex::new(0),
             aov_pipeline_source_id: Mutex::new(false),
+            aov_pipeline_categorical_history: Mutex::new(false),
             aov_pipeline_clipmap: Mutex::new(false),
             #[cfg(feature = "enable-globe")]
             orbis_coverage_pipeline: Mutex::new(None),

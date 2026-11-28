@@ -73,8 +73,9 @@ different axis metadata. Comparing distinct CRS descriptions uses PROJ from
   source grid uses numerical source-area integration within the longitude
   wrap, including equivalent frames with different units or false origins.
   Other smooth CRS transformations refine and clip each footprint in the
-  original grid, unwrapping longitude where a footprint crosses the
-  antimeridian and closing outlines that enclose a pole. Discontinuous
+  original grid, unwrapping geographic longitude or Web Mercator easting
+  where a footprint crosses the antimeridian and closing geographic outlines
+  that enclose a pole. Discontinuous
   footprints use GDAL's area-weighted warp
   for each class and level. On already
 aligned grids, each cell contributes one vote. The class
@@ -87,7 +88,7 @@ and is measured against valid covered area. The first listed class that is
 present and meets the minimum wins. The certificate records the list and
 the minimum fraction.
 
-The terrain shader chooses one level from the screen-pixel footprint and loads
+For a standalone render, the terrain shader chooses one level from the screen-pixel footprint and loads
 one integer class index. It looks up that index in the palette and co-writes it
 to the class-ID attachment when capturing AOVs. An opaque layer and palette
 retain their palette colours in the unlit view. The policy is recorded in the
@@ -100,6 +101,21 @@ Include `"class_id"` in `OutputSpec.aovs` to export
 64-bit class IDs, and its boolean `valid` array identifies pixels with a class.
 The class-ID attachment shares the one-shot integer output slot with VT source
 IDs, so select one of those capture modes per frame.
+
+For an ordered camera sequence, call `scene.render(path, categorical_history=True)`
+on the same MapScene as its camera moves. The footprint level still determines
+which pixels have a class. Within that coverage, the shader can retain the
+previous class at the same screen pixel when the previous frame's base cell
+had data and that class still wins at an eligible mip level. The eligible
+levels run from the finest minifying level to the footprint level. With no
+eligible history, the shader uses the finest covered level over valid base
+cells and the footprint level over source gaps. Palette colour and exported ID
+come from the same selection.
+
+History is available for live, one-shot resident area-majority renders. Starting a
+standalone render or changing the aligned pyramid, palette, viewport or device
+resets retention. A requested certificate records the history rule and the
+digest of any supplied prior history texture.
 
 To stream a categorical overlay, set `RasterOverlay.metadata` to
 `{"categorical_storage": "streamed"}` and configure the terrain's

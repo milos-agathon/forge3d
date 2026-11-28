@@ -100,27 +100,37 @@ impl OverlayLayer {
 
     /// MapScene's categorical cells and display palette. Index 0 is nodata.
     #[staticmethod]
-    #[pyo3(signature = (classes, palette, strength=1.0, *, mip_levels=None, streamed=false))]
+    #[pyo3(signature = (classes, palette, strength=1.0, *, mip_levels=None, streamed=false, temporal=false, previous=None))]
     fn _from_categorical_ids(
         classes: numpy::PyReadonlyArray2<u32>,
         palette: numpy::PyReadonlyArray2<u8>,
         strength: f32,
         mip_levels: Option<Vec<numpy::PyReadonlyArray2<u32>>>,
         streamed: bool,
+        temporal: bool,
+        previous: Option<PyRef<'_, crate::AovFrame>>,
     ) -> PyResult<Self> {
         use crate::core::resource_tracker::tracked_host_allocation;
-        use crate::terrain::categorical_raster::CategoricalRaster;
+        use crate::terrain::categorical_raster::{
+            CategoricalHistory, CategoricalRaster, CATEGORICAL_HISTORY_VALID,
+        };
         use pyo3::exceptions::PyRuntimeError;
         use sha2::{Digest, Sha256};
 
         if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
             return Err(PyValueError::new_err("strength must be finite and in [0, 1]"));
         }
+        if (!temporal && previous.is_some()) || (temporal && streamed) {
+            return Err(PyValueError::new_err(
+                "categorical history requires temporal sampling of a resident raster",
+            ));
+        }
         let ctx = crate::core::gpu::try_ctx()?;
         let palette = palette.as_array();
         let (entries, channels) = palette.dim();
         let limit = ctx.device.limits().max_texture_dimension_2d as usize;
         if channels != 4 || entries < 2 || entries > limit * limit
+            || (temporal && entries > CATEGORICAL_HISTORY_VALID as usize)
             || palette.row(0).iter().any(|&channel| channel != 0)
         {
             return Err(PyValueError::new_err(
@@ -141,7 +151,7 @@ impl OverlayLayer {
         let levels = mip_levels.as_ref().map(|levels| {
             levels.iter().map(|level| level.as_array()).collect::<Vec<_>>()
         });
-        let categorical = if streamed {
+        let mut categorical = if streamed {
             CategoricalRaster::streamed(classes.as_array(), levels.as_deref(), entries, &mut content_hash)
         } else {
             CategoricalRaster::upload(
@@ -152,6 +162,12 @@ impl OverlayLayer {
             &ctx.device, &ctx.queue, width as u32, height as u32, &colors,
         ).map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         lut.content_hash = content_hash.finalize().into();
+        if temporal {
+            categorical.history = Some(CategoricalHistory {
+                previous: previous
+                    .and_then(|frame| frame.categorical_history(&ctx.device, lut.content_hash)),
+            });
+        }
         lut.categorical = Some(categorical);
         Ok(Self::from_raster_lut(lut, strength))
     }

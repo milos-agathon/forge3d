@@ -152,6 +152,7 @@ pub struct TerrainScene {
     /// VERITAS: whether the cached AOV pipeline carries the 5th R32Uint
     /// source-id target (rebuilt when this toggles, like sample count).
     pub(super) aov_pipeline_source_id: Mutex<bool>,
+    pub(super) aov_pipeline_categorical_history: Mutex<bool>,
     /// BOP-P2-02: whether the cached AOV pipeline consumes the indexed
     /// clipmap vertex stream (rebuilt when this toggles, like sample count).
     pub(super) aov_pipeline_clipmap: Mutex<bool>,

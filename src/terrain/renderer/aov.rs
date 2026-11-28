@@ -314,6 +314,14 @@ fn aov_color_attachment(target: &AovAttachmentTarget) -> wgpu::RenderPassColorAt
     }
 }
 
+pub(super) fn aov_shader_label(categorical_history: bool) -> &'static str {
+    if categorical_history {
+        "terrain_pbr_pom.aov.categorical_history.shader"
+    } else {
+        "terrain_pbr_pom.aov.shader"
+    }
+}
+
 impl TerrainScene {
     /// Snapshot the actual raster depth, without quantizing through RGBA16F.
     pub(super) fn capture_visibility_depth(
@@ -359,6 +367,7 @@ impl TerrainScene {
         output_mask: u8,
         include_source_id: bool,
         clipmap_geometry: bool,
+        categorical_history: bool,
     ) -> Result<()> {
         let mut aov_pipeline = self
             .aov_pipeline
@@ -384,6 +393,10 @@ impl TerrainScene {
             .aov_pipeline_clipmap
             .lock()
             .map_err(|_| anyhow!("TerrainRenderer AOV clipmap flag mutex poisoned"))?;
+        let mut history_flag = self
+            .aov_pipeline_categorical_history
+            .lock()
+            .map_err(|_| anyhow!("TerrainRenderer AOV categorical history flag mutex poisoned"))?;
 
         if aov_pipeline.is_none()
             || *sample_count != effective_msaa
@@ -391,6 +404,7 @@ impl TerrainScene {
             || *cached_output_mask != output_mask
             || *source_id_flag != include_source_id
             || *clipmap_flag != clipmap_geometry
+            || *history_flag != categorical_history
         {
             let light_buffer = self
                 .light_buffer
@@ -410,12 +424,14 @@ impl TerrainScene {
                 output_mask,
                 include_source_id,
                 clipmap_geometry,
+                categorical_history,
             )?);
             *sample_count = effective_msaa;
             *cached_color_format = color_format;
             *cached_output_mask = output_mask;
             *source_id_flag = include_source_id;
             *clipmap_flag = clipmap_geometry;
+            *history_flag = categorical_history;
         }
 
         Ok(())
@@ -429,7 +445,12 @@ impl TerrainScene {
         width: u32,
         height: u32,
         label: &str,
+        sampleable: bool,
     ) -> Result<AovAttachmentTarget> {
+        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        if sampleable {
+            usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        }
         let internal_texture = tracked_create_texture(
             self.device.as_ref(),
             &wgpu::TextureDescriptor {
@@ -443,7 +464,7 @@ impl TerrainScene {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::R32Uint,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage,
                 view_formats: &[],
             },
         )?;
@@ -524,6 +545,7 @@ impl TerrainScene {
         sample_count: u32,
         output_mask: u8,
         identity_label: Option<&str>,
+        categorical_history: bool,
     ) -> Result<TerrainAovTargets> {
         Ok(TerrainAovTargets {
             albedo: (output_mask & AOV_ALBEDO_BIT != 0)
@@ -557,7 +579,9 @@ impl TerrainScene {
                 })
                 .transpose()?,
             identity: identity_label
-                .map(|label| self.create_identity_attachment_target(width, height, label))
+                .map(|label| {
+                    self.create_identity_attachment_target(width, height, label, categorical_history)
+                })
                 .transpose()?,
         })
     }
@@ -575,6 +599,7 @@ impl TerrainScene {
         fog_bind_group: &wgpu::BindGroup,
         water_reflection_bind_group: &wgpu::BindGroup,
         material_layer_bind_group: &wgpu::BindGroup,
+        history_view: Option<&wgpu::TextureView>,
         preserve_background: bool,
         primary_depth_preinitialized: bool,
     ) -> Result<()> {
@@ -585,6 +610,16 @@ impl TerrainScene {
         let pipeline = aov_pipeline_guard
             .as_ref()
             .ok_or_else(|| anyhow!("terrain AOV pipeline not initialized"))?;
+        let history_bind_group = history_view.map(|view| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("terrain.categorical_history"),
+                layout: &pipeline.get_bind_group_layout(7),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                }],
+            })
+        });
 
         let color_view = render_targets
             .msaa_view
@@ -654,7 +689,7 @@ impl TerrainScene {
                 occlusion_query_set: None,
             });
 
-            crate::core::shader_registry::record_shader_use("terrain_pbr_pom.aov.shader");
+            crate::core::shader_registry::record_shader_use(aov_shader_label(history_view.is_some()));
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind_group, &[]);
             pass.set_bind_group(1, light_bind_group, &[]);
@@ -663,6 +698,9 @@ impl TerrainScene {
             pass.set_bind_group(4, fog_bind_group, &[]);
             pass.set_bind_group(5, water_reflection_bind_group, &[]);
             pass.set_bind_group(6, material_layer_bind_group, &[]);
+            if let Some(group) = &history_bind_group {
+                pass.set_bind_group(7, group, &[]);
+            }
 
             if params.culling == "hzb_two_phase" {
                 crate::core::degradation::record_degradation(
@@ -1056,6 +1094,9 @@ impl TerrainScene {
         let aov_output_mask = requested_aov_output_mask(&decoded.aov);
         let want_source_id = decoded.aov.enabled && decoded.aov.source_id;
         let want_class_id = materials.has_categorical();
+        let history = materials.overlay_binding.lut.as_ref().and_then(|lut| {
+            Some((lut.content_hash, lut.categorical.as_ref()?.history.as_ref()?))
+        });
         if want_source_id && want_class_id {
             return Err(anyhow!("categorical class IDs and VT source IDs cannot share a frame"));
         }
@@ -1086,6 +1127,7 @@ impl TerrainScene {
             aov_output_mask,
             identity_label.is_some(),
             needs_clipmap,
+            history.is_some(),
         )?;
         let render_targets = if presentation_enabled {
             self.create_realtime_media_render_targets(params)?
@@ -1103,6 +1145,7 @@ impl TerrainScene {
                     render_targets.internal_width,
                     render_targets.internal_height,
                     "terrain.aov.building_id",
+                    false,
                 )
             })
             .transpose()?;
@@ -1117,7 +1160,21 @@ impl TerrainScene {
             effective_msaa,
             aov_output_mask,
             identity_label,
+            history.is_some(),
         )?;
+        let previous_view = history
+            .and_then(|(_, state)| state.previous.as_ref())
+            .filter(|texture| {
+                texture.width() == render_targets.internal_width
+                    && texture.height() == render_targets.internal_height
+            })
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        let history_view = history.map(|_| {
+            previous_view.unwrap_or_else(|| {
+                self._categorical_fallback_texture
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            })
+        });
 
         let mut encoder = self
             .device
@@ -1379,6 +1436,7 @@ impl TerrainScene {
                             &pass_bind_groups.fog,
                             &water_reflection_bind_group,
                             &pass_bind_groups.material_layer,
+                            history_view.as_ref(),
                             sky_texture.is_some() || uniform_environment_background,
                             media_enabled,
                         )?;
@@ -1689,7 +1747,11 @@ impl TerrainScene {
         )
         .with_visibility_depth(visibility_depth)
         .with_building_ids(building_ids.map(|target| target.internal_texture));
-        let aov_frame = if want_class_id { aov_frame.with_class_indices() } else { aov_frame };
+        let aov_frame = if want_class_id {
+            aov_frame.with_class_indices(history.map(|(source_hash, _)| source_hash))
+        } else {
+            aov_frame
+        };
 
         let beauty_frame = crate::Frame::new(
             self.device.clone(),

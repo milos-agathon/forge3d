@@ -42,6 +42,27 @@ const fn determinism_target(entry: &'static str) -> Target {
 
 const PROVEN_TARGETS: &[Target] = &[
     Target {
+        module: "terrain_categorical_history",
+        path: "src/shaders/terrain_categorical_history.wgsl",
+        entry: "load_previous_categorical_id",
+        contract: "shaders/contracts/terrain_categorical_history.toml",
+        kind: "lemma",
+    },
+    Target {
+        module: "terrain_categorical_history",
+        path: "src/shaders/terrain_categorical_history.wgsl",
+        entry: "load_categorical_candidate",
+        contract: "shaders/contracts/terrain_categorical_history.toml",
+        kind: "lemma",
+    },
+    Target {
+        module: "terrain_categorical_history",
+        path: "src/shaders/terrain_categorical_history.wgsl",
+        entry: "select_categorical_history",
+        contract: "shaders/contracts/terrain_categorical_history.toml",
+        kind: "lemma",
+    },
+    Target {
         module: "hybrid_terrain_categorical",
         path: "src/shaders/hybrid_terrain_categorical.wgsl",
         entry: "terrain_class_sample",
@@ -520,6 +541,9 @@ fn load_target_source(target: Target) -> anyhow::Result<String> {
             crate::shader_sources::hybrid_kernel(),
             true,
         )?),
+        "terrain_categorical_history" => {
+            crate::shader_sources::with_terrain_categorical_history(crate::shader_sources::terrain())
+        }
         "tonemap_common" => Ok(format!(
             "{}\n{}",
             include_str!("../shaders/includes/determinism.wgsl"),
@@ -578,6 +602,9 @@ fn embedded_contract(path: &str) -> Option<&'static str> {
         }
         "shaders/contracts/terrain_pbr_pom.toml" => {
             include_str!("../../shaders/contracts/terrain_pbr_pom.toml")
+        }
+        "shaders/contracts/terrain_categorical_history.toml" => {
+            include_str!("../../shaders/contracts/terrain_categorical_history.toml")
         }
         "shaders/contracts/tonemap_common.toml" => {
             include_str!("../../shaders/contracts/tonemap_common.toml")
@@ -1265,6 +1292,38 @@ mod tests {
             .alarms
             .iter()
             .any(|alarm| alarm.kind == "possible_nan_or_inf"));
+    }
+
+    #[test]
+    fn categorical_history_texture_bounds_are_required() {
+        let target = PROVEN_TARGETS
+            .iter()
+            .find(|target| target.entry == "select_categorical_history")
+            .copied()
+            .unwrap();
+        let source = load_target_source(target).unwrap();
+        assert_eq!(verify_target(target, None).unwrap().proof_status, "proven");
+        for (guarded, unguarded) in [
+            (
+                "textureLoad(categorical_history_tex, coord, 0)",
+                "textureLoad(categorical_history_tex, pixel, 0)",
+            ),
+            (
+                "textureLoad(categorical_id_tex, coord, level)",
+                "textureLoad(categorical_id_tex, cell, level)",
+            ),
+        ] {
+            assert_eq!(source.matches(guarded).count(), 1);
+            let mutant = verify_source(
+                target.module,
+                target.path,
+                target.entry,
+                &source.replace(guarded, unguarded),
+                target.contract,
+            );
+            assert_eq!(mutant.proof_status, "unproven");
+            assert!(mutant.alarms.iter().any(|alarm| alarm.kind == "possible_oob"));
+        }
     }
 
     #[test]

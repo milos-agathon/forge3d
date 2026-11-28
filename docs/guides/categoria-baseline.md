@@ -15,6 +15,12 @@ The saved Swiss unlit flyover baseline records 13,262 state changes over 405,504
 
 The near-nadir replay records 13,719 baseline and 6,587 area-majority state changes over 405,504 pairs. Named-class changes are 598 baseline and 1,268 area-majority over 100,575 jointly valid pairs. The 192×192 replay used the Swiss 768×768 source window at column 10240, row 4928. The 12 poses held a distance of 1690 m, azimuth of −90°, and polar angle of 1° while translating the target east by two metres per frame.
 
+The [ordered flyover record](../../tests/fixtures/categoria/ordered_flyover_evidence.json)
+uses the original cameras and measures both motion checks with categorical
+history enabled. It records frame-stack hashes, palette and ID agreement,
+far-view class shares, and the byte-identical continuous PNG for each track.
+The independent far view uses the one-shot footprint sampler.
+
 - [Roadmap spec](../prompts/fable5-moonshots/80-categoria.md)
 - [Viewer compositor](../../src/viewer/terrain/overlay/stack/composite.rs)
 - [Streamed store](../../src/terrain/vt/store.rs)

@@ -463,6 +463,37 @@ def test_area_majority_counts_both_sides_of_antimeridian(source_origin, longitud
     np.testing.assert_array_equal(levels[0], [[2]])
 
 
+@pytest.mark.parametrize("translated", [False, True], ids=["metres", "shifted-kilometres"])
+def test_area_majority_wraps_projected_source_at_the_antimeridian(translated):
+    from math import pi
+
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import from_origin
+
+    values = np.full((12, 360), 2, dtype=np.uint32)
+    values[:, :5] = 1
+    values[:, -5:] = 3
+    circumference = 2 * pi * 6378137
+    cell = circumference / 360
+    crs = "EPSG:3857"
+    source = from_origin(-circumference / 2, 6 * cell, cell, cell)
+    if translated:
+        crs = "+proj=webmerc +R=6378137 +x_0=1000 +y_0=-250 +units=km +type=crs"
+        source = from_origin((1000 - circumference / 2) / 1000, (6 * cell - 250) / 1000,
+                             cell / 1000, cell / 1000)
+    base, coarse = nonlinear_categorical_levels(
+        values, (2, 2), source, from_origin(178, 2, 2, 2),
+        categorical_crs(crs), categorical_crs("EPSG:4326"), (), None,
+    )
+    # The western and eastern edges each contribute exactly two longitude
+    # degrees in the same latitude bands. Inland class 2 has no overlap.
+    np.testing.assert_array_equal(base, [[3, 1], [3, 1]])
+    np.testing.assert_array_equal(coarse, [[1]])
+
+
 def test_area_majority_zero_threshold_priority_still_requires_coverage():
     from forge3d._map_scene_rasters import categorical_overlay_indices
     from forge3d.alignment import _require_rasterio

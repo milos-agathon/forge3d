@@ -508,6 +508,7 @@ impl TerrainScene {
             1,
             super::aov::AOV_ALL_BITS,
             None,
+            false,
         )?;
         let beauty_accumulation = crate::terrain::AccumulationBuffer::new(
             self.device.as_ref(),
@@ -565,6 +566,7 @@ impl TerrainScene {
             // average ids, which is meaningless.
             false,
             is_clipmap_camera_mode(&offline_params.camera_mode),
+            false,
         )?;
         let hdr_background_blit_pipeline = Self::create_depth_blit_pipeline(
             self.device.as_ref(),
