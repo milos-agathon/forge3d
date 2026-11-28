@@ -487,11 +487,15 @@ def _curved_footprint_class(indices, corners, project, priority, minimum):
         # Project the whole outline together so the domain check sees jumps
         # between original vertices and added points as well as between edges.
         refined_corners = np.stack((corners, midpoint), axis=1).reshape(-1, 2)
-        refined, coordinate_spacing, period_step = project(refined_corners)
-        boundary, middle = refined[::2], refined[1::2]
-        chord = np.roll(boundary, -1, axis=0) - boundary
+        curve, closure, coordinate_spacing, period_step = project(refined_corners)
+        boundary, middle = curve[::2], curve[1::2]
+        following = np.roll(boundary, -1, axis=0)
+        if closure is not None:
+            following[-1] = closure[0]
+        chord = following - boundary
         delta = middle - boundary
         sweep = fsum(abs(chord[:, 0] * delta[:, 1] - chord[:, 1] * delta[:, 0])) / 2
+        refined = curve if closure is None else np.vstack((curve, closure))
         all_areas = defaultdict(list)
         for outline in _source_outline_copies(refined, period_step, indices.shape):
             for index, area in _polygon_coverage(indices, [tuple(point) for point in outline]).items():
@@ -536,6 +540,7 @@ def _curved_footprint_class(indices, corners, project, priority, minimum):
 def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, terrain_crs, priority, minimum):
     """Measure source-cell areas under smooth nonlinear CRS transformations."""
     from pyproj import CRS, Transformer
+    from pyproj.enums import TransformDirection
 
     source_crs = CRS(source_crs.to_wkt(version="WKT2_2019"))
     terrain_crs = CRS(terrain_crs.to_wkt(version="WKT2_2019"))
@@ -543,24 +548,47 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     inverse = ~source
     longitude_period = None
     period_step = None
+    pole_latitudes = None
+    terrain_poles = None
     if source_crs.is_geographic:
         longitude = next((axis for axis in source_crs.axis_info if axis.direction in ("east", "west")), None)
         if longitude is None:
             raise DiscontinuousFootprint("categorical source has no horizontal longitude axis")
         longitude_period = 2 * pi / longitude.unit_conversion_factor
         period_step = longitude_period * np.array([inverse.a, inverse.d])
+        latitude = next((axis for axis in source_crs.axis_info if axis.direction in ("north", "south")), None)
+        if latitude is not None:
+            pole_latitudes = np.array([-1, 1]) * (pi / 2 / latitude.unit_conversion_factor)
+    inverse_terrain = ~terrain
 
     def project(points):
+        nonlocal terrain_poles
         x, y = operation.transform(*points.T)
         if not (np.isfinite(x).all() and np.isfinite(y).all()):
             raise DiscontinuousFootprint("categorical footprint leaves the projection domain")
+        closure = None
         if longitude_period is not None:
-            # Close the ring while unwrapping. A full winding encloses a pole
-            # and needs a different source-coordinate boundary.
             closed = np.unwrap(np.r_[x, x[0]], period=longitude_period)
-            if abs(closed[-1] - closed[0]) > longitude_period / 2:
-                raise DiscontinuousFootprint("categorical footprint winds around a pole")
             x = closed[:-1]
+            winding = round((closed[-1] - closed[0]) / longitude_period)
+            if winding:
+                if abs(winding) != 1 or pole_latitudes is None:
+                    raise DiscontinuousFootprint("categorical footprint has ambiguous polar winding")
+                if terrain_poles is None:
+                    px, py = operation.transform(np.zeros(2), pole_latitudes, direction=TransformDirection.INVERSE)
+                    terrain_poles = np.full((2, 2), np.inf)
+                    finite = np.isfinite(px) & np.isfinite(py)
+                    terrain_poles[finite] = np.column_stack(inverse_terrain * (px[finite], py[finite]))
+                lattice = np.column_stack(inverse_terrain * tuple(points.T))
+                lower, upper = np.min(lattice, axis=0), np.max(lattice, axis=0)
+                inside = np.all((terrain_poles > lower) & (terrain_poles < upper), axis=1)
+                if np.count_nonzero(inside) != 1:
+                    raise DiscontinuousFootprint("categorical footprint has no unique enclosed pole")
+                pole = pole_latitudes[inside].item()
+                x_end = x[0] + winding * longitude_period
+                # Close along the enclosed latitude pole. Each shifted copy
+                # then contributes only the piece inside the source raster.
+                closure = np.array([inverse * (x_end, y[0]), inverse * (x_end, pole), inverse * (x[0], pole)])
         pixels = np.column_stack(inverse * (x, y))
         if not np.isfinite(pixels).all():
             raise DiscontinuousFootprint("categorical footprint exceeds the source coordinate range")
@@ -570,7 +598,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
         sy = np.max(np.spacing(np.abs(y)))
         spacing = max(abs(inverse.a) * sx + abs(inverse.b) * sy + np.spacing(abs(inverse.c)),
                       abs(inverse.d) * sx + abs(inverse.e) * sy + np.spacing(abs(inverse.f)))
-        return pixels, spacing + np.max(np.spacing(np.abs(pixels))), period_step
+        return pixels, closure, spacing + np.max(np.spacing(np.abs(pixels))), period_step
 
     height, width = shape
     for step, result in _level_grids(shape):

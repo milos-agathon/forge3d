@@ -378,15 +378,15 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
 
 
 @pytest.mark.gpu_lane
-@pytest.mark.parametrize("antimeridian", [False, True], ids=["interior", "antimeridian"])
-def test_categoria_curved_utm_source_areas_drive_colour_and_id(tmp_path, antimeridian):
+@pytest.mark.parametrize("fixture", ["interior", "antimeridian", "pole"])
+def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
 
     adapter = _adapter()
     rasterio = _require_rasterio()
     from rasterio.transform import Affine, from_origin
 
-    if antimeridian:
+    if fixture == "antimeridian":
         from rasterio.warp import transform as transform_coordinates
 
         crs = "EPSG:32660"
@@ -395,6 +395,13 @@ def test_categoria_curved_utm_source_areas_drive_colour_and_id(tmp_path, antimer
         source_transform = from_origin(-180, 64, 0.5, 1)
         source = np.tile(np.where(np.arange(720) < 360, 2, 1).astype(np.uint8), (8, 1))
         expected = np.array([[1, 2], [1, 2]])
+    elif fixture == "pole":
+        crs = "EPSG:3413"
+        transform = Affine(70000, 20000, -65000, 18000, -75000, 45000)
+        source_transform = from_origin(-180, 90, 45, 1)
+        source = np.ones((4, 8), dtype=np.uint8)
+        source[:, :3] = 2
+        expected = np.ones((2, 2), dtype=np.int64)
     else:
         crs = "EPSG:32630"
         transform = Affine(81131.11606062943, 27043.705353543144, 527042.735836588,

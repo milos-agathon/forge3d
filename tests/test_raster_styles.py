@@ -489,6 +489,28 @@ def test_area_majority_zero_threshold_priority_still_requires_coverage():
     assert not levels
 
 
+def test_area_majority_enclosed_pole_votes_from_the_original_grid():
+    from forge3d._map_scene_rasters import categorical_overlay_indices
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import Affine, from_origin
+
+    values = np.ones((4, 8), dtype=np.uint8)
+    values[:, :3] = 2
+    layer = f3d.RasterOverlay("cover", data={"array": values, "info": {
+        "crs_authority": {"name": "EPSG", "code": 4326}, "width": 8, "height": 4,
+        "transform": tuple(from_origin(-180, 90, 45, 1)),
+    }}, style=f3d.CategoricalRasterStyle({1: PALETTE[0][0], 2: PALETTE[0][1]}, display_sampling="area_majority"))
+    terrain = {"crs": "EPSG:3413", "width": 2, "height": 2,
+               "transform": Affine(70000, 20000, -65000, 18000, -75000, 45000)}
+    base, levels = categorical_overlay_indices(layer, terrain, "area")
+    # Independent integration along meridians gives class 1 a majority in
+    # each cell, including 68.604 versus 57.495 square degrees around the pole.
+    np.testing.assert_array_equal(base, [[1, 1], [1, 1]])
+    np.testing.assert_array_equal(levels[0], [[1]])
+
+
 def test_area_majority_priority_uses_full_valid_coverage_and_declared_order():
     from forge3d._map_scene_rasters import categorical_overlay_indices, categorical_sampling_evidence
 
