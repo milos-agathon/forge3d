@@ -385,7 +385,7 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
     "orthographic-horizon", "oblique-orthographic", "ellipsoidal-orthographic",
     "azimuthal-equidistant-rim", "azimuthal-equal-area-rim", "ellipsoidal-azimuthal-equal-area-rim",
     "ellipsoidal-polar-equidistant-rim", "ellipsoidal-equidistant-exterior",
-    "ellipsoidal-equidistant-directional-rim",
+    "ellipsoidal-equidistant-directional-rim", "ellipsoidal-equidistant-mercator-source",
 ])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
@@ -493,10 +493,18 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         source_transform = from_origin(-180, 3, 1, 1)
         source = np.ones((6, 10), dtype=np.uint8)
         expected = np.zeros((2, 2), dtype=np.uint8)
-    elif fixture == "ellipsoidal-equidistant-directional-rim":
+    elif fixture in ("ellipsoidal-equidistant-directional-rim", "ellipsoidal-equidistant-mercator-source"):
         crs = "+proj=aeqd +lat_0=0 +lon_0=0 +datum=WGS84 +units=km +type=crs"
         transform = from_origin(19968, 10, 4, 10)
         source_transform = from_origin(179.3, 0.00002, 0.025, 0.00002)
+        if fixture == "ellipsoidal-equidistant-mercator-source":
+            from pyproj import Transformer
+
+            source_crs = "EPSG:3857"
+            project = Transformer.from_crs("EPSG:4326", source_crs, always_xy=True)
+            origin = project.transform(179.3, 0.00002)
+            stride = project.transform(0.025, 0.00002)
+            source_transform = from_origin(*origin, *stride)
         source = np.repeat(np.array([[1], [2]], dtype=np.uint8), 8, axis=1)
         expected = np.array([[1, 0], [2, 0]])
     else:

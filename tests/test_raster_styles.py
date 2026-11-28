@@ -728,6 +728,29 @@ def test_area_majority_oblate_equidistant_keeps_coverage_only_inside_the_directi
     np.testing.assert_array_equal(preferred, [[2]])
 
 
+@pytest.mark.parametrize(("epsg", "turn"), [(3857, 0), (3857, -1), (3395, 0)])
+def test_area_majority_equidistant_rim_reduces_the_original_mercator_source(epsg, turn):
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from pyproj import Transformer
+    from rasterio.transform import from_origin
+
+    mercator = categorical_crs(f"EPSG:{epsg}")
+    projected = categorical_crs("+proj=aeqd +lat_0=0 +lon_0=0 +datum=WGS84 +units=m +type=crs")
+    project = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
+    x, y = project.transform(179.3, 0.00002)
+    dx, dy = project.transform(0.025, 0.00002)
+    east, _ = project.transform(180, 0)
+    source = from_origin(x + turn * 2 * east, y, dx, dy)
+    target = from_origin(19_968_000, 10_000, 4_000, 10_000)
+    values = np.repeat(np.array([[1], [2]], dtype=np.uint32), 8, axis=1)
+    base, coarse = nonlinear_categorical_levels(values, (2, 2), source, target, mercator, projected, (), None)
+    np.testing.assert_array_equal(base, [[1, 0], [2, 0]])
+    np.testing.assert_array_equal(coarse, [[1]])
+
+
 def test_area_majority_zero_threshold_priority_still_requires_coverage():
     from forge3d._map_scene_rasters import categorical_overlay_indices
     from forge3d.alignment import _require_rasterio

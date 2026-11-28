@@ -1111,12 +1111,50 @@ def _source_pixel_outline(x, y, inverse):
     return pixels, spacing + np.max(np.spacing(np.abs(pixels)))
 
 
-def _azimuthal_levels(indices, shape, inverse, terrain, chart, priority, minimum):
+def _azimuthal_mercator_source(crs, longitude_unit):
+    from pyproj import Transformer
+
+    conversion = crs.coordinate_operation
+    if (conversion is None or conversion.method_auth_name != "EPSG"
+            or conversion.method_code not in ("1024", "9804", "9805", "9841")):
+        return None
+    period = _cylindrical_x_period(crs)
+    if period is None:
+        return None
+    operation = Transformer.from_crs(crs.geodetic_crs, crs, always_xy=True)
+    origin = next(parameter for parameter in conversion.params if parameter.code == "8802")
+    centre = origin.value * origin.unit_conversion_factor / longitude_unit
+    easting, _ = operation.transform(centre, 0)
+    east, _ = operation.transform(centre + (pi / 2) / longitude_unit, 0)
+    scale = copysign(period * longitude_unit / (2 * pi), east - easting)
+    return operation, period, centre, easting, scale
+
+
+def _azimuthal_levels(indices, shape, source, terrain, chart, priority, minimum, source_projection=None):
     poles = _azimuthal_axis_poles(chart)
-    period_step = (2 * pi / chart.longitude_unit) * np.array([inverse.a, inverse.d])
+    inverse = ~source
+    period = 2 * pi / chart.longitude_unit
+    if source_projection is not None:
+        operation, period, centre, easting, scale = source_projection
+        height, width = indices.shape
+        y = width * source.d, height * source.e
+        bottom = source.f + sum(min(0, term) for term in y)
+        top = source.f + sum(max(0, term) for term in y)
+        # Flatten the infinite Mercator tails to lines wholly outside the
+        # raster. This avoids large pole coordinates masking small areas
+        # in the footprint's error estimate.
+        extent = top - bottom
+        northing_range = bottom - extent, top + extent
+    period_step = period * np.array([inverse.a, inverse.d])
 
     def project(points, sign):
         x, y = _azimuthal_source_coordinates(points, chart, poles, sign)
+        if source_projection is not None:
+            # Mercator's easting is linear in longitude. Keep the chart
+            # continuous there and evaluate northing on the central meridian.
+            x = easting + (x - centre) * scale
+            _, y = operation.transform(np.full_like(y, centre), y)
+            y = np.clip(y, *northing_range)
         pixels, spacing = _source_pixel_outline(x, y, inverse)
         return pixels, None, spacing, period_step
 
@@ -1141,11 +1179,15 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
 
     source_crs = CRS(source_crs.to_wkt(version="WKT2_2019"))
     terrain_crs = CRS(terrain_crs.to_wkt(version="WKT2_2019"))
-    inverse = ~source
-    azimuthal = _azimuthal_chart(terrain_crs, source_crs)
+    base_crs = source_crs.geodetic_crs if source_crs.is_projected else source_crs
+    azimuthal = _azimuthal_chart(terrain_crs, base_crs) if base_crs is not None else None
     if azimuthal is not None:
-        yield from _azimuthal_levels(indices, shape, inverse, terrain, azimuthal, priority, minimum)
-        return
+        projected_source = (_azimuthal_mercator_source(source_crs, azimuthal.longitude_unit)
+                            if source_crs.is_projected else None)
+        if source_crs.is_geographic or projected_source is not None:
+            yield from _azimuthal_levels(indices, shape, source, terrain, azimuthal, priority, minimum, projected_source)
+            return
+    inverse = ~source
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
     orthographic = _orthographic_chart(terrain_crs, source_crs)
     equidistant_bound = _equidistant_exterior_bound(terrain_crs)
