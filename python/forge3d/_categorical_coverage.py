@@ -1118,12 +1118,47 @@ def _source_pixel_outline(x, y, inverse):
     return pixels, spacing + np.max(np.spacing(np.abs(pixels)))
 
 
-def _cylindrical_source_projection(crs, chart, source, shape):
+def _regional_transverse_mercator_projection(crs, chart):
+    from pyproj import CRS, Transformer
+
+    conversion = crs.coordinate_operation
+    if conversion is None or conversion.method_auth_name != "EPSG" or conversion.method_code != "9807":
+        return None
+    usage = crs.area_of_use
+    if usage is None and (authority := crs.to_authority()) is not None:
+        # GeoTIFF can preserve the CRS identity while omitting its usage
+        # metadata. Recover the bounds only from an equivalent definition.
+        published = CRS.from_authority(*authority)
+        if published.equals(crs, ignore_axis_order=True):
+            usage = published.area_of_use
+    if usage is None:
+        return None
+    base = crs.geodetic_crs
+    meridian = base.prime_meridian
+    meridian_degrees = meridian.longitude * meridian.unit_conversion_factor / radians(1)
+    operation = Transformer.from_crs(base, crs, always_xy=True)
+    west, south, east, north = usage.bounds
+    span = east - west if east >= west else 360 + east - west
+
+    def project(x, y):
+        longitude = x * (chart.longitude_unit / radians(1)) + meridian_degrees
+        latitude = y * (chart.latitude_unit / radians(1))
+        within_lon = (longitude - west) % 360 <= span
+        within_lat = (south <= latitude) & (latitude <= north)
+        if not np.all(within_lon & within_lat):
+            raise DiscontinuousFootprint("categorical footprint leaves the regional source projection")
+        return operation.transform(x, y)
+
+    # The local projected coordinates have no longitude period.
+    return None, project
+
+
+def _projected_source_projection(crs, chart, source, shape):
     from pyproj import Transformer
 
     period = _cylindrical_x_period(crs)
     if period is None:
-        return None
+        return _regional_transverse_mercator_projection(crs, chart)
     conversion = crs.coordinate_operation
     longitude_unit = chart.longitude_unit
     operation = Transformer.from_crs(crs.geodetic_crs, crs, always_xy=True)
@@ -1184,7 +1219,7 @@ def _azimuthal_levels(indices, shape, source, terrain, chart, priority, minimum,
     period = 2 * pi / chart.longitude_unit
     if source_projection is not None:
         period, project_source = source_projection
-    period_step = period * np.array([inverse.a, inverse.d])
+    period_step = None if period is None else period * np.array([inverse.a, inverse.d])
 
     def project(points, sign):
         x, y = _azimuthal_source_coordinates(points, chart, poles, sign)
@@ -1261,7 +1296,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     base_crs = _footprint_source_base(terrain_crs, source_crs, source, indices.shape)
     azimuthal = _azimuthal_chart(terrain_crs, base_crs) if base_crs is not None else None
     if azimuthal is not None:
-        projected_source = (_cylindrical_source_projection(source_crs, azimuthal, source, indices.shape)
+        projected_source = (_projected_source_projection(source_crs, azimuthal, source, indices.shape)
                             if source_crs.is_projected else None)
         if source_crs.is_geographic or projected_source is not None:
             yield from _azimuthal_levels(indices, shape, source, terrain, azimuthal, priority, minimum, projected_source)
@@ -1271,7 +1306,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     orthographic = _orthographic_chart(terrain_crs, base_crs) if base_crs is not None else None
     orthographic_source = None
     if orthographic is not None and source_crs.is_projected:
-        orthographic_source = _cylindrical_source_projection(source_crs, orthographic, source, indices.shape)
+        orthographic_source = _projected_source_projection(source_crs, orthographic, source, indices.shape)
         if orthographic_source is None:
             orthographic = None
     equidistant_bound = _equidistant_exterior_bound(terrain_crs)

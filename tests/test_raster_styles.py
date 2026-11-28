@@ -681,6 +681,27 @@ def test_area_majority_orthographic_preserves_source_area_through_regional_datum
     np.testing.assert_array_equal(coarse, [[1]])
 
 
+def test_area_majority_orthographic_horizon_preserves_transverse_mercator_source_area():
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from pyproj import Transformer
+    from rasterio.transform import from_origin
+
+    source = from_origin(350_000, 6_480_000, 25_000, 62_500)
+    destination = "+proj=ortho +lat_0=-35 +lon_0=-3 +datum=WGS84 +units=m +type=crs"
+    projection = Transformer.from_crs("EPSG:4326", destination, always_xy=True)
+    _, upper = projection.transform(-3, 54.99)
+    target = from_origin(-120_000, upper + 10_000, 120_000, 20_000)
+    values = np.tile(np.repeat([1, 2], 6).astype(np.uint32), (16, 1))
+    base, coarse = nonlinear_categorical_levels(
+        values, (2, 2), source, target, categorical_crs("EPSG:32630"), categorical_crs(destination), (), None,
+    )
+    np.testing.assert_array_equal(base, [[1, 2], [1, 2]])
+    np.testing.assert_array_equal(coarse, [[1]])
+
+
 @pytest.mark.parametrize(("projection", "radius_multiplier", "globe", "expected_base"), [
     pytest.param("aeqd", np.pi, "+R=6378137", [[2, 2], [2, 2]], id="equidistant"),
     pytest.param("laea", 2, "+R=6378137", [[2, 2], [1, 1]], id="equal-area"),
