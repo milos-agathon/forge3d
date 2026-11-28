@@ -554,6 +554,38 @@ def test_area_majority_clips_cells_to_finite_mercator_source_coverage(hemisphere
     np.testing.assert_array_equal(empty, [[0]])
 
 
+@pytest.mark.parametrize(("longitude", "units", "conversion", "east", "north"), [
+    pytest.param(0, "m", 1, 0, 0, id="metres"),
+    pytest.param(20, "km", 1000, 1000, -250, id="shifted-kilometres"),
+])
+def test_area_majority_votes_at_the_orthographic_horizon(longitude, units, conversion, east, north):
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import from_origin
+
+    radius = 6378137 / conversion
+    geographic = categorical_crs("+proj=longlat +R=6378137 +type=crs")
+    projected = categorical_crs(f"+proj=ortho +lat_0=0 +lon_0={longitude} +R=6378137 "
+                                f"+x_0={east} +y_0={north} +units={units} +type=crs")
+    east, north = east / conversion, north / conversion
+    source = from_origin(longitude - 100, 90, 20, 10)
+    values = np.tile(np.array([1, 1, 2, 2, 2, 2], dtype=np.uint32)[:, None], (1, 10))
+    # Direct integration of the longitude intervals at each latitude gives
+    # 3600 versus 3582.78 square degrees in the coarsest footprint.
+    terrain = from_origin(east - radius / 2, north + 1.1 * radius, radius / 2, radius / 5)
+    base, coarse = nonlinear_categorical_levels(values, (2, 2), source, terrain, geographic, projected, (), None)
+    np.testing.assert_array_equal(base, [[1, 1], [2, 2]])
+    np.testing.assert_array_equal(coarse, [[1]])
+    outside = from_origin(east + 1.1 * radius, north + radius / 2, radius / 8, radius / 8)
+    blank, = nonlinear_categorical_levels(values, (1, 1), source, outside, geographic, projected, (), None)
+    np.testing.assert_array_equal(blank, [[0]])
+    full = from_origin(east - 2 * radius, north + 2 * radius, 4 * radius, 4 * radius)
+    visible, = nonlinear_categorical_levels(values, (1, 1), source, full, geographic, projected, (), None)
+    np.testing.assert_array_equal(visible, [[2]])
+
+
 def test_area_majority_zero_threshold_priority_still_requires_coverage():
     from forge3d._map_scene_rasters import categorical_overlay_indices
     from forge3d.alignment import _require_rasterio

@@ -382,6 +382,7 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
 @pytest.mark.parametrize("fixture", [
     "interior", "antimeridian", "projected-antimeridian", "world-mercator-antimeridian",
     "equidistant-antimeridian", "equal-area-antimeridian", "pole", "pole-boundary", "mercator-domain",
+    "orthographic-horizon",
 ])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
@@ -443,6 +444,14 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         (cell_x, _), (bottom, top) = project.transform([1, 0], [75, 89])
         source_transform = from_origin(0, top, cell_x, (top - bottom) / 8)
         source = np.tile(np.array([1, 1, 1, 2, 2, 2, 2, 2], dtype=np.uint8)[:, None], (1, 2))
+        expected = np.array([[1, 1], [2, 2]])
+    elif fixture == "orthographic-horizon":
+        radius = 6378137
+        source_crs = "+proj=longlat +R=6378137 +type=crs"
+        crs = "+proj=ortho +lat_0=0 +lon_0=0 +R=6378137 +units=m +type=crs"
+        transform = from_origin(-radius / 2, 1.1 * radius, radius / 2, radius / 5)
+        source_transform = from_origin(-100, 90, 20, 10)
+        source = np.tile(np.array([1, 1, 2, 2, 2, 2], dtype=np.uint8)[:, None], (1, 10))
         expected = np.array([[1, 1], [2, 2]])
     else:
         crs = "EPSG:32630"

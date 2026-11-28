@@ -593,6 +593,71 @@ def _cylindrical_latitude_support(operation, source, shape):
     return sorted(latitudes)
 
 
+def _equatorial_orthographic_chart(terrain, source):
+    conversion = terrain.coordinate_operation
+    if (not source.is_geographic or conversion is None or conversion.method_auth_name != "EPSG"
+            or conversion.method_code != "9840" or terrain.ellipsoid.inverse_flattening
+            or not terrain.geodetic_crs.equals(source, ignore_axis_order=True)):
+        return None
+    params = {p.code: p.value * p.unit_conversion_factor for p in conversion.params}
+    if params.get("8801") != 0 or not {"8802", "8806", "8807"}.issubset(params):
+        return None
+    linear_units = {axis.direction: axis.unit_conversion_factor for axis in terrain.axis_info}
+    angular_units = {axis.direction: axis.unit_conversion_factor for axis in source.axis_info}
+    if not {"east", "north"}.issubset(linear_units) or not {"east", "north"}.issubset(angular_units):
+        return None
+    metres = np.array([linear_units["east"], linear_units["north"]])
+    origin = np.array([params["8806"], params["8807"]]) / metres
+    radii = terrain.ellipsoid.semi_major_metre / metres
+    return origin, radii, params["8802"], angular_units["east"], angular_units["north"]
+
+
+def _orthographic_footprint(corners, origin, radii):
+    """Expose each intersection with the visible disk to perimeter refinement."""
+    local = (corners - origin) / radii
+    if np.all(np.sum(local * local, axis=1) < 1):
+        return corners
+    polygon = list(map(tuple, local))
+    polygon = _clip(_clip(polygon, 1, -1, 1), 1, 1, -1)
+    if len(polygon) < 3 or not _twice_area(polygon):
+        return None
+    points = np.asarray(polygon)
+    edges = np.roll(points, -1, axis=0) - points
+    vertices = []
+    intersects = False
+    for start, edge in zip(points, edges):
+        vertices.append(start)
+        length_squared = edge @ edge
+        if not length_squared:
+            continue
+        t = -(start @ edge) / length_squared
+        closest = start + np.clip(t, 0, 1) * edge
+        intersects |= closest @ closest < 1
+        line_nearest = start + t * edge
+        span = 1 - line_nearest @ line_nearest
+        if span > 0:
+            half = sqrt(span / length_squared)
+            vertices.extend(start + step * edge for step in (t - half, t + half) if 0 < step < 1)
+    # A footprint containing the disk has no edge inside it.
+    centre_sides = edges[:, 1] * points[:, 0] - edges[:, 0] * points[:, 1]
+    if not intersects and not (np.all(centre_sides >= 0) or np.all(centre_sides <= 0)):
+        return None
+    return np.asarray(vertices) * radii + origin
+
+
+def _orthographic_source_coordinates(points, chart):
+    origin, radii, central_lon, longitude_unit, latitude_unit = chart
+    x, y = ((points - origin) / radii).T
+    y = np.clip(y, -1, 1)
+    extent = np.sqrt((1 - y) * (1 + y))
+    # At a fixed northing, the equatorial inverse is monotone in easting.
+    # Saturated parts of the outline follow the horizon meridian. The
+    # signed limits also trace the full visible longitude at the pole.
+    sine = np.divide(x, extent, out=np.sign(x), where=extent != 0)
+    longitude = (central_lon + np.arcsin(np.clip(sine, -1, 1))) / longitude_unit
+    return longitude, np.arcsin(y) / latitude_unit
+
+
 def _outline_touching_pole(lattice, terrain, pole_cell, pole):
     """Duplicate the pole to represent the two ends of its longitude arc."""
     corners = []
@@ -618,6 +683,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     source_crs = CRS(source_crs.to_wkt(version="WKT2_2019"))
     terrain_crs = CRS(terrain_crs.to_wkt(version="WKT2_2019"))
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
+    orthographic = _equatorial_orthographic_chart(terrain_crs, source_crs)
     inverse = ~source
     x_period = None
     pole_latitudes = None
@@ -663,6 +729,8 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
                 boundary_poles.append(((frame[2], frame[5]), pole, latitude))
 
     def transform_coordinates(points):
+        if orthographic is not None:
+            return _orthographic_source_coordinates(points, orthographic)
         x, y = operation.transform(*points.T)
         if not (np.isfinite(x).all() and np.isfinite(y).all()):
             raise DiscontinuousFootprint("categorical footprint leaves the projection domain")
@@ -682,7 +750,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
             x[at_pole] = np.linspace(*around_interior, num=at_pole.size)
             y[at_pole] = latitude
         closure = None
-        if x_period is not None:
+        if x_period is not None and orthographic is None:
             closed = np.unwrap(np.r_[x, x[0]], period=x_period)
             x = closed[:-1]
             winding = round((closed[-1] - closed[0]) / x_period)
@@ -733,6 +801,10 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
                     break
             if boundary_pole is None:
                 corners = np.array([terrain * corner for corner in lattice])
+            if orthographic is not None:
+                corners = _orthographic_footprint(corners, *orthographic[:2])
+                if corners is None:
+                    continue
             if latitude_support is not None and np.max(np.abs(corners[:, 1])) > latitude_limit:
                 # Clip the valid part in the authored geographic chart
                 # before transforming vertices outside the projection domain.

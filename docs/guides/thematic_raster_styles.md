@@ -81,7 +81,9 @@ different axis metadata. Comparing distinct CRS descriptions uses PROJ from
   preserves both longitude limits where a polar stereographic edge touches
   a pole. When cylindrical source data and geographic terrain share a
   geodetic CRS, terrain extending beyond a pole can be clipped to the
-  source raster's finite latitude range before voting. Other discontinuities
+  source raster's finite latitude range before voting. For a shared spherical
+  geodetic CRS, equatorial orthographic footprints are clipped at the visible
+  horizon before voting. Other discontinuities
   footprints use GDAL's area-weighted warp
   for each class and level. On already
 aligned grids, each cell contributes one vote. The class
