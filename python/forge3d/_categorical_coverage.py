@@ -594,7 +594,7 @@ def _cylindrical_latitude_support(operation, source, shape):
     return sorted(latitudes)
 
 
-class _SphericalOrthographicChart(NamedTuple):
+class _OrthographicChart(NamedTuple):
     origin: np.ndarray
     radii: np.ndarray
     central_lon: float
@@ -602,12 +602,14 @@ class _SphericalOrthographicChart(NamedTuple):
     latitude_unit: float
     sin_centre: float
     cos_centre: float
+    polar_ratio: float
+    northing_ratio: float
 
 
-def _spherical_orthographic_chart(terrain, source):
+def _orthographic_chart(terrain, source):
     conversion = terrain.coordinate_operation
     if (not source.is_geographic or conversion is None or conversion.method_auth_name != "EPSG"
-            or conversion.method_code != "9840" or terrain.ellipsoid.inverse_flattening
+            or conversion.method_code != "9840"
             or not terrain.geodetic_crs.equals(source, ignore_axis_order=True)):
         return None
     params = {p.code: p.value * p.unit_conversion_factor for p in conversion.params}
@@ -618,16 +620,25 @@ def _spherical_orthographic_chart(terrain, source):
     if not {"east", "north"}.issubset(linear_units) or not {"east", "north"}.issubset(angular_units):
         return None
     metres = np.array([linear_units["east"], linear_units["north"]])
-    origin = np.array([params["8806"], params["8807"]]) / metres
-    radii = terrain.ellipsoid.semi_major_metre / metres
     latitude = params["8801"]
+    sin_centre = sin(latitude)
     cos_centre = 0.0 if abs(latitude) == pi / 2 else cos(latitude)
-    return _SphericalOrthographicChart(origin, radii, params["8802"], angular_units["east"],
-                                       angular_units["north"], sin(latitude), cos_centre)
+    ellipsoid = terrain.ellipsoid
+    polar_ratio = ellipsoid.semi_minor_metre / ellipsoid.semi_major_metre
+    eccentricity_squared = 1 - polar_ratio ** 2
+    northing_ratio = sqrt(1 - eccentricity_squared * cos_centre ** 2)
+    # EPSG:9840's origin is on the ellipsoid. The projected geocentric
+    # centre of its silhouette is displaced from that tangency point.
+    centre_northing = (ellipsoid.semi_major_metre * eccentricity_squared * sin_centre * cos_centre
+                       / sqrt(1 - eccentricity_squared * sin_centre ** 2))
+    origin = np.array([params["8806"], params["8807"] + centre_northing]) / metres
+    radii = ellipsoid.semi_major_metre * np.array([1, northing_ratio]) / metres
+    return _OrthographicChart(origin, radii, params["8802"], angular_units["east"], angular_units["north"],
+                              sin_centre, cos_centre, polar_ratio, northing_ratio)
 
 
 def _orthographic_footprint(corners, chart, pole=None):
-    """Expose each intersection with the visible disk to perimeter refinement."""
+    """Expose each intersection with the normalized visible disk to refinement."""
     local = (corners - chart.origin) / chart.radii
     if np.all(np.sum(local * local, axis=1) < 1):
         return corners
@@ -673,20 +684,28 @@ def _orthographic_source_coordinates(points, chart):
         # full visible longitude along the pole row.
         sine = np.divide(x, extent, out=np.sign(x), where=extent != 0)
         longitude = np.arcsin(np.clip(sine, -1, 1))
-        latitude = np.arcsin(y)
+        latitude = np.arctan2(y, chart.polar_ratio * extent)
     else:
         x = np.clip(x, -extent, extent)
-        depth = np.sqrt((extent - np.abs(x)) * (extent + np.abs(x)))
+        # Intersect the viewing ray with the ellipsoid. The front root
+        # consists of a northing-dependent midpoint and half its chord.
+        q = chart.polar_ratio ** 2
+        depth_scale = chart.northing_ratio / chart.polar_ratio
+        y = y * chart.northing_ratio
+        midpoint = -y * chart.sin_centre * chart.cos_centre * (1 / q - 1) / depth_scale ** 2
+        half_chord = np.sqrt((extent - np.abs(x)) * (extent + np.abs(x))) / depth_scale
+        depth = midpoint + half_chord
         along_meridian = depth * chart.cos_centre - y * chart.sin_centre
         north = y * chart.cos_centre + depth * chart.sin_centre
         longitude = np.arctan2(x, along_meridian)
-        latitude = np.arctan2(north, np.hypot(x, along_meridian))
+        latitude = np.arctan2(north / q, np.hypot(x, along_meridian))
     return (chart.central_lon + longitude) / chart.longitude_unit, latitude / chart.latitude_unit
 
 
 def _orthographic_pole_longitudes(directions, chart):
     x, y = (directions / chart.radii).T
-    return (chart.central_lon + np.arctan2(x, -y / chart.sin_centre)) / chart.longitude_unit
+    meridian = -y * chart.northing_ratio / chart.sin_centre
+    return (chart.central_lon + np.arctan2(x, meridian)) / chart.longitude_unit
 
 
 def _outline_touching_pole(lattice, terrain, pole_cell, pole):
@@ -714,7 +733,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     source_crs = CRS(source_crs.to_wkt(version="WKT2_2019"))
     terrain_crs = CRS(terrain_crs.to_wkt(version="WKT2_2019"))
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
-    orthographic = _spherical_orthographic_chart(terrain_crs, source_crs)
+    orthographic = _orthographic_chart(terrain_crs, source_crs)
     inverse = ~source
     x_period = None
     pole_latitudes = None
@@ -747,7 +766,8 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     conversion = terrain_crs.coordinate_operation
     if orthographic is not None and orthographic.sin_centre:
         sign = copysign(1.0, orthographic.sin_centre)
-        pole = tuple(orthographic.origin + orthographic.radii * [0, sign * orthographic.cos_centre])
+        height = sign * orthographic.cos_centre * orthographic.polar_ratio / orthographic.northing_ratio
+        pole = tuple(orthographic.origin + orthographic.radii * [0, height])
         frame = terrain_to_source_pixels(terrain, Affine.translation(*pole))
         pole_cell = frame[2], frame[5]
         latitude = sign * (pi / 2) / orthographic.latitude_unit

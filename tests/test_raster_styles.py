@@ -590,7 +590,8 @@ def test_area_majority_votes_at_the_orthographic_horizon(longitude, units, conve
     pytest.param(1, 0, id="north"),
     pytest.param(-1, 170, id="south-dateline"),
 ])
-def test_area_majority_keeps_oblique_orthographic_horizon_and_pole(hemisphere, central_meridian):
+@pytest.mark.parametrize("ellipsoidal", [False, True], ids=["sphere", "ellipsoid"])
+def test_area_majority_keeps_oblique_orthographic_horizon_and_pole(hemisphere, central_meridian, ellipsoidal):
     from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
     from forge3d.alignment import _require_rasterio
 
@@ -600,13 +601,13 @@ def test_area_majority_keeps_oblique_orthographic_horizon_and_pole(hemisphere, c
     radius = 6378137
     source = Affine(30, 0, -180, 0, -10 * hemisphere, 90 * hemisphere)
     terrain = Affine(radius / 2, 0, -radius / 2, 0, -hemisphere * radius / 5, hemisphere * 1.1 * radius)
-    geographic = categorical_crs("+proj=longlat +R=6378137 +type=crs")
+    globe = "+datum=WGS84" if ellipsoidal else "+R=6378137"
+    geographic = categorical_crs(f"+proj=longlat {globe} +type=crs")
     projected = categorical_crs(f"+proj=ortho +lat_0={30 * hemisphere} +lon_0={central_meridian} "
-                                "+R=6378137 +units=m +type=crs")
+                                f"{globe} +units=m +type=crs")
     values = np.tile(np.where(np.arange(18) < 2, 1, 2).astype(np.uint32)[:, None], (1, 12))
-    # Independent source-cell quadrature gives class 1 at least 2.86 versus
-    # 2.44 source-cell areas in every base cell. The coarsest cell encloses
-    # the pole and gives class 1 approximately 23.02 versus 9.71.
+    # On both figures, independent source-cell quadrature gives class 1
+    # more than half the area in each base cell and in the coarsest cell.
     base, coarse = nonlinear_categorical_levels(values, (2, 2), source, terrain, geographic, projected, (), None)
     np.testing.assert_array_equal(base, [[1, 1], [1, 1]])
     np.testing.assert_array_equal(coarse, [[1]])

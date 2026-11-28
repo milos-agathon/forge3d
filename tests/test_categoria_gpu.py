@@ -382,7 +382,7 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
 @pytest.mark.parametrize("fixture", [
     "interior", "antimeridian", "projected-antimeridian", "world-mercator-antimeridian",
     "equidistant-antimeridian", "equal-area-antimeridian", "pole", "pole-boundary", "mercator-domain",
-    "orthographic-horizon", "oblique-orthographic",
+    "orthographic-horizon", "oblique-orthographic", "ellipsoidal-orthographic",
 ])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
@@ -453,10 +453,11 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         source_transform = from_origin(-100, 90, 20, 10)
         source = np.tile(np.array([1, 1, 2, 2, 2, 2], dtype=np.uint8)[:, None], (1, 10))
         expected = np.array([[1, 1], [2, 2]])
-    elif fixture == "oblique-orthographic":
+    elif fixture in ("oblique-orthographic", "ellipsoidal-orthographic"):
         radius = 6378137
-        source_crs = "+proj=longlat +R=6378137 +type=crs"
-        crs = "+proj=ortho +lat_0=30 +lon_0=0 +R=6378137 +units=m +type=crs"
+        globe = "+datum=WGS84" if fixture == "ellipsoidal-orthographic" else "+R=6378137"
+        source_crs = f"+proj=longlat {globe} +type=crs"
+        crs = f"+proj=ortho +lat_0=30 +lon_0=0 {globe} +units=m +type=crs"
         transform = from_origin(-radius / 2, 1.1 * radius, radius / 2, radius / 5)
         source_transform = from_origin(-180, 90, 30, 10)
         source = np.tile(np.where(np.arange(18) < 2, 1, 2).astype(np.uint8)[:, None], (1, 12))
