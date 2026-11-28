@@ -5,9 +5,12 @@ from fractions import Fraction
 from itertools import pairwise
 from math import ceil, copysign, cos, cosh, exp, floor, fsum, lcm, pi, radians, sin, sqrt
 import re
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from pyproj import Geod
 
 
 _WEB_MERCATOR_RADIUS_METRES = 6378137
@@ -629,7 +632,7 @@ def _projected_geodetic_parameters(terrain, source, methods):
     axes = terrain.axis_info
     if {"east", "north"}.issubset(linear_units):
         metres = np.array([linear_units["east"], linear_units["north"]])
-    elif (conversion.method_code in ("1027", "9820") and abs(params["8801"]) == pi / 2
+    elif (conversion.method_code in ("1027", "1125", "9820") and abs(params["8801"]) == pi / 2
           and [axis.abbrev for axis in axes] == ["E", "N"]):
         # Both EPSG polar axes can face away from the pole. The conventional
         # projected coordinates are still easting followed by northing.
@@ -747,6 +750,8 @@ class _AzimuthalChart(NamedTuple):
     equal_area: bool
     eccentricity: float
     polar_q: float
+    meridian_geodesic: "Geod | None" = None
+    meridian_length: float = 0.0
 
 
 def _authalic_gap(sine_gap, eccentricity):
@@ -785,18 +790,34 @@ def _geodetic_latitudes(authalic, eccentricity, polar_q):
     return np.copysign(latitude, authalic)
 
 
+def _azimuthal_origin(params, metres):
+    return np.array([params["8806"], params["8807"]]) / metres
+
+
+def _half_meridian(geodesic):
+    # The routes via the two poles sum to a full meridian on a rotational
+    # ellipsoid. The shorter of the routes bounds all shortest
+    # geodesics between a pair of points.
+    return 2 * geodesic.inv(0.0, 0.0, 0.0, 90.0)[2]
+
+
 def _azimuthal_chart(terrain, source):
     definition = _projected_geodetic_parameters(terrain, source, ("1125", "1027", "9820"))
     if definition is None:
         return None
     method, params, metres, longitude_unit, latitude_unit = definition
-    if terrain.ellipsoid.inverse_flattening and method != "9820":
-        return None
     equal_area = method != "1125"
-    origin = np.array([params["8806"], params["8807"]]) / metres
+    origin = _azimuthal_origin(params, metres)
     major = terrain.ellipsoid.semi_major_metre
     latitude = params["8801"]
     eccentricity = polar_q = 0.0
+    if not equal_area and terrain.ellipsoid.inverse_flattening:
+        if abs(latitude) != pi / 2:
+            return None
+        geodesic = terrain.get_geod()
+        length = _half_meridian(geodesic)
+        return _AzimuthalChart(origin, length / metres, params["8802"], latitude, longitude_unit,
+                               latitude_unit, False, 0.0, 0.0, geodesic, length)
     radii = major * (2 if equal_area else pi) / metres
     if method == "9820" and terrain.ellipsoid.inverse_flattening:
         ratio = terrain.ellipsoid.semi_minor_metre / major
@@ -815,6 +836,20 @@ def _azimuthal_chart(terrain, source):
         latitude = authalic_centre
     return _AzimuthalChart(origin, radii, params["8802"], latitude, longitude_unit, latitude_unit,
                            equal_area, eccentricity, polar_q)
+
+
+def _equidistant_exterior_bound(terrain):
+    geographic = terrain.geodetic_crs
+    if geographic is None:
+        return None
+    definition = _projected_geodetic_parameters(terrain, geographic, ("1125",))
+    if definition is None or not terrain.ellipsoid.inverse_flattening:
+        return None
+    _, params, metres, _, _ = definition
+    # A direct geodesic is still defined beyond the shortest possible
+    # distance. Its inverse projection has no corresponding source coverage.
+    radius = _half_meridian(terrain.get_geod())
+    return _azimuthal_origin(params, metres), np.nextafter(radius / metres, np.inf)
 
 
 def _azimuthal_axis_poles(chart):
@@ -858,17 +893,26 @@ def _azimuthal_source_coordinates(points, chart, poles, sign):
     rim = magnitude >= extent
     x = np.minimum(magnitude, extent)
     radius = np.minimum(np.hypot(x, y), 1)
-    if chart.equal_area:
-        cosine = np.where(rim, -1, 1 - 2 * radius * radius)
-        spread = np.where(rim, 0, 2 * np.sqrt((1 - radius) * (1 + radius)))
-    else:
-        cosine = np.where(rim, -1, np.cos(pi * radius))
-        spread = np.where(rim, 0, pi * np.sinc(radius))
     if abs(chart.central_lat) == pi / 2:
         hemisphere = copysign(1, chart.central_lat)
         longitude = np.arctan2(x, -hemisphere * y)
-        latitude = hemisphere * (pi / 2 - np.arccos(cosine))
+        if chart.meridian_geodesic is None:
+            angle = 2 * np.arcsin(radius) if chart.equal_area else pi * radius
+            latitude = hemisphere * (pi / 2 - np.where(rim, pi, angle))
+        else:
+            _, latitude, _ = chart.meridian_geodesic.fwd(
+                np.zeros_like(radius), np.full_like(radius, chart.central_lat),
+                np.full_like(radius, pi if hemisphere > 0 else 0.0),
+                chart.meridian_length * radius, radians=True,
+            )
+            latitude[rim] = -chart.central_lat
     else:
+        if chart.equal_area:
+            cosine = np.where(rim, -1, 1 - 2 * radius * radius)
+            spread = np.where(rim, 0, 2 * np.sqrt((1 - radius) * (1 + radius)))
+        else:
+            cosine = np.where(rim, -1, np.cos(pi * radius))
+            spread = np.where(rim, 0, pi * np.sinc(radius))
         s, c = sin(chart.central_lat), cos(chart.central_lat)
         east = x * spread
         meridian = c * cosine - s * y * spread
@@ -951,6 +995,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
         return
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
     orthographic = _orthographic_chart(terrain_crs, source_crs)
+    equidistant_bound = _equidistant_exterior_bound(terrain_crs)
     x_period = None
     pole_latitudes = None
     terrain_poles = None
@@ -1075,6 +1120,12 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
                     break
             if boundary_pole is None:
                 corners = np.array([terrain * corner for corner in lattice])
+            if equidistant_bound is not None:
+                origin, radii = equidistant_bound
+                lower, upper = (corners.min(axis=0) - origin) / radii, (corners.max(axis=0) - origin) / radii
+                nearest = np.maximum(np.maximum(lower, -upper), 0)
+                if np.hypot(*nearest) > 1:
+                    continue
             if orthographic is not None:
                 pole = boundary_pole[0] if boundary_pole is not None else None
                 corners = _orthographic_footprint(corners, orthographic, pole)

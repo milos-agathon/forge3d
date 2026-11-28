@@ -665,6 +665,48 @@ def test_area_majority_combines_both_azimuthal_halves_before_priority(projection
     np.testing.assert_array_equal(preferred, [[2]])
 
 
+def test_area_majority_counts_source_area_across_ellipsoidal_polar_equidistant_rim():
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import from_origin
+    from pyproj import Geod
+
+    radius = 2 * Geod(ellps="WGS84").inv(0, 0, 0, 90)[2]
+    source = from_origin(-180, 90, 30, 10)
+    target = from_origin(-radius / 2, 1.1 * radius, radius / 2, radius / 5)
+    values = np.tile(np.where(np.arange(18) < 2, 1, 2).astype(np.uint32)[:, None], (1, 12))
+    geographic = categorical_crs("EPSG:4326")
+    projected = categorical_crs("+proj=aeqd +lat_0=-90 +lon_0=0 +datum=WGS84 +units=m +type=crs")
+    base, coarse = nonlinear_categorical_levels(values, (2, 2), source, target, geographic, projected, (), None)
+    # Source-forward quadrature through the antipodal circle selects these
+    # winners, including class 2 in the full-source, coarsest footprint.
+    np.testing.assert_array_equal(base, [[1, 1], [2, 2]])
+    np.testing.assert_array_equal(coarse, [[2]])
+
+
+@pytest.mark.parametrize(("units", "scale"), [("m", 1), ("km", 1000)])
+def test_area_majority_equidistant_beyond_the_longest_shortest_geodesic_is_nodata(units, scale):
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import from_origin
+
+    geographic = categorical_crs("EPSG:4326")
+    projected = categorical_crs(f"+proj=aeqd +lat_0=0 +lon_0=0 +datum=WGS84 +x_0=5000 "
+                                f"+y_0=1000 +units={units} +type=crs")
+    source = from_origin(-180, 3, 1, 1)
+    target = from_origin(20_105_000 / scale, 21_000 / scale, 10_000 / scale, 10_000 / scale)
+    values = np.ones((6, 10), dtype=np.uint32)
+    base, coarse = nonlinear_categorical_levels(values, (2, 2), source, target, geographic, projected, (), None)
+    # The inverse provides finite coordinates for these cells, but no
+    # shortest geodesic on WGS84 can reach a radius of 20,100 km.
+    np.testing.assert_array_equal(base, np.zeros((2, 2)))
+    np.testing.assert_array_equal(coarse, [[0]])
+
+
 def test_area_majority_zero_threshold_priority_still_requires_coverage():
     from forge3d._map_scene_rasters import categorical_overlay_indices
     from forge3d.alignment import _require_rasterio

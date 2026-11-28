@@ -384,6 +384,7 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
     "equidistant-antimeridian", "equal-area-antimeridian", "pole", "pole-boundary", "mercator-domain",
     "orthographic-horizon", "oblique-orthographic", "ellipsoidal-orthographic",
     "azimuthal-equidistant-rim", "azimuthal-equal-area-rim", "ellipsoidal-azimuthal-equal-area-rim",
+    "ellipsoidal-polar-equidistant-rim", "ellipsoidal-equidistant-exterior",
 ])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
@@ -476,6 +477,21 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         source_transform = from_origin(-180, 90, 30, 10)
         source = np.tile(np.where(np.arange(18) < 2, 1, 2).astype(np.uint8)[:, None], (1, 12))
         expected = np.array([[2, 2], [1, 1] if equal_area else [2, 2]])
+    elif fixture == "ellipsoidal-polar-equidistant-rim":
+        from pyproj import Geod
+
+        radius = 2 * Geod(ellps="WGS84").inv(0, 0, 0, 90)[2] / 1000
+        crs = "+proj=aeqd +lat_0=-90 +lon_0=0 +datum=WGS84 +units=km +type=crs"
+        transform = from_origin(-radius / 2, 1.1 * radius, radius / 2, radius / 5)
+        source_transform = from_origin(-180, 90, 30, 10)
+        source = np.tile(np.where(np.arange(18) < 2, 1, 2).astype(np.uint8)[:, None], (1, 12))
+        expected = np.array([[1, 1], [2, 2]])
+    elif fixture == "ellipsoidal-equidistant-exterior":
+        crs = "+proj=aeqd +lat_0=0 +lon_0=0 +datum=WGS84 +units=km +type=crs"
+        transform = from_origin(20100, 20, 10, 10)
+        source_transform = from_origin(-180, 3, 1, 1)
+        source = np.ones((6, 10), dtype=np.uint8)
+        expected = np.zeros((2, 2), dtype=np.uint8)
     else:
         crs = "EPSG:32630"
         transform = Affine(81131.11606062943, 27043.705353543144, 527042.735836588,
@@ -505,10 +521,13 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
     )
     rgba = _render(scene, tmp_path / "result.png")
     ids, valid = _class_ids(scene)
-    assert valid.all()
-    np.testing.assert_array_equal(ids, expected.repeat(32, axis=0).repeat(32, axis=1))
+    expected = expected.repeat(32, axis=0).repeat(32, axis=1)
+    expected_valid = expected != 0
+    np.testing.assert_array_equal(valid, expected_valid)
+    np.testing.assert_array_equal(ids[valid], expected[expected_valid])
     counts = _palette_counts(rgba, ids, valid, palette)
-    assert counts == {"valid": 4096, "matched": 4096, "mismatched": 0, "palette_without_id": 0}
+    expected_count = int(expected_valid.sum())
+    assert counts == {"valid": expected_count, "matched": expected_count, "mismatched": 0, "palette_without_id": 0}
     _record_reproduction(tmp_path, adapter, scene, counts)
 
 
