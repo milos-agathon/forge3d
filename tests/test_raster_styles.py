@@ -613,6 +613,54 @@ def test_area_majority_keeps_oblique_orthographic_horizon_and_pole(hemisphere, c
     np.testing.assert_array_equal(coarse, [[1]])
 
 
+@pytest.mark.parametrize(("epsg", "latitude"), [(3857, 0), (3857, 30), (3395, 30), (4087, 0), (6933, 30)])
+def test_area_majority_orthographic_horizon_counts_original_cylindrical_source(epsg, latitude):
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from pyproj import Transformer
+    from rasterio.transform import from_origin
+
+    source_crs = f"EPSG:{epsg}"
+    project = Transformer.from_crs("EPSG:4326", source_crs, always_xy=True)
+    east, north = project.transform(180, 80)
+    source = from_origin(-east, north, east / 6, north / 8)
+    radius = 6378137
+    target = from_origin(-radius / 2, 1.1 * radius, radius / 2, radius / 5)
+    destination = categorical_crs(f"+proj=ortho +lat_0={latitude} +lon_0=0 +datum=WGS84 +units=m +type=crs")
+    values = np.tile(np.repeat([1, 2], 6).astype(np.uint32), (16, 1))
+    base, coarse = nonlinear_categorical_levels(
+        values, (2, 2), source, target, categorical_crs(source_crs), destination, (), None,
+    )
+    # Each half of the visible source contributes valid area to both
+    # terrain rows. Reflection about the central meridian fixes the tie.
+    np.testing.assert_array_equal(base, [[1, 2], [1, 2]])
+    np.testing.assert_array_equal(coarse, [[1]])
+
+
+def test_area_majority_cancels_wrapped_horizon_closure_before_counting_area():
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from pyproj import Transformer
+    from rasterio.transform import Affine, from_origin
+
+    east, north = Transformer.from_crs("EPSG:4326", "EPSG:6933", always_xy=True).transform(180, 80)
+    source = from_origin(-east, north, east / 6, north / 9)
+    target = Affine.scale(6378137) * Affine(.4, .13, -.68, -.11, -.29, 1.14) * Affine.translation(1, 0)
+    destination = categorical_crs("+proj=ortho +lat_0=30 +lon_0=-40 +datum=WGS84 +units=m +type=crs")
+    rows, columns = np.indices((18, 12))
+    values = ((rows * 7 + columns * 5 + rows * columns) % 4 + 1).astype(np.uint32)
+    values[(rows + columns * 3) % 11 == 0] = 0
+    base, = nonlinear_categorical_levels(values, (1, 1), source, target, categorical_crs("EPSG:6933"),
+                                          destination, (), None)
+    # The source-forward reference gives class 2 about 0.605 cells and
+    # class 3 about 0.239. Taking absolute areas per turn makes class 3 win.
+    np.testing.assert_array_equal(base, [[2]])
+
+
 @pytest.mark.parametrize(("projection", "radius_multiplier", "globe", "expected_base"), [
     pytest.param("aeqd", np.pi, "+R=6378137", [[2, 2], [2, 2]], id="equidistant"),
     pytest.param("laea", 2, "+R=6378137", [[2, 2], [1, 1]], id="equal-area"),

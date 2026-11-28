@@ -388,6 +388,8 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
     "ellipsoidal-equidistant-directional-rim", "ellipsoidal-equidistant-mercator-source",
     "ellipsoidal-equidistant-eqc-source", "ellipsoidal-equidistant-equal-area-source",
     "ellipsoidal-equidistant-equal-area-source-exterior",
+    "orthographic-mercator-source", "oblique-orthographic-mercator-source",
+    "rotated-orthographic-equal-area-source",
 ])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
@@ -473,6 +475,31 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         source_transform = from_origin(-180, 90, 30, 10)
         source = np.tile(np.where(np.arange(18) < 2, 1, 2).astype(np.uint8)[:, None], (1, 12))
         expected = np.ones((2, 2), dtype=np.uint8)
+    elif fixture in ("orthographic-mercator-source", "oblique-orthographic-mercator-source"):
+        from pyproj import Transformer
+
+        source_crs = "EPSG:3857"
+        project = Transformer.from_crs("EPSG:4326", source_crs, always_xy=True)
+        east, north = project.transform(180, 80)
+        source_transform = from_origin(-east, north, east / 6, north / 8)
+        source = np.tile(np.repeat([1, 2], 6).astype(np.uint8), (16, 1))
+        radius = 6378.137
+        latitude = 30 if fixture == "oblique-orthographic-mercator-source" else 0
+        crs = f"+proj=ortho +lat_0={latitude} +lon_0=0 +datum=WGS84 +units=km +type=crs"
+        transform = from_origin(-radius / 2, 1.1 * radius, radius / 2, radius / 5)
+        expected = np.array([[1, 2], [1, 2]])
+    elif fixture == "rotated-orthographic-equal-area-source":
+        from pyproj import Transformer
+
+        source_crs = "EPSG:6933"
+        east, north = Transformer.from_crs("EPSG:4326", source_crs, always_xy=True).transform(180, 80)
+        source_transform = from_origin(-east, north, east / 6, north / 9)
+        rows, columns = np.indices((18, 12))
+        source = ((rows * 7 + columns * 5 + rows * columns) % 4 + 1).astype(np.uint8)
+        source[(rows + columns * 3) % 11 == 0] = 0
+        crs = "+proj=ortho +lat_0=30 +lon_0=-40 +datum=WGS84 +units=km +type=crs"
+        transform = Affine.scale(6378.137) * Affine(.4, .13, -.68, -.11, -.29, 1.14)
+        expected = np.array([[2, 2], [4, 2]])
     elif fixture.endswith("azimuthal-equal-area-rim") or fixture == "azimuthal-equidistant-rim":
         equal_area = fixture.endswith("equal-area-rim")
         globe = "+datum=WGS84" if fixture == "ellipsoidal-azimuthal-equal-area-rim" else "+R=6378137"
@@ -535,12 +562,14 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         dst.write(source, 1)
 
     palette = {1: (230, 30, 30, 255), 2: (20, 50, 230, 255)}
+    if fixture == "rotated-orthographic-equal-area-source":
+        palette.update({3: (20, 190, 40, 255), 4: (245, 210, 30, 255)})
     scene = f3d.MapScene(
         terrain=f3d.TerrainSource(data=np.zeros((2, 2), dtype=np.float32), crs=crs,
                                  metadata={"width": 2, "height": 2, "transform": transform.to_gdal()}),
         layers=[f3d.RasterOverlay("cover", path=str(source_path), crs=source_crs,
                  metadata={"crs_policy": "explicit_transform"},
-                 style=f3d.CategoricalRasterStyle(palette, display_sampling="area_majority"))],
+                 style=f3d.CategoricalRasterStyle(palette, nodata=0, display_sampling="area_majority"))],
         camera=f3d.OrbitCamera(distance=150, azimuth_deg=-90, elevation_deg=60),
         lighting=f3d.LightingPreset(name="daylight", settings={
             "unlit_albedo": True, "cli_params": {"camera_mode": "screen"},

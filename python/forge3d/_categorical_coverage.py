@@ -393,8 +393,8 @@ class DiscontinuousFootprint(ValueError):
     """A source-coordinate footprint crosses the projection's domain boundary."""
 
 
-def _polygon_coverage(indices, polygon):
-    """Clip a sampled source outline to the original cells, including concave outlines."""
+def _signed_polygon_coverage(indices, polygon):
+    """Clip a source outline to the original cells and retain its orientation."""
     height, width = indices.shape
     first = max(0, floor(min(y for _, y in polygon)))
     stop = min(height, ceil(max(y for _, y in polygon)))
@@ -412,7 +412,7 @@ def _polygon_coverage(indices, polygon):
                 # Translate before taking the determinant to avoid losing
                 # small overlaps far from the raster origin.
                 local = [(x - col, y - row) for x, y in cell]
-                area = abs(fsum(x * q - y * p for (x, y), (p, q) in zip(local, local[1:] + local[:1]))) / 2
+                area = fsum(x * q - y * p for (x, y), (p, q) in zip(local, local[1:] + local[:1])) / 2
                 if area:
                     areas[index].append(area)
     return {index: fsum(parts) for index, parts in areas.items()}
@@ -511,8 +511,15 @@ def _curved_footprint_class(indices, pieces, project, priority, minimum):
             refined = curve if closure is None else np.vstack((curve, closure))
             deviation = np.max(np.abs(delta - chord / 2))
             sampled_outlines.append((refined, period_step, deviation))
+            signed_areas = defaultdict(list)
             for outline in _source_outline_copies(refined, period_step, indices.shape):
-                for index, area in _polygon_coverage(indices, [tuple(point) for point in outline]).items():
+                for index, area in _signed_polygon_coverage(indices, [tuple(point) for point in outline]).items():
+                    signed_areas[index].append(area)
+            # A winding closure can place opposite orientations of the
+            # same region in neighbouring turns. Cancel them before taking
+            # the area of this piece.
+            for index, areas in signed_areas.items():
+                if area := abs(fsum(areas)):
                     all_areas[index].append(area)
             # Account for one representable step of displacement along the
             # entire outline, including a closure at a pole.
@@ -1111,7 +1118,7 @@ def _source_pixel_outline(x, y, inverse):
     return pixels, spacing + np.max(np.spacing(np.abs(pixels)))
 
 
-def _azimuthal_cylindrical_source(crs, chart):
+def _cylindrical_source_projection(crs, chart, source, shape):
     from pyproj import Transformer
 
     period = _cylindrical_x_period(crs)
@@ -1134,7 +1141,22 @@ def _azimuthal_cylindrical_source(crs, chart):
         eccentricity_squared = 1 - (ellipsoid.semi_minor_metre / ellipsoid.semi_major_metre) ** 2
         if eccentricity_squared > 0:
             northing = _equal_area_northing(northing, northing_origin, eccentricity_squared, chart.latitude_unit)
-    return northing, period, centre, easting, scale
+    height, width = shape
+    y = width * source.d, height * source.e
+    bottom = source.f + sum(min(0, term) for term in y)
+    top = source.f + sum(max(0, term) for term in y)
+    # Flatten extreme cylindrical coordinates to lines wholly outside the
+    # raster. This avoids large pole coordinates masking small areas in
+    # the footprint's error estimate.
+    extent = top - bottom
+    northing_range = bottom - extent, top + extent
+
+    def project(x, y):
+        # Linear easting preserves unwrapped longitude. Northing is
+        # independent of longitude.
+        return easting + (x - centre) * scale, np.clip(northing(y), *northing_range)
+
+    return period, project
 
 
 def _equal_area_northing(project, northing_origin, eccentricity_squared, latitude_unit):
@@ -1161,25 +1183,13 @@ def _azimuthal_levels(indices, shape, source, terrain, chart, priority, minimum,
     inverse = ~source
     period = 2 * pi / chart.longitude_unit
     if source_projection is not None:
-        northing, period, centre, easting, scale = source_projection
-        height, width = indices.shape
-        y = width * source.d, height * source.e
-        bottom = source.f + sum(min(0, term) for term in y)
-        top = source.f + sum(max(0, term) for term in y)
-        # Flatten extreme cylindrical coordinates to lines wholly outside the
-        # raster. This avoids large pole coordinates masking small areas
-        # in the footprint's error estimate.
-        extent = top - bottom
-        northing_range = bottom - extent, top + extent
+        period, project_source = source_projection
     period_step = period * np.array([inverse.a, inverse.d])
 
     def project(points, sign):
         x, y = _azimuthal_source_coordinates(points, chart, poles, sign)
         if source_projection is not None:
-            # Cylindrical easting is linear in longitude. Keep the chart
-            # continuous there and evaluate northing on the central meridian.
-            x = easting + (x - centre) * scale
-            y = np.clip(northing(y), *northing_range)
+            x, y = project_source(x, y)
         pixels, spacing = _source_pixel_outline(x, y, inverse)
         return pixels, None, spacing, period_step
 
@@ -1207,29 +1217,36 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     base_crs = source_crs.geodetic_crs if source_crs.is_projected else source_crs
     azimuthal = _azimuthal_chart(terrain_crs, base_crs) if base_crs is not None else None
     if azimuthal is not None:
-        projected_source = (_azimuthal_cylindrical_source(source_crs, azimuthal)
+        projected_source = (_cylindrical_source_projection(source_crs, azimuthal, source, indices.shape)
                             if source_crs.is_projected else None)
         if source_crs.is_geographic or projected_source is not None:
             yield from _azimuthal_levels(indices, shape, source, terrain, azimuthal, priority, minimum, projected_source)
             return
     inverse = ~source
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
-    orthographic = _orthographic_chart(terrain_crs, source_crs)
+    orthographic = _orthographic_chart(terrain_crs, base_crs) if base_crs is not None else None
+    orthographic_source = None
+    if orthographic is not None and source_crs.is_projected:
+        orthographic_source = _cylindrical_source_projection(source_crs, orthographic, source, indices.shape)
+        if orthographic_source is None:
+            orthographic = None
     equidistant_bound = _equidistant_exterior_bound(terrain_crs)
     x_period = None
     pole_latitudes = None
     terrain_poles = None
-    if source_crs.is_geographic:
-        longitude = next((axis for axis in source_crs.axis_info if axis.direction in ("east", "west")), None)
+    source_chart = base_crs if orthographic is not None else source_crs
+    if source_chart.is_geographic:
+        longitude = next((axis for axis in source_chart.axis_info if axis.direction in ("east", "west")), None)
         if longitude is None:
             raise DiscontinuousFootprint("categorical source has no horizontal longitude axis")
         x_period = 2 * pi / longitude.unit_conversion_factor
-        latitude = next((axis for axis in source_crs.axis_info if axis.direction in ("north", "south")), None)
+        latitude = next((axis for axis in source_chart.axis_info if axis.direction in ("north", "south")), None)
         if latitude is not None:
             pole_latitudes = np.array([-1, 1]) * (pi / 2 / latitude.unit_conversion_factor)
     elif source_crs.is_projected:
         x_period = _cylindrical_x_period(source_crs)
-    period_step = None if x_period is None else x_period * np.array([inverse.a, inverse.d])
+    source_period = orthographic_source[0] if orthographic_source is not None else x_period
+    period_step = None if source_period is None else source_period * np.array([inverse.a, inverse.d])
     terrain_period = None
     latitude_support = None
     if x_period is not None and source_crs.is_projected and terrain_crs.is_geographic:
@@ -1277,6 +1294,11 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
             raise DiscontinuousFootprint("categorical footprint leaves the projection domain")
         return x, y
 
+    def outline_in_source(x, y):
+        if orthographic_source is not None:
+            x, y = orthographic_source[1](x, y)
+        return _source_pixel_outline(x, y, inverse)
+
     def project(points, boundary_pole):
         nonlocal terrain_poles
         x, y = transform_coordinates(points)
@@ -1295,6 +1317,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
             x[at_pole] = np.linspace(*around_interior, num=at_pole.size)
             y[at_pole] = latitude
         closure = None
+        closure_spacing = 0.0
         if x_period is not None and (orthographic is None or orthographic.sin_centre):
             closed = np.unwrap(np.r_[x, x[0]], period=x_period)
             x = closed[:-1]
@@ -1316,9 +1339,10 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
                 x_end = x[0] + winding * x_period
                 # Close along the enclosed latitude pole. Each shifted copy
                 # then contributes only the piece inside the source raster.
-                closure = np.array([inverse * (x_end, y[0]), inverse * (x_end, pole), inverse * (x[0], pole)])
-        pixels, spacing = _source_pixel_outline(x, y, inverse)
-        return pixels, closure, spacing, period_step
+                end_x, end_y = np.array([x_end, x_end, x[0]]), np.array([y[0], pole, pole])
+                closure, closure_spacing = outline_in_source(end_x, end_y)
+        pixels, spacing = outline_in_source(x, y)
+        return pixels, closure, max(spacing, closure_spacing), period_step
 
     height, width = shape
     for step, result in _level_grids(shape):
