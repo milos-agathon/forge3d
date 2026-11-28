@@ -24,11 +24,12 @@ def categorical_sampling_evidence(layer):
         "layer_id": str(layer.layer_id),
         "policy": "area_majority",
         "storage": categorical_storage(layer),
-        "version": 15,
+        "version": 16,
         "coverage": "valid original source cells independently at each level",
         "georeferenced_alignment": (
             "exact overlap for proven affine CRS operations; source-area quadrature for supported rotated "
-            "WGS84 to Web Mercator footprints; GDAL area-weighted warp otherwise"
+            "WGS84 to Web Mercator footprints; adaptive source-coordinate coverage for smooth nonlinear "
+            "footprints; GDAL area-weighted warp for discontinuities"
         ),
         "tie_break": "lowest class ID",
         "priority_classes": list(layer.style.priority_classes),
@@ -213,8 +214,8 @@ def categorical_overlay_indices(layer, target, target_registration, *, evidence=
         reproject(indices, destination, dst_transform=dst_transform, resampling=Resampling.nearest, **warp)
         return destination, None
     from ._categorical_coverage import (
-        affine_categorical_levels, affine_horizontal_crs, rotated_web_mercator_categorical_levels,
-        terrain_to_source_pixels,
+        DiscontinuousFootprint, affine_categorical_levels, affine_horizontal_crs, nonlinear_categorical_levels,
+        rotated_web_mercator_categorical_levels, terrain_to_source_pixels,
     )
 
     crs_affine = None if same_crs else affine_horizontal_crs(terrain_crs, source_crs)
@@ -236,7 +237,12 @@ def categorical_overlay_indices(layer, target, target_registration, *, evidence=
             if covered is not None:
                 base, *mip_levels = covered
                 return base, mip_levels
-    base, *mip_levels = _warp_categorical_pyramid(indices, shape, dst_transform, warp, priority, minimum)
+    try:
+        base, *mip_levels = nonlinear_categorical_levels(
+            indices, shape, src_transform, dst_transform, source_crs, terrain_crs, priority, minimum,
+        )
+    except DiscontinuousFootprint:
+        base, *mip_levels = _warp_categorical_pyramid(indices, shape, dst_transform, warp, priority, minimum)
     return base, mip_levels
 
 

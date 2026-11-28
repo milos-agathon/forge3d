@@ -378,3 +378,162 @@ def rotated_web_mercator_categorical_levels(indices, shape, source, terrain, pri
             yield result
 
     return levels()
+
+
+class DiscontinuousFootprint(ValueError):
+    """A source-coordinate footprint crosses the projection's domain boundary."""
+
+
+def _polygon_coverage(indices, polygon):
+    """Clip a sampled source outline to the original cells, including concave outlines."""
+    height, width = indices.shape
+    first = max(0, floor(min(y for _, y in polygon)))
+    stop = min(height, ceil(max(y for _, y in polygon)))
+    areas = defaultdict(list)
+    for row in range(first, stop):
+        strip = _clip(_clip(polygon, 1, row, 1), 1, row + 1, -1)
+        if not strip:
+            continue
+        start = max(0, floor(min(x for x, _ in strip)))
+        end = min(width, ceil(max(x for x, _ in strip)))
+        for col in range(start, end):
+            index = int(indices[row, col])
+            if index:
+                cell = _clip(_clip(strip, 0, col, 1), 0, col + 1, -1)
+                # Translate before taking the determinant to avoid losing
+                # small overlaps far from the raster origin.
+                local = [(x - col, y - row) for x, y in cell]
+                area = abs(fsum(x * q - y * p for (x, y), (p, q) in zip(local, local[1:] + local[:1]))) / 2
+                if area:
+                    areas[index].append(area)
+    return {index: fsum(parts) for index, parts in areas.items()}
+
+
+def _resolved_vote(coverage, priority, minimum, uncertainty):
+    """Return a winner only when the ordering survives the area uncertainty."""
+    total = fsum(coverage.values())
+    for index in priority:
+        area = coverage.get(index, 0)
+        margin = area - minimum * total
+        allowance = (1 + minimum) * uncertainty
+        if area > uncertainty and margin > allowance:
+            return index
+        if margin >= -allowance:
+            return None
+    winner = _coverage_winner(coverage, (), None)
+    if winner:
+        runner_up = max((area for index, area in coverage.items() if index != winner), default=0)
+        if coverage[winner] - runner_up > 2 * uncertainty:
+            return winner
+    return None
+
+
+def _rounded_vote(coverage, priority, minimum, precision):
+    """Apply the inclusive priority threshold and lowest-ID rule at working precision."""
+    total = fsum(coverage.values())
+    for index in priority:
+        area = coverage.get(index, 0)
+        margin = area - minimum * total
+        if area > 0 and margin >= -precision:
+            return index, (index,) if abs(margin) <= precision else ()
+    best = max(coverage.values(), default=0)
+    tied = tuple(sorted(index for index, area in coverage.items() if best - area <= precision))
+    if len(tied) > 1:
+        return tied[0], tied
+    return (tied[0] if tied else 0), ()
+
+
+def _curved_footprint_class(indices, corners, project, priority, minimum):
+    # Bisect the terrain perimeter and sum the unsigned areas swept by
+    # corresponding source chords. Alternating curvature cannot cancel here.
+    previous_sweep = None
+    previous_tie = ()
+    while True:
+        end = np.roll(corners, -1, axis=0)
+        midpoint = corners + (end - corners) / 2
+        # Project the whole outline together so the domain check sees jumps
+        # between original vertices and added points as well as between edges.
+        pixels, coordinate_spacing = project(np.vstack((corners, midpoint)))
+        boundary, middle = np.split(pixels, 2)
+        chord = np.roll(boundary, -1, axis=0) - boundary
+        delta = middle - boundary
+        sweep = fsum(abs(chord[:, 0] * delta[:, 1] - chord[:, 1] * delta[:, 0])) / 2
+        refined = np.stack((boundary, middle), axis=1).reshape(-1, 2)
+        coverage = _polygon_coverage(indices, [tuple(point) for point in refined])
+
+        # An ordinate rounded by one representable step can change the area
+        # by at most that displacement times the outline length.
+        length = fsum(np.abs(np.roll(refined, -1, axis=0) - refined).ravel())
+        precision = coordinate_spacing * length
+        rounded, tie = _rounded_vote(coverage, priority, minimum, precision)
+        if sweep <= precision:
+            return rounded
+
+        if previous_sweep is not None and sweep <= previous_sweep / 2:
+            # For a smooth boundary, bisecting each chord reduces the leading
+            # area error by four. Wait for geometric convergence and use the
+            # full last swept area as the residual estimate.
+            candidates = priority
+            if priority or not coverage:
+                deviation = np.max(np.abs(delta - chord / 2))
+                bounds = np.array([np.floor(np.min(refined, axis=0) - deviation),
+                                   np.ceil(np.max(refined, axis=0) + deviation)])
+                (x0, y0), (x1, y1) = np.clip(bounds, 0, indices.shape[::-1]).astype(np.int64)
+                possible = indices[y0:y1, x0:x1]
+                if not coverage and not possible.any():
+                    return 0
+                candidates = tuple(index for index in priority if (possible == index).any())
+            winner = _resolved_vote(coverage, candidates, minimum, sweep)
+            if winner is not None:
+                return winner
+            # A vote can stay tied while the outline's total area changes,
+            # for example on the central meridian of Transverse Mercator.
+            # Require the same indistinguishable comparison on both outlines.
+            if tie and tie == previous_tie:
+                return rounded
+        corners = np.stack((corners, midpoint), axis=1).reshape(-1, 2)
+        previous_sweep = sweep
+        previous_tie = tie
+
+
+def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, terrain_crs, priority, minimum):
+    """Measure source-cell areas under smooth nonlinear CRS transformations."""
+    from pyproj import CRS, Transformer
+
+    source_crs = CRS(source_crs.to_wkt(version="WKT2_2019"))
+    terrain_crs = CRS(terrain_crs.to_wkt(version="WKT2_2019"))
+    operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
+    inverse = ~source
+    longitude_period = None
+    if source_crs.is_geographic:
+        longitude = next((axis for axis in source_crs.axis_info if axis.direction in ("east", "west")), None)
+        if longitude is None:
+            raise DiscontinuousFootprint("categorical source has no horizontal longitude axis")
+        longitude_period = 2 * pi / longitude.unit_conversion_factor
+
+    def project(points):
+        x, y = operation.transform(*points.T)
+        if not (np.isfinite(x).all() and np.isfinite(y).all()):
+            raise DiscontinuousFootprint("categorical footprint leaves the projection domain")
+        if longitude_period is not None and np.ptp(x) > longitude_period / 2:
+            raise DiscontinuousFootprint("categorical footprint crosses a longitude seam")
+        pixels = np.column_stack(inverse * (x, y))
+        if not np.isfinite(pixels).all():
+            raise DiscontinuousFootprint("categorical footprint exceeds the source coordinate range")
+        # Source coordinates are rounded before the inverse affine subtracts
+        # the raster origin. Propagate that rounding through the pixel units.
+        sx = np.max(np.spacing(np.abs(x)))
+        sy = np.max(np.spacing(np.abs(y)))
+        spacing = max(abs(inverse.a) * sx + abs(inverse.b) * sy + np.spacing(abs(inverse.c)),
+                      abs(inverse.d) * sx + abs(inverse.e) * sy + np.spacing(abs(inverse.f)))
+        return pixels, spacing + np.max(np.spacing(np.abs(pixels)))
+
+    height, width = shape
+    for step, result in _level_grids(shape):
+        for row, col in np.ndindex(result.shape):
+            top, left = row * step, col * step
+            bottom, right = min(top + step, height), min(left + step, width)
+            corners = np.array([terrain * (x, y) for x, y in
+                                ((left, top), (right, top), (right, bottom), (left, bottom))])
+            result[row, col] = _curved_footprint_class(indices, corners, project, priority, minimum)
+        yield result

@@ -378,6 +378,66 @@ def test_area_majority_uses_exact_utm_false_origin_coverage(epsg, origin_y, fals
         np.testing.assert_array_equal(levels[-1], [[1]])
 
 
+@pytest.mark.parametrize("epsg,transform,marked_class,expected_base,expected_mip", [
+    (
+        32630, (81131.11606062943, 27043.705353543144, 527042.735836588,
+                83545.32383378065, -167090.6476675613, 6762890.55270315),
+        "diagonal", [[2, 2], [2, 2]], 2,
+    ),
+    (
+        3413, (83974.05277184016, 27991.350923946717, 2167032.1040550205,
+               86283.47701426591, -172566.95402853182, -2364900.557245274),
+        "west", [[2, 1], [2, 1]], 1,
+    ),
+])
+def test_area_majority_curved_source_footprints(epsg, transform, marked_class, expected_base, expected_mip):
+    from forge3d._map_scene_rasters import categorical_overlay_indices
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import Affine, from_origin
+
+    y, x = np.indices((8, 8))
+    class_two = x + y < 8 if marked_class == "diagonal" else x < 2
+    values = np.where(class_two, 2, 1).astype(np.uint8)
+    layer = f3d.RasterOverlay("cover", data={"array": values, "info": {
+        "crs_authority": {"name": "EPSG", "code": 4326}, "width": 8, "height": 8,
+        "transform": tuple(from_origin(-4, 64, 1, 1)),
+    }}, style=f3d.CategoricalRasterStyle({1: PALETTE[0][0], 2: PALETTE[0][1]}, display_sampling="area_majority"))
+    base, levels = categorical_overlay_indices(
+        layer, {"crs": f"EPSG:{epsg}", "width": 2, "height": 2, "transform": Affine(*transform)}, "area",
+    )
+    # Independent clipping in longitude and latitude gives class areas
+    # 1.236736/1.294869 for the UTM cell and 4.859428/4.033289 for the polar mip.
+    np.testing.assert_array_equal(base, expected_base)
+    np.testing.assert_array_equal(levels[0], [[expected_mip]])
+
+
+@pytest.mark.parametrize("priority,expected", [((), 1), ((2,), 2)])
+def test_area_majority_curved_central_meridian_tie(priority, expected):
+    from forge3d._map_scene_rasters import categorical_overlay_indices
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import from_origin
+
+    values = np.tile(np.array([1, 1, 2, 2], dtype=np.uint8), (4, 1))
+    options = {"priority_classes": priority, "priority_min_coverage": 0.5} if priority else {}
+    layer = f3d.RasterOverlay("cover", data={"array": values, "info": {
+        "crs_authority": {"name": "EPSG", "code": 4326}, "width": 4, "height": 4,
+        "transform": tuple(from_origin(-5, 63, 1, 1)),
+    }}, style=f3d.CategoricalRasterStyle({1: PALETTE[0][0], 2: PALETTE[0][1]},
+                                         display_sampling="area_majority", **options))
+    # UTM zone 30 reflects evenly about 500 km east and longitude 3 W.
+    # The destination cell covers the same source area on both sides.
+    base, levels = categorical_overlay_indices(
+        layer, {"crs": "EPSG:32630", "width": 1, "height": 1,
+                "transform": from_origin(420000, 6850000, 160000, 120000)}, "area",
+    )
+    np.testing.assert_array_equal(base, [[expected]])
+    assert not levels
+
+
 def test_area_majority_priority_uses_full_valid_coverage_and_declared_order():
     from forge3d._map_scene_rasters import categorical_overlay_indices, categorical_sampling_evidence
 

@@ -378,6 +378,48 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
 
 
 @pytest.mark.gpu_lane
+def test_categoria_curved_utm_source_areas_drive_colour_and_id(tmp_path):
+    from forge3d.alignment import _require_rasterio
+
+    adapter = _adapter()
+    rasterio = _require_rasterio()
+    from rasterio.transform import Affine, from_origin
+
+    crs = "EPSG:32630"
+    transform = Affine(81131.11606062943, 27043.705353543144, 527042.735836588,
+                       83545.32383378065, -167090.6476675613, 6762890.55270315)
+    y, x = np.indices((8, 8))
+    source = np.where(x + y < 8, 2, 1).astype(np.uint8)
+    source_path = tmp_path / "wgs84-classes.tif"
+    with rasterio.open(source_path, "w", driver="GTiff", width=8, height=8, count=1, dtype=source.dtype,
+                       crs="EPSG:4326", transform=from_origin(-4, 64, 1, 1)) as dst:
+        dst.write(source, 1)
+
+    palette = {1: (230, 30, 30, 255), 2: (20, 50, 230, 255)}
+    scene = f3d.MapScene(
+        terrain=f3d.TerrainSource(data=np.zeros((2, 2), dtype=np.float32), crs=crs,
+                                 metadata={"width": 2, "height": 2, "transform": transform.to_gdal()}),
+        layers=[f3d.RasterOverlay("cover", path=str(source_path), crs="EPSG:4326",
+                 metadata={"crs_policy": "explicit_transform"},
+                 style=f3d.CategoricalRasterStyle(palette, display_sampling="area_majority"))],
+        camera=f3d.OrbitCamera(distance=150, azimuth_deg=-90, elevation_deg=60),
+        lighting=f3d.LightingPreset(name="daylight", settings={
+            "unlit_albedo": True, "cli_params": {"camera_mode": "screen"},
+        }),
+        output=f3d.OutputSpec(width=64, height=64, aovs=("class_id",)),
+    )
+    rgba = _render(scene, tmp_path / "result.png")
+    ids, valid = _class_ids(scene)
+    # The independently clipped source areas make class 2 the winner in
+    # every footprint, including the lower-right cell that GDAL misclassified.
+    assert valid.all()
+    np.testing.assert_array_equal(ids, 2)
+    counts = _palette_counts(rgba, ids, valid, palette)
+    assert counts == {"valid": 4096, "matched": 4096, "mismatched": 0, "palette_without_id": 0}
+    _record_reproduction(tmp_path, adapter, scene, counts)
+
+
+@pytest.mark.gpu_lane
 def test_categoria_masked_int64_renders_and_exports_both_classes(tmp_path):
     adapter = _adapter()
     low = 1 << 53

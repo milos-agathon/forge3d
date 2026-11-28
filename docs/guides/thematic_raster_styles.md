@@ -72,8 +72,9 @@ different axis metadata. Comparing distinct CRS descriptions uses PROJ from
   the `raster` extra. Rotated Web Mercator terrain over an axis-aligned WGS84
   source grid uses numerical source-area integration within the longitude
   wrap, including equivalent frames with different units or false origins.
-  Other CRS operations use GDAL's area-weighted warp for each class
-  and level. On already
+  Other smooth CRS transformations refine and clip each footprint in the
+  original grid. Discontinuous footprints use GDAL's area-weighted warp
+  for each class and level. On already
 aligned grids, each cell contributes one vote. The class
 with the most coverage wins, with the lowest source ID breaking ties. A
 footprint with no valid coverage is nodata.
