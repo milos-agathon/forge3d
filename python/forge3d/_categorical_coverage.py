@@ -3,8 +3,9 @@
 from collections import defaultdict
 from fractions import Fraction
 from itertools import pairwise
-from math import ceil, cosh, exp, floor, fsum, lcm, pi, radians, sqrt
+from math import ceil, copysign, cos, cosh, exp, floor, fsum, lcm, pi, radians, sin, sqrt
 import re
+from typing import NamedTuple
 
 import numpy as np
 
@@ -593,14 +594,24 @@ def _cylindrical_latitude_support(operation, source, shape):
     return sorted(latitudes)
 
 
-def _equatorial_orthographic_chart(terrain, source):
+class _SphericalOrthographicChart(NamedTuple):
+    origin: np.ndarray
+    radii: np.ndarray
+    central_lon: float
+    longitude_unit: float
+    latitude_unit: float
+    sin_centre: float
+    cos_centre: float
+
+
+def _spherical_orthographic_chart(terrain, source):
     conversion = terrain.coordinate_operation
     if (not source.is_geographic or conversion is None or conversion.method_auth_name != "EPSG"
             or conversion.method_code != "9840" or terrain.ellipsoid.inverse_flattening
             or not terrain.geodetic_crs.equals(source, ignore_axis_order=True)):
         return None
     params = {p.code: p.value * p.unit_conversion_factor for p in conversion.params}
-    if params.get("8801") != 0 or not {"8802", "8806", "8807"}.issubset(params):
+    if not {"8801", "8802", "8806", "8807"}.issubset(params):
         return None
     linear_units = {axis.direction: axis.unit_conversion_factor for axis in terrain.axis_info}
     angular_units = {axis.direction: axis.unit_conversion_factor for axis in source.axis_info}
@@ -609,12 +620,15 @@ def _equatorial_orthographic_chart(terrain, source):
     metres = np.array([linear_units["east"], linear_units["north"]])
     origin = np.array([params["8806"], params["8807"]]) / metres
     radii = terrain.ellipsoid.semi_major_metre / metres
-    return origin, radii, params["8802"], angular_units["east"], angular_units["north"]
+    latitude = params["8801"]
+    cos_centre = 0.0 if abs(latitude) == pi / 2 else cos(latitude)
+    return _SphericalOrthographicChart(origin, radii, params["8802"], angular_units["east"],
+                                       angular_units["north"], sin(latitude), cos_centre)
 
 
-def _orthographic_footprint(corners, origin, radii):
+def _orthographic_footprint(corners, chart, pole=None):
     """Expose each intersection with the visible disk to perimeter refinement."""
-    local = (corners - origin) / radii
+    local = (corners - chart.origin) / chart.radii
     if np.all(np.sum(local * local, axis=1) < 1):
         return corners
     polygon = list(map(tuple, local))
@@ -642,20 +656,37 @@ def _orthographic_footprint(corners, origin, radii):
     centre_sides = edges[:, 1] * points[:, 0] - edges[:, 0] * points[:, 1]
     if not intersects and not (np.all(centre_sides >= 0) or np.all(centre_sides <= 0)):
         return None
-    return np.asarray(vertices) * radii + origin
+    vertices = np.asarray(vertices)
+    result = vertices * chart.radii + chart.origin
+    if pole is not None:
+        local_pole = (pole - chart.origin) / chart.radii
+        result[np.all(vertices == local_pole, axis=1)] = pole
+    return result
 
 
 def _orthographic_source_coordinates(points, chart):
-    origin, radii, central_lon, longitude_unit, latitude_unit = chart
-    x, y = ((points - origin) / radii).T
+    x, y = ((points - chart.origin) / chart.radii).T
     y = np.clip(y, -1, 1)
     extent = np.sqrt((1 - y) * (1 + y))
-    # At a fixed northing, the equatorial inverse is monotone in easting.
-    # Saturated parts of the outline follow the horizon meridian. The
-    # signed limits also trace the full visible longitude at the pole.
-    sine = np.divide(x, extent, out=np.sign(x), where=extent != 0)
-    longitude = (central_lon + np.arcsin(np.clip(sine, -1, 1))) / longitude_unit
-    return longitude, np.arcsin(y) / latitude_unit
+    if chart.sin_centre == 0:
+        # The signed limits at the equatorial horizon's two poles trace the
+        # full visible longitude along the pole row.
+        sine = np.divide(x, extent, out=np.sign(x), where=extent != 0)
+        longitude = np.arcsin(np.clip(sine, -1, 1))
+        latitude = np.arcsin(y)
+    else:
+        x = np.clip(x, -extent, extent)
+        depth = np.sqrt((extent - np.abs(x)) * (extent + np.abs(x)))
+        along_meridian = depth * chart.cos_centre - y * chart.sin_centre
+        north = y * chart.cos_centre + depth * chart.sin_centre
+        longitude = np.arctan2(x, along_meridian)
+        latitude = np.arctan2(north, np.hypot(x, along_meridian))
+    return (chart.central_lon + longitude) / chart.longitude_unit, latitude / chart.latitude_unit
+
+
+def _orthographic_pole_longitudes(directions, chart):
+    x, y = (directions / chart.radii).T
+    return (chart.central_lon + np.arctan2(x, -y / chart.sin_centre)) / chart.longitude_unit
 
 
 def _outline_touching_pole(lattice, terrain, pole_cell, pole):
@@ -683,7 +714,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     source_crs = CRS(source_crs.to_wkt(version="WKT2_2019"))
     terrain_crs = CRS(terrain_crs.to_wkt(version="WKT2_2019"))
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
-    orthographic = _equatorial_orthographic_chart(terrain_crs, source_crs)
+    orthographic = _spherical_orthographic_chart(terrain_crs, source_crs)
     inverse = ~source
     x_period = None
     pole_latitudes = None
@@ -714,7 +745,16 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     inverse_terrain = ~terrain
     boundary_poles = []
     conversion = terrain_crs.coordinate_operation
-    if (pole_latitudes is not None and conversion is not None and conversion.method_auth_name == "EPSG"
+    if orthographic is not None and orthographic.sin_centre:
+        sign = copysign(1.0, orthographic.sin_centre)
+        pole = tuple(orthographic.origin + orthographic.radii * [0, sign * orthographic.cos_centre])
+        frame = terrain_to_source_pixels(terrain, Affine.translation(*pole))
+        pole_cell = frame[2], frame[5]
+        latitude = sign * (pi / 2) / orthographic.latitude_unit
+        boundary_poles.append((pole_cell, pole, latitude))
+        terrain_poles = np.full((2, 2), np.inf)
+        terrain_poles[int(sign > 0)] = pole_cell
+    elif (pole_latitudes is not None and conversion is not None and conversion.method_auth_name == "EPSG"
             and conversion.method_code in ("9810", "9829", "9830")):
         # The finite pole of polar stereographic has a single projected
         # position, independent of the longitude supplied to the inverse.
@@ -744,13 +784,17 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
             at_pole = np.flatnonzero(np.all(points == pole, axis=1))
             # Unwrap both one-sided limits around the interior ray. The
             # interior determines the correct half turn for a straight edge.
-            ends = x[[at_pole[0] - 1, at_pole[-1] + 1]]
+            neighbours = [at_pole[0] - 1, at_pole[-1] + 1]
+            if orthographic is not None:
+                ends = _orthographic_pole_longitudes(points[neighbours] - pole, orthographic)
+            else:
+                ends = x[neighbours]
             half = x_period / 2
             around_interior = interior_longitude + (ends - interior_longitude + half) % x_period - half
             x[at_pole] = np.linspace(*around_interior, num=at_pole.size)
             y[at_pole] = latitude
         closure = None
-        if x_period is not None and orthographic is None:
+        if x_period is not None and (orthographic is None or orthographic.sin_centre):
             closed = np.unwrap(np.r_[x, x[0]], period=x_period)
             x = closed[:-1]
             winding = round((closed[-1] - closed[0]) / x_period)
@@ -794,15 +838,18 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
                 if (left <= px <= right and top <= py <= bottom
                         and (px in (left, right) or py in (top, bottom))):
                     corners = _outline_touching_pole(lattice, terrain, (px, py), pole)
-                    interior_longitude, _ = operation.transform(*(
-                        terrain * ((left + right) / 2, (top + bottom) / 2)
-                    ))
+                    centre = terrain * ((left + right) / 2, (top + bottom) / 2)
+                    if orthographic is not None:
+                        interior_longitude = _orthographic_pole_longitudes(np.asarray(centre) - pole, orthographic)
+                    else:
+                        interior_longitude, _ = operation.transform(*centre)
                     boundary_pole = pole, latitude, interior_longitude
                     break
             if boundary_pole is None:
                 corners = np.array([terrain * corner for corner in lattice])
             if orthographic is not None:
-                corners = _orthographic_footprint(corners, *orthographic[:2])
+                pole = boundary_pole[0] if boundary_pole is not None else None
+                corners = _orthographic_footprint(corners, orthographic, pole)
                 if corners is None:
                     continue
             if latitude_support is not None and np.max(np.abs(corners[:, 1])) > latitude_limit:
