@@ -177,10 +177,11 @@ hashes.
 
 The [Swiss camera fixture](../../tests/fixtures/categoria/swiss_cameras.json)
 records the oblique and near-nadir tracks and their controlled aliasing
-comparison. The [controlled flyover record](../../tests/fixtures/categoria/alias_control_evidence.json)
+comparison. The [flyover record](../../tests/fixtures/categoria/ordered_flyover_evidence.json)
 includes frame hashes, switch counts and per-class area shares. Run each side
-with its own staged extension and the same `--track`. The comparison saves
-the measured counts in `comparison.json` and exits with an error if a gate fails.
+with its own staged extension and the same `--track`. The comparison records
+whether the continuous PNG files are byte-identical in `comparison.json`
+and exits with an error if a gate fails.
 
 ```text
 python tests/test_categoria_gpu.py before artifacts/categoria/baseline --track oblique

@@ -1062,7 +1062,10 @@ def compare_flyovers(before, after):
     default_rgba = np.load(after / "nearest-rgba.npy", allow_pickle=False)
     assert old_rgba.shape == default_rgba.shape
     default_mismatch = int(np.count_nonzero(np.any(old_rgba != default_rgba, axis=-1)))
-    with Image.open(before / "continuous.png") as source, Image.open(after / "continuous.png") as result:
+    before_continuous = before / "continuous.png"
+    after_continuous = after / "continuous.png"
+    continuous_png_byte_identical = before_continuous.read_bytes() == after_continuous.read_bytes()
+    with Image.open(before_continuous) as source, Image.open(after_continuous) as result:
         assert source.size == result.size and source.mode == result.mode
         continuous_mismatch = int(np.count_nonzero(np.any(np.asarray(source) != np.asarray(result), axis=-1)))
 
@@ -1091,6 +1094,7 @@ def compare_flyovers(before, after):
     report = {
         "default_pixel_mismatches": default_mismatch,
         "continuous_pixel_mismatches": continuous_mismatch,
+        "continuous_png_byte_identical": continuous_png_byte_identical,
         "consecutive_pixel_pairs": count,
         "nearest_changes": old_changes, "nearest_change_rate": old_changes / count,
         "area_majority_changes": new_changes, "area_majority_change_rate": new_changes / count,
@@ -1119,6 +1123,7 @@ def compare_flyovers(before, after):
         report["motion_render_evidence"] = current["motion_render_evidence"]
     (after / "comparison.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     assert default_mismatch == continuous_mismatch == 0, report
+    assert continuous_png_byte_identical, report
     assert new_changes < old_changes, report
     assert new_valid_changes < old_valid_changes, (
         f"named-class changes on {valid_count} jointly valid pairs must fall below "
