@@ -381,7 +381,7 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
 @pytest.mark.gpu_lane
 @pytest.mark.parametrize("fixture", [
     "interior", "antimeridian", "projected-antimeridian", "world-mercator-antimeridian",
-    "equidistant-antimeridian", "equal-area-antimeridian", "pole", "pole-boundary",
+    "equidistant-antimeridian", "equal-area-antimeridian", "pole", "pole-boundary", "mercator-domain",
 ])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
@@ -434,6 +434,16 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         source = np.tile(np.array([1, 1, 2, 2], dtype=np.uint8), (4, 1))
         # The outer columns touch the source pole from opposite half planes.
         expected = np.array([[2, 1], [2, 1]])
+    elif fixture == "mercator-domain":
+        from pyproj import Transformer
+
+        crs, source_crs = "EPSG:4326", "EPSG:3857"
+        transform = from_origin(0, 92, 1, 8)
+        project = Transformer.from_crs(crs, source_crs, always_xy=True)
+        (cell_x, _), (bottom, top) = project.transform([1, 0], [75, 89])
+        source_transform = from_origin(0, top, cell_x, (top - bottom) / 8)
+        source = np.tile(np.array([1, 1, 1, 2, 2, 2, 2, 2], dtype=np.uint8)[:, None], (1, 2))
+        expected = np.array([[1, 1], [2, 2]])
     else:
         crs = "EPSG:32630"
         transform = Affine(81131.11606062943, 27043.705353543144, 527042.735836588,

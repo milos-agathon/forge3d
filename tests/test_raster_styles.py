@@ -526,6 +526,34 @@ def test_area_majority_keeps_full_longitude_coverage_at_the_coarsest_level():
     np.testing.assert_array_equal(coarse, [[2]])
 
 
+@pytest.mark.parametrize("hemisphere", [1, -1], ids=["north", "south"])
+def test_area_majority_clips_cells_to_finite_mercator_source_coverage(hemisphere):
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import Affine
+    from pyproj import Transformer
+
+    project = Transformer.from_crs(4326, 3857, always_xy=True)
+    (cell_x, _), (bottom, top) = project.transform([1, 0], [75, 89])
+    values = np.tile(np.array([1, 1, 1, 2, 2, 2, 2, 2], dtype=np.uint32)[:, None], (1, 2))
+    source = Affine(cell_x, 0, 0, 0, -hemisphere * (top - bottom) / 8, hemisphere * top)
+    terrain = Affine(1, 0, 0, 0, -8 * hemisphere, 92 * hemisphere)
+    web, geographic = map(categorical_crs, ("EPSG:3857", "EPSG:4326"))
+
+    # Analytic intersections of the northing bands give class 1 a majority
+    # over 84–89° and class 2 a majority over the full 76–89° footprint.
+    base, coarse = nonlinear_categorical_levels(values, (2, 2), source, terrain, web, geographic, (), None)
+    np.testing.assert_array_equal(base, [[1, 1], [2, 2]])
+    np.testing.assert_array_equal(coarse, [[2]])
+    empty, = nonlinear_categorical_levels(
+        values, (1, 1), source, Affine(1, 0, 0, 0, -4 * hemisphere, 94 * hemisphere),
+        web, geographic, (), None,
+    )
+    np.testing.assert_array_equal(empty, [[0]])
+
+
 def test_area_majority_zero_threshold_priority_still_requires_coverage():
     from forge3d._map_scene_rasters import categorical_overlay_indices
     from forge3d.alignment import _require_rasterio

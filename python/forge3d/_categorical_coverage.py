@@ -578,6 +578,21 @@ def _split_geographic_edges(corners, longitude_period):
     ])
 
 
+def _cylindrical_latitude_support(operation, source, shape):
+    """Find the geographic latitude interval of a finite source raster."""
+    from pyproj.enums import TransformDirection
+
+    height, width = shape
+    northing = [source.d * col + source.e * row + source.f
+                for col, row in ((0, 0), (width, 0), (width, height), (0, height))]
+    # With a shared geodetic CRS, longitude has no effect on the northing
+    # of these cylindrical projections.
+    easting, _ = operation.transform(0, 0)
+    _, latitudes = operation.transform([easting, easting], [min(northing), max(northing)],
+                                       direction=TransformDirection.INVERSE)
+    return sorted(latitudes)
+
+
 def _outline_touching_pole(lattice, terrain, pole_cell, pole):
     """Duplicate the pole to represent the two ends of its longitude arc."""
     corners = []
@@ -619,10 +634,17 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
         x_period = _cylindrical_x_period(source_crs)
     period_step = None if x_period is None else x_period * np.array([inverse.a, inverse.d])
     terrain_period = None
+    latitude_support = None
     if x_period is not None and source_crs.is_projected and terrain_crs.is_geographic:
         longitude = next((axis for axis in terrain_crs.axis_info if axis.direction in ("east", "west")), None)
         if longitude is not None:
             terrain_period = 2 * pi / longitude.unit_conversion_factor
+        latitude = next((axis for axis in terrain_crs.axis_info if axis.direction in ("north", "south")), None)
+        if latitude is not None and source_crs.geodetic_crs.equals(terrain_crs, ignore_axis_order=True):
+            latitude_limit = (pi / 2) / latitude.unit_conversion_factor
+            south, north = _cylindrical_latitude_support(operation, source, indices.shape)
+            if -latitude_limit < south < north < latitude_limit:
+                latitude_support = south, north
     inverse_terrain = ~terrain
     boundary_poles = []
     conversion = terrain_crs.coordinate_operation
@@ -711,6 +733,15 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
                     break
             if boundary_pole is None:
                 corners = np.array([terrain * corner for corner in lattice])
+            if latitude_support is not None and np.max(np.abs(corners[:, 1])) > latitude_limit:
+                # Clip the valid part in the authored geographic chart
+                # before transforming vertices outside the projection domain.
+                south, north = latitude_support
+                polygon = _clip(_clip(list(map(tuple, corners)), 1, south, 1), 1, north, -1)
+                if len(polygon) < 3:
+                    continue
+                corners = np.asarray(polygon)
+                corners[:, 1] = np.clip(corners[:, 1], south, north)
             if terrain_period is not None and np.ptp(corners[:, 0]) >= terrain_period / 2:
                 transform_coordinates(corners)
                 corners = _split_geographic_edges(corners, terrain_period)

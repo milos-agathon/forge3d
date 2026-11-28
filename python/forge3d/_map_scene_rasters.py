@@ -24,13 +24,13 @@ def categorical_sampling_evidence(layer):
         "layer_id": str(layer.layer_id),
         "policy": "area_majority",
         "storage": categorical_storage(layer),
-        "version": 21,
+        "version": 22,
         "coverage": "valid original source cells independently at each level",
         "georeferenced_alignment": (
             "exact overlap for proven affine CRS operations; source-area quadrature for supported rotated "
             "WGS84 to Web Mercator footprints; adaptive source-coordinate coverage for smooth nonlinear "
             "footprints, including geographic and supported cylindrical source wraps, enclosed geographic poles, "
-            "and poles on polar stereographic cell boundaries; "
+            "poles on polar stereographic cell boundaries, and finite cylindrical latitude support; "
             "GDAL area-weighted warp for discontinuities"
         ),
         "tie_break": "lowest class ID",
