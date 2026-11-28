@@ -14,7 +14,7 @@
 //                 src/path_tracing/hybrid_compute/terrain_heightfield.rs
 
 use super::terrain_checkpoint::{StateResource, TerrainCheckpoint};
-use super::terrain_categorical::{category_kernel, TerrainCategoricalAlbedo};
+use super::terrain_categorical::TerrainCategoricalAlbedo;
 use super::terrain_heightfield::{AlbedoSampling, TerrainPtScene};
 use super::*;
 use crate::core::atmosphere::AETHER_RADIOMETRIC_SCALE_MAX;
@@ -1272,7 +1272,7 @@ impl HybridPathTracer {
             Some(scene) => super::sdf_scene::specialize(scene)?,
             None => crate::shader_sources::hybrid_kernel(),
         };
-        let categorical_source = category_kernel(source.clone(), albedo.unlit)?;
+        let categorical_source = crate::shader_sources::hybrid_categorical_terrain(source.clone(), albedo.unlit)?;
         let run = Self::new_with_source(source)?
             .render_terrain_reference_inner(desc, None, None, Some((albedo, &categorical_source)))?;
         let indices = run.class_indices.ok_or_else(|| RenderError::Render("traced categorical class output is unavailable".into()))?;

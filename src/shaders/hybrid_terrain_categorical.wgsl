@@ -59,12 +59,28 @@ fn terrain_class_for_hit(pixel: vec2<u32>, hit: HybridHitResult) -> TracedTerrai
         let footprint_y = terrain_class_footprint(generate_camera_ray(pixel, vec2<f32>(0.0, 1.0)), hit);
         footprint = max(footprint_x, footprint_y);
     }
-    let mip = min(firstLeadingBit(u32(max(1.0, footprint))), textureNumLevels(terrain_class_tex) - 1u);
     let position = det_div2(hit.point.xz - terrain.origin_spacing.xy, terrain.origin_spacing.zw) + vec2<f32>(0.5);
     let cell = vec2<u32>(clamp(position, vec2<f32>(0.0), vec2<f32>(terrain.dims.xy - vec2<u32>(1u))));
-    let id = textureLoad(terrain_class_tex, vec2<i32>(cell >> vec2<u32>(mip)), i32(mip)).r;
-    let palette_width = textureDimensions(terrain_class_palette).x;
-    let rgba = textureLoad(terrain_class_palette, vec2<i32>(i32(id % palette_width), i32(id / palette_width)), 0);
+    return terrain_class_sample(cell, footprint);
+}
+
+fn terrain_class_sample(cell: vec2<u32>, footprint: f32) -> TracedTerrainClass {
+    // The highest possible u32 mip exponent is 31. Bound the float before
+    // conversion without changing the exponent of any in-range footprint.
+    let footprint_cells = u32(clamp(footprint, 1.0, 0x1p31f));
+    let mip = min(firstLeadingBit(footprint_cells), textureNumLevels(terrain_class_tex) - 1u);
+    let level = i32(mip);
+    let last = textureDimensions(terrain_class_tex, level) - vec2<u32>(1u);
+    let coord = clamp(vec2<u32>(cell.x >> mip, cell.y >> mip), vec2<u32>(0u), last);
+    let id = textureLoad(terrain_class_tex, coord, level).r;
+    let palette_dims = textureDimensions(terrain_class_palette);
+    let palette_width = palette_dims.x;
+    let row = id / palette_width;
+    if row >= palette_dims.y {
+        return TracedTerrainClass(0u, vec3<f32>(0.0));
+    }
+    let swatch = clamp(vec2<u32>(id % palette_width, row), vec2<u32>(0u), palette_dims - vec2<u32>(1u));
+    let rgba = textureLoad(terrain_class_palette, swatch, 0);
     if rgba.a < 1.0 {
         return TracedTerrainClass(0u, vec3<f32>(0.0));
     }
@@ -73,5 +89,5 @@ fn terrain_class_for_hit(pixel: vec2<u32>, hit: HybridHitResult) -> TracedTerrai
 
 fn terrain_class_display(rgb: vec3<f32>) -> vec3<f32> {
     let display = det_barrier3(1.055 * det_pow3(rgb, vec3<f32>(1.0 / 2.4))) - 0.055;
-    return select(12.92 * rgb, display, rgb > vec3<f32>(0.0031308));
+    return clamp(select(12.92 * rgb, display, rgb > vec3<f32>(0.0031308)), vec3<f32>(0.0), vec3<f32>(1.0));
 }

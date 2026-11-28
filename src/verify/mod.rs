@@ -42,6 +42,20 @@ const fn determinism_target(entry: &'static str) -> Target {
 
 const PROVEN_TARGETS: &[Target] = &[
     Target {
+        module: "hybrid_terrain_categorical",
+        path: "src/shaders/hybrid_terrain_categorical.wgsl",
+        entry: "terrain_class_sample",
+        contract: "shaders/contracts/hybrid_terrain_categorical.toml",
+        kind: "lemma",
+    },
+    Target {
+        module: "hybrid_terrain_categorical",
+        path: "src/shaders/hybrid_terrain_categorical.wgsl",
+        entry: "terrain_class_display",
+        contract: "shaders/contracts/hybrid_terrain_categorical.toml",
+        kind: "lemma",
+    },
+    Target {
         module: "terrain_masked_patch",
         path: "src/shaders/hybrid_terrain_traversal.wgsl",
         entry: "terrain_patch_coeff",
@@ -502,6 +516,10 @@ fn load_target_source(target: Target) -> anyhow::Result<String> {
             Ok(crate::shader_sources::terrain())
         }
         "hybrid_terrain_traversal" | "terrain_masked_patch" => Ok(crate::shader_sources::hybrid_kernel()),
+        "hybrid_terrain_categorical" => Ok(crate::shader_sources::hybrid_categorical_terrain(
+            crate::shader_sources::hybrid_kernel(),
+            true,
+        )?),
         "tonemap_common" => Ok(format!(
             "{}\n{}",
             include_str!("../shaders/includes/determinism.wgsl"),
@@ -543,6 +561,9 @@ fn embedded_contract(path: &str) -> Option<&'static str> {
         }
         "shaders/contracts/hybrid_terrain_traversal.toml" => {
             include_str!("../../shaders/contracts/hybrid_terrain_traversal.toml")
+        }
+        "shaders/contracts/hybrid_terrain_categorical.toml" => {
+            include_str!("../../shaders/contracts/hybrid_terrain_categorical.toml")
         }
         "shaders/contracts/masked_height.toml" => include_str!("../../shaders/contracts/masked_height.toml"),
         "shaders/contracts/viewer_masked_grid.toml" => include_str!("../../shaders/contracts/viewer_masked_grid.toml"),
@@ -1244,6 +1265,38 @@ mod tests {
             .alarms
             .iter()
             .any(|alarm| alarm.kind == "possible_nan_or_inf"));
+    }
+
+    #[test]
+    fn traced_categorical_texture_bounds_are_required() {
+        let target = PROVEN_TARGETS
+            .iter()
+            .find(|target| target.entry == "terrain_class_sample")
+            .copied()
+            .unwrap();
+        let source = load_target_source(target).unwrap();
+        assert_eq!(verify_target(target, None).unwrap().proof_status, "proven");
+        for (guarded, unguarded) in [
+            (
+                "textureLoad(terrain_class_tex, coord, level)",
+                "textureLoad(terrain_class_tex, cell, level)",
+            ),
+            (
+                "textureLoad(terrain_class_palette, swatch, 0)",
+                "textureLoad(terrain_class_palette, vec2<u32>(id % palette_width, row), 0)",
+            ),
+        ] {
+            assert_eq!(source.matches(guarded).count(), 1);
+            let mutant = verify_source(
+                target.module,
+                target.path,
+                target.entry,
+                &source.replace(guarded, unguarded),
+                target.contract,
+            );
+            assert_eq!(mutant.proof_status, "unproven");
+            assert!(mutant.alarms.iter().any(|alarm| alarm.kind == "possible_oob"));
+        }
     }
 
     #[test]
