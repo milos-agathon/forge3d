@@ -73,7 +73,8 @@ different axis metadata. Comparing distinct CRS descriptions uses PROJ from
   source grid uses numerical source-area integration within the longitude
   wrap, including equivalent frames with different units or false origins.
   Other smooth CRS transformations refine and clip each footprint in the
-  original grid. Discontinuous footprints use GDAL's area-weighted warp
+  original grid, unwrapping longitude where a footprint crosses the
+  antimeridian. Discontinuous footprints use GDAL's area-weighted warp
   for each class and level. On already
 aligned grids, each cell contributes one vote. The class
 with the most coverage wins, with the lowest source ID breaking ties. A

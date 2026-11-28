@@ -378,21 +378,35 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
 
 
 @pytest.mark.gpu_lane
-def test_categoria_curved_utm_source_areas_drive_colour_and_id(tmp_path):
+@pytest.mark.parametrize("antimeridian", [False, True], ids=["interior", "antimeridian"])
+def test_categoria_curved_utm_source_areas_drive_colour_and_id(tmp_path, antimeridian):
     from forge3d.alignment import _require_rasterio
 
     adapter = _adapter()
     rasterio = _require_rasterio()
     from rasterio.transform import Affine, from_origin
 
-    crs = "EPSG:32630"
-    transform = Affine(81131.11606062943, 27043.705353543144, 527042.735836588,
-                       83545.32383378065, -167090.6476675613, 6762890.55270315)
-    y, x = np.indices((8, 8))
-    source = np.where(x + y < 8, 2, 1).astype(np.uint8)
+    if antimeridian:
+        from rasterio.warp import transform as transform_coordinates
+
+        crs = "EPSG:32660"
+        x, y = transform_coordinates("EPSG:4326", crs, [178.5], [61])
+        transform = Affine(80000, 26700, x[0], 82800, -165600, y[0])
+        source_transform = from_origin(-180, 64, 0.5, 1)
+        source = np.tile(np.where(np.arange(720) < 360, 2, 1).astype(np.uint8), (8, 1))
+        expected = np.array([[1, 2], [1, 2]])
+    else:
+        crs = "EPSG:32630"
+        transform = Affine(81131.11606062943, 27043.705353543144, 527042.735836588,
+                           83545.32383378065, -167090.6476675613, 6762890.55270315)
+        source_transform = from_origin(-4, 64, 1, 1)
+        y, x = np.indices((8, 8))
+        source = np.where(x + y < 8, 2, 1).astype(np.uint8)
+        expected = np.array([[2, 2], [2, 2]])
     source_path = tmp_path / "wgs84-classes.tif"
-    with rasterio.open(source_path, "w", driver="GTiff", width=8, height=8, count=1, dtype=source.dtype,
-                       crs="EPSG:4326", transform=from_origin(-4, 64, 1, 1)) as dst:
+    height, width = source.shape
+    with rasterio.open(source_path, "w", driver="GTiff", width=width, height=height, count=1, dtype=source.dtype,
+                       crs="EPSG:4326", transform=source_transform) as dst:
         dst.write(source, 1)
 
     palette = {1: (230, 30, 30, 255), 2: (20, 50, 230, 255)}
@@ -410,10 +424,8 @@ def test_categoria_curved_utm_source_areas_drive_colour_and_id(tmp_path):
     )
     rgba = _render(scene, tmp_path / "result.png")
     ids, valid = _class_ids(scene)
-    # The independently clipped source areas make class 2 the winner in
-    # every footprint, including the lower-right cell that GDAL misclassified.
     assert valid.all()
-    np.testing.assert_array_equal(ids, 2)
+    np.testing.assert_array_equal(ids, expected.repeat(32, axis=0).repeat(32, axis=1))
     counts = _palette_counts(rgba, ids, valid, palette)
     assert counts == {"valid": 4096, "matched": 4096, "mismatched": 0, "palette_without_id": 0}
     _record_reproduction(tmp_path, adapter, scene, counts)

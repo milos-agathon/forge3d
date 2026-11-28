@@ -438,6 +438,57 @@ def test_area_majority_curved_central_meridian_tie(priority, expected):
     assert not levels
 
 
+@pytest.mark.parametrize("source_origin,longitude_step", [(-180, 0.5), (360, -0.5)])
+def test_area_majority_counts_both_sides_of_antimeridian(source_origin, longitude_step):
+    from forge3d._map_scene_rasters import categorical_overlay_indices
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import Affine
+    from rasterio.warp import transform
+
+    longitudes = source_origin + (np.arange(720) + 0.5) * longitude_step
+    values = np.tile(np.where(longitudes % 360 < 180, 1, 2).astype(np.uint8), (8, 1))
+    layer = f3d.RasterOverlay("cover", data={"array": values, "info": {
+        "crs_authority": {"name": "EPSG", "code": 4326}, "width": 720, "height": 8,
+        "transform": tuple(Affine(longitude_step, 0, source_origin, 0, -1, 64)),
+    }}, style=f3d.CategoricalRasterStyle({1: PALETTE[0][0], 2: PALETTE[0][1]}, display_sampling="area_majority"))
+    x, y = transform("EPSG:4326", "EPSG:32660", [178.5], [61])
+    terrain = {"crs": "EPSG:32660", "width": 2, "height": 2,
+               "transform": Affine(80000, 26700, x[0], 82800, -165600, y[0])}
+    base, levels = categorical_overlay_indices(layer, terrain, "area")
+    # Independent periodic clipping gives class-1 and class-2 total areas
+    # of 3.681001 and 6.339809 square degrees. Class 1 wins on the left.
+    np.testing.assert_array_equal(base, [[1, 2], [1, 2]])
+    np.testing.assert_array_equal(levels[0], [[2]])
+
+
+def test_area_majority_zero_threshold_priority_still_requires_coverage():
+    from forge3d._map_scene_rasters import categorical_overlay_indices
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import Affine, from_origin
+
+    values = np.ones((8, 8), dtype=np.uint8)
+    values[3, 1] = 2
+    layer = f3d.RasterOverlay("cover", data={"array": values, "info": {
+        "crs_authority": {"name": "EPSG", "code": 4326}, "width": 8, "height": 8,
+        "transform": tuple(from_origin(-4, 64, 1, 1)),
+    }}, style=f3d.CategoricalRasterStyle({1: PALETTE[0][0], 2: PALETTE[0][1]},
+                                         display_sampling="area_majority", priority_classes=(2,),
+                                         priority_min_coverage=0))
+    terrain_transform = Affine(81131.11606062943, 27043.705353543144, 527042.735836588,
+                               83545.32383378065, -167090.6476675613, 6762890.55270315)
+    terrain = {"crs": "EPSG:32630", "width": 1, "height": 1,
+               "transform": terrain_transform * Affine.translation(0, 1)}
+    base, levels = categorical_overlay_indices(layer, terrain, "area")
+    # The class-2 cell is inside the footprint's bounding box, but the
+    # independently projected outline passes more than 0.42 degrees away.
+    np.testing.assert_array_equal(base, [[1]])
+    assert not levels
+
+
 def test_area_majority_priority_uses_full_valid_coverage_and_declared_order():
     from forge3d._map_scene_rasters import categorical_overlay_indices, categorical_sampling_evidence
 

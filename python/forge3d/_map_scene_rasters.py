@@ -24,12 +24,12 @@ def categorical_sampling_evidence(layer):
         "layer_id": str(layer.layer_id),
         "policy": "area_majority",
         "storage": categorical_storage(layer),
-        "version": 16,
+        "version": 17,
         "coverage": "valid original source cells independently at each level",
         "georeferenced_alignment": (
             "exact overlap for proven affine CRS operations; source-area quadrature for supported rotated "
             "WGS84 to Web Mercator footprints; adaptive source-coordinate coverage for smooth nonlinear "
-            "footprints; GDAL area-weighted warp for discontinuities"
+            "footprints, including longitude wraps; GDAL area-weighted warp for discontinuities"
         ),
         "tie_break": "lowest class ID",
         "priority_classes": list(layer.style.priority_classes),

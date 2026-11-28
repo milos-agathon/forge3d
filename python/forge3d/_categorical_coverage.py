@@ -443,6 +443,39 @@ def _rounded_vote(coverage, priority, minimum, precision):
     return (tied[0] if tied else 0), ()
 
 
+def _source_outline_copies(outline, period_step, shape, margin=0):
+    """Return the longitude copies whose extent can touch the source grid."""
+    if period_step is None:
+        yield outline
+        return
+    lower = np.min(outline, axis=0) - margin
+    upper = np.max(outline, axis=0) + margin
+    intervals = []
+    for minimum, maximum, period, size in zip(lower, upper, period_step, shape[::-1]):
+        if period == 0:
+            if maximum < 0 or minimum > size:
+                return
+            continue
+        intervals.append(sorted((-maximum / period, (size - minimum) / period)))
+    start = ceil(max(interval[0] for interval in intervals))
+    stop = floor(min(interval[1] for interval in intervals))
+    for turn in range(start, stop + 1):
+        yield outline if turn == 0 else outline + turn * period_step
+
+
+def _outline_boundary_classes(indices, outline, margin):
+    """Find classes that could gain coverage from movement of the outline."""
+    neighbor = np.roll(outline, -1, axis=0)
+    lower = np.floor(np.minimum(outline, neighbor) - margin)
+    upper = np.ceil(np.maximum(outline, neighbor) + margin)
+    limits = indices.shape[::-1]
+    possible = set()
+    for (x0, y0), (x1, y1) in zip(np.clip(lower, 0, limits).astype(np.int64),
+                                     np.clip(upper, 0, limits).astype(np.int64)):
+        possible.update(np.unique(indices[y0:y1, x0:x1]))
+    return possible
+
+
 def _curved_footprint_class(indices, corners, project, priority, minimum):
     # Bisect the terrain perimeter and sum the unsigned areas swept by
     # corresponding source chords. Alternating curvature cannot cancel here.
@@ -453,13 +486,17 @@ def _curved_footprint_class(indices, corners, project, priority, minimum):
         midpoint = corners + (end - corners) / 2
         # Project the whole outline together so the domain check sees jumps
         # between original vertices and added points as well as between edges.
-        pixels, coordinate_spacing = project(np.vstack((corners, midpoint)))
-        boundary, middle = np.split(pixels, 2)
+        refined_corners = np.stack((corners, midpoint), axis=1).reshape(-1, 2)
+        refined, coordinate_spacing, period_step = project(refined_corners)
+        boundary, middle = refined[::2], refined[1::2]
         chord = np.roll(boundary, -1, axis=0) - boundary
         delta = middle - boundary
         sweep = fsum(abs(chord[:, 0] * delta[:, 1] - chord[:, 1] * delta[:, 0])) / 2
-        refined = np.stack((boundary, middle), axis=1).reshape(-1, 2)
-        coverage = _polygon_coverage(indices, [tuple(point) for point in refined])
+        all_areas = defaultdict(list)
+        for outline in _source_outline_copies(refined, period_step, indices.shape):
+            for index, area in _polygon_coverage(indices, [tuple(point) for point in outline]).items():
+                all_areas[index].append(area)
+        coverage = {index: fsum(parts) for index, parts in all_areas.items()}
 
         # An ordinate rounded by one representable step can change the area
         # by at most that displacement times the outline length.
@@ -476,13 +513,13 @@ def _curved_footprint_class(indices, corners, project, priority, minimum):
             candidates = priority
             if priority or not coverage:
                 deviation = np.max(np.abs(delta - chord / 2))
-                bounds = np.array([np.floor(np.min(refined, axis=0) - deviation),
-                                   np.ceil(np.max(refined, axis=0) + deviation)])
-                (x0, y0), (x1, y1) = np.clip(bounds, 0, indices.shape[::-1]).astype(np.int64)
-                possible = indices[y0:y1, x0:x1]
-                if not coverage and not possible.any():
+                possible = set(coverage)
+                for outline in _source_outline_copies(refined, period_step, indices.shape, deviation):
+                    possible.update(_outline_boundary_classes(indices, outline, deviation))
+                possible.discard(0)
+                if not coverage and not possible:
                     return 0
-                candidates = tuple(index for index in priority if (possible == index).any())
+                candidates = tuple(index for index in priority if index in possible)
             winner = _resolved_vote(coverage, candidates, minimum, sweep)
             if winner is not None:
                 return winner
@@ -491,7 +528,7 @@ def _curved_footprint_class(indices, corners, project, priority, minimum):
             # Require the same indistinguishable comparison on both outlines.
             if tie and tie == previous_tie:
                 return rounded
-        corners = np.stack((corners, midpoint), axis=1).reshape(-1, 2)
+        corners = refined_corners
         previous_sweep = sweep
         previous_tie = tie
 
@@ -505,18 +542,25 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
     inverse = ~source
     longitude_period = None
+    period_step = None
     if source_crs.is_geographic:
         longitude = next((axis for axis in source_crs.axis_info if axis.direction in ("east", "west")), None)
         if longitude is None:
             raise DiscontinuousFootprint("categorical source has no horizontal longitude axis")
         longitude_period = 2 * pi / longitude.unit_conversion_factor
+        period_step = longitude_period * np.array([inverse.a, inverse.d])
 
     def project(points):
         x, y = operation.transform(*points.T)
         if not (np.isfinite(x).all() and np.isfinite(y).all()):
             raise DiscontinuousFootprint("categorical footprint leaves the projection domain")
-        if longitude_period is not None and np.ptp(x) > longitude_period / 2:
-            raise DiscontinuousFootprint("categorical footprint crosses a longitude seam")
+        if longitude_period is not None:
+            # Close the ring while unwrapping. A full winding encloses a pole
+            # and needs a different source-coordinate boundary.
+            closed = np.unwrap(np.r_[x, x[0]], period=longitude_period)
+            if abs(closed[-1] - closed[0]) > longitude_period / 2:
+                raise DiscontinuousFootprint("categorical footprint winds around a pole")
+            x = closed[:-1]
         pixels = np.column_stack(inverse * (x, y))
         if not np.isfinite(pixels).all():
             raise DiscontinuousFootprint("categorical footprint exceeds the source coordinate range")
@@ -526,7 +570,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
         sy = np.max(np.spacing(np.abs(y)))
         spacing = max(abs(inverse.a) * sx + abs(inverse.b) * sy + np.spacing(abs(inverse.c)),
                       abs(inverse.d) * sx + abs(inverse.e) * sy + np.spacing(abs(inverse.f)))
-        return pixels, spacing + np.max(np.spacing(np.abs(pixels)))
+        return pixels, spacing + np.max(np.spacing(np.abs(pixels))), period_step
 
     height, width = shape
     for step, result in _level_grids(shape):
