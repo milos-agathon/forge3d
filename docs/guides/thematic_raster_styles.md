@@ -84,9 +84,9 @@ different axis metadata. Comparing distinct CRS descriptions uses PROJ from
   source raster's finite latitude range before voting. When source and
   terrain share a geodetic CRS, EPSG:9840 orthographic footprints are clipped
   at the visible horizon before voting. Spherical azimuthal equidistant and
-  Lambert azimuthal equal-area footprints are split along the central
-  meridian, preserving both poles and coverage at the antipodal rim. Other discontinuities
-  footprints use GDAL's area-weighted warp
+  spherical or ellipsoidal Lambert azimuthal equal-area footprints are split
+  along the central meridian, preserving both poles and coverage at the
+  antipodal rim. Other discontinuous footprints use GDAL's area-weighted warp
   for each class and level. On already
 aligned grids, each cell contributes one vote. The class
 with the most coverage wins, with the lowest source ID breaking ties. A

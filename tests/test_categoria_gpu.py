@@ -383,7 +383,7 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
     "interior", "antimeridian", "projected-antimeridian", "world-mercator-antimeridian",
     "equidistant-antimeridian", "equal-area-antimeridian", "pole", "pole-boundary", "mercator-domain",
     "orthographic-horizon", "oblique-orthographic", "ellipsoidal-orthographic",
-    "azimuthal-equidistant-rim", "azimuthal-equal-area-rim",
+    "azimuthal-equidistant-rim", "azimuthal-equal-area-rim", "ellipsoidal-azimuthal-equal-area-rim",
 ])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
@@ -463,14 +463,15 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         source_transform = from_origin(-180, 90, 30, 10)
         source = np.tile(np.where(np.arange(18) < 2, 1, 2).astype(np.uint8)[:, None], (1, 12))
         expected = np.ones((2, 2), dtype=np.uint8)
-    elif fixture in ("azimuthal-equidistant-rim", "azimuthal-equal-area-rim"):
-        equal_area = fixture == "azimuthal-equal-area-rim"
+    elif fixture.endswith("azimuthal-equal-area-rim") or fixture == "azimuthal-equidistant-rim":
+        equal_area = fixture.endswith("equal-area-rim")
+        globe = "+datum=WGS84" if fixture == "ellipsoidal-azimuthal-equal-area-rim" else "+R=6378137"
         projection = "laea" if equal_area else "aeqd"
         # Author the same footprint in kilometres to fit the native
         # terrain camera's certified coordinate range.
         radius = 6378.137 * (2 if equal_area else np.pi)
-        source_crs = "+proj=longlat +R=6378137 +type=crs"
-        crs = f"+proj={projection} +lat_0=0 +lon_0=0 +R=6378137 +units=km +type=crs"
+        source_crs = f"+proj=longlat {globe} +type=crs"
+        crs = f"+proj={projection} +lat_0=0 +lon_0=0 {globe} +units=km +type=crs"
         transform = from_origin(-radius / 2, 1.1 * radius, radius / 2, radius / 5)
         source_transform = from_origin(-180, 90, 30, 10)
         source = np.tile(np.where(np.arange(18) < 2, 1, 2).astype(np.uint8)[:, None], (1, 12))

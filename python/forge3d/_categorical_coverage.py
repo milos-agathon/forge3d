@@ -629,7 +629,7 @@ def _projected_geodetic_parameters(terrain, source, methods):
     axes = terrain.axis_info
     if {"east", "north"}.issubset(linear_units):
         metres = np.array([linear_units["east"], linear_units["north"]])
-    elif (conversion.method_code == "1027" and abs(params["8801"]) == pi / 2
+    elif (conversion.method_code in ("1027", "9820") and abs(params["8801"]) == pi / 2
           and [axis.abbrev for axis in axes] == ["E", "N"]):
         # Both EPSG polar axes can face away from the pole. The conventional
         # projected coordinates are still easting followed by northing.
@@ -737,7 +737,7 @@ def _orthographic_pole_longitudes(directions, chart):
     return (chart.central_lon + np.arctan2(x, meridian)) / chart.longitude_unit
 
 
-class _SphericalAzimuthalChart(NamedTuple):
+class _AzimuthalChart(NamedTuple):
     origin: np.ndarray
     radii: np.ndarray
     central_lon: float
@@ -745,18 +745,76 @@ class _SphericalAzimuthalChart(NamedTuple):
     longitude_unit: float
     latitude_unit: float
     equal_area: bool
+    eccentricity: float
+    polar_q: float
 
 
-def _spherical_azimuthal_chart(terrain, source):
-    definition = _projected_geodetic_parameters(terrain, source, ("1125", "1027"))
-    if definition is None or terrain.ellipsoid.inverse_flattening:
+def _authalic_gap(sine_gap, eccentricity):
+    """Evaluate q(pole) - q(latitude) without subtracting nearly equal q values."""
+    s = 1 - sine_gap
+    e2 = eccentricity * eccentricity
+    return (sine_gap * (1 + e2 * s) / (1 - e2 * s * s)
+            + ((1 - e2) / eccentricity) * np.arctanh(eccentricity * sine_gap / (1 - e2 * s)))
+
+
+def _authalic_latitude(latitude, eccentricity, polar_q):
+    if latitude == 0:
+        return 0.0
+    sine_gap = 2 * sin((pi / 2 - abs(latitude)) / 2) ** 2
+    gap = _authalic_gap(sine_gap, eccentricity)
+    return copysign(pi / 2 - 2 * np.arcsin(sqrt(gap / (2 * polar_q))), latitude)
+
+
+def _geodetic_latitudes(authalic, eccentricity, polar_q):
+    if not eccentricity:
+        return authalic
+    target = 2 * polar_q * np.sin((pi / 2 - np.abs(authalic)) / 2) ** 2
+    lower = np.where(authalic == 0, 1.0, 0.0)
+    upper = np.where(np.abs(authalic) == pi / 2, 0.0, 1.0)
+    # q is monotone. Stop when the bracket cannot be subdivided in the
+    # working representation rather than fixing an angular tolerance.
+    while True:
+        middle = (lower + upper) / 2
+        active = (middle > lower) & (middle < upper)
+        if not np.any(active):
+            break
+        estimate = _authalic_gap(middle, eccentricity)
+        lower = np.where(active & (estimate <= target), middle, lower)
+        upper = np.where(active & (estimate >= target), middle, upper)
+    latitude = pi / 2 - 2 * np.arcsin(np.sqrt(middle / 2))
+    return np.copysign(latitude, authalic)
+
+
+def _azimuthal_chart(terrain, source):
+    definition = _projected_geodetic_parameters(terrain, source, ("1125", "1027", "9820"))
+    if definition is None:
         return None
     method, params, metres, longitude_unit, latitude_unit = definition
-    equal_area = method == "1027"
+    if terrain.ellipsoid.inverse_flattening and method != "9820":
+        return None
+    equal_area = method != "1125"
     origin = np.array([params["8806"], params["8807"]]) / metres
-    radii = terrain.ellipsoid.semi_major_metre * (2 if equal_area else pi) / metres
-    return _SphericalAzimuthalChart(origin, radii, params["8802"], params["8801"],
-                                  longitude_unit, latitude_unit, equal_area)
+    major = terrain.ellipsoid.semi_major_metre
+    latitude = params["8801"]
+    eccentricity = polar_q = 0.0
+    radii = major * (2 if equal_area else pi) / metres
+    if method == "9820" and terrain.ellipsoid.inverse_flattening:
+        ratio = terrain.ellipsoid.semi_minor_metre / major
+        if ratio > 1:
+            return None
+        eccentricity = sqrt(1 - ratio * ratio)
+    if eccentricity:
+        polar_q = _authalic_gap(1, eccentricity)
+        authalic_radius = major * sqrt(polar_q / 2)
+        authalic_centre = _authalic_latitude(latitude, eccentricity, polar_q)
+        stretch = 1.0
+        if abs(latitude) < pi / 2:
+            stretch = (major * cos(latitude) / sqrt(1 - (eccentricity * sin(latitude)) ** 2)
+                       / (authalic_radius * cos(authalic_centre)))
+        radii = 2 * authalic_radius * np.array([stretch, 1 / stretch]) / metres
+        latitude = authalic_centre
+    return _AzimuthalChart(origin, radii, params["8802"], latitude, longitude_unit, latitude_unit,
+                           equal_area, eccentricity, polar_q)
 
 
 def _azimuthal_axis_poles(chart):
@@ -824,7 +882,8 @@ def _azimuthal_source_coordinates(points, chart, poles, sign):
             limits = np.arctan2(tangent_scale * np.abs(ends[:, 0]), -hemisphere * ends[:, 1])
             longitude[markers] = np.linspace(*limits, num=markers.size)
             latitude[markers] = hemisphere * pi / 2
-    return (chart.central_lon + sign * longitude) / chart.longitude_unit, latitude / chart.latitude_unit
+    geodetic = _geodetic_latitudes(latitude, chart.eccentricity, chart.polar_q)
+    return (chart.central_lon + sign * longitude) / chart.longitude_unit, geodetic / chart.latitude_unit
 
 
 def _outline_touching_pole(lattice, terrain, pole_cell, pole):
@@ -855,7 +914,7 @@ def _source_pixel_outline(x, y, inverse):
     return pixels, spacing + np.max(np.spacing(np.abs(pixels)))
 
 
-def _spherical_azimuthal_levels(indices, shape, inverse, terrain, chart, priority, minimum):
+def _azimuthal_levels(indices, shape, inverse, terrain, chart, priority, minimum):
     poles = _azimuthal_axis_poles(chart)
     period_step = (2 * pi / chart.longitude_unit) * np.array([inverse.a, inverse.d])
 
@@ -886,9 +945,9 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     source_crs = CRS(source_crs.to_wkt(version="WKT2_2019"))
     terrain_crs = CRS(terrain_crs.to_wkt(version="WKT2_2019"))
     inverse = ~source
-    azimuthal = _spherical_azimuthal_chart(terrain_crs, source_crs)
+    azimuthal = _azimuthal_chart(terrain_crs, source_crs)
     if azimuthal is not None:
-        yield from _spherical_azimuthal_levels(indices, shape, inverse, terrain, azimuthal, priority, minimum)
+        yield from _azimuthal_levels(indices, shape, inverse, terrain, azimuthal, priority, minimum)
         return
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
     orthographic = _orthographic_chart(terrain_crs, source_crs)
