@@ -101,6 +101,10 @@ different axis metadata. Comparing distinct CRS descriptions uses PROJ from
   can also use these calculations when the footprint stays in a
   continuous chart within the published area of use and one regional
   datum operation agrees with PROJ's default at all sampled points.
+  For regional geographic sources expressed in Greenwich degrees, the
+  reducer can partition grid-free datum operations by their published
+  bounds. It clips each operation's contribution in the original source
+  coordinates before combining class areas and applying the priority rule.
   Ellipsoidal azimuthal equidistant footprints wholly beyond the
   half-meridian have no coverage. Other discontinuous footprints use GDAL's area-weighted warp
   for each class and level. On already

@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from fractions import Fraction
-from itertools import pairwise
+from itertools import pairwise, product
 from math import ceil, copysign, cos, cosh, exp, floor, fsum, lcm, pi, radians, sin, sqrt
 import re
 from typing import TYPE_CHECKING, NamedTuple
@@ -485,7 +485,7 @@ def _outline_boundary_classes(indices, outline, margin):
     return possible
 
 
-def _curved_footprint_class(indices, pieces, project, priority, minimum):
+def _curved_footprint_class(indices, pieces, project, priority, minimum, *, clip_outlines=None):
     # Bisect the terrain perimeter and sum the unsigned areas swept by
     # corresponding source chords. Alternating curvature cannot cancel here.
     previous_sweep = None
@@ -513,8 +513,11 @@ def _curved_footprint_class(indices, pieces, project, priority, minimum):
             sampled_outlines.append((refined, period_step, deviation))
             signed_areas = defaultdict(list)
             for outline in _source_outline_copies(refined, period_step, indices.shape):
-                for index, area in _signed_polygon_coverage(indices, [tuple(point) for point in outline]).items():
-                    signed_areas[index].append(area)
+                polygon = list(map(tuple, outline))
+                polygons = (polygon,) if clip_outlines is None else clip_outlines(polygon, metadata)
+                for clipped in polygons:
+                    for index, area in _signed_polygon_coverage(indices, clipped).items():
+                        signed_areas[index].append(area)
             # A winding closure can place opposite orientations of the
             # same region in neighbouring turns. Cancel them before taking
             # the area of this piece.
@@ -1244,20 +1247,20 @@ def _equal_area_northing(project, northing_origin, eccentricity_squared, latitud
     return northing
 
 
-def _azimuthal_levels(indices, shape, source, terrain, chart, priority, minimum, source_projection=None):
+def _azimuthal_levels(shape, source, terrain, chart, reduce, source_projection=None):
     poles = _azimuthal_axis_poles(chart)
     inverse = ~source
     period = 2 * pi / chart.longitude_unit
     if source_projection is not None:
-        period, project_source = source_projection
+        period = source_projection[0]
     period_step = None if period is None else period * np.array([inverse.a, inverse.d])
 
-    def project(points, sign):
+    def project(points, sign, projection=source_projection):
         x, y = _azimuthal_source_coordinates(points, chart, poles, sign)
-        if source_projection is not None:
-            x, y = project_source(x, y)
+        if projection is not None:
+            x, y = projection[1](x, y)
         pixels, spacing = _source_pixel_outline(x, y, inverse)
-        return pixels, None, spacing, period_step
+        return pixels, None, spacing, period_step if projection is source_projection else None
 
     height, width = shape
     for step, result in _level_grids(shape):
@@ -1268,7 +1271,7 @@ def _azimuthal_levels(indices, shape, source, terrain, chart, priority, minimum,
                                                                  (right, bottom), (left, bottom))])
             pieces = list(_azimuthal_half_outlines(corners, chart, poles))
             if pieces:
-                result[row, col] = _curved_footprint_class(indices, pieces, project, priority, minimum)
+                result[row, col] = reduce(pieces, project)
         yield result
 
 
@@ -1286,6 +1289,145 @@ def _geographic_source_region(source, transform, shape):
     if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
         return None
     return west, south, east, north
+
+
+def _source_datum_partitions(crs, geographic, region):
+    """Partition source coordinates where a grid-free PROJ operation is fixed."""
+    from pyproj import Transformer
+    from pyproj.aoi import AreaOfInterest
+    from pyproj.exceptions import ProjError
+    from pyproj.transformer import TransformerGroup
+
+    # PROJ uses the published angular bounds in this source coordinate
+    # frame. Grid-backed operations can also change at internal grid edges.
+    for frame in (crs, geographic):
+        units = {axis.direction: axis.unit_conversion_factor for axis in frame.axis_info}
+        if len(frame.axis_info) != 2 or units != {"east": radians(1), "north": radians(1)}:
+            return ()
+        if frame.prime_meridian.longitude:
+            return ()
+
+    try:
+        native = Transformer.from_crs(crs, geographic, always_xy=True, allow_ballpark=False)
+        if native.is_network_enabled:
+            return ()
+        candidates = TransformerGroup(crs, geographic, always_xy=True, allow_ballpark=False,
+                                      area_of_interest=AreaOfInterest(*region)).transformers
+    except ProjError:
+        return ()
+    grid_free_steps = {"pipeline", "unitconvert", "axisswap", "push", "pop", "cart", "helmert", "noop"}
+    west, south, east, north = region
+    x_edges, y_edges = {west, east}, {south, north}
+    for operation in candidates:
+        steps = {token[5:] for token in operation.definition.split() if token.startswith("proj=")}
+        if not steps or not steps <= grid_free_steps or operation.area_of_use is None:
+            return ()
+        left, bottom, right, top = operation.area_of_use.bounds
+        x_edges.update(x for x in (left, right) if west < x < east)
+        y_edges.update(y for y in (bottom, top) if south < y < north)
+
+    selected = defaultdict(list)
+    fractions = np.array([.25, .5, .75])
+    for (left, right), (bottom, top) in product(pairwise(sorted(x_edges)), pairwise(sorted(y_edges))):
+        # The bounding-box membership is constant inside each rectangle.
+        # Confirm the candidate against PROJ at interior points on both axes.
+        x, y = np.meshgrid(left + fractions * (right - left), bottom + fractions * (top - bottom))
+        expected = native.transform(x, y)
+        matches = [i for i, op in enumerate(candidates) if np.array_equal(expected, op.transform(x, y))]
+        if len(matches) != 1:
+            return ()
+        selected[matches[0]].append((left, bottom, right, top))
+    return tuple((candidates[i], rectangles) for i, rectangles in selected.items())
+
+
+def _invert_fixed_datum(operation, x, y):
+    """Invert the actual 2D forward map, including its height convention."""
+    from pyproj.enums import TransformDirection
+
+    expected = np.column_stack((x, y))
+    source = np.column_stack(operation.transform(x, y, direction=TransformDirection.INVERSE))
+    predicted = np.column_stack(operation.transform(*source.T))
+    if not (np.isfinite(expected).all() and np.isfinite(source).all() and np.isfinite(predicted).all()):
+        raise DiscontinuousFootprint("categorical datum inverse exceeds the coordinate range")
+
+    def distance(result):
+        precision = np.spacing(np.abs(expected)) + np.spacing(np.abs(result))
+        return np.maximum(np.abs(expected - result) - precision, 0).sum(axis=1)
+
+    error = distance(predicted)
+    while True:
+        if not np.any(error > 0):
+            return tuple(source.T)
+        trial = source + (expected - predicted)
+        forward = np.column_stack(operation.transform(*trial.T))
+        candidate_error = distance(forward)
+        improved = candidate_error < error
+        if np.any(improved):
+            source[improved], predicted[improved], error[improved] = (
+                trial[improved], forward[improved], candidate_error[improved],
+            )
+            continue
+
+        # The joint correction can skip a closer representable input.
+        # Check immediate neighbours before treating a residual as unresolved.
+        neighbours = (np.nextafter(source, -np.inf), source.copy(), np.nextafter(source, np.inf))
+        found = False
+        for lon, lat in product(neighbours, repeat=2):
+            trial = np.column_stack((lon[:, 0], lat[:, 1]))
+            forward = np.column_stack(operation.transform(*trial.T))
+            candidate_error = distance(forward)
+            improved = candidate_error < error
+            if np.any(improved):
+                source[improved], predicted[improved], error[improved] = (
+                    trial[improved], forward[improved], candidate_error[improved],
+                )
+                found = True
+        if not found:
+            raise DiscontinuousFootprint("categorical datum inverse did not converge at coordinate precision")
+
+
+def _datum_footprint_reducer(indices, source, crs, geographic, region, priority, minimum):
+    partitions = _source_datum_partitions(crs, geographic, region)
+    inverse = ~source
+
+    def partitioned(pieces, project):
+        def project_partition(points, partition):
+            metadata, operation, _ = partition
+
+            def project_source(x, y):
+                return _invert_fixed_datum(operation, x, y)
+
+            return project(points, metadata, (None, project_source))
+
+        def clip_partition(polygon, partition):
+            _, _, rectangles = partition
+            world = [source * point for point in polygon]
+            for west, south, east, north in rectangles:
+                clipped = _clip(_clip(world, 0, west, 1), 0, east, -1)
+                clipped = _clip(_clip(clipped, 1, south, 1), 1, north, -1)
+                if clipped:
+                    yield [inverse * point for point in clipped]
+
+        pieces_by_operation = [
+            (corners, (metadata, operation, rectangles))
+            for (corners, metadata), (operation, rectangles) in product(pieces, partitions)
+        ]
+        return _curved_footprint_class(indices, pieces_by_operation, project_partition, priority, minimum,
+                                       clip_outlines=clip_partition)
+
+    def reduce(pieces, project):
+        # An operation region can sit inside the footprint without
+        # intersecting its perimeter. Partition before taking any vote.
+        if len(partitions) > 1:
+            return partitioned(pieces, project)
+        try:
+            return _curved_footprint_class(indices, pieces, project, priority, minimum)
+        except DiscontinuousFootprint:
+            if not partitions:
+                raise
+            return partitioned(pieces, project)
+
+    return reduce
 
 
 def _geographic_datum_identity(base, source, region):
@@ -1322,6 +1464,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
     orthographic = _orthographic_chart(terrain_crs, base_crs) if base_crs is not None else None
     direct_source = source_crs.is_geographic and base_crs is not None and base_crs.equals(source_crs, ignore_axis_order=True)
     source_projection = None
+    region = None
     chart = azimuthal if azimuthal is not None else orthographic
     if chart is not None and not direct_source:
         if source_crs.is_projected:
@@ -1332,9 +1475,15 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
                 direct_source = _geographic_datum_identity(base_crs, source_crs, region)
                 if not direct_source:
                     source_projection = _regional_source_projection(source_crs, base_crs, chart, region=region)
+
+    def reduce(pieces, project):
+        return _curved_footprint_class(indices, pieces, project, priority, minimum)
+
+    if region is not None and source_projection is not None:
+        reduce = _datum_footprint_reducer(indices, source, source_crs, base_crs, region, priority, minimum)
     if azimuthal is not None:
         if direct_source or source_projection is not None:
-            yield from _azimuthal_levels(indices, shape, source, terrain, azimuthal, priority, minimum, source_projection)
+            yield from _azimuthal_levels(shape, source, terrain, azimuthal, reduce, source_projection)
             return
     inverse = ~source
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
@@ -1405,12 +1554,12 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
             raise DiscontinuousFootprint("categorical footprint leaves the projection domain")
         return x, y
 
-    def outline_in_source(x, y):
-        if orthographic_source is not None:
-            x, y = orthographic_source[1](x, y)
+    def outline_in_source(x, y, projection):
+        if projection is not None:
+            x, y = projection[1](x, y)
         return _source_pixel_outline(x, y, inverse)
 
-    def project(points, boundary_pole):
+    def project(points, boundary_pole, projection=orthographic_source):
         nonlocal terrain_poles
         x, y = transform_coordinates(points)
         if boundary_pole is not None:
@@ -1451,9 +1600,10 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
                 # Close along the enclosed latitude pole. Each shifted copy
                 # then contributes only the piece inside the source raster.
                 end_x, end_y = np.array([x_end, x_end, x[0]]), np.array([y[0], pole, pole])
-                closure, closure_spacing = outline_in_source(end_x, end_y)
-        pixels, spacing = outline_in_source(x, y)
-        return pixels, closure, max(spacing, closure_spacing), period_step
+                closure, closure_spacing = outline_in_source(end_x, end_y, projection)
+        pixels, spacing = outline_in_source(x, y, projection)
+        step = period_step if projection is orthographic_source else None
+        return pixels, closure, max(spacing, closure_spacing), step
 
     height, width = shape
     for step, result in _level_grids(shape):
@@ -1498,5 +1648,5 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
             if terrain_period is not None and np.ptp(corners[:, 0]) >= terrain_period / 2:
                 transform_coordinates(corners)
                 corners = _split_geographic_edges(corners, terrain_period)
-            result[row, col] = _curved_footprint_class(indices, [(corners, boundary_pole)], project, priority, minimum)
+            result[row, col] = reduce([(corners, boundary_pole)], project)
         yield result

@@ -744,6 +744,44 @@ def test_area_majority_orthographic_preserves_nonidentity_geographic_datum_opera
     np.testing.assert_array_equal(coarse, [[1]])
 
 
+@pytest.mark.parametrize("projection", ["orthographic", "azimuthal"])
+def test_area_majority_combines_source_areas_across_grid_free_datum_operations(projection):
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from pyproj import Transformer
+    from rasterio.transform import Affine, from_origin
+
+    rows, columns = np.indices((16, 12))
+    values = ((rows * 11 + columns * 13 + rows * columns) % 4 + 1).astype(np.uint32)
+    values[(rows + 3 * columns) % 11 == 0] = 0
+    if projection == "orthographic":
+        destination = "+proj=ortho +lat_0=-40 +lon_0=-100 +datum=WGS84 +units=km +type=crs"
+        _, upper = Transformer.from_crs("EPSG:4326", destination, always_xy=True).transform(-100, 49.99)
+        source = Affine(1.61, .09, -110, .031, -.54, 51.75)
+        target = Affine(105, 12, -158, -3, -12, upper + 7)
+        shape = (3, 3)
+        expected = ([[2, 2, 4], [2, 2, 2], [2, 2, 4]], [[2, 2], [2, 4]], [[2]])
+        preferred = (expected[0], [[2, 4], [2, 4]], [[2]])
+    else:
+        destination = "+proj=aeqd +lat_0=49 +lon_0=-100 +datum=WGS84 +units=km +type=crs"
+        source = from_origin(-110, 52, 20 / 12, 9 / 16)
+        target = from_origin(-100, 180, 100, 180)
+        shape = (2, 2)
+        expected = preferred = ([[2, 2], [2, 1]], [[2]])
+
+    # These reference winners come from forward projection of samples in
+    # the original source cells, including the truncated coarser footprints.
+    for priority, minimum, reference in (((), None, expected), ((4,), .24, preferred)):
+        layers = nonlinear_categorical_levels(
+            values, shape, source, target, categorical_crs("EPSG:4267"), categorical_crs(destination),
+            priority, minimum,
+        )
+        for observed, expected_level in zip(layers, reference, strict=True):
+            np.testing.assert_array_equal(observed, expected_level)
+
+
 @pytest.mark.parametrize(("projection", "radius_multiplier", "globe", "expected_base"), [
     pytest.param("aeqd", np.pi, "+R=6378137", [[2, 2], [2, 2]], id="equidistant"),
     pytest.param("laea", 2, "+R=6378137", [[2, 2], [1, 1]], id="equal-area"),

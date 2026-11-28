@@ -391,6 +391,7 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
     "orthographic-mercator-source", "oblique-orthographic-mercator-source",
     "rotated-orthographic-equal-area-source", "orthographic-regional-datum-source", "orthographic-utm-source",
     "orthographic-british-national-grid-source", "orthographic-nonidentity-geographic-source",
+    "orthographic-mixed-geographic-datum-source",
 ])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
@@ -517,6 +518,16 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         source = np.ones((16, 12), dtype=np.uint8)
         crs = "+proj=ortho +lat_0=-31 +lon_0=-100 +datum=WGS84 +units=km +type=crs"
         _, upper = Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(-100, 58.99)
+        transform = from_origin(-120, upper + 10, 120, 15)
+        expected = np.ones((2, 2), dtype=np.uint8)
+    elif fixture == "orthographic-mixed-geographic-datum-source":
+        from pyproj import Transformer
+
+        source_crs = "EPSG:4267"
+        source_transform = from_origin(-110, 52, 20 / 12, 9 / 16)
+        source = np.ones((16, 12), dtype=np.uint8)
+        crs = "+proj=ortho +lat_0=-40 +lon_0=-100 +datum=WGS84 +units=km +type=crs"
+        _, upper = Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(-100, 49.99)
         transform = from_origin(-120, upper + 10, 120, 15)
         expected = np.ones((2, 2), dtype=np.uint8)
     elif fixture in ("orthographic-utm-source", "orthographic-british-national-grid-source"):
