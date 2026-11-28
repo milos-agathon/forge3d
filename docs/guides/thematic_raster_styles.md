@@ -97,9 +97,10 @@ different axis metadata. Comparing distinct CRS descriptions uses PROJ from
   regions before contributing to the vote. A geographic source with
   another datum can use these horizon and rim calculations if PROJ
   selects a single identity operation whose published area contains the
-  complete source extent. With a shared geodetic CRS, a Transverse
-  Mercator source can also use these calculations when the footprint
-  stays within the source projection's published area of use.
+  complete source extent. A Transverse Mercator source can also use these
+  calculations when the footprint stays within the published area of
+  use and one regional datum operation agrees with PROJ's default at all
+  sampled points.
   Ellipsoidal azimuthal equidistant footprints wholly beyond the
   half-meridian have no coverage. Other discontinuous footprints use GDAL's area-weighted warp
   for each class and level. On already

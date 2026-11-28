@@ -702,6 +702,28 @@ def test_area_majority_orthographic_horizon_preserves_transverse_mercator_source
     np.testing.assert_array_equal(coarse, [[1]])
 
 
+def test_area_majority_orthographic_preserves_regional_transverse_mercator_datum_operation():
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from pyproj import Transformer
+    from rasterio.transform import from_origin
+
+    source = from_origin(170_000, 980_000, 410_000 / 12, 930_000 / 16)
+    destination = "+proj=ortho +lat_0=-35 +lon_0=-3 +datum=WGS84 +units=m +type=crs"
+    _, upper = Transformer.from_crs("EPSG:4326", destination, always_xy=True).transform(-3, 54.99)
+    target = from_origin(-120_000, upper + 10_000, 120_000, 15_000)
+    values = np.ones((16, 12), dtype=np.uint32)
+    base, coarse = nonlinear_categorical_levels(
+        values, (2, 2), source, target, categorical_crs("EPSG:27700"), categorical_crs(destination), (), None,
+    )
+    # All four cells receive British National Grid source area under
+    # the actual regional, nonidentity datum operation.
+    np.testing.assert_array_equal(base, [[1, 1], [1, 1]])
+    np.testing.assert_array_equal(coarse, [[1]])
+
+
 @pytest.mark.parametrize(("projection", "radius_multiplier", "globe", "expected_base"), [
     pytest.param("aeqd", np.pi, "+R=6378137", [[2, 2], [2, 2]], id="equidistant"),
     pytest.param("laea", 2, "+R=6378137", [[2, 2], [1, 1]], id="equal-area"),

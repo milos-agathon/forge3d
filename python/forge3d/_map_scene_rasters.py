@@ -24,7 +24,7 @@ def categorical_sampling_evidence(layer):
         "layer_id": str(layer.layer_id),
         "policy": "area_majority",
         "storage": categorical_storage(layer),
-        "version": 34,
+        "version": 35,
         "coverage": "valid original source cells independently at each level",
         "georeferenced_alignment": (
             "exact overlap for proven affine CRS operations; source-area quadrature for supported rotated "
@@ -33,10 +33,10 @@ def categorical_sampling_evidence(layer):
             "poles on polar stereographic cell boundaries, finite cylindrical latitude support, "
             "the EPSG:9840 orthographic horizon, spherical, polar, and supported oblate azimuthal equidistant rims, "
             "and spherical or ellipsoidal Lambert azimuthal equal-area rims, all with supported cylindrical sources, "
-            "Transverse Mercator sources within their published region, or a verified geographic datum identity "
-            "across the source extent; "
-            "ellipsoidal azimuthal equidistant footprints beyond the half-meridian have no coverage; "
-            "GDAL area-weighted warp for discontinuities"
+            "Transverse Mercator sources within their published region with one verified datum operation, "
+            "or a verified geographic datum identity across the source extent. "
+            "Ellipsoidal azimuthal equidistant footprints beyond the half-meridian have no coverage. "
+            "Discontinuities use GDAL area-weighted warp."
         ),
         "tie_break": "lowest class ID",
         "priority_classes": list(layer.style.priority_classes),
