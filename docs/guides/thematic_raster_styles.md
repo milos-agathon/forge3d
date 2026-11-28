@@ -90,7 +90,8 @@ different axis metadata. Comparing distinct CRS descriptions uses PROJ from
   rim. When both grids share a geodetic CRS, nonpolar azimuthal equidistant
   footprints on oblate ellipsoids with second eccentricity squared below
   one are clipped to the reach of shortest geodesics along each bearing.
-  The azimuthal alignment also measures coverage directly on Mercator
+  The azimuthal alignment also measures coverage directly on supported
+  Mercator, Equidistant Cylindrical, and Lambert Cylindrical Equal Area
   source grids when they share the geodetic CRS.
   Ellipsoidal azimuthal equidistant footprints wholly beyond the
   half-meridian have no coverage. Other discontinuous footprints use GDAL's area-weighted warp
