@@ -3,7 +3,6 @@
 from contextlib import nullcontext
 import hashlib
 import json
-from math import pi
 import os
 from pathlib import Path
 import runpy
@@ -380,7 +379,10 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
 
 
 @pytest.mark.gpu_lane
-@pytest.mark.parametrize("fixture", ["interior", "antimeridian", "projected-antimeridian", "pole"])
+@pytest.mark.parametrize("fixture", [
+    "interior", "antimeridian", "projected-antimeridian", "world-mercator-antimeridian",
+    "equidistant-antimeridian", "equal-area-antimeridian", "pole",
+])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
 
@@ -388,6 +390,12 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
     rasterio = _require_rasterio()
     from rasterio.transform import Affine, from_origin
 
+    projected_sources = {
+        "projected-antimeridian": "EPSG:3857",
+        "world-mercator-antimeridian": "EPSG:3395",
+        "equidistant-antimeridian": "EPSG:4087",
+        "equal-area-antimeridian": "EPSG:6933",
+    }
     source_crs = "EPSG:4326"
     if fixture == "antimeridian":
         from rasterio.warp import transform as transform_coordinates
@@ -398,13 +406,17 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         source_transform = from_origin(-180, 64, 0.5, 1)
         source = np.tile(np.where(np.arange(720) < 360, 2, 1).astype(np.uint8), (8, 1))
         expected = np.array([[1, 2], [1, 2]])
-    elif fixture == "projected-antimeridian":
+    elif fixture in projected_sources:
+        from pyproj import Transformer
+
         crs = "EPSG:4326"
-        source_crs = "EPSG:3857"
+        source_crs = projected_sources[fixture]
         transform = from_origin(178, 2, 2, 2)
-        width_in_metres = 2 * pi * 6378137
-        cell = width_in_metres / 360
-        source_transform = from_origin(-width_in_metres / 2, 6 * cell, cell, cell)
+        project = Transformer.from_crs(crs, source_crs, always_xy=True)
+        x, y = project.transform([-179, 179, 0], [0, 0, 4])
+        cell_x = (x[1] - x[0]) / 358
+        cell_y = y[2] - y[0]
+        source_transform = from_origin(x[0] - cell_x, y[0] + 6 * cell_y, cell_x, cell_y)
         source = np.full((12, 360), 2, dtype=np.uint8)
         source[:, :5] = source[:, -5:] = 1
         expected = np.ones((2, 2), dtype=np.int64)

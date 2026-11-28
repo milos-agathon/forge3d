@@ -540,12 +540,49 @@ def _curved_footprint_class(indices, corners, project, priority, minimum):
         previous_tie = tie
 
 
+def _cylindrical_x_period(crs):
+    from pyproj import Transformer
+
+    conversion = crs.coordinate_operation
+    if conversion is None or conversion.method_auth_name != "EPSG":
+        return None
+    # Web Mercator, Mercator variants A and B and spherical Mercator,
+    # Equidistant Cylindrical, and Lambert Cylindrical Equal Area.
+    if conversion.method_code not in ("1024", "9804", "9805", "9841", "1028", "1029", "9834", "9835"):
+        return None
+    geodetic = crs.geodetic_crs
+    longitude = next((axis for axis in geodetic.axis_info if axis.direction in ("east", "west")), None)
+    origin = next((parameter for parameter in conversion.params if parameter.code == "8802"), None)
+    if longitude is None or origin is None:
+        return None
+    centre = origin.value * origin.unit_conversion_factor / longitude.unit_conversion_factor
+    quarter = (pi / 2) / longitude.unit_conversion_factor
+    project = Transformer.from_crs(geodetic, crs, always_xy=True)
+    west, east = project.transform([centre - quarter, centre + quarter], [0, 0])[0]
+    # The easting is linear in longitude, so doubling this seam-free
+    # half turn gives the period in the active PROJ implementation's units.
+    period = 2 * abs(east - west)
+    return period if np.isfinite(period) and period > 0 else None
+
+
+def _split_geographic_edges(corners, longitude_period):
+    # The direction of an exact half turn is ambiguous after projection
+    # wraps the returned coordinate. Sample the authored direction first.
+    edges = np.roll(corners, -1, axis=0) - corners
+    segments = np.floor(np.abs(edges[:, 0]) / (longitude_period / 2)).astype(np.int64) + 1
+    if np.all(segments == 1):
+        return corners
+    return np.concatenate([
+        point + (np.arange(count) / count)[:, None] * edge
+        for point, edge, count in zip(corners, edges, segments)
+    ])
+
+
 def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, terrain_crs, priority, minimum):
     """Measure source-cell areas under smooth nonlinear CRS transformations."""
     from pyproj import CRS, Transformer
     from pyproj.enums import TransformDirection
 
-    source_grid_crs = source_crs
     source_crs = CRS(source_crs.to_wkt(version="WKT2_2019"))
     terrain_crs = CRS(terrain_crs.to_wkt(version="WKT2_2019"))
     operation = Transformer.from_crs(terrain_crs, source_crs, always_xy=True)
@@ -562,20 +599,24 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
         if latitude is not None:
             pole_latitudes = np.array([-1, 1]) * (pi / 2 / latitude.unit_conversion_factor)
     elif source_crs.is_projected:
-        mercator = categorical_crs("EPSG:3857")
-        frame = (1, 0, 0) if source_grid_crs == mercator else affine_horizontal_crs(mercator, source_grid_crs)
-        if frame is not None:
-            # A footprint over the antimeridian crosses the easting seam
-            # even when the source grid coordinates are projected.
-            x_period = 2 * pi * _WEB_MERCATOR_RADIUS_METRES * float(frame[0])
+        x_period = _cylindrical_x_period(source_crs)
     period_step = None if x_period is None else x_period * np.array([inverse.a, inverse.d])
+    terrain_period = None
+    if x_period is not None and source_crs.is_projected and terrain_crs.is_geographic:
+        longitude = next((axis for axis in terrain_crs.axis_info if axis.direction in ("east", "west")), None)
+        if longitude is not None:
+            terrain_period = 2 * pi / longitude.unit_conversion_factor
     inverse_terrain = ~terrain
 
-    def project(points):
-        nonlocal terrain_poles
+    def transform_coordinates(points):
         x, y = operation.transform(*points.T)
         if not (np.isfinite(x).all() and np.isfinite(y).all()):
             raise DiscontinuousFootprint("categorical footprint leaves the projection domain")
+        return x, y
+
+    def project(points):
+        nonlocal terrain_poles
+        x, y = transform_coordinates(points)
         closure = None
         if x_period is not None:
             closed = np.unwrap(np.r_[x, x[0]], period=x_period)
@@ -617,5 +658,8 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
             bottom, right = min(top + step, height), min(left + step, width)
             corners = np.array([terrain * (x, y) for x, y in
                                 ((left, top), (right, top), (right, bottom), (left, bottom))])
+            if terrain_period is not None and np.ptp(corners[:, 0]) >= terrain_period / 2:
+                transform_coordinates(corners)
+                corners = _split_geographic_edges(corners, terrain_period)
             result[row, col] = _curved_footprint_class(indices, corners, project, priority, minimum)
         yield result

@@ -463,8 +463,47 @@ def test_area_majority_counts_both_sides_of_antimeridian(source_origin, longitud
     np.testing.assert_array_equal(levels[0], [[2]])
 
 
-@pytest.mark.parametrize("translated", [False, True], ids=["metres", "shifted-kilometres"])
-def test_area_majority_wraps_projected_source_at_the_antimeridian(translated):
+@pytest.mark.parametrize(("source_definition", "central_meridian"), [
+    pytest.param("EPSG:3857", 0, id="web-mercator"),
+    pytest.param("+proj=webmerc +R=6378137 +x_0=1000 +y_0=-250 +units=km +type=crs", 0,
+                 id="shifted-kilometres"),
+    pytest.param("EPSG:3395", 0, id="world-mercator"),
+    pytest.param("EPSG:4087", 0, id="equidistant-cylindrical"),
+    pytest.param("EPSG:6933", 0, id="cylindrical-equal-area"),
+    pytest.param("EPSG:3410", 0, id="spherical-equal-area"),
+    pytest.param("+proj=merc +ellps=WGS84 +lat_ts=20 +lon_0=35 +type=crs", 35,
+                 id="shifted-mercator-standard-parallel"),
+    pytest.param("+proj=eqc +ellps=WGS84 +lat_ts=30 +type=crs", 0,
+                 id="equidistant-standard-parallel"),
+])
+def test_area_majority_wraps_projected_source_at_the_antimeridian(source_definition, central_meridian):
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import from_origin
+    from pyproj import Transformer
+
+    values = np.full((12, 360), 2, dtype=np.uint32)
+    values[:, :5] = 1
+    values[:, -5:] = 3
+    project = Transformer.from_crs(4326, source_definition, always_xy=True)
+    x, y = project.transform([central_meridian - 179, central_meridian + 179, central_meridian], [0, 0, 4])
+    cell_x = (x[1] - x[0]) / 358
+    cell_y = y[2] - y[0]
+    source = from_origin(x[0] - cell_x, y[0] + 6 * cell_y, cell_x, cell_y)
+    terrain = from_origin(central_meridian + 178, 2, 2, 2)
+    base, coarse = nonlinear_categorical_levels(
+        values, (2, 2), source, terrain,
+        categorical_crs(source_definition), categorical_crs("EPSG:4326"), (), None,
+    )
+    # The western and eastern edges each contribute exactly two longitude
+    # degrees in the same latitude bands. Inland class 2 has no overlap.
+    np.testing.assert_array_equal(base, [[3, 1], [3, 1]])
+    np.testing.assert_array_equal(coarse, [[1]])
+
+
+def test_area_majority_keeps_full_longitude_coverage_at_the_coarsest_level():
     from math import pi
 
     from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
@@ -476,22 +515,15 @@ def test_area_majority_wraps_projected_source_at_the_antimeridian(translated):
     values = np.full((12, 360), 2, dtype=np.uint32)
     values[:, :5] = 1
     values[:, -5:] = 3
-    circumference = 2 * pi * 6378137
-    cell = circumference / 360
-    crs = "EPSG:3857"
-    source = from_origin(-circumference / 2, 6 * cell, cell, cell)
-    if translated:
-        crs = "+proj=webmerc +R=6378137 +x_0=1000 +y_0=-250 +units=km +type=crs"
-        source = from_origin((1000 - circumference / 2) / 1000, (6 * cell - 250) / 1000,
-                             cell / 1000, cell / 1000)
+    cell = 2 * pi * 6378137 / 360
     base, coarse = nonlinear_categorical_levels(
-        values, (2, 2), source, from_origin(178, 2, 2, 2),
-        categorical_crs(crs), categorical_crs("EPSG:4326"), (), None,
+        values, (2, 2), from_origin(-180 * cell, 6 * cell, cell, cell),
+        from_origin(0, 2, 180, 2), categorical_crs("EPSG:3857"), categorical_crs("EPSG:4326"), (), None,
     )
-    # The western and eastern edges each contribute exactly two longitude
-    # degrees in the same latitude bands. Inland class 2 has no overlap.
-    np.testing.assert_array_equal(base, [[3, 1], [3, 1]])
-    np.testing.assert_array_equal(coarse, [[1]])
+    # Each half includes 175 degrees of class 2. The full turn covers all
+    # 350 degrees of class 2 at both terrain latitudes.
+    np.testing.assert_array_equal(base, [[2, 2], [2, 2]])
+    np.testing.assert_array_equal(coarse, [[2]])
 
 
 def test_area_majority_zero_threshold_priority_still_requires_coverage():

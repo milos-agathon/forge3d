@@ -73,9 +73,11 @@ different axis metadata. Comparing distinct CRS descriptions uses PROJ from
   source grid uses numerical source-area integration within the longitude
   wrap, including equivalent frames with different units or false origins.
   Other smooth CRS transformations refine and clip each footprint in the
-  original grid, unwrapping geographic longitude or Web Mercator easting
-  where a footprint crosses the antimeridian and closing geographic outlines
-  that enclose a pole. Discontinuous
+  original grid, unwrapping geographic longitude or easting in Web Mercator,
+  Mercator, Equidistant Cylindrical and Lambert Cylindrical Equal Area where a
+  footprint crosses the projection seam. For these cylindrical sources, wide
+  geographic footprints preserve their authored direction, including a full
+  turn. The alignment also closes geographic outlines that enclose a pole. Other discontinuities
   footprints use GDAL's area-weighted warp
   for each class and level. On already
 aligned grids, each cell contributes one vote. The class
