@@ -317,6 +317,61 @@ def test_categoria_geotiff_preserves_wide_nodata_and_explicit_mask(tmp_path, geo
 
 
 @pytest.mark.gpu_lane
+def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path):
+    from math import asinh, pi, radians, tan
+
+    from forge3d._map_scene_rasters import categorical_overlay_indices
+    from forge3d.alignment import _require_rasterio
+
+    adapter = _adapter()
+    rasterio = _require_rasterio()
+    from rasterio.transform import Affine, from_origin
+
+    radius = 6378137
+    metres_per_degree = radius * pi / 180
+    mercator_y = radius * asinh(tan(radians(61)))
+    dy = radius * asinh(tan(radians(62))) - mercator_y
+    transform = Affine(1.5 * metres_per_degree, 0.5 * metres_per_degree, -2.5 * metres_per_degree,
+                       0.75 * dy, -1.5 * dy, mercator_y)
+    source = np.ones((8, 8), dtype=np.uint8)
+    source[:, :3] = 2
+    source_path = tmp_path / "wgs84-classes.tif"
+    with rasterio.open(source_path, "w", driver="GTiff", width=8, height=8, count=1, dtype=source.dtype,
+                       crs="EPSG:4326", transform=from_origin(-4, 64, 1, 1)) as dst:
+        dst.write(source, 1)
+
+    palette = {1: (230, 30, 30, 255), 2: (20, 50, 230, 255)}
+    scene = f3d.MapScene(
+        terrain=f3d.TerrainSource(data=np.zeros((2, 2), dtype=np.float32), crs="EPSG:3857",
+                                 metadata={"width": 2, "height": 2, "transform": transform.to_gdal()}),
+        layers=[f3d.RasterOverlay("cover", path=str(source_path), crs="EPSG:4326",
+                 metadata={"crs_policy": "explicit_transform"},
+                 style=f3d.CategoricalRasterStyle(palette, display_sampling="area_majority"))],
+        camera=f3d.OrbitCamera(distance=150, azimuth_deg=-90, elevation_deg=60),
+        lighting=f3d.LightingPreset(name="daylight", settings={
+            "unlit_albedo": True, "cli_params": {"camera_mode": "screen"},
+        }),
+        output=f3d.OutputSpec(width=64, height=64, aovs=("class_id",)),
+    )
+    rgba = _render(scene, tmp_path / "result.png")
+    ids, valid = _class_ids(scene)
+    # Independent integration over longitude in the source grid gives class 2
+    # 1.419738 square degrees in the lower-left cell versus 1.411106 for class 1.
+    assert valid.all()
+    expected_base = np.array([[2, 1], [2, 1]], dtype=np.uint8)
+    np.testing.assert_array_equal(ids, expected_base.repeat(32, axis=0).repeat(32, axis=1))
+    counts = _palette_counts(rgba, ids, valid, palette)
+    assert counts == {"valid": 4096, "matched": 4096, "mismatched": 0, "palette_without_id": 0}
+    _, levels = categorical_overlay_indices(
+        scene.recipe.layers[0], {"crs": "EPSG:3857", "width": 2, "height": 2, "transform": transform}, "area",
+    )
+    # The four base winners tie by count, but class 1 covers 7.260916 square
+    # degrees versus class 2's 3.670105 in the independent coarsest reference.
+    np.testing.assert_array_equal(levels[0], [[1]])
+    _record_reproduction(tmp_path, adapter, scene, counts)
+
+
+@pytest.mark.gpu_lane
 def test_categoria_masked_int64_renders_and_exports_both_classes(tmp_path):
     adapter = _adapter()
     low = 1 << 53

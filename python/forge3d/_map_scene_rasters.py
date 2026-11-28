@@ -24,9 +24,12 @@ def categorical_sampling_evidence(layer):
         "layer_id": str(layer.layer_id),
         "policy": "area_majority",
         "storage": categorical_storage(layer),
-        "version": 13,
+        "version": 14,
         "coverage": "valid original source cells independently at each level",
-        "georeferenced_alignment": "exact overlap for proven affine CRS operations; GDAL area-weighted warp otherwise",
+        "georeferenced_alignment": (
+            "exact overlap for proven affine CRS operations; source-area quadrature for supported rotated "
+            "WGS84 to Web Mercator footprints; GDAL area-weighted warp otherwise"
+        ),
         "tie_break": "lowest class ID",
         "priority_classes": list(layer.style.priority_classes),
         "priority_min_coverage": layer.style.priority_min_coverage,
@@ -209,13 +212,21 @@ def categorical_overlay_indices(layer, target, target_registration, *, evidence=
         destination = np.zeros(shape, dtype=np.uint32)
         reproject(indices, destination, dst_transform=dst_transform, resampling=Resampling.nearest, **warp)
         return destination, None
-    from ._categorical_coverage import affine_categorical_levels, affine_horizontal_crs, terrain_to_source_pixels
+    from ._categorical_coverage import (
+        affine_categorical_levels, affine_horizontal_crs, rotated_web_mercator_categorical_levels,
+        terrain_to_source_pixels,
+    )
 
     crs_affine = None if same_crs else affine_horizontal_crs(terrain_crs, source_crs)
     if same_crs or crs_affine is not None:
         relative = terrain_to_source_pixels(src_transform, dst_transform, crs_affine=crs_affine)
         base, *mip_levels = affine_categorical_levels(indices, shape, relative, priority, minimum)
         return base, mip_levels
+    if source_crs == CRS.from_epsg(4326) and terrain_crs == CRS.from_epsg(3857):
+        covered = rotated_web_mercator_categorical_levels(indices, shape, src_transform, dst_transform, priority, minimum)
+        if covered is not None:
+            base, *mip_levels = covered
+            return base, mip_levels
     base, *mip_levels = _warp_categorical_pyramid(indices, shape, dst_transform, warp, priority, minimum)
     return base, mip_levels
 

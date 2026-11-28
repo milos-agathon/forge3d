@@ -2,7 +2,8 @@
 
 from collections import defaultdict
 from fractions import Fraction
-from math import ceil, floor, lcm
+from itertools import pairwise
+from math import ceil, cosh, exp, floor, fsum, lcm, pi, radians, sqrt
 import re
 
 import numpy as np
@@ -295,3 +296,85 @@ def affine_categorical_levels(indices, shape, transform, priority=(), minimum=No
             coverage = _footprint_coverage(indices, footprint)
             result[row, column] = _coverage_winner(coverage, priority, minimum)
         yield result
+
+
+def _web_mercator_polygon_area(polygon, nodes, weights, max_span):
+    """Integrate source-latitude area inside a convex projected polygon."""
+    if len(polygon) < 3:
+        return 0.0
+    edges = [(p, q) for p, q in pairwise([*polygon, polygon[0]]) if p[1] != q[1]]
+    areas = []
+    for low, high in pairwise(sorted({y for _, y in polygon})):
+        # Between consecutive vertices, both polygon sides are linear in y.
+        sides = [(p, q) for p, q in edges if min(p[1], q[1]) <= low and max(p[1], q[1]) >= high]
+        if len(sides) < 2:
+            continue
+        parts = ceil((high - low) / max_span)
+        for start, end in pairwise(np.linspace(low, high, parts + 1)):
+            half = (end - start) / 2
+            y = start + half * (1 + nodes)
+            x = [p[0] + (y - p[1]) * ((q[0] - p[0]) / (q[1] - p[1])) for p, q in sides]
+            width = np.max(x, axis=0) - np.min(x, axis=0)
+            # The inverse spherical Mercator latitude has derivative sech(y).
+            areas.append(half * fsum(w * dx / cosh(ordinate) for w, dx, ordinate in zip(weights, width, y)))
+    return fsum(areas)
+
+
+def rotated_web_mercator_categorical_levels(indices, shape, source, terrain, priority, minimum):
+    """Return a source-coordinate reducer for an axis-aligned WGS84 grid in EPSG:3857."""
+    if source.b or source.d or not (terrain.b or terrain.d):
+        return None
+    height, width = indices.shape
+    latitude_edges = source.f + source.e * np.arange(height + 1)
+    longitude_bounds = (source.c, source.c + source.a * width)
+    radius = 6378137  # EPSG:3857 spherical radius in metres.
+    if (np.max(np.abs(latitude_edges)) >= 90 or max(map(abs, longitude_bounds)) > 180
+            or any(abs((terrain * (x, y))[0]) > pi * radius for x in (0, shape[1]) for y in (0, shape[0]))):
+        return None
+    if source.a == 0 or source.e == 0 or terrain.a * terrain.e == terrain.b * terrain.d:
+        raise ValueError("categorical raster requires invertible source and terrain affines")
+
+    descending_latitude = source.e < 0
+    y_edges = np.arcsinh(np.tan(np.deg2rad(latitude_edges)))
+    if descending_latitude:
+        y_edges = y_edges[::-1]
+    x_unit = radius * radians(source.a)
+    x_origin = radius * radians(source.c)
+    nodes, weights = np.polynomial.legendre.leggauss(8)
+    disk_radius = pi / 4
+    # The 8-point rule integrates a linear width times a degree-14 Taylor
+    # polynomial exactly. On a complex disk of radius pi/4, |sech| is at
+    # most sqrt(2)*exp(radius) times its center value. For intervals with
+    # half-width h <= radius/2 the relative quadrature tail is bounded by
+    # 4*sqrt(2)*exp(1.5*radius)*(h/radius)**15. Keep it below f64 epsilon.
+    max_span = 2 * disk_radius * (np.finfo(float).eps / (4 * sqrt(2) * exp(1.5 * disk_radius))) ** (1 / 15)
+
+    def levels():
+        for step, result in _level_grids(shape):
+            for row, column in np.ndindex(result.shape):
+                left, top = column * step, row * step
+                right, bottom = min(left + step, shape[1]), min(top + step, shape[0])
+                corners = [terrain * corner for corner in ((left, top), (right, top), (right, bottom), (left, bottom))]
+                footprint = [((x - x_origin) / x_unit, y / radius) for x, y in corners]
+                first = max(0, y_edges.searchsorted(min(y for _, y in footprint), side="right") - 1)
+                stop = min(height, y_edges.searchsorted(max(y for _, y in footprint), side="left"))
+                areas = defaultdict(list)
+                for j in range(first, stop):
+                    strip = _clip(_clip(footprint, 1, y_edges[j], 1), 1, y_edges[j + 1], -1)
+                    if not strip:
+                        continue
+                    i = height - 1 - j if descending_latitude else j
+                    start = max(0, floor(min(x for x, _ in strip)))
+                    end = min(width, ceil(max(x for x, _ in strip)))
+                    for k in range(start, end):
+                        index = int(indices[i, k])
+                        if index:
+                            cell = _clip(_clip(strip, 0, k, 1), 0, k + 1, -1)
+                            area = _web_mercator_polygon_area(cell, nodes, weights, max_span)
+                            if area:
+                                areas[index].append(area)
+                coverage = {index: fsum(parts) for index, parts in areas.items()}
+                result[row, column] = _coverage_winner(coverage, priority, minimum)
+            yield result
+
+    return levels()
