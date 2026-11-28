@@ -389,7 +389,7 @@ def test_categoria_rotated_web_mercator_uses_geographic_source_area(tmp_path, te
     "ellipsoidal-equidistant-eqc-source", "ellipsoidal-equidistant-equal-area-source",
     "ellipsoidal-equidistant-equal-area-source-exterior",
     "orthographic-mercator-source", "oblique-orthographic-mercator-source",
-    "rotated-orthographic-equal-area-source",
+    "rotated-orthographic-equal-area-source", "orthographic-regional-datum-source",
 ])
 def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fixture):
     from forge3d.alignment import _require_rasterio
@@ -500,6 +500,14 @@ def test_categoria_curved_geotiff_source_areas_drive_colour_and_id(tmp_path, fix
         crs = "+proj=ortho +lat_0=30 +lon_0=-40 +datum=WGS84 +units=km +type=crs"
         transform = Affine.scale(6378.137) * Affine(.4, .13, -.68, -.11, -.29, 1.14)
         expected = np.array([[2, 2], [4, 2]])
+    elif fixture == "orthographic-regional-datum-source":
+        source_crs = "EPSG:4269"
+        source_transform = from_origin(-150, 80, 100 / 12, 45 / 16)
+        source = np.ones((16, 12), dtype=np.uint8)
+        crs = "+proj=ortho +lat_0=0 +lon_0=-100 +datum=WGS84 +units=km +type=crs"
+        radius = 6378.137
+        transform = from_origin(-radius / 2, 1.1 * radius, radius / 2, radius / 5)
+        expected = np.ones((2, 2), dtype=np.uint8)
     elif fixture.endswith("azimuthal-equal-area-rim") or fixture == "azimuthal-equidistant-rim":
         equal_area = fixture.endswith("equal-area-rim")
         globe = "+datum=WGS84" if fixture == "ellipsoidal-azimuthal-equal-area-rim" else "+R=6378137"

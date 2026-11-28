@@ -1206,6 +1206,50 @@ def _azimuthal_levels(indices, shape, source, terrain, chart, priority, minimum,
         yield result
 
 
+def _footprint_source_base(terrain, source, transform, shape):
+    """Use the terrain's geodetic chart if the original source uses the same coordinates."""
+    from pyproj import Transformer
+    from pyproj.aoi import AreaOfInterest
+    from pyproj.exceptions import ProjError
+
+    if source.is_projected:
+        return source.geodetic_crs
+    conversion = terrain.coordinate_operation
+    base = terrain.geodetic_crs
+    if (not source.is_geographic or base is None or base.equals(source, ignore_axis_order=True)
+            or conversion is None or conversion.method_auth_name != "EPSG"
+            or conversion.method_code not in ("9840", "1125", "1027", "9820")):
+        return source
+
+    angular = {axis.direction: axis.unit_conversion_factor for axis in source.axis_info}
+    if not {"east", "north"}.issubset(angular):
+        return source
+    height, width = shape
+    corners = np.array([transform * p for p in ((0, 0), (width, 0), (width, height), (0, height))])
+    corners *= np.array([angular["east"], angular["north"]]) / radians(1)
+    meridian = source.prime_meridian
+    corners[:, 0] += meridian.longitude * meridian.unit_conversion_factor / radians(1)
+    west, south = corners.min(axis=0)
+    east, north = corners.max(axis=0)
+    if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
+        return source
+
+    # Compare the actual CRS operation for the complete source extent.
+    # A single non-ballpark no-op leaves every source cell in the original
+    # coordinates. A regional lookup or a nonidentity transform does not.
+    region = AreaOfInterest(west, south, east, north)
+    try:
+        operation = Transformer.from_crs(base, source, always_xy=True, allow_ballpark=False, area_of_interest=region)
+    except ProjError:
+        return source
+    method, _, _ = operation.definition.partition(" ")
+    if method == "proj=noop" and operation.area_of_use is not None:
+        left, bottom, right, top = operation.area_of_use.bounds
+        if left <= west and south >= bottom and east <= right and north <= top:
+            return base
+    return source
+
+
 def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, terrain_crs, priority, minimum):
     """Measure source-cell areas under smooth nonlinear CRS transformations."""
     from affine import Affine
@@ -1214,7 +1258,7 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
 
     source_crs = CRS(source_crs.to_wkt(version="WKT2_2019"))
     terrain_crs = CRS(terrain_crs.to_wkt(version="WKT2_2019"))
-    base_crs = source_crs.geodetic_crs if source_crs.is_projected else source_crs
+    base_crs = _footprint_source_base(terrain_crs, source_crs, source, indices.shape)
     azimuthal = _azimuthal_chart(terrain_crs, base_crs) if base_crs is not None else None
     if azimuthal is not None:
         projected_source = (_cylindrical_source_projection(source_crs, azimuthal, source, indices.shape)

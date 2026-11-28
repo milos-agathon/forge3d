@@ -94,7 +94,10 @@ different axis metadata. Comparing distinct CRS descriptions uses PROJ from
   on supported Mercator, Equidistant Cylindrical, and Lambert Cylindrical
   Equal Area source grids when they share the geodetic CRS. Areas from
   overlapping longitude copies cancel their opposite-signed closure
-  regions before contributing to the vote.
+  regions before contributing to the vote. A geographic source with
+  another datum can use these horizon and rim calculations if PROJ
+  selects a single identity operation whose published area contains the
+  complete source extent.
   Ellipsoidal azimuthal equidistant footprints wholly beyond the
   half-meridian have no coverage. Other discontinuous footprints use GDAL's area-weighted warp
   for each class and level. On already

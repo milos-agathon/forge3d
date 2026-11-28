@@ -661,6 +661,26 @@ def test_area_majority_cancels_wrapped_horizon_closure_before_counting_area():
     np.testing.assert_array_equal(base, [[2]])
 
 
+def test_area_majority_orthographic_preserves_source_area_through_regional_datum_identity():
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    _require_rasterio()
+    from rasterio.transform import from_origin
+
+    source = from_origin(-150, 80, 100 / 12, 45 / 16)
+    radius = 6378137
+    target = from_origin(-radius / 2, 1.1 * radius, radius / 2, radius / 5)
+    geographic = categorical_crs("EPSG:4269")
+    destination = categorical_crs("+proj=ortho +lat_0=0 +lon_0=-100 +datum=WGS84 +units=m +type=crs")
+    values = np.ones((16, 12), dtype=np.uint32)
+    base, coarse = nonlinear_categorical_levels(values, (2, 2), source, target, geographic, destination, (), None)
+    # The source extent lies inside the published area for the PROJ
+    # no-op, and source-forward projection reaches all four terrain cells.
+    np.testing.assert_array_equal(base, [[1, 1], [1, 1]])
+    np.testing.assert_array_equal(coarse, [[1]])
+
+
 @pytest.mark.parametrize(("projection", "radius_multiplier", "globe", "expected_base"), [
     pytest.param("aeqd", np.pi, "+R=6378137", [[2, 2], [2, 2]], id="equidistant"),
     pytest.param("laea", 2, "+R=6378137", [[2, 2], [1, 1]], id="equal-area"),
