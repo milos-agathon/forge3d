@@ -598,11 +598,12 @@ impl TerrainScene {
     ) -> Result<wgpu::BindGroup> {
         let ibl_resources = env_maps.ensure_gpu_resources(&self.device, &self.queue)?;
         let (sin_theta, cos_theta) = env_maps.rotation_rad().sin_cos();
+        let specular_mip_count = u8::try_from(ibl_resources.specular_mip_count.max(1))?;
         let ibl_uniforms = IblUniforms {
             intensity: env_maps.intensity.max(0.0),
             sin_theta,
             cos_theta,
-            specular_mip_count: ibl_resources.specular_mip_count.max(1) as f32,
+            specular_mip_count: f32::from(specular_mip_count),
         };
         let ibl_uniform_buffer = tracked_create_buffer_init(
             self.device.as_ref(),
