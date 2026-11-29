@@ -4540,7 +4540,12 @@ def _uses_layout_bounds(recipe: "SceneRecipe") -> bool:
             "terrain_span", "transform", "geotransform", "resolution", "pixel_size",
             "spacing", "resolution_x", "resolution_y",
         ))
-        and all(isinstance(layer, (RasterOverlay, VectorOverlay, MapFurnitureLayer)) for layer in recipe.layers)
+        # Bounds alone locate the layout without setting the render scale.
+        # CRS-declared footprints also use the bounds as a world frame.
+        and not any(
+            isinstance(layer, BuildingLayer) and _building_layer_crs(layer) is not None
+            for layer in recipe.layers
+        )
     )
 
 
