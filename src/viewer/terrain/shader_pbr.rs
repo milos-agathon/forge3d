@@ -126,6 +126,7 @@ mod tests {
     #[test]
     fn viewer_shared_rgba_over_on_gpu() {
         use crate::core::resource_tracker::tracked_create_texture;
+        use crate::core::shader_registry::try_create_render_pipeline_scoped;
         use crate::core::texture_readback::read_texture_sync;
         let gpu = crate::core::gpu::try_ctx().expect("ALPHA shader probe needs a GPU");
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -174,9 +175,9 @@ fn alpha_probe_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 label: Some("alpha.viewer.probe"),
                 source: wgpu::ShaderSource::Wgsl(src.into()),
             });
-        let pipeline = gpu
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = try_create_render_pipeline_scoped(
+            &gpu.device,
+            &wgpu::RenderPipelineDescriptor {
                 label: Some("alpha.viewer.probe"),
                 layout: None,
                 vertex: wgpu::VertexState {
@@ -193,7 +194,9 @@ fn alpha_probe_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     targets: &[Some(format.into())],
                 }),
                 multiview: None,
-            });
+            },
+        )
+        .expect("ALPHA viewer probe pipeline must validate");
         let texture = tracked_create_texture(
             &gpu.device,
             &wgpu::TextureDescriptor {
