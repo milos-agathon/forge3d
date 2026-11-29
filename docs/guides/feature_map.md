@@ -30,6 +30,7 @@ organized by workflow rather than by Rust module layout.
 | Terrain material recipes | `TerrainMaterialRecipe`, `MaterialGrid`, `MaterialMask`, `MaterialTexture`, `TerrainMaterialStyle` | `terrain_material_recipe.py`; [recipe contract](terrain_material_recipes.md) |
 | Geospatial material authoring | `GeospatialMaterialRecipe`, `MaterialLayer`, `MaterialRasterStyle` | [Terrain, raster, vector and building bindings](geospatial_materials.md) |
 | Ordered map composition | `RenderPassInput`, `RenderPassSpec`, `MapScene.render_passes` | [Composition contracts](ordered_map_composition.md), [physical render example](../examples/mapscene_render_passes.py) |
+| Linear-light map composition | `OutputSpec.compositing_mode`, `MapPlateConfig.compositing_mode` | [Layer conventions and viewer opt-in](ordered_map_composition.md#linear-light-composition) |
 | Geometry, mesh, vector, SDF, path tracing | `geometry`, `mesh`, `vector`, `sdf`, `path_tracing` | API-level usage; not every module has a dedicated showcase script |
 | Device and memory diagnostics | `has_gpu`, `device_probe`, `mem` | diagnostics and tooling flows rather than gallery scripts |
 

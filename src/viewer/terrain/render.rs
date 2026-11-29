@@ -73,7 +73,7 @@ pub(super) struct TerrainPbrUniforms {
     pub camera_pos: [f32; 4], // camera world position
     pub lens_params: [f32; 4], // vignette_strength, vignette_radius, vignette_softness, _
     pub screen_dims: [f32; 4], // width, height, media near, media far
-    pub overlay_params: [f32; 4], // enabled (>0.5), opacity, blend_mode (0=normal, 1=multiply, 2=overlay), solid (>0.5)
+    pub overlay_params: [f32; 4], // enabled, opacity, blend operation (add 3 for linear premultiplied), solid
     pub render_origin_xz: [f32; 2],
     pub render_span_xz: [f32; 2],
 }

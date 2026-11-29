@@ -358,10 +358,10 @@ pub(crate) fn height_ao_source() -> Result<String> {
     let tex_size = vec2<f32>(u_ao.params2.z, u_ao.params2.w);
     let pixel = vec2<i32>(uv * tex_size);
     let clamped_pixel = clamp(pixel, vec2<i32>(0), vec2<i32>(tex_size) - vec2<i32>(1));
-    let h = textureLoad(height_tex, clamped_pixel, 0).r;
+    let h = textureLoad(height_tex, clamped_pixel, 0).rg;
     // Height textures store raw elevation values. Convert them to the same
     // scene-space Y used by the terrain render path: (h - height_min) * z_scale.
-    return (h - u_ao.params1.w) * u_ao.params1.z;
+    return vec2<f32>((h.x - u_ao.params1.w) * u_ao.params1.z, h.y);
 "###,
         r###"    // R32Float is unfilterable. Match the continuous DEM surface explicitly
     // instead of introducing nearest-texel steps into its horizon.
@@ -370,9 +370,16 @@ pub(crate) fn height_ao_source() -> Result<String> {
     let base = vec2<i32>(floor(coordinate));
     let next = min(base+vec2<i32>(1), dims-vec2<i32>(1));
     let t = fract(coordinate);
-    let a = mix(textureLoad(height_tex,base,0).r,textureLoad(height_tex,vec2<i32>(next.x,base.y),0).r,t.x);
-    let b = mix(textureLoad(height_tex,vec2<i32>(base.x,next.y),0).r,textureLoad(height_tex,next,0).r,t.x);
-    return (mix(a,b,t.y)-u_ao.params1.w)*u_ao.params1.z;
+    let nw = textureLoad(height_tex,base,0).rg;
+    let ne = textureLoad(height_tex,vec2<i32>(next.x,base.y),0).rg;
+    let sw = textureLoad(height_tex,vec2<i32>(base.x,next.y),0).rg;
+    let se = textureLoad(height_tex,next,0).rg;
+    let valid = 1.0 - vec4<f32>(nw.y,ne.y,sw.y,se.y);
+    let support = mix(mix(valid.x,valid.y,t.x),mix(valid.z,valid.w,t.x),t.y);
+    let a = mix(nw.x*valid.x,ne.x*valid.y,t.x);
+    let b = mix(sw.x*valid.z,se.x*valid.w,t.x);
+    if support < 0.5 { return vec2<f32>(0.0,1.0); }
+    return vec2<f32>((mix(a,b,t.y)/support-u_ao.params1.w)*u_ao.params1.z,1.0-support);
 "###,
     )?;
     source = replace_once(
@@ -404,7 +411,9 @@ pub(crate) fn height_ao_source() -> Result<String> {
                 break;
             }
             
-            let sample_height = sample_height(sample_uv);
+            let tap = sample_height(sample_uv);
+            if (tap.y > 0.5) { continue; }
+            let sample_height = tap.x;
             let height_diff = sample_height - center_height;
             let horizontal_dist = length((sample_uv - center_uv) * world_extent);
             
@@ -418,9 +427,13 @@ pub(crate) fn height_ao_source() -> Result<String> {
     let texel = vec2<f32>(1.0)/max(u_ao.params2.zw-vec2<f32>(1.0),vec2<f32>(1.0));
     let low_uv=max(center_uv-texel,vec2<f32>(0.0));
     let high_uv=min(center_uv+texel,vec2<f32>(1.0));
-    let dx=(sample_height(vec2<f32>(high_uv.x,center_uv.y))-sample_height(vec2<f32>(low_uv.x,center_uv.y)))
+    let east = sample_height(vec2<f32>(high_uv.x,center_uv.y));
+    let west = sample_height(vec2<f32>(low_uv.x,center_uv.y));
+    let north = sample_height(vec2<f32>(center_uv.x,high_uv.y));
+    let south = sample_height(vec2<f32>(center_uv.x,low_uv.y));
+    let dx=(select(center_height,east.x,east.y<=0.5)-select(center_height,west.x,west.y<=0.5))
         /((high_uv.x-low_uv.x)*world_extent.x);
-    let dy=(sample_height(vec2<f32>(center_uv.x,high_uv.y))-sample_height(vec2<f32>(center_uv.x,low_uv.y)))
+    let dy=(select(center_height,north.x,north.y<=0.5)-select(center_height,south.x,south.y<=0.5))
         /((high_uv.y-low_uv.y)*world_extent.y);
     let normal = normalize(vec3<f32>(-dx,-dy,1.0));
     var visibility = 0.0;
@@ -432,7 +445,9 @@ pub(crate) fn height_ao_source() -> Result<String> {
             let distance=u_ao.params0.z*f32(step)/f32(steps);
             let sample_uv=center_uv+direction*distance/world_extent;
             if (any(sample_uv<vec2<f32>(0.0)) || any(sample_uv>vec2<f32>(1.0))) { break; }
-            horizon=max(horizon,atan2(sample_height(sample_uv)-center_height,distance));
+            let tap = sample_height(sample_uv);
+            if (tap.y > 0.5) { continue; }
+            horizon=max(horizon,atan2(tap.x-center_height,distance));
 "###,
     )?;
     source = replace_once(

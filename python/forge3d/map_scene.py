@@ -18,7 +18,7 @@ import warnings
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 
 from ._map_scene_common import (
     _has_explicit_crs_policy,
@@ -31,6 +31,10 @@ from ._map_scene_common import (
     _stable_hash,
 )
 from ._map_scene_compiler import _FrozenLabelPlans, _SceneCompiler
+from ._rgba_composite import (
+    CompositingMode, RgbaLayer, fade_composited_srgb8, over, over_srgb8, resize,
+    to_linear_premultiplied, to_srgb8, validate_compositing_mode,
+)
 from ._material_preparation import material_preparation_context, scoped_material_preparation
 from ._map_scene_labels import (
     _atlas_glyph_set,
@@ -72,6 +76,7 @@ from ._map_scene_render import (
     _properties as _render_properties,
     _resolve_line_width_px as _render_resolve_line_width_px,
     _rgb as _render_rgb,
+    _style_layers as _render_style_layers,
 )
 from ._map_scene_validation import (
     diagnostic_block,
@@ -662,35 +667,6 @@ def _load_python_raster_overlays(
             continue
         overlays.append((layer, overlay))
     return overlays, blocks
-
-
-def _composite_python_raster_overlays(
-    base: Any,
-    raster_overlays: list[tuple["RasterOverlay", Any]],
-) -> Any:
-    """Composite loaded overlays deterministically in Python, in recipe order."""
-    if not raster_overlays:
-        return base
-
-    import numpy as np
-
-    out = np.ascontiguousarray(base.copy())
-    height, width = out.shape[:2]
-    yy, xx = np.mgrid[0:height, 0:width]
-    for layer, overlay in raster_overlays:
-        source = np.asarray(overlay, dtype=np.uint8)
-        source_height, source_width = source.shape[:2]
-        sample_y = np.clip((yy * source_height // max(height, 1)), 0, source_height - 1)
-        sample_x = np.clip((xx * source_width // max(width, 1)), 0, source_width - 1)
-        sampled = source[sample_y, sample_x]
-        alpha = max(0.0, min(1.0, float(layer.opacity)))
-        sampled_alpha = (sampled[..., 3:4].astype(np.float32) / 255.0) * alpha
-        blended = (
-            out[..., :3].astype(np.float32) * (1.0 - sampled_alpha)
-            + sampled[..., :3].astype(np.float32) * sampled_alpha
-        )
-        out[..., :3] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
-    return out
 
 
 def _numpy_to_exr_writer() -> Any | None:
@@ -1873,6 +1849,7 @@ def _build_mapscene_terrain_params(
         config.aov.building_id = True
     if albedo_path is not None:
         config.materials.albedo_path = albedo_path
+        config.materials.albedo_linear_light = _uses_linear_compositing(recipe)
     if emit_source_id:
         # VERITAS: capture the per-pixel VT source-id map alongside the
         # beauty pass (requires the msaa_samples=1 path used above).
@@ -1888,6 +1865,13 @@ def _build_mapscene_terrain_params(
         raise MapSceneNativeUnavailable([diagnostic_block(
             layer=_layer_id(layer, "layer"), reason="native bindings do not support the terrain-UV albedo input; rebuild bindings",
             required_native="TerrainRenderParams.material_map_paths[albedo]",
+        ) for layer in recipe.layers if isinstance(layer, RasterOverlay)])
+    if albedo_path is not None and config.materials.albedo_linear_light and not getattr(
+        native_params, "_albedo_linear_light", False,
+    ):
+        raise MapSceneNativeUnavailable([diagnostic_block(
+            layer=_layer_id(layer, "layer"), reason="native bindings do not support linear-light terrain drapes; rebuild bindings",
+            required_native="TerrainRenderParams._albedo_linear_light",
         ) for layer in recipe.layers if isinstance(layer, RasterOverlay)])
     return native_params
 
@@ -2566,13 +2550,21 @@ def _vector_layer_requires_precise_raster(layer: "VectorOverlay") -> bool:
     return False
 
 
-def _alpha_composite_rgba(bottom: Any, top: Any) -> Any:
+def _alpha_composite_rgba(bottom: Any, top: Any, *, linear_light: bool = False) -> Any:
     import numpy as np
 
     dst = np.asarray(bottom, dtype=np.uint8)
     src = np.asarray(top, dtype=np.uint8)
     if src.ndim != 3 or src.shape != dst.shape or src.shape[2] != 4:
         raise RuntimeError("native vector compositor returned an invalid RGBA image")
+    if linear_light:
+        return over_srgb8(src, dst)
+    return _alpha_composite_rgba_legacy(dst, src)
+
+
+def _alpha_composite_rgba_legacy(dst: Any, src: Any) -> Any:
+    import numpy as np
+
     alpha = src[..., 3:4].astype(np.float32) / 255.0
     out = dst.copy()
     out[..., :3] = np.clip(
@@ -2584,10 +2576,26 @@ def _alpha_composite_rgba(bottom: Any, top: Any) -> Any:
     return np.ascontiguousarray(out)
 
 
-def _native_vector_payload_for_layer(layer: "VectorOverlay", width: int, height: int) -> tuple[list[Any], list[Any], list[Any], list[Any], list[Any], list[Any]] | None:
+def _vector_has_fill_only_style(layer: "VectorOverlay") -> bool:
+    # A styled fill without a line must not acquire a fallback outline whose
+    # color changes with the number of features in the recipe.
+    return (
+        bool(_render_style_layers(layer, "fill"))
+        and not _render_style_layers(layer, "line")
+        and "fill-outline-color" not in _render_paint(layer, "fill")
+        and layer.width_px is None
+        and layer.width_world is None
+        and not layer.dash_array
+    )
+
+
+def _native_vector_payload_for_layer(
+    layer: "VectorOverlay", width: int, height: int, *, linear_light: bool = False,
+) -> tuple[list[Any], list[Any], list[Any], list[Any], list[Any], list[Any]] | None:
     line_paint = _render_paint(layer, "line")
     from .style import evaluate_color_expr, evaluate_number_expr
 
+    fill_only = linear_light and _vector_has_fill_only_style(layer)
     fallback_rgb = _render_rgb(layer.to_dict(), salt="vector")
     line_color_value = line_paint.get("line-color")
     line_color = (
@@ -2659,7 +2667,7 @@ def _native_vector_payload_for_layer(layer: "VectorOverlay", width: int, height:
                 feature_width = max(1.0, float(evaluated_width))
         geometry_type = str(geometry.get("type", "")).lower()
         if "polygon" in geometry_type:
-            if feature.get("_terrain_fill_only"):
+            if fill_only or feature.get("_terrain_fill_only"):
                 continue
             for polygon_rings in _render_geometry_polygon_rings(geometry):
                 for ring in polygon_rings:
@@ -2691,6 +2699,8 @@ def _native_polygon_payload_for_layers(
     layers: Sequence["VectorOverlay"],
     width: int,
     height: int,
+    *,
+    linear_light: bool = False,
 ) -> tuple[list[Any], list[Any], list[tuple[float, float, float, float]]] | None:
     import numpy as np
 
@@ -2723,12 +2733,13 @@ def _native_polygon_payload_for_layers(
             properties = feature.get("properties") if isinstance(feature.get("properties"), Mapping) else {}
             feature_fill_color = _render_feature_color(fill_color_value, properties, fill_color)
             feature_fill_opacity = _render_feature_number(fill_opacity_value, properties, fill_opacity)
-            feature_fill_color = (
-                feature_fill_color[0],
-                feature_fill_color[1],
-                feature_fill_color[2],
-                max(0, min(255, int(round(feature_fill_opacity * 255.0)))),
-            )
+            if linear_light:
+                if not math.isfinite(feature_fill_opacity):
+                    raise ValueError("fill-opacity must be finite")
+                alpha = max(0.0, min(1.0, feature_fill_opacity))
+            else:
+                alpha = max(0, min(255, round(feature_fill_opacity * 255.0))) / 255.0
+            red, green, blue, _ = _rgba01(feature_fill_color)
             for polygon_rings in _render_geometry_polygon_rings(geometry):
                 if not polygon_rings:
                     continue
@@ -2742,7 +2753,7 @@ def _native_polygon_payload_for_layers(
                     if len(hole) >= 3:
                         hole_set.append(np.asarray(hole, dtype=np.float64))
                 holes.append(hole_set)
-                fill_rgba.append(_rgba01(feature_fill_color))
+                fill_rgba.append((red, green, blue, alpha))
 
     if not exteriors:
         return None
@@ -2756,12 +2767,27 @@ def _composite_python_precise_vector_layers(
     *,
     clip_to_geometry: bool = False,
     fallback_rgb: tuple[int, int, int] | None = None,
+    linear_light: bool = False,
 ) -> tuple[Any, bool]:
     """Composite precise styles; native coverage authoring clips each primitive's support."""
 
     import numpy as np
 
-    out = np.ascontiguousarray(base.copy())
+    tagged_base = isinstance(base, RgbaLayer)
+    if linear_light:
+        if tagged_base:
+            working = to_linear_premultiplied(base)
+            out = RgbaLayer(working.data.copy(), "linear", "premultiplied")
+        else:
+            out = to_linear_premultiplied(RgbaLayer(base, "srgb", "straight"))
+        clip_to_geometry = True
+    else:
+        out = np.ascontiguousarray(base.copy())
+
+    def style_alpha(opacity: float) -> float:
+        value = opacity * 255.0
+        return max(0, min(255, value if linear_light else int(round(value))))
+
     height, width = out.shape[:2]
     for layer in vector_layers:
         line_paint = _render_paint(layer, "line")
@@ -2784,7 +2810,7 @@ def _composite_python_precise_vector_layers(
             line_color[0],
             line_color[1],
             line_color[2],
-            max(0, min(255, int(round(line_opacity * 255.0)))),
+            style_alpha(line_opacity),
         )
         line_width = _render_resolve_line_width_px(layer, line_paint, recipe, width, height)
         line_cap = str(
@@ -2811,7 +2837,7 @@ def _composite_python_precise_vector_layers(
             fill_color[0],
             fill_color[1],
             fill_color[2],
-            max(0, min(255, int(round(fill_opacity * 255.0)))),
+            style_alpha(fill_opacity),
         )
         for feature in layer.features or ():
             geometry = feature.get("geometry") if isinstance(feature, Mapping) else None
@@ -2828,7 +2854,7 @@ def _composite_python_precise_vector_layers(
                 feature_line_color[0],
                 feature_line_color[1],
                 feature_line_color[2],
-                max(0, min(255, int(round(feature_line_opacity * 255.0)))),
+                style_alpha(feature_line_opacity),
             )
             feature_line_width = feature.get("_projected_width_px", line_width)
             if "_projected_width_px" not in feature and getattr(layer, "width_px", None) is None and _render_is_style_expression(
@@ -2850,7 +2876,7 @@ def _composite_python_precise_vector_layers(
                 feature_fill_color[0],
                 feature_fill_color[1],
                 feature_fill_color[2],
-                max(0, min(255, int(round(feature_fill_opacity * 255.0)))),
+                style_alpha(feature_fill_opacity),
             )
             geometry_type = str(geometry.get("type", "")).lower()
             if geometry_type in {"polygon", "multipolygon"}:
@@ -2905,10 +2931,10 @@ def _composite_python_precise_vector_layers(
                     miter_limit=miter_limit,
                     clip_to_geometry=clip_to_geometry,
                 )
-    return out, True
+    return (to_srgb8(out).data if linear_light and not tagged_base else out), True
 
 
-def _composite_native_vector_layers(base: Any, recipe: "SceneRecipe") -> tuple[Any, bool]:
+def _composite_native_vector_layers(base: Any, recipe: "SceneRecipe", *, linear_light: bool | None = None) -> tuple[Any, bool]:
     from ._map_scene_materials import physical_vector
     vector_layers = [layer for layer in recipe.layers if isinstance(layer, VectorOverlay) and not physical_vector(layer)]
     if not vector_layers:
@@ -2916,8 +2942,9 @@ def _composite_native_vector_layers(base: Any, recipe: "SceneRecipe") -> tuple[A
 
     import numpy as np
 
+    linear_light = _uses_linear_compositing(recipe) if linear_light is None else linear_light
     if any(_vector_layer_requires_precise_raster(layer) for layer in vector_layers):
-        return _composite_python_precise_vector_layers(base, recipe, vector_layers)
+        return _composite_python_precise_vector_layers(base, recipe, vector_layers, linear_light=linear_light)
 
     try:
         import forge3d as f3d
@@ -2929,8 +2956,33 @@ def _composite_native_vector_layers(base: Any, recipe: "SceneRecipe") -> tuple[A
 
     height, width = base.shape[:2]
     composited = False
+    linear_native = linear_light and _uses_linear_compositing(recipe)
+    native_options = {"linear_light": True} if linear_native else {}
+    tagged_base = isinstance(base, RgbaLayer)
+    working = (to_linear_premultiplied(base if tagged_base else RgbaLayer(base, "srgb", "straight"))
+               if linear_native else None)
 
-    polygon_payload = _native_polygon_payload_for_layers(vector_layers, int(width), int(height))
+    def composite(destination, overlay, alpha_mode):
+        nonlocal working
+        if working is None:
+            return _alpha_composite_rgba(destination, overlay)
+        source = np.asarray(overlay)
+        if source.shape != working.shape:
+            raise RuntimeError("native vector compositor returned an invalid RGBA image")
+        if source.dtype != np.float32:
+            raise RuntimeError("linear native vector compositor must return float32 RGBA")
+        working = over(to_linear_premultiplied(RgbaLayer(source, "linear", alpha_mode)), working)
+        return destination
+
+    def finish(destination, drawn):
+        if not drawn or working is None:
+            return destination, drawn
+        return (working if tagged_base else to_srgb8(working).data), drawn
+
+
+    polygon_payload = _native_polygon_payload_for_layers(
+        vector_layers, int(width), int(height), linear_light=linear_native,
+    )
     if polygon_payload is not None:
         if polygon_render is None:
             return base, False
@@ -2941,12 +2993,13 @@ def _composite_native_vector_layers(base: Any, recipe: "SceneRecipe") -> tuple[A
             polygon_payload[1],
             fill_rgba_list=polygon_payload[2],
             coordinates_are_ndc=True,
+            **native_options,
         )
-        base = _alpha_composite_rgba(base, np.asarray(polygon_overlay, dtype=np.uint8))
+        base = composite(base, polygon_overlay, "premultiplied")
         composited = True
 
     if vector_render is None:
-        return base, composited
+        return finish(base, composited)
 
     points_xy: list[tuple[float, float]] = []
     point_rgba: list[tuple[float, float, float, float]] = []
@@ -2956,7 +3009,9 @@ def _composite_native_vector_layers(base: Any, recipe: "SceneRecipe") -> tuple[A
     stroke_width: list[float] = []
 
     for layer in vector_layers:
-        payload = _native_vector_payload_for_layer(layer, int(width), int(height))
+        payload = _native_vector_payload_for_layer(
+            layer, int(width), int(height), linear_light=linear_native,
+        )
         if payload is None:
             return base, False
         layer_points, layer_point_rgba, layer_point_size, layer_lines, layer_line_rgba, layer_widths = payload
@@ -2968,7 +3023,7 @@ def _composite_native_vector_layers(base: Any, recipe: "SceneRecipe") -> tuple[A
         stroke_width.extend(layer_widths)
 
     if not points_xy and not polylines:
-        return base, composited
+        return finish(base, composited)
 
     overlay = vector_render(
         int(width),
@@ -2979,9 +3034,9 @@ def _composite_native_vector_layers(base: Any, recipe: "SceneRecipe") -> tuple[A
         polylines=polylines or None,
         polyline_rgba=polyline_rgba or None,
         stroke_width=stroke_width or None,
+        **native_options,
     )
-    rgba = _alpha_composite_rgba(base, np.asarray(overlay, dtype=np.uint8))
-    return rgba, True
+    return finish(composite(base, overlay, "straight"), True)
 
 
 def _pointcloud_payload_for_layer(
@@ -3500,6 +3555,9 @@ def _composite_native_point_cloud_layers(base: Any, recipe: "SceneRecipe") -> tu
     if edl_requested:
         render_kwargs["edl_strength"] = edl_strength
         render_kwargs["edl_radius_px"] = edl_radius
+    linear_light = _uses_linear_compositing(recipe)
+    if linear_light:
+        render_kwargs["linear_light"] = True
     overlay = vector_render(int(width), int(height), **render_kwargs)
     metadata: dict[str, Any] = {}
     if has_point_clouds:
@@ -3509,7 +3567,16 @@ def _composite_native_point_cloud_layers(base: Any, recipe: "SceneRecipe") -> tu
         metadata["tiles3d_source_bytes"] = tiles3d_source_bytes
     if edl_requested:
         metadata["point_cloud_edl_backend"] = "weighted_oit_depth_edl"
-    return _alpha_composite_rgba(base, np.asarray(overlay, dtype=np.uint8)), True, metadata
+    if linear_light:
+        source = np.asarray(overlay)
+        if source.shape != base.shape or source.dtype != np.float32:
+            raise RuntimeError("linear native point-cloud compositor must return float32 RGBA")
+        backdrop = to_linear_premultiplied(RgbaLayer(base, "srgb", "straight"))
+        layer = to_linear_premultiplied(RgbaLayer(source, "linear", "straight"))
+        rgba = to_srgb8(over(layer, backdrop)).data
+    else:
+        rgba = _alpha_composite_rgba(base, overlay)
+    return rgba, True, metadata
 
 
 # Cap height of the packaged Noto Sans default, in em; used to centre a label's
@@ -3581,13 +3648,19 @@ def _chronos_label_plans(frame: Any) -> dict[str, Any]:
     }
 
 
-def _fade_label_run(base: Any, opaque: Any, alpha: float) -> Any:
+def _fade_label_run(base: Any, opaque: Any, alpha: float, *, linear_light: bool = False) -> Any:
     """Composite a label run drawn at full opacity over ``base`` at ``alpha``.
 
     For a layer L over base B, ``over(alpha * L, B) == B + alpha * (over(L, B) - B)``,
     so the faded frame is one interpolation rounded once, rather than one
     8-bit rounding per overlapping glyph quad.
     """
+    if linear_light:
+        return fade_composited_srgb8(base, opaque, alpha)
+    return _fade_label_run_legacy(base, opaque, alpha)
+
+
+def _fade_label_run_legacy(base: Any, opaque: Any, alpha: float) -> Any:
     import numpy as np
 
     below = np.asarray(base, dtype=np.float64)
@@ -3874,25 +3947,46 @@ def _composite_native_label_layers(
 ) -> tuple[Any, bool]:
     if not _needs_native_label_composite(recipe, plans):
         return base, False
+    linear_light = _uses_linear_compositing(recipe)
+    if linear_light:
+        from ._native import get_native_symbol
+
+        prepare_linear = get_native_symbol("_anamnesis_prepare_label_scene")
+        if prepare_linear is None:
+            raise MapSceneNativeUnavailable(diagnostic_block(
+                layer="labels", reason="linear-light label compositor requires rebuilt native bindings",
+                required_native="_anamnesis_prepare_label_scene(linear_light=True)",
+            ))
     scene_cls = _native_scene_class()
-    if scene_cls is None:
+    if scene_cls is None and not linear_light:
         return base, False
     import numpy as np
 
     height, width = base.shape[:2]
     composited = np.ascontiguousarray(base, dtype=np.uint8)
+    working = (to_linear_premultiplied(RgbaLayer(composited, "srgb", "straight"))
+               if linear_light else None)
     rendered_any = False
     required = ("set_raster_overlay", "set_native_text_atlas", "enable_native_text",
                 "add_native_text_rect_uv_halo", "render_rgba")
     for batch in _mapscene_native_label_batches(recipe, plans, int(width), int(height),
                                                atlas_sources=atlas_sources, atlas_data=atlas_data):
-        native_scene = (scene_cls(int(width), int(height)) if scene_factory is None else
-                        scene_factory(scene_cls, int(width), int(height)))
+        if linear_light:
+            native_scene = prepare_linear(int(width), int(height), linear_light=True)
+            if not hasattr(native_scene, "_render_rgba_linear"):
+                raise MapSceneNativeUnavailable(diagnostic_block(
+                    layer="labels", reason="linear-light label compositor requires float RGBA readback",
+                    required_native="_LabelCompositor._render_rgba_linear",
+                ))
+        else:
+            native_scene = (scene_cls(int(width), int(height)) if scene_factory is None else
+                            scene_factory(scene_cls, int(width), int(height)))
         if not all(hasattr(native_scene, name) for name in required):
             return composited, rendered_any
         if hasattr(native_scene, "disable_terrain"):
             native_scene.disable_terrain()
-        native_scene.set_raster_overlay(composited, 1.0, None, None)
+        if working is None:
+            native_scene.set_raster_overlay(composited, 1.0, None, None)
         native_scene.set_native_text_atlas(
             batch["atlas"], batch["channels"], 1.0, px_range=batch["px_range"],
         )
@@ -3902,12 +3996,23 @@ def _composite_native_label_layers(
             if index in label_starts and hasattr(native_scene, "begin_native_text_label"):
                 native_scene.begin_native_text_label()
             native_scene.add_native_text_rect_uv_halo(*rect)
-        rgba = np.asarray(native_scene.render_rgba())
-        if rgba.ndim != 3 or rgba.shape[2] != 4:
+        rgba = np.asarray(native_scene._render_rgba_linear() if working is not None
+                          else native_scene.render_rgba())
+        if rgba.shape != (height, width, 4):
             raise RuntimeError("MapScene native text compositor returned an invalid RGBA image")
-        opaque = np.ascontiguousarray(rgba.astype(np.uint8, copy=False))
-        composited = opaque if batch["alpha"] >= 1.0 else _fade_label_run(composited, opaque, batch["alpha"])
+        if working is not None:
+            if rgba.dtype != np.float32:
+                raise RuntimeError("linear native text compositor must return float32 RGBA")
+            source = to_linear_premultiplied(
+                RgbaLayer(rgba, "linear", "premultiplied"), coverage=batch["alpha"],
+            )
+            working = over(source, working)
+        else:
+            opaque = np.ascontiguousarray(rgba.astype(np.uint8, copy=False))
+            composited = opaque if batch["alpha"] >= 1.0 else _fade_label_run(composited, opaque, batch["alpha"])
         rendered_any = True
+    if working is not None and rendered_any:
+        composited = to_srgb8(working).data
     return composited, rendered_any
 
 
@@ -4434,9 +4539,15 @@ def _composite_native_building_layers(base: Any, recipe: "SceneRecipe") -> tuple
             shadow_rgb_max = np.max(shadow_rgba[..., :3].astype(np.float32), axis=2)
             shadow_mask = np.where(shadow_rgb_max > 8.0, shadow_rgb_max / 255.0, 0.0).clip(0.0, 1.0)
             if np.any(shadow_mask > 0.01):
-                rgb = out[..., :3].astype(np.float32)
-                rgb *= (1.0 - 0.34 * shadow_mask[..., None])
-                out[..., :3] = np.clip(rgb, 0.0, 255.0).astype(np.uint8)
+                transmittance = 1.0 - 0.34 * shadow_mask[..., None]
+                if _uses_linear_compositing(recipe):
+                    working = to_linear_premultiplied(RgbaLayer(out, "srgb", "straight"))
+                    working.data[..., :3] *= transmittance
+                    out = to_srgb8(working).data
+                else:
+                    rgb = out[..., :3].astype(np.float32)
+                    rgb *= transmittance
+                    out[..., :3] = np.clip(rgb, 0.0, 255.0).astype(np.uint8)
 
     mesh_rgb = mesh_rgba[..., :3].astype(np.uint8, copy=False)
     mesh_mask = np.any(mesh_rgb > 8, axis=2)
@@ -4501,6 +4612,7 @@ def _composite_textured_landmark_layers(base: Any, recipe: "SceneRecipe") -> tup
     import numpy as np
 
     out = np.ascontiguousarray(base, dtype=np.uint8).copy()
+    working = to_linear_premultiplied(RgbaLayer(out, "srgb", "straight")) if _uses_linear_compositing(recipe) else None
     height, width = out.shape[:2]
     rendered = 0
     material_count = 0
@@ -4535,16 +4647,14 @@ def _composite_textured_landmark_layers(base: Any, recipe: "SceneRecipe") -> tup
         left, top, right, bottom = _screen_rect_pixels(rect_values, width=width, height=height)
         target_h = bottom - top
         target_w = right - left
-        yy = np.linspace(0, texture.shape[0] - 1, target_h).astype(np.int32)
-        xx = np.linspace(0, texture.shape[1] - 1, target_w).astype(np.int32)
-        sampled = texture[np.ix_(yy, xx)].astype(np.float32)
         shade = np.linspace(1.08, 0.78, target_h, dtype=np.float32)[:, None]
-        sampled[..., :3] *= shade[..., None]
-        alpha = (sampled[..., 3:4] / 255.0) * float(intents[0].get("opacity", 1.0))
-        region = out[top:bottom, left:right, :3].astype(np.float32)
-        region = region * (1.0 - alpha) + sampled[..., :3] * alpha
-        out[top:bottom, left:right, :3] = np.clip(region, 0.0, 255.0).astype(np.uint8)
-        out[top:bottom, left:right, 3] = 255
+        opacity = float(intents[0].get("opacity", 1.0))
+        if working is None:
+            _composite_landmark_texture_legacy(out[top:bottom, left:right], texture, shade, opacity)
+        else:
+            sampled = _prepare_landmark_texture_linear(texture, (target_w, target_h), shade, opacity)
+            target = working.region(slice(top, bottom), slice(left, right))
+            target.data[...] = over(sampled, target).data
         rendered += 1
         material_count += len(materials)
         primitive_count += len(primitive_materials) if primitive_materials else int(np.asarray(mesh.indices).reshape(-1, 3).shape[0])
@@ -4552,6 +4662,8 @@ def _composite_textured_landmark_layers(base: Any, recipe: "SceneRecipe") -> tup
 
     if rendered == 0:
         return base, False, {}
+    if working is not None:
+        out = to_srgb8(working).data
     return out, True, {
         "gltf_textured_backend": "mapscene_textured_landmark",
         "gltf_textured_layer_count": rendered,
@@ -4559,6 +4671,31 @@ def _composite_textured_landmark_layers(base: Any, recipe: "SceneRecipe") -> tup
         "gltf_primitive_count": primitive_count,
         "gltf_asset_ids": asset_ids,
     }
+
+
+def _composite_landmark_texture_legacy(destination: Any, texture: Any, shade: Any, opacity: float) -> None:
+    import numpy as np
+
+    height, width = destination.shape[:2]
+    yy = np.linspace(0, texture.shape[0] - 1, height).astype(np.int32)
+    xx = np.linspace(0, texture.shape[1] - 1, width).astype(np.int32)
+    sampled = texture[np.ix_(yy, xx)].astype(np.float32)
+    sampled[..., :3] *= shade[..., None]
+    alpha = (sampled[..., 3:4] / 255.0) * opacity
+    region = destination[..., :3].astype(np.float32)
+    region = region * (1.0 - alpha) + sampled[..., :3] * alpha
+    destination[..., :3] = np.clip(region, 0.0, 255.0).astype(np.uint8)
+    destination[..., 3] = 255
+
+
+def _prepare_landmark_texture_linear(texture: Any, size: tuple[int, int], shade: Any, opacity: float) -> RgbaLayer:
+    import numpy as np
+
+    source = to_linear_premultiplied(RgbaLayer(texture, "srgb", "straight"),
+                                     coverage=float(np.clip(opacity, 0, 1)))
+    sampled = resize(source, size)
+    sampled.data[..., :3] = np.minimum(sampled.data[..., :3] * shade[..., None], sampled.data[..., 3:4])
+    return sampled
 
 
 def _apply_native_camera(
@@ -4796,6 +4933,11 @@ def _render_native_offscreen_result(
             render_kwargs["native_vector_batches"] = landmarks + vector_batches(recipe, vector_recipe)
             render_kwargs["native_furniture_batches"] = furniture_batches(recipe)
             render_kwargs["native_point_batches"] = point_batches(recipe)
+            if _uses_linear_compositing(recipe):
+                for key in ("native_label_batches", "native_vector_batches", "native_furniture_batches",
+                            "native_point_batches"):
+                    for batch in render_kwargs[key]:
+                        batch["linear_light"] = True
         result = _render_terrain_renderer_result(recipe, heightmap, **render_kwargs)
     except BaseException as exc:
         if _is_native_adapter_unavailable(exc):
@@ -4860,8 +5002,13 @@ def _render_native_offscreen_result(
     paint_rgba[building_paint_mask] = base[building_paint_mask]
     protected_mask |= building_paint_mask
     base, native_labels = _composite_native_label_layers(base, recipe, plans)
+    precise_vector_blend_mode = "linear_light" if _uses_linear_compositing(recipe) else "legacy"
     if vector_recipe is recipe:
-        base, native_vectors = _composite_native_vector_layers(base, vector_recipe)
+        if recipe.output.precise_vector_blend_mode == "linear_light":
+            precise_vector_blend_mode = "linear_light"
+            base, native_vectors = _composite_native_vector_layers(base, vector_recipe, linear_light=True)
+        else:
+            base, native_vectors = _composite_native_vector_layers(base, vector_recipe)
     else:
         from ._map_scene_projection import composite_projected_vectors
         vector_paint_mask = np.zeros_like(protected_mask)
@@ -4902,6 +5049,8 @@ def _render_native_offscreen_result(
         _vector_layer_requires_precise_raster(layer) for layer in vector_layers
     ):
         metadata["vector_backend"] = "python_precise_raster"
+        if native_vectors:
+            metadata["precise_vector_blend_mode"] = precise_vector_blend_mode
     elif native_vectors:
         metadata["vector_backend"] = "native_oit"
     return _MapSceneNativeRenderResult(
@@ -5848,6 +5997,8 @@ class OutputSpec:
     hdr: bool = False
     bit_depth: int = 8
     metadata: Mapping[str, Any] | None = None
+    precise_vector_blend_mode: Literal["legacy", "linear_light"] = field(default="legacy", kw_only=True)
+    compositing_mode: CompositingMode = field(default="legacy", kw_only=True)
 
     def __post_init__(self) -> None:
         if int(self.width) <= 0 or int(self.height) <= 0:
@@ -5867,9 +6018,12 @@ class OutputSpec:
         if unknown:
             raise ValueError(f"Unsupported OutputSpec AOV(s): {', '.join(unknown)}")
         self.aovs = normalized_aovs
+        if self.precise_vector_blend_mode not in ("legacy", "linear_light"):
+            raise ValueError("OutputSpec precise_vector_blend_mode must be 'legacy' or 'linear_light'")
+        validate_compositing_mode(self.compositing_mode)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "kind": "output_spec",
             "width": int(self.width),
             "height": int(self.height),
@@ -5882,6 +6036,19 @@ class OutputSpec:
             "bit_depth": int(self.bit_depth),
             "metadata": _metadata(self.metadata),
         }
+        if self.precise_vector_blend_mode != "legacy":
+            result["precise_vector_blend_mode"] = self.precise_vector_blend_mode
+        if self.compositing_mode != "legacy":
+            result["compositing_mode"] = self.compositing_mode
+        return result
+
+
+def _uses_linear_compositing(recipe: "SceneRecipe") -> bool:
+    output = recipe.output
+    if output is None:
+        return False
+    validate_compositing_mode(output.compositing_mode)
+    return output.compositing_mode == "linear_light"
 
 
 @dataclass
@@ -6521,6 +6688,8 @@ class MapScene:
                 hdr=bool(output_data.get("hdr", False)),
                 bit_depth=int(output_data.get("bit_depth", 8)),
                 metadata=output_data.get("metadata") or {},
+                precise_vector_blend_mode=output_data.get("precise_vector_blend_mode", "legacy"),
+                compositing_mode=output_data.get("compositing_mode", "legacy"),
             ),
             target_crs=data.get("target_crs"),
             map_furniture=(
@@ -6763,6 +6932,7 @@ class MapScene:
                 self.last_render_path = str(target)
             self.last_render_metadata = dict(self.last_render_metadata or {})
             self.last_render_metadata.update({
+                "compositing_mode": output.compositing_mode,
                 "cache_hit": "frame.output" in sequence.cache_report.hits,
                 "cache_report": sequence.cache_report.to_dict(),
                 "frame_sha256": sequence.frame_hashes[0],
@@ -6841,7 +7011,10 @@ class MapScene:
             raise RuntimeError("MapScene.render_passes blocked by diagnostics")
         if compiled.render_passes_json is None:
             raise RuntimeError("compiled scene has no render pass specification")
-        rgba = execute_passes(compiled.render_passes_json, (output.height, output.width), compiled.render_pass_inputs)
+        rgba = execute_passes(
+            compiled.render_passes_json, (output.height, output.width), compiled.render_pass_inputs,
+            compositing_mode=output.compositing_mode,
+        )
         from .helpers.offscreen import save_png_deterministic
 
         target_path = Path(target)
@@ -6851,6 +7024,7 @@ class MapScene:
         self.last_render_backend = "python_ordered_rgba_composition"
         self.last_render_metadata = {
             "composition_backend": self.last_render_backend,
+            "compositing_mode": output.compositing_mode,
             "pass_order": [item["name"] for item in json.loads(compiled.render_passes_json)["passes"]],
             "color_space": "srgb", "alpha_mode": "straight",
             "format": "png", "bit_depth": output.bit_depth,
@@ -7013,6 +7187,7 @@ class MapScene:
             }
         metadata = {
             "samples_used": int(native_metadata.get("samples_used", 1)),
+            "compositing_mode": output.compositing_mode if output is not None else "legacy",
             "target_samples": int(native_metadata.get("target_samples", sample_count)),
             "denoiser_used": str(native_metadata.get("denoiser_used", "none")),
             "aov_paths": aov_paths,
@@ -7070,6 +7245,7 @@ class MapScene:
             "class_boundary_rule",
             "material_shading",
             "vector_backend",
+            "precise_vector_blend_mode",
             "point_cloud_backend",
             "point_cloud_edl_backend",
             "tiles3d_backend",

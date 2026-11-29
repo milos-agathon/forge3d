@@ -1,5 +1,19 @@
 //! Renderer-owned WGSL assembly shared with the static verifier.
 
+pub(crate) const RGBA_COMPOSITE: &str = concat!(
+    include_str!("shaders/includes/rgba_source_over.wgsl"),
+    "\n",
+    include_str!("shaders/includes/rgba_composite.wgsl"),
+);
+
+pub(crate) const CONCORDIA_LABEL_FADE_LINEAR: &str = concat!(
+    include_str!("shaders/includes/rgba_source_over.wgsl"),
+    "\n",
+    include_str!("shaders/includes/rgba_composite.wgsl"),
+    "\n",
+    include_str!("shaders/concordia_label_fade_linear.wgsl"),
+);
+
 fn strip_includes(source: &str) -> String {
     source
         .lines()
@@ -496,6 +510,11 @@ pub(crate) fn prometheus_aerial() -> String {
 
 pub(crate) fn terrain_parts() -> &'static [SourcePart] {
     &[
+        SourcePart {
+            path: "src/shaders/includes/rgba_source_over.wgsl",
+            text: include_str!("shaders/includes/rgba_source_over.wgsl"),
+            strip: false,
+        },
         SourcePart {
             path: "src/shaders/includes/determinism.wgsl",
             text: include_str!("shaders/includes/determinism.wgsl"),

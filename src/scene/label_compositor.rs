@@ -11,6 +11,7 @@ mod render;
 pub(crate) struct LabelCompositor {
     width: u32,
     height: u32,
+    linear_light: bool,
     color: TrackedTexture,
     color_view: wgpu::TextureView,
     overlay_renderer: Option<crate::core::overlays::OverlayRenderer>,
@@ -24,7 +25,7 @@ pub(crate) struct LabelCompositor {
 }
 
 impl LabelCompositor {
-    pub(crate) fn new(width: u32, height: u32) -> PyResult<Self> {
+    pub(crate) fn new(width: u32, height: u32, linear_light: bool) -> PyResult<Self> {
         if width == 0 || height == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "label compositor dimensions must be non-zero",
@@ -33,6 +34,11 @@ impl LabelCompositor {
         let allocation_owner = AllocationOwner::new();
         let _allocation_scope = allocation_owner.activate();
         let g = crate::core::gpu::try_ctx()?;
+        let format = if linear_light {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         let color = tracked_create_texture(
             &g.device,
             &wgpu::TextureDescriptor {
@@ -45,24 +51,27 @@ impl LabelCompositor {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             },
         )?;
         let color_view = color.create_view(&Default::default());
-        let mut overlay = crate::core::overlays::OverlayRenderer::new(
-            &g.device,
-            wgpu::TextureFormat::Rgba8Unorm,
-            g.device
-                .features()
-                .contains(wgpu::Features::FLOAT32_FILTERABLE),
-        )?;
+        let filterable = g
+            .device
+            .features()
+            .contains(wgpu::Features::FLOAT32_FILTERABLE);
+        let mut overlay = if linear_light {
+            crate::core::overlays::OverlayRenderer::new_linear(&g.device, format, filterable)?
+        } else {
+            crate::core::overlays::OverlayRenderer::new(&g.device, format, filterable)?
+        };
         overlay.recreate_bind_group(&g.device, None, None, None, None)?;
         overlay.upload_uniforms(&g.queue);
-        let mut text = crate::core::text_overlay::TextOverlayRenderer::new(
+        let mut text = crate::core::text_overlay::TextOverlayRenderer::new_with_color_mode(
             &g.device,
-            wgpu::TextureFormat::Rgba8Unorm,
+            format,
+            linear_light,
         )?;
         text.set_resolution(width, height);
         text.set_alpha(1.0);
@@ -71,6 +80,7 @@ impl LabelCompositor {
         Ok(Self {
             width,
             height,
+            linear_light,
             color,
             color_view,
             overlay_renderer: Some(overlay),

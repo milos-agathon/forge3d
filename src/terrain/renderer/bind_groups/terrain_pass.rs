@@ -482,10 +482,10 @@ impl TerrainScene {
                 } else {
                     0.0
                 },
-                if materials.albedo_path.is_some() {
-                    1.0
-                } else {
-                    0.0
+                match (materials.albedo_path.is_some(), materials.albedo_linear_light) {
+                    (true, true) => 2.0,   // Linear premultiplied drape
+                    (true, false) => 1.0,  // Legacy straight drape
+                    (false, _) => 0.0,
                 },
             ],
         };

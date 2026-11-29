@@ -40,7 +40,48 @@ const fn determinism_target(entry: &'static str) -> Target {
     }
 }
 
+const fn rgba_composite_target(entry: &'static str) -> Target {
+    Target {
+        module: "rgba_composite",
+        path: "src/shaders/includes/rgba_composite.wgsl",
+        entry,
+        contract: "shaders/contracts/rgba_composite.toml",
+        kind: "lemma",
+    }
+}
+
 const PROVEN_TARGETS: &[Target] = &[
+    Target {
+        module: "rgba_source_over",
+        path: "src/shaders/includes/rgba_source_over.wgsl",
+        entry: "rgba_over",
+        contract: "shaders/contracts/rgba_source_over.toml",
+        kind: "lemma",
+    },
+    rgba_composite_target("rgba_over_opaque"),
+    rgba_composite_target("rgba_fade_composited"),
+    rgba_composite_target("rgba_encode_srgb"),
+    Target {
+        module: "overlays_linear",
+        path: "src/shaders/overlays_linear.wgsl",
+        entry: "fs_overlay_linear",
+        contract: "shaders/contracts/overlays_linear.toml",
+        kind: "entry",
+    },
+    Target {
+        module: "concordia_label_fade_linear",
+        path: "src/shaders/concordia_label_fade_linear.wgsl",
+        entry: "main",
+        contract: "shaders/contracts/concordia_label_fade_linear.toml",
+        kind: "entry",
+    },
+    Target {
+        module: "concordia_label_fade_linear",
+        path: "src/shaders/concordia_label_fade_linear.wgsl",
+        entry: "publish",
+        contract: "shaders/contracts/concordia_label_fade_linear.toml",
+        kind: "entry",
+    },
     Target {
         module: "terrain_masked_patch",
         path: "src/shaders/hybrid_terrain_traversal.wgsl",
@@ -251,6 +292,13 @@ const PROVEN_TARGETS: &[Target] = &[
         module: "terrain_drape",
         path: "src/shaders/terrain_pbr_pom.wgsl",
         entry: "sample_drape",
+        contract: "shaders/contracts/terrain_pbr_pom.toml",
+        kind: "lemma",
+    },
+    Target {
+        module: "terrain_drape",
+        path: "src/shaders/terrain_pbr_pom.wgsl",
+        entry: "composite_drape",
         contract: "shaders/contracts/terrain_pbr_pom.toml",
         kind: "lemma",
     },
@@ -495,6 +543,11 @@ fn verify_source(
 
 fn load_target_source(target: Target) -> anyhow::Result<String> {
     match target.module {
+        "rgba_composite" | "rgba_source_over" => Ok(crate::shader_sources::RGBA_COMPOSITE.to_owned()),
+        "overlays_linear" => Ok(crate::core::overlays::overlay_shader_source(false, true)?),
+        "concordia_label_fade_linear" => {
+            Ok(crate::shader_sources::CONCORDIA_LABEL_FADE_LINEAR.to_owned())
+        }
         "masked_height" => Ok(format!("{}\n{}", include_str!("../shaders/includes/determinism.wgsl"),
             include_str!("../shaders/includes/masked_height.wgsl"))),
         "viewer_masked_grid" => Ok(crate::viewer::TERRAIN_SHADER.to_owned()),
@@ -548,6 +601,18 @@ fn embedded_contract(path: &str) -> Option<&'static str> {
         "shaders/contracts/viewer_masked_grid.toml" => include_str!("../../shaders/contracts/viewer_masked_grid.toml"),
         "shaders/contracts/line_aa.toml" => include_str!("../../shaders/contracts/line_aa.toml"),
         "shaders/contracts/overlays.toml" => include_str!("../../shaders/contracts/overlays.toml"),
+        "shaders/contracts/overlays_linear.toml" => {
+            include_str!("../../shaders/contracts/overlays_linear.toml")
+        }
+        "shaders/contracts/rgba_composite.toml" => {
+            include_str!("../../shaders/contracts/rgba_composite.toml")
+        }
+        "shaders/contracts/rgba_source_over.toml" => {
+            include_str!("../../shaders/contracts/rgba_source_over.toml")
+        }
+        "shaders/contracts/concordia_label_fade_linear.toml" => {
+            include_str!("../../shaders/contracts/concordia_label_fade_linear.toml")
+        }
         "shaders/contracts/polygon_fill.toml" => {
             include_str!("../../shaders/contracts/polygon_fill.toml")
         }
@@ -1224,13 +1289,13 @@ mod tests {
         assert_eq!(verify_target(target, None).unwrap().proof_status, "proven");
         let source = crate::shader_sources::terrain();
         let safe = concat!(
-            "let drape = sample_drape(",
+            "final_albedo = composite_drape(final_albedo, ",
             "raster_texture_uv(drape_uv, textureDimensions(material_drape_tex)));",
         );
         assert_eq!(source.matches(safe).count(), 1);
         let source = source.replace(
             safe,
-            "let drape = vec4<f32>(1.0 / (input.tex_coord.x - input.tex_coord.x));",
+            "final_albedo = vec3<f32>(1.0 / (input.tex_coord.x - input.tex_coord.x));",
         );
         let mutant = verify_source(
             target.module,

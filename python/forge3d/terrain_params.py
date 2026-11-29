@@ -673,6 +673,8 @@ class MaterialLayerSettings:
     ``albedo_path``, ``normal_path``, ``roughness_path``, and ``mask_path`` describe optional
     per-texel material maps for the terrain shader/VT path. They are inert when
     unset and serialize with the rest of the render parameters.
+    Set `albedo_linear_light` when the albedo image is straight sRGB and the
+    terrain drape should filter premultiplied linear values.
     """
 
     normal_path: Optional[str] = None
@@ -712,6 +714,7 @@ class MaterialLayerSettings:
     # TV4: Procedural variation controls shared across snow/rock/wetness.
     variation: MaterialNoiseSettings = field(default_factory=MaterialNoiseSettings)
     albedo_path: Optional[str] = None
+    albedo_linear_light: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.snow_altitude_blend <= 0.0:

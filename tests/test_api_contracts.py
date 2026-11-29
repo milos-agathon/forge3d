@@ -1400,6 +1400,8 @@ class TestTerrainRendererHeightStreamingContract:
         for name in ("_anamnesis_prepare_label_scene", "_anamnesis_packed_snapshot", "_AnamnesisPackedSnapshot", "_LabelCompositor"):
             assert name not in f3d.__all__
             assert not hasattr(f3d, name)
+        assert "*, linear_light=False" in _native._anamnesis_prepare_label_scene.__text_signature__
+        assert callable(_native._LabelCompositor._render_rgba_linear)
 
     def test_anamnesis_private_signature_helper_is_registered(self):
         _assert_expected_symbols(
@@ -1411,6 +1413,11 @@ class TestTerrainRendererHeightStreamingContract:
         assert callable(_native._anamnesis_plain_key)
         assert "_anamnesis_plain_key" not in f3d.__all__
         assert not hasattr(f3d, "_anamnesis_plain_key")
+
+    def test_linear_vector_modes_extend_existing_native_signatures(self):
+        for name in ("vector_render_polygons_fill_py", "vector_render_oit_py", "vector_render_oit_edl_py"):
+            assert getattr(f3d, name) is getattr(_native, name)
+            assert "*, linear_light=False" in getattr(_native, name).__text_signature__
 
     def test_anamnesis_resource_probe_is_registered(self):
         _assert_expected_symbols(
@@ -1542,6 +1549,20 @@ class TestSsgiSsrSettingsWiring:
 
     def test_terrain_params_exposes_terrain_shading_model(self):
         assert hasattr(_native.TerrainRenderParams, "terrain_shading_model")
+
+    def test_terrain_params_reports_decoded_albedo_compositing(self):
+        from forge3d.terrain_params import MaterialLayerSettings, make_terrain_params_config
+
+        config = make_terrain_params_config(
+            size_px=(64, 64), render_scale=1.0, terrain_span=32.0,
+            msaa_samples=1, z_scale=1.0, exposure=1.0, domain=(0.0, 1.0),
+            materials=MaterialLayerSettings(albedo_path="drape.png"),
+        )
+        assert _native.TerrainRenderParams(config)._albedo_linear_light is False
+        config.materials.albedo_linear_light = True
+        params = _native.TerrainRenderParams(config)
+        assert params._albedo_linear_light is True
+        assert params.material_map_paths["albedo"] == "drape.png"
 
     def test_terrain_camera_projection_registered_and_stubbed(self):
         import ast

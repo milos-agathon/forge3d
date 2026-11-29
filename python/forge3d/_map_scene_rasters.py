@@ -87,13 +87,15 @@ def raster_route_blocks(recipe):
 def _overlay_in_terrain_uv(layer, recipe, shape):
     import numpy as np
     from .map_scene import (_load_native_raster_overlay, _terrain_alignment_grid,
-                            _terrain_scene_diagonal, _raster_to_rgba8)
+                            _terrain_scene_diagonal, _raster_to_rgba8, _uses_linear_compositing)
     from ._map_scene_common import _metadata_dict, _same_crs
+    from ._rgba_composite import RgbaLayer, to_linear_premultiplied
     from .raster_registration import (
         geotiff_registration, pixel_registration, require_compatible_registration,
     )
     path = Path(layer.path or '')
     metadata = _metadata_dict(layer.metadata)
+    linear_light = _uses_linear_compositing(recipe)
     grid = _terrain_alignment_grid(recipe.terrain, target_crs=recipe.target_crs or recipe.terrain.crs,
                                    fallback_shape=shape)
     if path.suffix.lower() in {'.tif', '.tiff'}:
@@ -129,6 +131,18 @@ def _overlay_in_terrain_uv(layer, recipe, shape):
             rgba = _raster_to_rgba8(np.moveaxis(raw, 0, -1), valid)
             # Preserve both nodata and source footprint even for opaque RGB input.
             rgba[..., 3] = np.minimum(rgba[..., 3], source.dataset_mask())
+            if linear_light:
+                working = to_linear_premultiplied(RgbaLayer(rgba, "srgb", "straight"))
+                filtered = np.zeros((4, *shape), dtype=np.float64)
+                transform = _affine_from_metadata(grid["transform"])
+                method = _resampling_method(str(metadata.get("alignment_resampling") or metadata.get("resampling") or "nearest"))
+                for band, destination in enumerate(filtered):
+                    reproject(working.data[..., band], destination, src_transform=source.transform,
+                              src_crs=source.crs, dst_transform=transform, dst_crs=grid["crs"],
+                              src_nodata=None, init_dest_nodata=False, resampling=method)
+                filtered[3] = np.clip(filtered[3], 0.0, 1.0)
+                np.clip(filtered[:3], 0.0, filtered[3], out=filtered[:3])
+                return RgbaLayer(np.moveaxis(filtered, 0, -1), "linear", "premultiplied")
             output = np.zeros((*shape, 4), dtype=np.uint8)
             # GDAL can move a valid zero byte to 1 when it coincides with the
             # destination nodata value. Warp into a floating-point band so its
@@ -152,11 +166,14 @@ def _overlay_in_terrain_uv(layer, recipe, shape):
     rgba = _load_native_raster_overlay(layer)
     if rgba is None:
         raise ValueError('raster source is missing, unreadable, or unsupported')
+    working = to_linear_premultiplied(RgbaLayer(rgba, "srgb", "straight")) if linear_light else None
     bounds = metadata.get('bounds')
     if bounds is None:
         if metadata.get('transform') is not None or metadata.get('geotransform') is not None:
             raise ValueError('PNG transform requires explicit bounds; use GeoTIFF for affine reprojection')
-        from .map_scene import _resize_nearest_rgba
+        from .map_scene import _resize_nearest_array, _resize_nearest_rgba
+        if working is not None:
+            return RgbaLayer(_resize_nearest_array(working.data, shape), "linear", "premultiplied")
         return _resize_nearest_rgba(rgba, shape)
     bounds = np.asarray(bounds, dtype=np.float64)
     if bounds.shape != (4,) or not np.isfinite(bounds).all() or np.any(bounds[2:] <= bounds[:2]):
@@ -175,18 +192,19 @@ def _overlay_in_terrain_uv(layer, recipe, shape):
     inside = (u >= 0.0) & (u < 1.0) & (v >= 0.0) & (v < 1.0)
     col = np.clip(np.floor(u * rgba.shape[1]).astype(np.int64), 0, rgba.shape[1] - 1)
     row = np.clip(np.floor(v * rgba.shape[0]).astype(np.int64), 0, rgba.shape[0] - 1)
-    output = rgba[row, col].copy()
+    output = (working.data if working is not None else rgba)[row, col].copy()
     output[~inside] = 0
-    return output
+    return RgbaLayer(output, "linear", "premultiplied") if working is not None else output
 
 
 @contextmanager
 def terrain_raster_drape(recipe, heightmap):
     """Keep one ordered straight-alpha UV albedo map alive through native draw."""
     import numpy as np
-    from .map_scene import MapSceneNativeUnavailable, RasterOverlay
+    from .map_scene import MapSceneNativeUnavailable, RasterOverlay, _uses_linear_compositing
     from ._map_scene_validation import diagnostic_block
     from ._native import get_native_module
+    from ._rgba_composite import RgbaLayer, over, to_linear_premultiplied, to_srgb8
     from .helpers.offscreen import save_png_deterministic
     blocks = raster_route_blocks(recipe)
     if blocks:
@@ -197,6 +215,8 @@ def terrain_raster_drape(recipe, heightmap):
         return
     raster_content_hashes(recipe)
     shape = heightmap.shape
+    linear_light = _uses_linear_compositing(recipe)
+    dtype = np.float64 if linear_light else np.float32
     native = get_native_module()
     reserve = getattr(native, '_reserve_label_depth_host_allocation', None)
     if not callable(reserve):
@@ -207,13 +227,14 @@ def terrain_raster_drape(recipe, heightmap):
     # temporaries before allocating them. This uses the existing native host
     # budget, and derives bytes from array shapes/dtypes rather than a new cap.
     grid_bytes = int(np.prod(shape)) * (
-        6 * 4 * np.dtype(np.float32).itemsize +  # source-over/rounding temporaries
+        6 * 4 * np.dtype(dtype).itemsize +      # source-over/rounding temporaries
         np.dtype(np.float32).itemsize +        # GeoTIFF reprojection band
         8 * np.dtype(np.float64).itemsize +    # XY, UV, indices, affine temporaries
         2 * 4 * np.dtype(np.uint8).itemsize + np.dtype(np.bool_).itemsize)
     reservation = reserve(grid_bytes, 'mapscene.terrain_uv_raster')
     try:
-        accum = np.zeros((*shape, 4), dtype=np.float32)
+        accum = np.zeros((*shape, 4), dtype=dtype)
+        working = RgbaLayer(accum, "linear", "premultiplied") if linear_light else None
         for layer in layers:
             try:
                 # Read dimensions without decoding; account for the source
@@ -234,32 +255,51 @@ def terrain_raster_drape(recipe, heightmap):
                 else:
                     from .alignment import _require_rasterio
                     with _require_rasterio().open(path) as header:
-                        source_bytes = header.width * header.height * (
+                        width, height = header.width, header.height
+                        source_bytes = width * height * (
                             sum(np.dtype(dtype).itemsize for dtype in header.dtypes) +
                             4 * header.count * np.dtype(np.float32).itemsize + 2 * 4)
+                if linear_light:
+                    # The source conversion keeps float RGBA, decode and
+                    # premultiplication temporaries alive at the same time.
+                    source_bytes += width * height * 3 * 4 * np.dtype(dtype).itemsize
                 source_reservation = reserve(int(source_bytes), 'mapscene.terrain_uv_raster.source')
                 try:
-                    source = _overlay_in_terrain_uv(layer, recipe, shape).astype(np.float32) / 255.0
+                    source = _overlay_in_terrain_uv(layer, recipe, shape)
                 finally:
                     source_reservation.close()
                 opacity = float(layer.opacity)
                 if not np.isfinite(opacity):
                     raise ValueError('raster opacity must be finite')
-                alpha = source[..., 3:4] * np.clip(opacity, 0.0, 1.0)
-                accum[..., :3] = source[..., :3] * alpha + accum[..., :3] * (1.0 - alpha)
-                accum[..., 3:4] = alpha + accum[..., 3:4] * (1.0 - alpha)
+                opacity = np.clip(opacity, 0.0, 1.0)
+                if working is not None:
+                    working = over(to_linear_premultiplied(source, coverage=opacity), working)
+                else:
+                    _blend_drape_legacy(accum, source, opacity)
             except Exception as exc:
                 raise MapSceneNativeUnavailable([diagnostic_block(
                     layer=str(layer.layer_id), reason=f'RasterOverlay cannot be aligned to terrain UV: {exc}',
                     required_native='readable, aligned RasterOverlay source')]) from exc
-        np.divide(accum[..., :3], accum[..., 3:4], out=accum[..., :3], where=accum[..., 3:4] > 0.0)
-        rgba = np.clip(np.rint(accum * 255.0), 0, 255).astype(np.uint8)
+        if working is not None:
+            rgba = to_srgb8(working).data
+        else:
+            np.divide(accum[..., :3], accum[..., 3:4], out=accum[..., :3], where=accum[..., 3:4] > 0.0)
+            rgba = np.clip(np.rint(accum * 255.0), 0, 255).astype(np.uint8)
         with tempfile.TemporaryDirectory(prefix='forge3d-terrain-drape-') as directory:
             path = Path(directory) / 'albedo.png'
             save_png_deterministic(path, rgba)
             yield str(path), len(layers)
     finally:
         reservation.close()
+
+
+def _blend_drape_legacy(accum, pixels, opacity):
+    import numpy as np
+
+    source = pixels.astype(np.float32) / 255.0
+    alpha = source[..., 3:4] * opacity
+    accum[..., :3] = source[..., :3] * alpha + accum[..., :3] * (1.0 - alpha)
+    accum[..., 3:4] = alpha + accum[..., 3:4] * (1.0 - alpha)
 
 
 @contextmanager

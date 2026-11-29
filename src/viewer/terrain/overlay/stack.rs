@@ -13,6 +13,7 @@ pub struct OverlayStack {
     pub(super) composite_texture: Option<TrackedTexture>,
     pub(super) composite_view: Option<wgpu::TextureView>,
     pub(super) composite_dimensions: (u32, u32),
+    pub(super) linear_light: bool,
     pub(super) dirty: bool,
     pub(super) sampler: wgpu::Sampler,
 }

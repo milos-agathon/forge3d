@@ -1010,7 +1010,8 @@ var material_mask_tex: texture_2d<f32>;
 @group(6) @binding(15)
 var material_map_samp: sampler;
 
-// SUTURA: straight-alpha raster drape in the heightmap UV frame.
+// SUTURA: terrain-UV drape. map_flags.w is 1 for legacy RGBA8 and 2 for
+// linear premultiplied RGBA16F. The other material-map bindings are unchanged.
 @group(6) @binding(17)
 var material_drape_tex: texture_2d<f32>;
 
@@ -1054,6 +1055,25 @@ fn sample_drape(uv: vec2<f32>) -> vec4<f32> {
     let numerator = det_barrier4(det_barrier4(a + b) + c) + d;
     let result = det_div4(numerator, vec4<f32>(max(support, 0.5)));
     return clamp(result, vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
+fn composite_drape_legacy(backdrop: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let drape = sample_drape(uv);
+    return det_mix3(backdrop, drape.rgb, drape.a);
+}
+
+fn rgba_scale_backdrop(destination: vec4<f32>, weight: f32) -> vec4<f32> {
+    return det_barrier4(destination * det_barrier(weight));
+}
+
+fn composite_drape(backdrop: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    if material_layer_uniforms.map_flags.w > 1.5 {
+        // The upload converts straight sRGB into premultiplied linear texels
+        // before the sampler interpolates them, including transparent edges.
+        let drape = textureSampleLevel(material_drape_tex, material_map_samp, uv, 0.0);
+        return det_barrier4(rgba_over(drape, vec4<f32>(backdrop, 1.0))).rgb;
+    }
+    return composite_drape_legacy(backdrop, uv);
 }
 
 struct TerrainFrameCounters {
@@ -5017,8 +5037,7 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
             // image's top-to-bottom row convention, without the old zoom.
             drape_uv = vec2<f32>(input.tex_coord.x, 1.0 - input.tex_coord.y);
         }
-        let drape = sample_drape(raster_texture_uv(drape_uv, textureDimensions(material_drape_tex)));
-        final_albedo = det_mix3(final_albedo, drape.rgb, drape.a);
+        final_albedo = composite_drape(final_albedo, raster_texture_uv(drape_uv, textureDimensions(material_drape_tex)));
     }
 
     if (is_physical_water && water_reflection_uniforms.optics.z > 0.5) {
@@ -6543,8 +6562,7 @@ fn water_reflected_terrain(hit: vec3<f32>, light_dir: vec3<f32>, roughness: f32)
         albedo = det_mix3(material, overlay, clamp(u_overlay.params0.z, 0.0, 1.0));
     }
     if (material_layer_uniforms.map_flags.w > 0.5) {
-        let drape = sample_drape(raster_texture_uv(uv, textureDimensions(material_drape_tex)));
-        albedo = det_mix3(albedo, drape.rgb, drape.a);
+        albedo = composite_drape(albedo, raster_texture_uv(uv, textureDimensions(material_drape_tex)));
     }
     let env_normal = rotate_y(terrain_to_env(normal), u_ibl.sin_theta, u_ibl.cos_theta);
     let sky_light = det_barrier3(textureSampleLevel(envIrradiance, envSampler, env_normal, 0.0).rgb * u_ibl.intensity);

@@ -673,6 +673,7 @@ class TerrainRenderParams:
     overlays: Sequence[OverlayLayer]
     terrain_data_revision: Optional[int]
     material_map_paths: Dict[str, str]
+    _albedo_linear_light: bool
     culling: Literal["none", "frustum", "hzb_two_phase"]
     shading: Literal["forward", "visibility"]
     terrain_shading_model: Literal["stylized", "lambert_physical"]
@@ -1246,7 +1247,9 @@ def vector_render_polygons_fill_py(
     coordinates_are_ndc: Optional[bool] = ...,
     certificate: bool | str | PathLikeStr | None = ...,
     cache: str | PathLikeStr | None = ...,
-) -> np.ndarray: ...
+    *,
+    linear_light: bool = ...,
+) -> np.ndarray: ...  # uint8 by default, premultiplied linear float32 when opted in
 
 def vector_render_analytic_py(
     scene_json: str,
@@ -1269,7 +1272,8 @@ def vector_render_oit_py(
     stroke_width: Optional[Sequence[float]] = ...,
     certificate: bool | str | PathLikeStr | None = ...,
     cache: str | PathLikeStr | None = ...,
-) -> np.ndarray: ...  # (H,W,4) uint8
+    linear_light: bool = ...,
+) -> np.ndarray: ...  # uint8 by default, straight linear float32 when opted in
 
 def vector_render_oit_edl_py(
     width: int,
@@ -1285,7 +1289,8 @@ def vector_render_oit_edl_py(
     edl_radius_px: float = ...,
     certificate: bool | str | PathLikeStr | None = ...,
     cache: str | PathLikeStr | None = ...,
-) -> np.ndarray: ...  # (H,W,4) uint8
+    linear_light: bool = ...,
+) -> np.ndarray: ...  # uint8 by default, straight linear float32 when opted in
 
 def vector_render_pick_map_py(
     width: int,
@@ -1718,7 +1723,22 @@ class _AnamnesisPackedSnapshot:
 
 def _anamnesis_packed_snapshot(index: bytes, data: bytes) -> _AnamnesisPackedSnapshot: ...
 
-def _anamnesis_prepare_label_scene(width: int, height: int) -> Scene: ...
+class _LabelCompositor:
+    def set_raster_overlay(self, image: Any, alpha: float | None, offset_xy: tuple[int, int] | None, scale: float | None) -> None: ...
+    def set_native_text_atlas(self, atlas: Any, channels: int | None = ..., smoothing: float | None = ..., *, px_range: float = ...) -> None: ...
+    def begin_native_text_label(self) -> None: ...
+    def clear_native_text(self) -> None: ...
+    def enable_native_text(self) -> None: ...
+    def disable_native_text(self) -> None: ...
+    def add_native_text_rect_uv_halo(
+        self, x: float, y: float, w: float, h: float, u0: float, v0: float, u1: float, v1: float,
+        r: float, g: float, b: float, a: float, halo_r: float, halo_g: float, halo_b: float,
+        halo_a: float, halo_width: float, rotation: float = ...,
+    ) -> None: ...
+    def render_rgba(self) -> np.ndarray[Any, np.dtype[np.uint8]]: ...
+    def _render_rgba_linear(self) -> np.ndarray[Any, np.dtype[np.float32]]: ...
+
+def _anamnesis_prepare_label_scene(width: int, height: int, *, linear_light: bool = ...) -> _LabelCompositor: ...
 
 def anamnesis_leaf_key(content: bytes) -> str: ...
 def anamnesis_pass_key(

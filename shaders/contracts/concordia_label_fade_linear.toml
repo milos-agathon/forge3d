@@ -1,0 +1,20 @@
+[module]
+path = "src/shaders/concordia_label_fade_linear.wgsl"
+owner = "terrain"
+expiry = "2027-01-17"
+
+[[entry]]
+name = "main"
+proof_status = "proven"
+# 65,535 workgroups per dimension, each 8x8. Host supplies base image
+# dimensions and creates the other views with the same extent.
+inputs = ["value:gid:0:524279", "texture:base:0:1:2:fade.width:fade.height", "texture:layer:0:1:2:fade.width:fade.height", "uniform:fade.opacity:0:1", "uniform:fade.width:1:524280", "uniform:fade.height:1:524280"]
+outputs = ["accumulation:0:1"]
+invariants = ["same_dimensions:base:layer", "same_dimensions:base:accumulation"]
+
+[[entry]]
+name = "publish"
+proof_status = "proven"
+inputs = ["value:gid:0:524279", "texture:base:0:1:2:fade.width:fade.height", "texture:layer:0:1:2:fade.width:fade.height", "uniform:fade.width:1:524280", "uniform:fade.height:1:524280"]
+outputs = ["output_image:0:1"]
+invariants = ["same_dimensions:base:layer", "same_dimensions:base:output_image"]

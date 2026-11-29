@@ -27,6 +27,8 @@ impl OverlayStack {
             composite_texture: None,
             composite_view: None,
             composite_dimensions: (0, 0),
+            linear_light: std::env::var("FORGE3D_VIEWER_COMPOSITING_MODE")
+                .is_ok_and(|mode| mode == "linear_light"),
             dirty: true,
             sampler,
         }
@@ -105,6 +107,7 @@ impl OverlayStack {
         additions: Vec<OverlayLayer>,
     ) -> (Self, Vec<u32>) {
         let mut candidate = Self::new(self.device.clone(), self.queue.clone());
+        candidate.linear_light = self.linear_light;
         candidate.next_id = self.next_id;
         candidate.layers = self
             .layers
@@ -223,6 +226,16 @@ impl OverlayStack {
     /// Returns None if no layers or composite not built yet
     pub fn composite_view(&self) -> Option<&wgpu::TextureView> {
         self.composite_view.as_ref()
+    }
+
+    pub(crate) fn shader_blend_mode(&self) -> f32 {
+        // Codes 0..2 are the original overlay operations. Codes 3..5 carry
+        // the same operation plus the linear-premultiplied texture contract.
+        if self.linear_light {
+            3.0
+        } else {
+            0.0
+        }
     }
 
     /// Get the overlay sampler
