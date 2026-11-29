@@ -1826,6 +1826,7 @@ def _build_mapscene_terrain_params(
     renderer_config = load_renderer_config(renderer_config_data)
     ibl = settings.get("ibl") if isinstance(settings.get("ibl"), Mapping) else {}
     sun = settings.get("sun") if isinstance(settings.get("sun"), Mapping) else {}
+    layout_bounds = _uses_layout_bounds(recipe)
     terrain_span, clip = _terrain_render_span_and_clip(recipe)
     if statistical_domain is not None:
         # Statistical publications gate the author's camera against this base
@@ -1861,7 +1862,8 @@ def _build_mapscene_terrain_params(
         legacy_floor = max(clip[1], radius * 1.2) + (
             max(high, 0.0) - min(low, 0.0)
         ) * z_scale + 0.5 * terrain_span
-        clip = (clip[0], max(legacy_floor, reach + 1.0, radius * 1.2))
+        if not layout_bounds or reach + 1.0 > clip[1]:
+            clip = (clip[0], max(legacy_floor, reach + 1.0, radius * 1.2))
     preset_albedo = "mix" if preset_name else "colormap"
     preset_colormap_strength = 0.5 if preset_name else 1.0
     configured_colormap_strength = settings.get("colormap_strength")
@@ -4296,6 +4298,20 @@ def _terrain_frame(terrain: "TerrainSource") -> tuple[tuple[float, ...] | None, 
     return bounds, crs, span
 
 
+def _uses_layout_bounds(recipe: "SceneRecipe") -> bool:
+    terrain = recipe.terrain
+    metadata = _metadata_dict(terrain.metadata)
+    return (
+        not terrain.path
+        and metadata.get("bounds") is not None
+        and not any(metadata.get(key) is not None for key in (
+            "terrain_span", "transform", "geotransform", "resolution", "pixel_size",
+            "spacing", "resolution_x", "resolution_y",
+        ))
+        and all(isinstance(layer, (RasterOverlay, VectorOverlay, MapFurnitureLayer)) for layer in recipe.layers)
+    )
+
+
 def _terrain_render_span_and_clip(recipe: "SceneRecipe") -> tuple[float, tuple[float, float]]:
     """The renderer's terrain span and clip, from the same frame as buildings.
 
@@ -4303,7 +4319,11 @@ def _terrain_render_span_and_clip(recipe: "SceneRecipe") -> tuple[float, tuple[f
     clip while the camera sits 24 km away.
     """
     _bounds, _crs, metric_span = _terrain_frame(recipe.terrain)
-    span = max(1.0, metric_span if metric_span is not None else _terrain_scene_diagonal(recipe.terrain))
+    # Bounds attached to an unregistered layout still locate furniture and
+    # vectors. They do not rescale the original sample-space render camera.
+    if _uses_layout_bounds(recipe) or metric_span is None:
+        metric_span = _terrain_scene_diagonal(recipe.terrain)
+    span = max(1.0, metric_span)
     return span, (0.1, max(6000.0, span * 1.5))
 
 
@@ -6367,12 +6387,16 @@ class SceneRecipe:
         return payload
 
 
-def _camera_from_preset(current: OrbitCamera, terrain: TerrainSource, camera_data: Mapping[str, Any]) -> OrbitCamera:
+def _camera_from_preset(
+    current: OrbitCamera, terrain: TerrainSource, camera_data: Mapping[str, Any], *, layout_bounds: bool = False,
+) -> OrbitCamera:
     radius_scale = camera_data.get("radius_scale")
     distance = camera_data.get("distance")
     if distance is None and radius_scale is not None:
         span = _terrain_frame(terrain)[2]
-        distance = (span if span is not None else _terrain_scene_diagonal(terrain)) * float(radius_scale)
+        if layout_bounds or span is None:
+            span = _terrain_scene_diagonal(terrain)
+        distance = span * float(radius_scale)
     if distance is None:
         distance = current.distance
     return OrbitCamera(
@@ -6457,7 +6481,9 @@ def _apply_mapscene_lighting_preset(recipe: SceneRecipe) -> SceneRecipe:
     resolved = _deep_merge_mapping(preset, override_data)
     camera = recipe.camera
     if isinstance(resolved.get("camera"), Mapping):
-        camera = _camera_from_preset(recipe.camera, recipe.terrain, resolved["camera"])
+        camera = _camera_from_preset(
+            recipe.camera, recipe.terrain, resolved["camera"], layout_bounds=_uses_layout_bounds(recipe),
+        )
     lighting = _lighting_from_preset(recipe.lighting, resolved)
     reproducibility_profile = _reproducibility_from_preset(recipe.reproducibility_profile, resolved)
     return SceneRecipe(
