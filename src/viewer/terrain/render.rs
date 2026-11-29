@@ -76,6 +76,10 @@ pub(super) struct TerrainPbrUniforms {
     pub overlay_params: [f32; 4], // enabled (>0.5), opacity, blend_mode (0=normal, 1=multiply, 2=overlay), solid (>0.5)
     pub render_origin_xz: [f32; 2],
     pub render_span_xz: [f32; 2],
+    pub categorical_extent: [f32; 4],
+    pub categorical_dimensions: [u32; 2],
+    pub categorical_opacity: f32,
+    pub categorical_enabled: f32,
 }
 
 const _: [(); 160] = [(); std::mem::size_of::<TerrainUniforms>()];
@@ -86,10 +90,14 @@ const _: [(); 128] = [(); std::mem::size_of::<ShadowPassUniforms>()];
 const _: [(); 16] = [(); std::mem::align_of::<ShadowPassUniforms>()];
 const _: [(); 112] = [(); std::mem::offset_of!(ShadowPassUniforms, render_origin_xz)];
 const _: [(); 120] = [(); std::mem::offset_of!(ShadowPassUniforms, render_span_xz)];
-const _: [(); 256] = [(); std::mem::size_of::<TerrainPbrUniforms>()];
+const _: [(); 288] = [(); std::mem::size_of::<TerrainPbrUniforms>()];
 const _: [(); 16] = [(); std::mem::align_of::<TerrainPbrUniforms>()];
 const _: [(); 240] = [(); std::mem::offset_of!(TerrainPbrUniforms, render_origin_xz)];
 const _: [(); 248] = [(); std::mem::offset_of!(TerrainPbrUniforms, render_span_xz)];
+const _: [(); 256] = [(); std::mem::offset_of!(TerrainPbrUniforms, categorical_extent)];
+const _: [(); 272] = [(); std::mem::offset_of!(TerrainPbrUniforms, categorical_dimensions)];
+const _: [(); 280] = [(); std::mem::offset_of!(TerrainPbrUniforms, categorical_opacity)];
+const _: [(); 284] = [(); std::mem::offset_of!(TerrainPbrUniforms, categorical_enabled)];
 
 #[cfg(test)]
 mod terrain_uniform_abi_tests {
@@ -113,7 +121,7 @@ mod terrain_uniform_abi_tests {
             120
         );
 
-        assert_eq!(std::mem::size_of::<TerrainPbrUniforms>(), 256);
+        assert_eq!(std::mem::size_of::<TerrainPbrUniforms>(), 288);
         assert_eq!(std::mem::align_of::<TerrainPbrUniforms>(), 16);
         assert_eq!(
             std::mem::offset_of!(TerrainPbrUniforms, render_origin_xz),

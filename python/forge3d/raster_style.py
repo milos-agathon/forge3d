@@ -42,34 +42,40 @@ def _nodata(value: float | None) -> float | None:
     return None if value is None else _finite(value, "nodata")
 
 
-def _single(source: Any) -> np.ndarray:
+def _single_samples(source: Any) -> tuple[np.ndarray, np.ndarray | None]:
     if isinstance(source, (str, bytes)) or hasattr(source, "__fspath__"):
         source = gis.read_raster(source, masked=True)
     decoded = source if isinstance(source, Mapping) else {}
     raw = decoded["array"] if decoded else source
-    if np.ma.isMaskedArray(raw):
-        raw = raw.astype(np.float64).filled(np.nan)
-    arr = np.asarray(raw)
+    arr = np.asarray(np.ma.getdata(raw))
+    valid = ~np.ma.getmaskarray(raw) if np.ma.isMaskedArray(raw) else None
     if arr.ndim == 3 and arr.shape[0] == 1:
         arr = arr[0]
+        if valid is not None:
+            valid = valid[0]
     if arr.ndim != 2 or not arr.size:
         raise ValueError("shape_mismatch: thematic sources must be nonempty single-band 2D rasters")
     mask = decoded.get("mask")
     info = decoded.get("info")
     nodata = info.get("nodata_per_band") if isinstance(info, Mapping) else None
-    if mask is not None or (nodata and nodata[0] is not None):
-        valid = np.ones(arr.shape, dtype=bool)
-        if mask is not None:
-            mask = np.asarray(mask, dtype=bool)
-            if mask.shape == (1, *arr.shape):
-                mask = mask[0]
-            if mask.shape != arr.shape:
-                raise ValueError("shape_mismatch: thematic raster mask must match its values")
-            valid &= mask
-        if nodata and nodata[0] is not None:
-            valid &= arr != nodata[0]
-        arr = np.where(valid, arr.astype(np.float64), np.nan)
-    return arr
+    if mask is not None:
+        mask = np.asarray(mask, dtype=bool)
+        if mask.shape == (1, *arr.shape):
+            mask = mask[0]
+        if mask.shape != arr.shape:
+            raise ValueError("shape_mismatch: thematic raster mask must match its values")
+        valid = mask if valid is None else valid & mask
+    if nodata and nodata[0] is not None:
+        from ._raster_sampling import source_validity
+
+        covered = source_validity(arr, nodata[0])
+        valid = covered if valid is None else valid & covered
+    return arr, valid
+
+
+def _single(source: Any) -> np.ndarray:
+    arr, valid = _single_samples(source)
+    return arr if valid is None else np.where(valid, arr.astype(np.float64), np.nan)
 
 
 def _normalized(source: Any, nodata: float | None, valid_mask: Any) -> tuple[np.ndarray, np.ndarray, dict]:
@@ -147,6 +153,9 @@ class CategoricalRasterStyle:
     labels: Mapping[int, str] | None = None
     nodata: float | None = None
     units: str = ""
+    display_sampling: str = "nearest"
+    priority_classes: Sequence[int] = ()
+    priority_min_coverage: float | None = None
 
     def __deepcopy__(self, memo):
         # All fields are frozen scalars or read-only mappings of immutable
@@ -166,33 +175,90 @@ class CategoricalRasterStyle:
             _text(label, "class label")
         if not isinstance(self.units, str):
             raise ValueError("invalid_argument: units must be text")
+        if self.display_sampling not in ("nearest", "area_majority"):
+            raise ValueError("invalid_argument: display_sampling must be nearest or area_majority")
+        if self.display_sampling == "area_majority" and not (
+            -(1 << 63) <= min(palette) and max(palette) < (1 << 63)
+        ):
+            raise ValueError("invalid_argument: area-majority class IDs must fit signed int64")
+        priority = tuple(self.priority_classes)
+        if any(isinstance(k, bool) or not isinstance(k, (int, np.integer)) or k not in palette for k in priority):
+            raise ValueError("invalid_argument: priority_classes must contain palette class IDs")
+        if len(set(priority)) != len(priority):
+            raise ValueError("invalid_argument: priority_classes must be unique")
+        minimum = self.priority_min_coverage
+        if bool(priority) != (minimum is not None) or (priority and self.display_sampling != "area_majority"):
+            raise ValueError("invalid_argument: priority classes and their coverage require area_majority")
+        if minimum is not None:
+            minimum = _finite(minimum, "priority_min_coverage")
+            if not 0 <= minimum <= 1:
+                raise ValueError("invalid_argument: priority_min_coverage must be in [0, 1]")
+        object.__setattr__(self, "priority_classes", tuple(map(int, priority)))
+        object.__setattr__(self, "priority_min_coverage", minimum)
         object.__setattr__(self, "palette", MappingProxyType(palette))
         object.__setattr__(self, "labels", MappingProxyType(labels))
-        object.__setattr__(self, "nodata", _nodata(self.nodata))
+        nodata = _nodata(self.nodata)
+        if isinstance(self.nodata, (int, np.integer)) and int(self.nodata) != int(nodata):
+            nodata = int(self.nodata)
+        object.__setattr__(self, "nodata", nodata)
 
     def legend(self) -> dict[str, Any]:
         return categorical_legend(self.palette, self.labels, units=self.units)
 
-    def apply(self, source: Any, *, valid_mask: Any = None) -> RasterStyleResult:
-        arr, valid, _ = _normalized(source, self.nodata, valid_mask)
+    def _display_indices(self, source: Any, *, valid_mask: Any = None) -> np.ndarray:
+        """Return sorted palette indices, with a dedicated index for nodata."""
+        from ._raster_sampling import source_validity
+
+        arr, source_mask = _single_samples(source)
+        if arr.dtype.kind not in "iuf":
+            raise ValueError("unsupported_dtype: categorical raster values must be numeric")
+        valid = source_validity(arr, self.nodata)
+        if source_mask is not None:
+            valid &= source_mask
+        if valid_mask is not None:
+            mask = np.asarray(valid_mask, dtype=bool)
+            if mask.shape != arr.shape:
+                raise ValueError("shape_mismatch: categorical raster mask must match its values")
+            valid &= mask
         values = arr[valid]
-        if np.any(values != np.floor(values)):
+        if arr.dtype.kind == "f" and np.any(values != np.floor(values)):
             raise ValueError("invalid_argument: categorical raster must contain integer class IDs")
-        keys = list(self.palette)
-        unknown = np.unique(values[~np.isin(values, keys)])
-        if unknown.size:
-            raise ValueError(f"invalid_argument: categorical palette has no class IDs {unknown.tolist()}")
-        # The classifier numbers valid bins from 1 and reserves 0 for nodata.
-        # right=True maps each exact source ID to its sorted palette entry.
-        if len(keys) == 1:
-            classes = np.where(valid, 1, 0).astype(np.uint16)
+        fits_i64 = (-(1 << 63) <= min(self.palette) and max(self.palette) < (1 << 63)
+                    and (arr.dtype.kind == "i" or not np.any((values < -(1 << 63)) | (values >= (1 << 63)))))
+        if self.display_sampling == "area_majority" and not fits_i64:
+            raise ValueError("invalid_argument: categorical raster must contain signed int64 class IDs")
+        if fits_i64:
+            values = values.astype(np.int64, copy=False)
+            keys = np.fromiter(self.palette, dtype=np.int64, count=len(self.palette))
         else:
-            classes = gis.classify_raster(arr, bins=keys[:-1], right=True, valid_mask=valid, nodata=self.nodata)["array"][0]
+            # Nearest palettes can also contain integer keys beyond signed int64.
+            values = np.array([int(value) for value in values], dtype=object)
+            keys = np.array(list(self.palette), dtype=object)
+        positions = np.searchsorted(keys, values)
+        known = keys[np.minimum(positions, len(keys) - 1)] == values
+        if not np.all(known):
+            raise ValueError(f"invalid_argument: categorical palette has no class IDs {np.unique(values[~known]).tolist()}")
+        classes = np.zeros(arr.shape, dtype=np.uint32)
+        classes[valid] = positions + 1
+        return classes
+
+    def apply(self, source: Any, *, valid_mask: Any = None) -> RasterStyleResult:
+        return self._result_from_indices(self._display_indices(source, valid_mask=valid_mask))
+
+    def _result_from_indices(self, classes: np.ndarray) -> RasterStyleResult:
+        if self.display_sampling == "nearest" and len(self.palette) <= np.iinfo(np.uint16).max:
+            classes = classes.astype(np.uint16)
         colors = np.asarray([(0, 0, 0, 0), *self.palette.values()], dtype=np.uint8)
-        return RasterStyleResult(colors[classes], valid, self.legend(), classes=classes)
+        return RasterStyleResult(colors[classes], classes != 0, self.legend(), classes=classes)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"kind": "categorical", "classes": self.legend()["entries"], "nodata": self.nodata, "units": self.units}
+        result = {"kind": "categorical", "classes": self.legend()["entries"], "nodata": self.nodata, "units": self.units}
+        if self.display_sampling != "nearest":
+            result["display_sampling"] = self.display_sampling
+        if self.priority_classes:
+            result["priority_classes"] = list(self.priority_classes)
+            result["priority_min_coverage"] = self.priority_min_coverage
+        return result
 
 
 @dataclass(frozen=True)
@@ -308,16 +374,27 @@ def _raster_grid_payload(info: Mapping[str, Any]) -> dict[str, Any]:
     return grid
 
 
-def raster_values_to_dict(data: Any) -> dict | None:
+def raster_values_to_dict(data: Any, *, exact_integers: bool = False) -> dict | None:
     """Encode nonfinite source cells as null holes, never JSON NaN."""
     if data is None:
         return None
-    arr = _single(data)
+    arr, valid = _single_samples(data)
+    if valid is not None:
+        # Keep the existing float/null encoding where it can preserve every ID.
+        # Float64 exactly represents all integers through 2**53 in magnitude.
+        needs_integer_dtype = exact_integers and arr.dtype.kind in "iu" and np.any(
+            valid & ((arr < -(1 << 53)) | (arr > (1 << 53)))
+        )
+        if not needs_integer_dtype:
+            arr = np.where(valid, arr.astype(np.float64), np.nan)
+            valid = None
     if arr.dtype.kind not in "iuf":
         raise ValueError("unsupported_dtype: thematic raster values must be numeric")
     values = arr.astype(object)
-    values[~np.isfinite(arr)] = None
     values[arr == 0] = 0  # canonical negative zero
+    values[~np.isfinite(arr)] = None
+    if valid is not None:
+        values[~valid] = None
     result = {"dtype": str(arr.dtype), "values": values.tolist()}
     info = data.get("info") if isinstance(data, Mapping) else None
     if isinstance(info, Mapping):
@@ -328,13 +405,20 @@ def raster_values_to_dict(data: Any) -> dict | None:
 def raster_values_from_dict(data: Mapping | None):
     if data is None:
         return None
-    values = np.asarray(data["values"], dtype=data["dtype"])
     # Serialized parameters cannot smuggle JSON NaN or Infinity into a recipe.
     raw = np.asarray(data["values"], dtype=object)
     finite_input = np.fromiter((v is not None for v in raw.flat), dtype=bool).reshape(raw.shape)
+    dtype = np.dtype(data["dtype"])
+    integer_mask = dtype.kind in "iu" and not finite_input.all()
+    values = np.asarray(np.where(finite_input, raw, 0) if integer_mask else raw, dtype=dtype)
     if np.any(~np.isfinite(values[finite_input])):
         raise ValueError("invalid_argument: nonfinite raster values must be encoded as null nodata cells")
     info = data.get("info")
     if info is not None:
-        return {"array": values, "info": _raster_grid_payload(info)}
+        decoded = {"array": values, "info": _raster_grid_payload(info)}
+        if integer_mask:
+            decoded["mask"] = finite_input
+        return decoded
+    if integer_mask:
+        return np.ma.array(values, mask=~finite_input)
     return values

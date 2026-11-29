@@ -1,0 +1,290 @@
+{
+  "baseline_revision": "6d2a6f5557e3",
+  "camera_fixture": "swiss_cameras.json",
+  "tracks": {
+    "alias_control": {
+      "aa_seed": null,
+      "adapter": {
+        "backend": "Vulkan",
+        "device": 9348,
+        "device_type": "DiscreteGpu",
+        "driver": "NVIDIA",
+        "driver_info": "610.60",
+        "name": "NVIDIA GeForce RTX 3070",
+        "software_fallback": false,
+        "status": "ok",
+        "vendor": 4318
+      },
+      "continuous_pixel_mismatches": 0,
+      "continuous_png_sha256": "9cb4ebb2a9567ca919bedc6933232d4fe79d29b465ad396b0c4d1b8b0406099e",
+      "default_pixel_mismatches": 0,
+      "far_view_shares": {
+        "Crops": {
+          "area_majority": 0.4999549508964772,
+          "nearest": 0.3769708982791242,
+          "reference": 0.375
+        },
+        "Trees": {
+          "area_majority": 0.5000450491035229,
+          "nearest": 0.37300657716911434,
+          "reference": 0.375
+        },
+        "Water": {
+          "area_majority": 0.0,
+          "nearest": 0.25002252455176144,
+          "reference": 0.25
+        }
+      },
+      "far_view_valid_pixels": {
+        "area_majority": 11099,
+        "nearest": 11099
+      },
+      "forge3d_version": "1.52.0",
+      "frame_stack_sha256": {
+        "baseline_nearest": "625547addfa953065a4a9694c31197d3ff49b469af0df9d4f479144498358563",
+        "candidate_area_majority": "615afd3423c643a189c52ac2eb2e56378f9bab735051756090939ef8625e85ed",
+        "candidate_nearest": "625547addfa953065a4a9694c31197d3ff49b469af0df9d4f479144498358563"
+      },
+      "palette_counts": {
+        "matched": 143814,
+        "mismatched": 0,
+        "palette_without_id": 0,
+        "valid": 143814
+      },
+      "source_class_sha256": "32431d5533e71c589bdfa8b2dc7de5f2a18857b1f1452df938a28d16c0ff038c",
+      "source_window": [
+        0,
+        0,
+        768,
+        768
+      ],
+      "switch_counts": {
+        "area_majority_changes": 949,
+        "area_majority_class_to_class_changes": 315,
+        "area_majority_coverage_changes": 634,
+        "consecutive_pixel_pairs": 405504,
+        "consecutive_valid_pixel_pairs": 121299,
+        "nearest_changes": 61259,
+        "nearest_class_to_class_changes": 60625,
+        "nearest_coverage_changes": 634
+      },
+      "temporal_history": {
+        "coverage": "footprint level",
+        "fallback": "finest covered minifying level over valid source cells, footprint level elsewhere",
+        "reset": "first frame, changed aligned pyramid or palette, changed viewport or device",
+        "rule": "retain the previous screen-pixel class if its source cell was valid and it still wins at a minifying level no coarser than the footprint level",
+        "supplied_history_sha256": null
+      },
+      "viewport": [
+        192,
+        192
+      ]
+    },
+    "near_nadir": {
+      "aa_seed": null,
+      "adapter": {
+        "backend": "Vulkan",
+        "device": 9348,
+        "device_type": "DiscreteGpu",
+        "driver": "NVIDIA",
+        "driver_info": "610.60",
+        "name": "NVIDIA GeForce RTX 3070",
+        "software_fallback": false,
+        "status": "ok",
+        "vendor": 4318
+      },
+      "continuous_pixel_mismatches": 0,
+      "continuous_png_sha256": "9cb4ebb2a9567ca919bedc6933232d4fe79d29b465ad396b0c4d1b8b0406099e",
+      "default_pixel_mismatches": 0,
+      "far_view_shares": {
+        "Bare ground": {
+          "area_majority": 0.006765289554392928,
+          "nearest": 0.003982436434187685,
+          "reference": 0.0034637499326493067
+        },
+        "Built area": {
+          "area_majority": 0.025076673281616453,
+          "nearest": 0.02042275094455223,
+          "reference": 0.021034583618771984
+        },
+        "Crops": {
+          "area_majority": 0.07315533104816886,
+          "nearest": 0.07056060451342795,
+          "reference": 0.06980995558702864
+        },
+        "Flooded vegetation": {
+          "area_majority": 0.0,
+          "nearest": 0.0,
+          "reference": 0.0
+        },
+        "Rangeland": {
+          "area_majority": 0.36099585062240663,
+          "nearest": 0.35239456754824877,
+          "reference": 0.35064695151519815
+        },
+        "Snow": {
+          "area_majority": 0.0009922424679776295,
+          "nearest": 0.0004084550188910446,
+          "reference": 0.0006946742920479999
+        },
+        "Trees": {
+          "area_majority": 0.5083889590474472,
+          "nearest": 0.5259879505769427,
+          "reference": 0.5290743320735547
+        },
+        "Water": {
+          "area_majority": 0.02462565397799026,
+          "nearest": 0.026243234963749616,
+          "reference": 0.025275752980749248
+        }
+      },
+      "far_view_valid_pixels": {
+        "area_majority": 11086,
+        "nearest": 9793
+      },
+      "forge3d_version": "1.52.0",
+      "frame_stack_sha256": {
+        "baseline_nearest": "5752df46a52758a2fc4d8d5962cb9ce8586b6d5b01cf9e0eab5e38b1a6fd1352",
+        "candidate_area_majority": "38c24997f4cc45a6b45fed807118403f62a7b4f95a688f4afdc337826f04fb12",
+        "candidate_nearest": "5752df46a52758a2fc4d8d5962cb9ce8586b6d5b01cf9e0eab5e38b1a6fd1352"
+      },
+      "palette_counts": {
+        "matched": 143661,
+        "mismatched": 0,
+        "palette_without_id": 0,
+        "valid": 143661
+      },
+      "source_class_sha256": "021c33b7c732baa3a0bcd05f37be361de802bc7dc0c04b3cdd717a9b54de178f",
+      "source_window": [
+        10240,
+        4928,
+        768,
+        768
+      ],
+      "switch_counts": {
+        "area_majority_changes": 6801,
+        "area_majority_class_to_class_changes": 525,
+        "area_majority_coverage_changes": 760,
+        "consecutive_pixel_pairs": 405504,
+        "consecutive_valid_pixel_pairs": 100575,
+        "nearest_changes": 13719,
+        "nearest_class_to_class_changes": 598,
+        "nearest_coverage_changes": 13121
+      },
+      "temporal_history": {
+        "coverage": "footprint level",
+        "fallback": "finest covered minifying level over valid source cells, footprint level elsewhere",
+        "reset": "first frame, changed aligned pyramid or palette, changed viewport or device",
+        "rule": "retain the previous screen-pixel class if its source cell was valid and it still wins at a minifying level no coarser than the footprint level",
+        "supplied_history_sha256": null
+      },
+      "viewport": [
+        192,
+        192
+      ]
+    },
+    "oblique": {
+      "aa_seed": null,
+      "adapter": {
+        "backend": "Vulkan",
+        "device": 9348,
+        "device_type": "DiscreteGpu",
+        "driver": "NVIDIA",
+        "driver_info": "610.60",
+        "name": "NVIDIA GeForce RTX 3070",
+        "software_fallback": false,
+        "status": "ok",
+        "vendor": 4318
+      },
+      "continuous_pixel_mismatches": 0,
+      "continuous_png_sha256": "9cb4ebb2a9567ca919bedc6933232d4fe79d29b465ad396b0c4d1b8b0406099e",
+      "default_pixel_mismatches": 0,
+      "far_view_shares": {
+        "Bare ground": {
+          "area_majority": 0.006765289554392928,
+          "nearest": 0.003982436434187685,
+          "reference": 0.0034637499326493067
+        },
+        "Built area": {
+          "area_majority": 0.025076673281616453,
+          "nearest": 0.02042275094455223,
+          "reference": 0.021034583618771984
+        },
+        "Crops": {
+          "area_majority": 0.07315533104816886,
+          "nearest": 0.07056060451342795,
+          "reference": 0.06980995558702864
+        },
+        "Flooded vegetation": {
+          "area_majority": 0.0,
+          "nearest": 0.0,
+          "reference": 0.0
+        },
+        "Rangeland": {
+          "area_majority": 0.36099585062240663,
+          "nearest": 0.35239456754824877,
+          "reference": 0.35064695151519815
+        },
+        "Snow": {
+          "area_majority": 0.0009922424679776295,
+          "nearest": 0.0004084550188910446,
+          "reference": 0.0006946742920479999
+        },
+        "Trees": {
+          "area_majority": 0.5083889590474472,
+          "nearest": 0.5259879505769427,
+          "reference": 0.5290743320735547
+        },
+        "Water": {
+          "area_majority": 0.02462565397799026,
+          "nearest": 0.026243234963749616,
+          "reference": 0.025275752980749248
+        }
+      },
+      "far_view_valid_pixels": {
+        "area_majority": 11086,
+        "nearest": 9793
+      },
+      "forge3d_version": "1.52.0",
+      "frame_stack_sha256": {
+        "baseline_nearest": "0416ae78ce5ab6c467bfeff6fb77f70d16ba41b00a10e9651803a4cdfedb9214",
+        "candidate_area_majority": "8552eb73ccd06ee3a5b16d1ee6e564e78e83f69300c12f6bf1d35107586dc783",
+        "candidate_nearest": "0416ae78ce5ab6c467bfeff6fb77f70d16ba41b00a10e9651803a4cdfedb9214"
+      },
+      "palette_counts": {
+        "matched": 247123,
+        "mismatched": 0,
+        "palette_without_id": 0,
+        "valid": 247123
+      },
+      "source_class_sha256": "021c33b7c732baa3a0bcd05f37be361de802bc7dc0c04b3cdd717a9b54de178f",
+      "source_window": [
+        10240,
+        4928,
+        768,
+        768
+      ],
+      "switch_counts": {
+        "area_majority_changes": 6465,
+        "area_majority_class_to_class_changes": 3,
+        "area_majority_coverage_changes": 940,
+        "consecutive_pixel_pairs": 405504,
+        "consecutive_valid_pixel_pairs": 184065,
+        "nearest_changes": 13262,
+        "nearest_class_to_class_changes": 4,
+        "nearest_coverage_changes": 13258
+      },
+      "temporal_history": {
+        "coverage": "footprint level",
+        "fallback": "finest covered minifying level over valid source cells, footprint level elsewhere",
+        "reset": "first frame, changed aligned pyramid or palette, changed viewport or device",
+        "rule": "retain the previous screen-pixel class if its source cell was valid and it still wins at a minifying level no coarser than the footprint level",
+        "supplied_history_sha256": null
+      },
+      "viewport": [
+        192,
+        192
+      ]
+    }
+  }
+}

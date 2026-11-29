@@ -192,7 +192,8 @@ struct OverlayUniforms {
     params4 : vec4<f32>, // detail_enabled, detail_scale, detail_normal_strength, detail_albedo_noise
     params5 : vec4<f32>, // detail_fade_start, detail_fade_end, output_srgb_eotf, offline_hdr_output
     params6 : vec4<f32>, // material_slope_bias, nodata_height_below, nodata_enabled, raster_rgba
-    params7 : vec4<f32>, // DEM detail strength, terrain_shading_model, registered raster, reserved
+    params7 : vec4<f32>, // DEM detail strength, terrain_shading_model, registered raster, categorical raster
+    categorical_dimensions : vec4<u32>, // unpadded width and height
 };
 
 struct IblUniforms {
@@ -254,6 +255,9 @@ var height_atlas: texture_2d<f32>;
 
 @group(0) @binding(22)
 var height_coverage_atlas: texture_2d<f32>;
+
+@group(0) @binding(23)
+var categorical_id_tex: texture_2d<u32>;
 
 const HEIGHT_PAGE_EMPTY: u32 = 0xffffffffu;
 
@@ -1023,6 +1027,49 @@ fn raster_texture_uv(node_uv: vec2<f32>, dimensions: vec2<u32>) -> vec2<f32> {
     let dims = vec2<f32>(dimensions);
     let node = det_barrier2(node_uv * (dims - vec2<f32>(1.0)));
     return det_div2(node + vec2<f32>(0.5), dims);
+}
+
+fn load_categorical_id(cell_position: vec2<f32>, level: u32) -> u32 {
+    let dims = u_overlay.categorical_dimensions.xy;
+    let cell = min(vec2<u32>(max(cell_position, vec2<f32>(0.0))), dims - vec2<u32>(1u));
+    // Shift the original coordinate to retain the clipped right/bottom cells
+    // of odd-sized images. The padded portion of a mip is never sampled.
+    return textureLoad(categorical_id_tex, vec2<i32>(cell >> vec2<u32>(level)), i32(level)).r;
+}
+
+fn load_streamed_categorical_id(cell_position: vec2<f32>, footprint: f32) -> u32 {
+    let dimensions = u_overlay.categorical_dimensions.xy;
+    let cell = min(vec2<u32>(max(cell_position, vec2<f32>(0.0))), dimensions - vec2<u32>(1u));
+    let levels = clamp(terrain_vt_uniforms.config2.x, 1u, 32u);
+    let tile_size = max(terrain_vt_uniforms.config0.y, 1u);
+    let border = terrain_vt_uniforms.config0.z;
+    let atlas_size = f32(terrain_vt_uniforms.config0.w);
+    let layer = terrain_vt_page_table_layer(0u, 0u);
+    let desired_mip = min(u32(floor(log2(max(1.0, footprint)))), levels - 1u);
+    let desired_page = (cell >> vec2<u32>(desired_mip)) / vec2<u32>(tile_size);
+    if (terrain_vt_uniforms.config2.w != 0u) {
+        terrain_vt_write_feedback(0u, 0u, desired_mip, desired_page.x, desired_page.y);
+    }
+    for (var mip = desired_mip; mip < levels; mip += 1u) {
+        let mip_cell = cell >> vec2<u32>(mip);
+        let page = mip_cell / vec2<u32>(tile_size);
+        let entry = terrain_vt_page_table_load(vec2<i32>(page), layer, mip);
+        if (entry.z > 0.5) {
+            // Page table entries store the slot origin in atlas UV. Recover
+            // the integer texel origin before loading the original class ID.
+            let slot_origin = vec2<u32>(floor(entry.xy * atlas_size + vec2<f32>(0.5)));
+            let inner = mip_cell % vec2<u32>(tile_size);
+            return textureLoad(categorical_id_tex, vec2<i32>(slot_origin + inner + vec2<u32>(border)), 0).r;
+        }
+    }
+    // The native streamed pass requires its coarsest page to be resident.
+    return 0u;
+}
+
+fn categorical_palette_color(class_index: u32) -> vec4<f32> {
+    let width = textureDimensions(colormap_tex).x;
+    let texel = vec2<u32>(class_index % width, class_index / width);
+    return textureLoad(colormap_tex, vec2<i32>(texel), 0);
 }
 
 // RGB underneath fully transparent geographic texels is zeroed at upload.
@@ -2737,7 +2784,8 @@ fn sample_triplanar_checker(
 }
 
 fn terrain_vt_enabled() -> bool {
-    return terrain_vt_uniforms.config0.x > 0u;
+    // The categorical overlay issues its own class-page requests above.
+    return terrain_vt_uniforms.config0.x > 0u && u_overlay.params7.w <= 1.5;
 }
 
 fn terrain_vt_provenance_capture() -> bool {
@@ -4423,6 +4471,30 @@ fn terrain_aov_depth(input : VertexOutput) -> vec4<f32> {
 fn shade_main(input : VertexOutput) -> FragmentOutput {
     var out : FragmentOutput;
 
+    var uv = input.tex_coord;
+    // Raster sources use row-zero-north coordinates. Reconstruct that
+    // orientation from the fullscreen XY plane; ordinary terrain UVs now
+    // cover the complete tile after vertex interpolation.
+    if ((u_overlay.params6.w > 0.5 || u_overlay.params7.z > 0.5) && u_terrain.camera_mode_params.x < 0.5) {
+        let inv_span = det_div(1.0, u_terrain.spacing_h_exag.x);
+        uv = det_barrier2(vec2<f32>(det_barrier(input.world_position.x * inv_span) + 0.5,
+                                  0.5 - det_barrier(input.world_position.y * inv_span)));
+    }
+    let is_categorical = u_overlay.params7.w > 0.5;
+    var class_index = 0u;
+    if (is_categorical) {
+        let dims = u_overlay.categorical_dimensions.xy;
+        let position = raster_texture_uv(uv, dims) * vec2<f32>(dims);
+        // Take the footprint before any fragment is discarded.
+        let footprint = max(length(dpdxCoarse(position)), length(dpdyCoarse(position)));
+        if (u_overlay.params7.w > 1.5) {
+            class_index = load_streamed_categorical_id(position, footprint);
+        } else {
+            let level = u32(min(floor(log2(max(1.0, footprint))), f32(textureNumLevels(categorical_id_tex) - 1u)));
+            class_index = load_categorical_id(position, level);
+        }
+    }
+
     // P4: Reflection pass clip plane
     // When enable_flags.y > 0.5, we're in reflection pass mode and should
     // discard fragments below the water plane (only render geometry above water).
@@ -4437,15 +4509,6 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
         }
     }
 
-    var uv = input.tex_coord;
-    // Raster sources use row-zero-north coordinates. Reconstruct that
-    // orientation from the fullscreen XY plane; ordinary terrain UVs now
-    // cover the complete tile after vertex interpolation.
-    if ((u_overlay.params6.w > 0.5 || u_overlay.params7.z > 0.5) && u_terrain.camera_mode_params.x < 0.5) {
-        let inv_span = det_div(1.0, u_terrain.spacing_h_exag.x);
-        uv = det_barrier2(vec2<f32>(det_barrier(input.world_position.x * inv_span) + 0.5,
-                                  0.5 - det_barrier(input.world_position.y * inv_span)));
-    }
     let masked_height = local_height_has_mask();
     if (masked_height && overview_sample(uv, 0.0).y < 0.5) {
         discard;
@@ -4950,7 +5013,11 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
     }
     let lut_uv = vec2<f32>(clamp(lut_u, 0.0, 1.0), 0.5);
     var overlay_rgba = textureSample(colormap_tex, colormap_samp, lut_uv);
-    if (u_overlay.params6.w > 0.5) {
+    if (is_categorical) {
+        if (class_index == 0u) { discard; }
+        overlay_rgba = categorical_palette_color(class_index);
+        if (overlay_rgba.a == 0.0) { discard; }
+    } else if (u_overlay.params6.w > 0.5) {
         let dims = textureDimensions(colormap_tex);
         let tex_uv = raster_texture_uv(uv, dims);
         let cell = clamp(vec2<u32>(clamp(tex_uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(dims)), vec2<u32>(0u), dims - vec2<u32>(1u));
@@ -6245,7 +6312,9 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
 
     // VERITAS: co-emitted with the color at composite time so the source map
     // and the image always describe the same frame.
-    out.source_id = terrain_vt_albedo_source_id;
+    // The one-shot AOV pass assigns this R32Uint slot to either categorical
+    // indices or VT provenance. It rejects requests for both owners.
+    out.source_id = select(terrain_vt_albedo_source_id, class_index, is_categorical);
     return out;
 }
 
@@ -6510,7 +6579,11 @@ fn water_reflected_terrain(hit: vec3<f32>, light_dir: vec3<f32>, roughness: f32)
     let raw_height = det_barrier(sample_height_bilinear(uv));
     let t = clamp((raw_height - u_overlay.params0.x) * u_overlay.params0.y, 0.0, 1.0);
     var overlay = textureSampleLevel(colormap_tex, colormap_samp, vec2<f32>(t, 0.5), 0.0).rgb;
-    if (u_overlay.params6.w > 0.5) {
+    if (u_overlay.params7.w > 0.5) {
+        let dims = u_overlay.categorical_dimensions.xy;
+        let position = raster_texture_uv(uv, dims) * vec2<f32>(dims);
+        overlay = categorical_palette_color(load_categorical_id(position, 0u)).rgb;
+    } else if (u_overlay.params6.w > 0.5) {
         let dimensions = textureDimensions(colormap_tex);
         let dims = vec2<i32>(dimensions);
         let tex_uv = raster_texture_uv(uv, dimensions);

@@ -633,6 +633,8 @@ class OverlayLayer:
     @staticmethod
     def from_raster_rgba(rgba: np.ndarray, strength: float = ...) -> OverlayLayer: ...
     @staticmethod
+    def _from_categorical_ids(classes: np.ndarray, palette: np.ndarray, strength: float = ..., *, mip_levels: Sequence[np.ndarray] | None = ..., streamed: bool = ..., temporal: bool = ..., previous: AovFrame | None = ...) -> OverlayLayer: ...
+    @staticmethod
     def from_colormap1d(
         colormap: Colormap1D,
         strength: float = ...,
@@ -744,6 +746,8 @@ class OfflineMetrics:
 
 class AovFrame:
     def size(self) -> Tuple[int, int]: ...
+    def _class_indices(self) -> np.ndarray: ...
+    def _class_history_sha256(self) -> str: ...
     @property
     def has_albedo(self) -> bool: ...
     @property
@@ -1915,6 +1919,8 @@ def hybrid_render_terrain_reference(
     albedo: Tuple[float, float, float] = ...,
     albedo_map: np.ndarray | None = ...,
     albedo_sampling: str | None = ...,
+    categorical_albedo: tuple[np.ndarray, CategoricalRasterStyle] | None = ...,
+    categorical_unlit: bool = ...,
     camera_model: str | None = ...,
     sensor_rect: Tuple[float, float, float, float] | None = ...,
     full_width: int | None = ...,

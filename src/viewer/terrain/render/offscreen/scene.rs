@@ -83,6 +83,7 @@ impl ViewerTerrainScene {
         encoder: &mut wgpu::CommandEncoder,
         color_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
+        class_id_view: Option<&wgpu::TextureView>,
         selected_feature_id: u32,
         state: &SnapshotRenderState,
         has_vector_overlays: bool,
@@ -99,9 +100,8 @@ impl ViewerTerrainScene {
             } else {
                 terrain.background_color
             };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terrain_viewer.snapshot_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let color_attachments = [
+                Some(wgpu::RenderPassColorAttachment {
                     view: color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -113,7 +113,19 @@ impl ViewerTerrainScene {
                         }),
                         store: wgpu::StoreOp::Store,
                     },
-                })],
+                }),
+                class_id_view.map(|view| wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ];
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("terrain_viewer.snapshot_pass"),
+                color_attachments: &color_attachments[..if class_id_view.is_some() { 2 } else { 1 }],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth_view,
                     depth_ops: Some(wgpu::Operations {
@@ -128,7 +140,12 @@ impl ViewerTerrainScene {
 
             if state.use_pbr {
                 if let Some(ref pbr_bind_group) = self.pbr_bind_group {
-                    pass.set_pipeline(self.pbr_pipeline.as_ref().unwrap());
+                    let pipeline = if class_id_view.is_some() {
+                        &self.class_id_pipeline.as_ref().expect("class-ID pipeline was prepared").1
+                    } else {
+                        self.pbr_pipeline.as_ref().unwrap()
+                    };
+                    pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, pbr_bind_group, &[]);
                 } else {
                     pass.set_pipeline(&self.pipeline);

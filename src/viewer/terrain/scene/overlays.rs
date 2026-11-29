@@ -1,6 +1,11 @@
 use super::*;
 
 impl ViewerTerrainScene {
+    pub(crate) fn categorical_overlay_visible(&self) -> bool {
+        self.pbr_config.overlay.enabled
+            && self.overlay_stack.as_ref().is_some_and(|stack| stack.categorical_source_ids().is_some())
+    }
+
     fn ensure_overlay_stack(&mut self) {
         if self.overlay_stack.is_none() {
             self.overlay_stack = Some(crate::viewer::terrain::overlay::OverlayStack::new(
@@ -41,7 +46,7 @@ impl ViewerTerrainScene {
             let empty =
                 OverlayStack::new(self.device.clone(), self.queue.clone());
             empty.stage_replacement(removed_ids, configs)
-        };
+        }?;
         for (&id, grid) in ids.iter().zip(grids) {
             candidate.set_registered_grid(id, grid);
         }
@@ -92,10 +97,17 @@ impl ViewerTerrainScene {
         blend_mode: crate::viewer::terrain::overlay::BlendMode,
         z_order: i32,
     ) -> Result<u32> {
-        let grid = super::super::overlay::OverlayStack::geotiff_grid(
-            path, self.terrain.as_ref().map(|terrain| &terrain.raster_info), extent,
-        )?;
+        let terrain_grid = self.terrain.as_ref().map(|terrain| terrain.raster_info.clone());
         self.ensure_overlay_stack();
+        if let Some(id) = self.overlay_stack.as_mut().expect("overlay stack was initialized")
+            .add_categorical_image(path, terrain_grid.as_ref(), extent, opacity, blend_mode, z_order)?
+        {
+            self.pbr_config.overlay.enabled = true;
+            return Ok(id);
+        }
+        let grid = super::super::overlay::OverlayStack::geotiff_grid(
+            path, terrain_grid.as_ref(), extent,
+        )?;
         if let Some(ref mut stack) = self.overlay_stack {
             let id = stack
                 .add_image(name, path, extent, opacity, blend_mode, z_order)

@@ -33,6 +33,7 @@ impl ViewerTerrainScene {
         frame: crate::viewer::viewer_types::FrameCamera,
     ) -> Option<crate::core::resource_tracker::TrackedTexture> {
         self.snapshot_depth_texture = None;
+        self.snapshot_class_texture = None;
         eprintln!("[DEBUG render_to_texture ENTRY] {}x{}", width, height);
         if self.terrain.is_none() {
             eprintln!("[DEBUG render_to_texture] No terrain, returning None");
@@ -70,11 +71,31 @@ impl ViewerTerrainScene {
                 }
             };
         let has_vector_overlays = self.prepare_snapshot_overlays();
+        let categorical = if self.categorical_overlay_visible() {
+            let attachment = self.prepare_class_id_pipeline(scene_format).and_then(|()|
+                self.create_snapshot_color_target(
+                    "terrain_viewer.snapshot_class_id",
+                    wgpu::TextureFormat::R32Uint,
+                    width,
+                    height,
+                ).map_err(anyhow::Error::from)
+            );
+            match attachment {
+                Ok(attachment) => Some(attachment),
+                Err(error) => {
+                    eprintln!("[terrain] failed to prepare snapshot class-ID target: {error:#}");
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
 
         self.render_snapshot_scene_pass(
             encoder,
             &color_view,
             &depth_view,
+            categorical.as_ref().map(|(_, view)| view),
             selected_feature_id,
             &state,
             has_vector_overlays,
@@ -113,7 +134,31 @@ impl ViewerTerrainScene {
             }
         };
         self.snapshot_depth_texture = Some(depth_tex);
+        self.snapshot_class_texture = categorical.map(|(texture, _)| texture);
         Some(output)
+    }
+
+    pub(crate) fn snapshot_class_ids(&self) -> anyhow::Result<Option<Vec<Option<i64>>>> {
+        if !self.categorical_overlay_visible() {
+            return Ok(None);
+        }
+        let texture = self.snapshot_class_texture.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("categorical snapshot has no class-ID attachment"))?;
+        let source_ids = self.overlay_stack.as_ref()
+            .and_then(|stack| stack.categorical_source_ids())
+            .ok_or_else(|| anyhow::anyhow!("categorical snapshot palette is unavailable"))?;
+        let indices = crate::core::hdr::read_r32uint_texture(
+            &self.device, &self.queue, texture, texture.width(), texture.height(),
+        ).map_err(anyhow::Error::msg)?;
+        let ids = indices.into_iter().map(|index| {
+            if index == 0 {
+                Ok(None)
+            } else {
+                source_ids.get(index as usize - 1).copied().map(Some)
+                    .ok_or_else(|| anyhow::anyhow!("unknown snapshot palette index {index}"))
+            }
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Some(ids))
     }
 }
 
@@ -371,8 +416,8 @@ mod registration_tests {
         );
         let info = adapter.get_info();
         println!(
-            "viewer registration adapter: {} / {:?}",
-            info.name, info.backend
+            "viewer terrain adapter: {} / {:?} / {}",
+            info.name, info.backend, info.driver_info
         );
         assert!(matches!(
             info.device_type,
@@ -389,6 +434,82 @@ mod registration_tests {
         ))
         .unwrap();
         (adapter, Arc::new(device), Arc::new(queue))
+    }
+
+    #[test]
+    fn viewer_categorical_uses_minified_source_class_for_colour_and_id() {
+        const SOURCE: usize = 128;
+        const VIEW: u32 = 32;
+        let root = std::env::var_os("FORGE3D_REGISTRATIO_VIEWER_ARTIFACT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("forge3d-categoria-viewer-{}", std::process::id())));
+        std::fs::create_dir_all(&root).unwrap();
+        let dem = root.join("categoria-dem.tif");
+        let classes = root.join("categoria-classes.tif");
+        let spec = root.join("view.categoria.json");
+        let options = WriteRasterOptions {
+            crs: Some(crate::gis::raster_write::CrsSpec::from_string("EPSG:32631".into()).unwrap()),
+            transform: Some(AffineTransform::new([1.0, 0.0, 0.0, 0.0, -1.0, 0.0]).unwrap()),
+            nodata: vec![None],
+            driver: "GTiff".into(),
+            overwrite: true,
+            creation_options: Default::default(),
+            creation_options_explicit: false,
+            like_info: None,
+            height_system: crate::gis::types::HEIGHT_SYSTEM_UNSPECIFIED.into(),
+            registration: PixelRegistration::Area,
+        };
+        let shape = [SOURCE, SOURCE];
+        write_raster(&dem, RasterArray::new(RasterData::F32(vec![0.0; SOURCE * SOURCE]), &shape).unwrap(), options.clone()).unwrap();
+        let cells = (0..SOURCE * SOURCE).map(|i| {
+            if (i / SOURCE).is_multiple_of(2) && (i % SOURCE).is_multiple_of(2) { -7 } else { 23 }
+        }).collect();
+        write_raster(&classes, RasterArray::new(RasterData::I16(cells), &shape).unwrap(), options).unwrap();
+        let (adapter, device, queue) = test_device();
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let mut scene = ViewerTerrainScene::new(device.clone(), queue.clone(), adapter, format).unwrap();
+        scene.load_terrain(dem.to_str().unwrap()).unwrap();
+        scene.set_overlay_preserve_colors(true);
+        let centre = DVec3::new(64.0, 0.0, 64.0);
+        let frame = FrameCamera {
+            kind: ActiveCameraKind::Terrain,
+            anchor: Anchor::new(),
+            eye_world: centre + DVec3::Y * 120.0,
+            target_world: centre,
+            up: Vec3::NEG_Z,
+            fov_deg: 45.0,
+            near: 1.0,
+            far: 250.0,
+            orthographic_half_extents: Some([63.5; 2]),
+        };
+        let majority_color = [29, 191, 73, 255];
+        let priority_color = [205, 37, 146, 255];
+        let mut style = serde_json::json!({
+            "kind": "categorical", "display_sampling": "area_majority", "classes": [
+                {"class_id": 23, "rgba": majority_color},
+                {"class_id": -7, "rgba": priority_color},
+            ],
+        });
+        for (id, rgba) in [(23, majority_color), (-7, priority_color)] {
+            if id == -7 {
+                style["priority_classes"] = serde_json::json!([-7]);
+                style["priority_min_coverage"] = serde_json::json!(0.25);
+            }
+            std::fs::write(&spec, serde_json::json!({"source": "categoria-classes.tif", "style": style}).to_string()).unwrap();
+            let layer = scene.add_overlay_image("class", &spec, None, 1.0, BlendMode::Normal, 0).unwrap();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let texture = scene.render_to_texture(&mut encoder, format, VIEW, VIEW, 0, frame).unwrap();
+            queue.submit([encoder.finish()]);
+            let color = read_texture_sync(&device, &queue, &texture, VIEW, VIEW, format, "viewer.categoria.color").unwrap();
+            let ids = scene.snapshot_class_ids().unwrap().unwrap();
+            assert_eq!(ids.len(), (VIEW * VIEW) as usize);
+            for (index, (shown, sampled)) in color.chunks_exact(4).zip(ids).enumerate() {
+                assert_eq!(sampled, Some(id), "pixel {index}");
+                assert_eq!(shown, rgba, "pixel {index}");
+            }
+            println!("viewer source class {id} matched {} colours and IDs", VIEW * VIEW);
+            assert!(scene.remove_overlay(layer));
+        }
     }
 
     #[test]

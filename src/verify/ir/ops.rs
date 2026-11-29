@@ -44,6 +44,13 @@ pub(super) fn eval_math(
 ) -> Option<Value> {
     use MathFunction as M;
     match fun {
+        M::FindMsb => match arg {
+            Value::Int { lo, hi } if lo > 0 && hi <= u32::MAX as i64 => Some(Value::Int {
+                lo: (lo as u32).ilog2() as i64,
+                hi: (hi as u32).ilog2() as i64,
+            }),
+            _ => None,
+        },
         M::Abs => arg.unary_float(Interval::abs),
         M::Sign => arg.unary_float(Interval::sign),
         M::Min => {
@@ -312,14 +319,14 @@ pub(super) fn eval_int_binary(
             lo: ll >> rl,
             hi: lh >> rl,
         }),
-        B::Divide if rl == rh && rl != 0 => {
-            let values = [ll / rl, lh / rl];
+        B::Divide if rl > 0 || (rl == rh && rl < 0) => {
+            let values = [ll / rl, ll / rh, lh / rl, lh / rh];
             Some(Value::Int {
                 lo: *values.iter().min().unwrap(),
                 hi: *values.iter().max().unwrap(),
             })
         }
-        B::Modulo if rl == rh && rl > 0 && ll >= 0 => Some(Value::Int {
+        B::Modulo if rl > 0 && ll >= 0 => Some(Value::Int {
             lo: 0,
             hi: (rh - 1).min(lh),
         }),

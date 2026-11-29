@@ -359,6 +359,46 @@ pub fn write_raster(
     apply_like_info(&array, &mut options)?;
     validate_nodata(&array, &options.nodata)?;
 
+    write_verified_tiff(
+        path, (array.bands, array.height, array.width), array.dtype().name(), &options,
+        |write_path| write_tiff(write_path, &array, &options),
+    )
+}
+
+/// Write a companion raster with signed IDs and independent validity.
+/// Keep wide class IDs out of the continuous raster operations that use f64.
+pub(crate) fn write_wide_class_ids(
+    path: &Path,
+    ids: &[Option<i64>],
+    width: u32,
+    height: u32,
+    options: WriteRasterOptions,
+) -> GisResult<RasterInfo> {
+    validate_driver(&options.driver)?;
+    validate_output_path(path, options.overwrite)?;
+    if width == 0 || height == 0 || (width as usize).checked_mul(height as usize) != Some(ids.len()) {
+        return Err(GisError::InvalidShape("class ID count differs from the snapshot dimensions".into()));
+    }
+    if options.like_info.is_some() || options.nodata.iter().any(Option::is_some)
+        || options.creation_options.compression != CompressionChoice::None
+    {
+        return Err(GisError::InvalidArgument("signed 64-bit class snapshots use explicit validity and uncompressed storage".into()));
+    }
+    let interleaved = ids.iter().flat_map(|id| [id.unwrap_or_default(), i64::from(id.is_some())]).collect::<Vec<_>>();
+    write_verified_tiff(path, (2, height as usize, width as usize), "int64", &options, |write_path| {
+        let file = File::create(write_path).map_err(|err| GisError::WriteFailed(err.to_string()))?;
+        let mut encoder = TiffEncoder::new(file).map_err(|err| GisError::WriteFailed(err.to_string()))?;
+        write_manual_interleaved(&mut encoder, (width, height), 2, (64, 2), &options, &interleaved)
+    })
+}
+
+fn write_verified_tiff(
+    path: &Path,
+    shape: (usize, usize, usize),
+    dtype: &str,
+    options: &WriteRasterOptions,
+    write: impl FnOnce(&Path) -> GisResult<()>,
+) -> GisResult<RasterInfo> {
     let target_path = path.to_path_buf();
     let write_path = if options.overwrite {
         temporary_sibling_path(path)
@@ -366,7 +406,7 @@ pub fn write_raster(
         target_path.clone()
     };
 
-    if let Err(err) = write_tiff(&write_path, &array, &options) {
+    if let Err(err) = write(&write_path) {
         let _ = fs::remove_file(&write_path);
         return Err(err);
     }
@@ -374,7 +414,7 @@ pub fn write_raster(
     let mut info = match read_raster_info(&write_path)
         .map_err(|err| GisError::PostWriteValidationFailed(err.to_string()))
         .and_then(|info| {
-            validate_post_write(&info, &array, &options, &write_path)?;
+            validate_post_write(&info, shape, dtype, options, &write_path)?;
             Ok(info)
         }) {
         Ok(info) => info,
@@ -390,7 +430,7 @@ pub fn write_raster(
         })?;
         info = read_raster_info(&target_path)
             .map_err(|err| GisError::PostWriteValidationFailed(err.to_string()))?;
-        validate_post_write(&info, &array, &options, &target_path)?;
+        validate_post_write(&info, shape, dtype, options, &target_path)?;
     }
 
     Ok(info)
@@ -687,12 +727,32 @@ where
             "non-standard band counts only support uncompressed output in G-002a1".to_string(),
         ));
     }
-    let interleaved = interleave_bhw(data, array);
+    let band_count = u16::try_from(array.bands)
+        .map_err(|_| GisError::InvalidShape("band count exceeds u16 range".to_string()))?;
+    write_manual_interleaved(
+        encoder, (array.width as u32, array.height as u32), band_count,
+        (dtype_bits(array.dtype()), dtype_sample_format(array.dtype())), options,
+        &interleave_bhw(data, array),
+    )
+}
+
+fn write_manual_interleaved<T>(
+    encoder: &mut TiffEncoder<File>,
+    (width, height): (u32, u32),
+    band_count: u16,
+    (bits, sample_format): (u16, u16),
+    options: &WriteRasterOptions,
+    interleaved: &[T],
+) -> GisResult<()>
+where
+    T: TiffValue + Copy,
+    [T]: TiffValue,
+{
     let mut directory = encoder
         .new_directory()
         .map_err(|err| GisError::WriteFailed(err.to_string()))?;
     let strip_offset = directory
-        .write_data(interleaved.as_slice())
+        .write_data(interleaved)
         .map_err(|err| GisError::WriteFailed(err.to_string()))?;
     let strip_offset = u32::try_from(strip_offset).map_err(|_| {
         GisError::WriteFailed("TIFF strip offset exceeds classic TIFF range".to_string())
@@ -704,16 +764,14 @@ where
         .ok_or_else(|| {
             GisError::WriteFailed("TIFF strip byte count exceeds classic TIFF range".to_string())
         })?;
-    let band_count = u16::try_from(array.bands)
-        .map_err(|_| GisError::InvalidShape("band count exceeds u16 range".to_string()))?;
-    let bits = vec![dtype_bits(array.dtype()); array.bands];
-    let sample_formats = vec![dtype_sample_format(array.dtype()); array.bands];
+    let bits = vec![bits; band_count as usize];
+    let sample_formats = vec![sample_format; band_count as usize];
 
     directory
-        .write_tag(Tag::ImageWidth, array.width as u32)
+        .write_tag(Tag::ImageWidth, width)
         .map_err(|err| GisError::WriteFailed(err.to_string()))?;
     directory
-        .write_tag(Tag::ImageLength, array.height as u32)
+        .write_tag(Tag::ImageLength, height)
         .map_err(|err| GisError::WriteFailed(err.to_string()))?;
     directory
         .write_tag(Tag::BitsPerSample, bits.as_slice())
@@ -731,7 +789,7 @@ where
         .write_tag(Tag::SamplesPerPixel, band_count)
         .map_err(|err| GisError::WriteFailed(err.to_string()))?;
     directory
-        .write_tag(Tag::RowsPerStrip, array.height as u32)
+        .write_tag(Tag::RowsPerStrip, height)
         .map_err(|err| GisError::WriteFailed(err.to_string()))?;
     directory
         .write_tag(Tag::StripByteCounts, byte_count)
@@ -1338,7 +1396,8 @@ fn dtype_sample_format(dtype: RasterDType) -> u16 {
 
 fn validate_post_write(
     info: &RasterInfo,
-    array: &RasterArray,
+    (bands, height, width): (usize, usize, usize),
+    expected_dtype: &str,
     options: &WriteRasterOptions,
     expected_path: &Path,
 ) -> GisResult<()> {
@@ -1355,24 +1414,21 @@ fn validate_post_write(
             info.driver
         )));
     }
-    if info.width as usize != array.width
-        || info.height as usize != array.height
-        || info.band_count as usize != array.bands
-    {
+    if (info.band_count as usize, info.height as usize, info.width as usize) != (bands, height, width) {
         return Err(GisError::PostWriteValidationFailed(format!(
             "post-write dimensions are {}x{}x{}, expected {}x{}x{}",
-            info.band_count, info.height, info.width, array.bands, array.height, array.width
+            info.band_count, info.height, info.width, bands, height, width
         )));
     }
     if info
         .dtype_per_band
         .iter()
-        .any(|dtype| dtype != array.dtype().name())
+        .any(|dtype| dtype != expected_dtype)
     {
         return Err(GisError::PostWriteValidationFailed(format!(
             "post-write dtype {:?} does not match {}",
             info.dtype_per_band,
-            array.dtype().name()
+            expected_dtype
         )));
     }
     if info.registration != options.registration {
@@ -1380,11 +1436,11 @@ fn validate_post_write(
             "post-write registration differs from requested registration".to_string(),
         ));
     }
-    if info.dtype_per_band.len() != array.bands {
+    if info.dtype_per_band.len() != bands {
         return Err(GisError::PostWriteValidationFailed(format!(
             "post-write dtype count {} does not match band count {}",
             info.dtype_per_band.len(),
-            array.bands
+            bands
         )));
     }
     if let Some(expected) = &options.crs {
