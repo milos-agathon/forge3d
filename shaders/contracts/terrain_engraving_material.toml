@@ -1,0 +1,12 @@
+[module]
+path = "src/shaders/includes/terrain_engraving_material.wgsl"
+owner = "terrain"
+expiry = "2027-01-17"
+
+# The clamp uses the actual dimensions of the bound sun-visibility texture.
+[[entry]]
+name = "terrain_engraving_sun_visibility"
+proof_status = "proven"
+inputs = ["value:uv:0:1", "texture:sun_vis_tex:0:1:2:sun_vis_tex.width:sun_vis_tex.height"]
+outputs = ["return:0:1"]
+invariants = []

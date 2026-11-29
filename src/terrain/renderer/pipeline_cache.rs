@@ -184,11 +184,15 @@ impl TerrainScene {
         material_layer_bind_group_layout: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
         sample_count: u32,
+        engraving: bool,
     ) -> Result<wgpu::RenderPipeline> {
-        let shader_source = Self::preprocess_terrain_shader(device, false);
+        let shader_source = crate::shader_sources::with_terrain_engraving(
+            Self::preprocess_terrain_shader(device, false),
+            engraving,
+        )?;
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
-            "terrain_pbr_pom.shader",
+            &crate::shader_sources::terrain_style_label("terrain_pbr_pom.shader", engraving),
             &shader_source,
         );
 
@@ -254,14 +258,18 @@ impl TerrainScene {
         material_layer_bind_group_layout: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
         sample_count: u32,
+        engraving: bool,
     ) -> Result<wgpu::RenderPipeline> {
         // `vs_clipmap_main` lives in the shared terrain_pbr_pom.wgsl module, so
         // the clipmap geometry path shades through the exact same PBR fragment
         // stage as the procedural-grid path.
-        let shader_source = Self::preprocess_terrain_shader(device, false);
+        let shader_source = crate::shader_sources::with_terrain_engraving(
+            Self::preprocess_terrain_shader(device, false),
+            engraving,
+        )?;
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
-            "terrain_pbr_pom.clipmap.shader",
+            &crate::shader_sources::terrain_style_label("terrain_pbr_pom.clipmap.shader", engraving),
             &shader_source,
         );
 
@@ -468,11 +476,15 @@ impl TerrainScene {
         material_layer_bind_group_layout: &wgpu::BindGroupLayout,
         visibility_resolve_bind_group_layout: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
-    ) -> wgpu::RenderPipeline {
-        let shader_source = Self::preprocess_visibility_resolve_shader(device);
+        engraving: bool,
+    ) -> Result<wgpu::RenderPipeline> {
+        let shader_source = crate::shader_sources::with_terrain_engraving(
+            Self::preprocess_visibility_resolve_shader(device),
+            engraving,
+        )?;
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
-            "terrain_visbuffer_resolve.shader",
+            &crate::shader_sources::terrain_style_label("terrain_visbuffer_resolve.shader", engraving),
             &shader_source,
         );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -489,7 +501,7 @@ impl TerrainScene {
             ],
             push_constant_ranges: &[],
         });
-        crate::core::shader_registry::with_error_scope(
+        Ok(crate::core::shader_registry::with_error_scope(
             device,
             "terrain.visbuffer.resolve.pipeline",
             || {
@@ -528,7 +540,7 @@ impl TerrainScene {
                     },
                 )
             },
-        )
+        ))
     }
 
     pub(super) fn create_blit_pipeline(
@@ -775,8 +787,12 @@ impl TerrainScene {
         include_source_id: bool,
         clipmap_geometry: bool,
         categorical_history: bool,
+        engraving: bool,
     ) -> Result<wgpu::RenderPipeline> {
-        let mut shader_source = Self::preprocess_terrain_shader(device, true);
+        let mut shader_source = crate::shader_sources::with_terrain_engraving(
+            Self::preprocess_terrain_shader(device, true),
+            engraving,
+        )?;
         let history_layout = if categorical_history {
             anyhow::ensure!(
                 device.limits().max_bind_groups >= 8,
@@ -801,7 +817,10 @@ impl TerrainScene {
         };
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
-            super::aov::AOV_SHADER_LABELS[usize::from(categorical_history)],
+            &crate::shader_sources::terrain_style_label(
+                super::aov::AOV_SHADER_LABELS[usize::from(categorical_history)],
+                engraving,
+            ),
             &shader_source,
         );
 
@@ -921,9 +940,11 @@ impl TerrainScene {
         let source = super::interactive::shaders::terrain_source(
             super::virtual_texture::bindless_bc_supported(device),
         )?;
+        let engraving = params.terrain_shading_model == "engraving";
+        let source = crate::shader_sources::with_terrain_engraving(source, engraving)?;
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
-            "concordia.geometry.shader",
+            &crate::shader_sources::terrain_style_label("concordia.geometry.shader", engraving),
             &source,
         );
         let light = self

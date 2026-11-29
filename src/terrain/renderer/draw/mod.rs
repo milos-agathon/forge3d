@@ -223,6 +223,7 @@ impl TerrainScene {
             effective_msaa,
             is_clipmap_camera_mode(&params.camera_mode),
             render_format,
+            params.terrain_shading_model == "engraving",
         )?;
         let render_targets = if media_enabled {
             self.create_realtime_media_render_targets(params)?

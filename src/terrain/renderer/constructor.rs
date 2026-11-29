@@ -451,6 +451,7 @@ impl TerrainScene {
             &material_layer_bind_group_layout,
             color_format,
             1,
+            false,
         )?;
         // The clipmap pipeline is created lazily on first clipmap render
         // (ensure_pipeline_sample_count) so grid-only renderers don't pay the
@@ -467,6 +468,7 @@ impl TerrainScene {
             &material_layer_bind_group_layout,
             color_format,
             1,
+            false,
         )?;
 
         let blit_pipeline =
@@ -690,6 +692,7 @@ impl TerrainScene {
         ];
 
         let pipeline_cache = PipelineCache {
+            engraving: false,
             sample_count: 1,
             color_format,
             pipeline,
@@ -840,6 +843,7 @@ impl TerrainScene {
             aov_pipeline_output_mask: Mutex::new(0),
             aov_pipeline_source_id: Mutex::new(false),
             aov_pipeline_categorical_history: Mutex::new(false),
+            aov_pipeline_engraving: Mutex::new(false),
             aov_pipeline_clipmap: Mutex::new(false),
             #[cfg(feature = "enable-globe")]
             orbis_coverage_pipeline: Mutex::new(None),

@@ -680,7 +680,7 @@ class TerrainRenderParams:
     _albedo_linear_light: bool
     culling: Literal["none", "frustum", "hzb_two_phase"]
     shading: Literal["forward", "visibility"]
-    terrain_shading_model: Literal["stylized", "lambert_physical"]
+    terrain_shading_model: Literal["stylized", "lambert_physical", "engraving"]
     vt_store: Optional[VTStore | str]
     prefetch_horizon_ms: float
     vt_upload_budget_bytes: int

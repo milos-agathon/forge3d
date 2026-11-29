@@ -90,8 +90,11 @@ params = TerrainRenderParams(config)
 
 `TerrainRenderParams.terrain_shading_model` and
 `make_terrain_params_config(terrain_shading_model=...)` accept `"stylized"`
-(the default) or `"lambert_physical"`. The default preserves the established
-terrain look. The physical model is available with or without an attached
+(the default), `"lambert_physical"`, or `"engraving"`. Engraving applies a
+single ink to planar terrain. Short strokes follow the DEM downhill, thicken
+in shadow, and blend to broad tone as their projected size becomes smaller
+than a pixel. Set `terrain_shading_model="engraving"` when creating the terrain
+configuration. The physical model is available with or without an attached
 medium and evaluates the pre-exposure terrain radiance as
 
 \[

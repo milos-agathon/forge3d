@@ -1111,7 +1111,10 @@ impl TerrainScene {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        crate::core::shader_registry::record_shader_use("terrain_visbuffer_resolve.shader");
+        crate::core::shader_registry::record_shader_use(&crate::shader_sources::terrain_style_label(
+            "terrain_visbuffer_resolve.shader",
+            pipeline_cache.engraving,
+        ));
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.set_bind_group(1, light_bind_group, &[]);
@@ -1260,17 +1263,22 @@ impl TerrainScene {
                 occlusion_query_set: None,
             });
 
-            crate::core::shader_registry::record_shader_use(
-                if render_targets.concordia.is_some() {
-                    "concordia.geometry.shader"
-                } else if visibility_resolve {
+            let (shader_label, engraving) = if let Some(frame) = render_targets.concordia.as_ref() {
+                ("concordia.geometry.shader", frame.engraving)
+            } else {
+                let label = if visibility_resolve {
                     "terrain_visbuffer_resolve.shader"
                 } else if geometry.is_clipmap() {
                     "terrain_pbr_pom.clipmap.shader"
                 } else {
                     "terrain_pbr_pom.shader"
-                },
-            );
+                };
+                (label, pipeline_cache.engraving)
+            };
+            crate::core::shader_registry::record_shader_use(&crate::shader_sources::terrain_style_label(
+                shader_label,
+                engraving,
+            ));
             pass.set_pipeline(if let Some(frame) = render_targets.concordia.as_ref() {
                 &frame.geometry_pipeline
             } else if geometry.is_clipmap() {

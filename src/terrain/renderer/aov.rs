@@ -145,7 +145,7 @@ mod output_mask_tests {
                 let original = scene.pipeline.lock().unwrap().color_format;
                 // fs_main writes floating-point colour. An integer target must fail validation.
                 let error = scene
-                    .ensure_pipeline_sample_count(1, false, wgpu::TextureFormat::R32Uint)
+                    .ensure_pipeline_sample_count(1, false, wgpu::TextureFormat::R32Uint, false)
                     .expect_err("an invalid render pipeline must never enter the cache");
                 assert!(matches!(
                     error.downcast_ref(),
@@ -153,7 +153,7 @@ mod output_mask_tests {
                         if detail.contains("terrain_pbr_pom.pipeline")
                 ));
                 assert_eq!(scene.pipeline.lock().unwrap().color_format, original);
-                scene.ensure_pipeline_sample_count(1, false, original)
+                scene.ensure_pipeline_sample_count(1, false, original, false)
             })?
             .join()
             .expect("terrain validation thread panicked")
@@ -365,6 +365,7 @@ impl TerrainScene {
         include_source_id: bool,
         clipmap_geometry: bool,
         categorical_history: bool,
+        engraving: bool,
     ) -> Result<()> {
         let mut aov_pipeline = self
             .aov_pipeline
@@ -395,6 +396,11 @@ impl TerrainScene {
             .lock()
             .map_err(|_| anyhow!("TerrainRenderer AOV categorical history flag mutex poisoned"))?;
 
+        let mut engraving_flag = self
+            .aov_pipeline_engraving
+            .lock()
+            .map_err(|_| anyhow!("TerrainRenderer AOV engraving flag mutex poisoned"))?;
+
         if aov_pipeline.is_none()
             || *sample_count != effective_msaa
             || *cached_color_format != color_format
@@ -402,6 +408,7 @@ impl TerrainScene {
             || *source_id_flag != include_source_id
             || *clipmap_flag != clipmap_geometry
             || *history_flag != categorical_history
+            || *engraving_flag != engraving
         {
             let light_buffer = self
                 .light_buffer
@@ -422,6 +429,7 @@ impl TerrainScene {
                 include_source_id,
                 clipmap_geometry,
                 categorical_history,
+                engraving,
             )?);
             *sample_count = effective_msaa;
             *cached_color_format = color_format;
@@ -429,6 +437,7 @@ impl TerrainScene {
             *source_id_flag = include_source_id;
             *clipmap_flag = clipmap_geometry;
             *history_flag = categorical_history;
+            *engraving_flag = engraving;
         }
 
         Ok(())
@@ -686,9 +695,14 @@ impl TerrainScene {
                 occlusion_query_set: None,
             });
 
-            crate::core::shader_registry::record_shader_use(
+            let engraving = *self
+                .aov_pipeline_engraving
+                .lock()
+                .map_err(|_| anyhow!("TerrainRenderer AOV engraving flag mutex poisoned"))?;
+            crate::core::shader_registry::record_shader_use(&crate::shader_sources::terrain_style_label(
                 AOV_SHADER_LABELS[usize::from(history_view.is_some())],
-            );
+                engraving,
+            ));
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind_group, &[]);
             pass.set_bind_group(1, light_bind_group, &[]);
@@ -1119,7 +1133,8 @@ impl TerrainScene {
         }
 
         let needs_clipmap = is_clipmap_camera_mode(&params.camera_mode);
-        self.ensure_pipeline_sample_count(effective_msaa, needs_clipmap, render_format)?;
+        let engraving = params.terrain_shading_model == "engraving";
+        self.ensure_pipeline_sample_count(effective_msaa, needs_clipmap, render_format, engraving)?;
         self.ensure_aov_pipeline_sample_count(
             effective_msaa,
             render_format,
@@ -1127,6 +1142,7 @@ impl TerrainScene {
             identity_label.is_some(),
             needs_clipmap,
             history.is_some(),
+            engraving,
         )?;
         let render_targets = if presentation_enabled {
             self.create_realtime_media_render_targets(params)?

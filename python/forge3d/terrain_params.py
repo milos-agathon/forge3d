@@ -2196,7 +2196,7 @@ class TerrainRenderParams:
     shading: str = "forward"
     # Terrain lighting composition. The physical path uses a Lambertian BRDF
     # with direct-sun visibility and environment irradiance in radiometric units.
-    terrain_shading_model: Literal["stylized", "lambert_physical"] = "stylized"
+    terrain_shading_model: Literal["stylized", "lambert_physical", "engraving"] = "stylized"
     # Optional disk-backed store returned by forge3d.terrain.open_vt_store().
     vt_store: Optional[object] = None
     # One-frame camera-velocity extrapolation horizon for lower-priority pages.
@@ -2430,9 +2430,9 @@ class TerrainRenderParams:
             raise ValueError("culling must be one of: none, frustum, hzb_two_phase")
         if self.shading not in {"forward", "visibility"}:
             raise ValueError("shading must be one of: forward, visibility")
-        if self.terrain_shading_model not in {"stylized", "lambert_physical"}:
+        if self.terrain_shading_model not in {"stylized", "lambert_physical", "engraving"}:
             raise ValueError(
-                "terrain_shading_model must be one of: stylized, lambert_physical"
+                "terrain_shading_model must be one of: stylized, lambert_physical, engraving"
             )
         if not np.isfinite(self.prefetch_horizon_ms) or self.prefetch_horizon_ms < 0.0:
             raise ValueError("prefetch_horizon_ms must be finite and >= 0")
@@ -2500,7 +2500,7 @@ def make_terrain_params_config(
     camera_mode: str = "screen",  # "screen", "mesh", "mesh:zup", or "mesh:zup:dem"; see TerrainParams
     culling: str = "frustum",  # "none", "frustum", or "hzb_two_phase"
     shading: str = "forward",  # "forward" or "visibility"
-    terrain_shading_model: Literal["stylized", "lambert_physical"] = "stylized",
+    terrain_shading_model: Literal["stylized", "lambert_physical", "engraving"] = "stylized",
     vt_store: Optional[object] = None,
     prefetch_horizon_ms: float = 100.0,
     vt_upload_budget_bytes: int = 16 * 1024 * 1024,

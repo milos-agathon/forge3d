@@ -140,6 +140,7 @@ impl TerrainScene {
             1,
             is_clipmap_camera_mode(&params.camera_mode),
             wgpu::TextureFormat::Rgba16Float,
+            false,
         )?;
         let mut targets = self.create_render_targets_for_format(
             params,

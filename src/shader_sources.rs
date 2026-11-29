@@ -727,6 +727,51 @@ pub(crate) fn terrain() -> String {
     assemble_parts(terrain_parts())
 }
 
+/// Compose the opt-in material while preserving the pinned default shader.
+pub(crate) fn with_terrain_engraving(mut source: String, enabled: bool) -> anyhow::Result<String> {
+    if !enabled {
+        return Ok(source);
+    }
+    const FOOTPRINT: &str = "    let is_categorical = u_overlay.params7.w > 0.5;";
+    const SURFACE: &str = "        // Sunlight single-scattered by the canonical medium and incident";
+    let footprint = r#"    let engraving_dx = terrain_screen_ddx_uv(uv);
+    let engraving_dy = terrain_screen_ddy_uv(uv);
+"#;
+    let surface = r#"        if (!is_water && !orbis_globe) {
+            let tone = dot(shaded, vec3(0.2126, 0.7152, 0.0722));
+            shaded = terrain_engraving(uv, engraving_dx, engraving_dy, light_dir,
+                shadow_factor * terrain_engraving_sun_visibility(uv), tone);
+        }
+
+"#;
+    for (anchor, insertion) in [
+        (FOOTPRINT, footprint),
+        (SURFACE, surface),
+    ] {
+        anyhow::ensure!(
+            source.matches(anchor).count() == 1,
+            "terrain engraving shader assembly requires exactly one anchor: {anchor}"
+        );
+        source = source.replacen(anchor, &format!("{insertion}{anchor}"), 1);
+    }
+    source.push('\n');
+    source.push_str(include_str!("shaders/includes/terrain_engraving.wgsl"));
+    source.push('\n');
+    source.push_str(include_str!("shaders/includes/terrain_engraving_material.wgsl"));
+    Ok(source)
+}
+
+pub(crate) fn terrain_style_label(
+    base: &'static str,
+    engraving: bool,
+) -> std::borrow::Cow<'static, str> {
+    if engraving {
+        format!("{base}.engraving").into()
+    } else {
+        base.into()
+    }
+}
+
 pub(crate) fn with_terrain_categorical_history(mut source: String) -> anyhow::Result<String> {
     let history = include_str!("shaders/terrain_categorical_history.wgsl");
     let replacements = [
@@ -1481,6 +1526,8 @@ mod tests {
         for source in [
             pbr(),
             terrain(),
+            with_terrain_engraving(terrain(), true).unwrap(),
+            with_terrain_engraving(terrain_visbuffer_resolve(false), true).unwrap(),
             terrain_shadow_depth(),
             crate::shadows::CsmRenderer::shader_source().to_owned(),
         ] {
