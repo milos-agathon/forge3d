@@ -296,6 +296,7 @@ impl TerrainScene {
                     decoded.detail.detail_normal_path.as_deref(),
                     [128, 128, 255, 255],
                     "terrain.detail_normal",
+                    wgpu::TextureFormat::Rgba8Unorm,
                     snapshots,
                 )
                 .map_err(|err| anyhow!("detail_normal_path: {err:#}"))?,
@@ -378,28 +379,37 @@ impl TerrainScene {
         materials: &crate::terrain::render_params::MaterialLayerSettingsNative,
         snapshots: Option<&std::collections::BTreeMap<String, Vec<u8>>>,
     ) -> Result<MaterialMapResources> {
+        let albedo_format = if materials.albedo_linear_light {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         let (albedo_texture, albedo_view) = self.upload_material_map_texture(
             materials.albedo_path.as_deref(),
             [0, 0, 0, 0],
             "terrain.material_maps.albedo",
+            albedo_format,
             snapshots,
         )?;
         let (normal_texture, normal_view) = self.upload_material_map_texture(
             materials.normal_path.as_deref(),
             [128, 128, 255, 255],
             "terrain.material_maps.normal",
+            wgpu::TextureFormat::Rgba8Unorm,
             snapshots,
         )?;
         let (roughness_texture, roughness_view) = self.upload_material_map_texture(
             materials.roughness_path.as_deref(),
             [255, 255, 255, 255],
             "terrain.material_maps.roughness",
+            wgpu::TextureFormat::Rgba8Unorm,
             snapshots,
         )?;
         let (mask_texture, mask_view) = self.upload_material_map_texture(
             materials.mask_path.as_deref(),
             [255, 255, 255, 255],
             "terrain.material_maps.mask",
+            wgpu::TextureFormat::Rgba8Unorm,
             snapshots,
         )?;
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -430,6 +440,7 @@ impl TerrainScene {
         path: Option<&str>,
         fallback_rgba: [u8; 4],
         label: &'static str,
+        format: wgpu::TextureFormat,
         snapshots: Option<&std::collections::BTreeMap<String, Vec<u8>>>,
     ) -> Result<(TrackedTexture, wgpu::TextureView)> {
         let (width, height, pixels) = if let Some(path) = path {
@@ -469,12 +480,21 @@ impl TerrainScene {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
         )?;
-        let (padded, padded_bpr) = pad_rgba8_rows(width, height, &pixels);
+        let (padded, padded_bpr) = if format == wgpu::TextureFormat::Rgba16Float {
+            use crate::core::color_composite::LinearPremultiplied;
+            let linear: Vec<_> = pixels
+                .chunks_exact(4)
+                .map(|pixel| LinearPremultiplied::from_srgb8(pixel).rgba16f_bits())
+                .collect();
+            pad_material_map_rows(width, height, bytemuck::cast_slice(&linear), 8)
+        } else {
+            pad_material_map_rows(width, height, &pixels, 4)
+        };
         self.queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &texture,
@@ -496,7 +516,7 @@ impl TerrainScene {
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some(label),
-            format: Some(wgpu::TextureFormat::Rgba8Unorm),
+            format: Some(format),
             dimension: Some(wgpu::TextureViewDimension::D2),
             ..Default::default()
         });
@@ -557,8 +577,8 @@ impl TerrainScene {
     }
 }
 
-fn pad_rgba8_rows(width: u32, height: u32, pixels: &[u8]) -> (Vec<u8>, u32) {
-    let row_bytes = width as usize * 4;
+fn pad_material_map_rows(width: u32, height: u32, pixels: &[u8], pixel_bytes: usize) -> (Vec<u8>, u32) {
+    let row_bytes = width as usize * pixel_bytes;
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
     let padded_row_bytes = ((row_bytes + align - 1) / align) * align;
     if padded_row_bytes == row_bytes {

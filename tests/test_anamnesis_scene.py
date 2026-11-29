@@ -1224,6 +1224,45 @@ def test_private_label_compositor_matches_scene_and_clears_reused_quads(size, ba
 
 
 @pytest.mark.slow
+@pytest.mark.skipif(os.environ.get("FORGE3D_RUN_GPU_ANAMNESIS") != "1", reason="linear-light label proof requires a physical GPU")
+def test_private_label_compositor_linear_light_attachment():
+    from forge3d._native import get_native_module
+
+    native = get_native_module()
+    size = 8
+    compositor = native._anamnesis_prepare_label_scene(size, size, linear_light=True)
+    base = np.full((size, size, 4), (255, 255, 255, 128), dtype=np.uint8)
+    base[0, 0] = (92, 3, 231, 0)
+    compositor.set_raster_overlay(base, 1.0, None, None)
+    readback = compositor.render_rgba()
+    assert tuple(readback[0, 0]) == (0, 0, 0, 0)
+    assert tuple(readback[4, 4]) == (255, 255, 255, 128)
+    linear = compositor._render_rgba_linear()
+    half_alpha = float(np.float16(128 / 255))
+    assert linear.shape == (size, size, 4) and linear.dtype == np.float32
+    assert tuple(linear[0, 0]) == (0.0, 0.0, 0.0, 0.0)
+    assert tuple(linear[4, 4]) == (half_alpha,) * 4
+    legacy = native._anamnesis_prepare_label_scene(size, size)
+    with pytest.raises(ValueError, match="requires a linear-light label compositor"):
+        legacy._render_rgba_linear()
+
+    base[..., :3] = 0
+    base[..., 3] = 255
+    compositor.set_raster_overlay(base, 1.0, None, None)
+    compositor.set_native_text_atlas(np.full((2, 2, 1), 255, dtype=np.uint8), 1, 1.0)
+    compositor.enable_native_text()
+    compositor.add_native_text_rect_uv_halo(
+        0., 0., float(size), float(size), 0., 0., 1., 1.,
+        1., 1., 1., 0.5, 0., 0., 0., 0., 0.,
+    )
+    assert tuple(compositor.render_rgba()[4, 4]) == (188, 188, 188, 255)
+
+    base[...] = 255
+    compositor.set_raster_overlay(base, 1.0, None, None)
+    assert np.all(compositor.render_rgba() == 255)
+
+
+@pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("FORGE3D_RUN_GPU_ANAMNESIS") != "1", reason="native compositor ownership requires a physical GPU")
 def test_private_label_compositor_reports_real_work_and_releases_allocations():
     import gc

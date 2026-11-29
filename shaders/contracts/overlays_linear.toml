@@ -1,0 +1,14 @@
+[module]
+path = "src/shaders/overlays_linear.wgsl"
+owner = "terrain"
+expiry = "2027-01-17"
+
+[[entry]]
+name = "fs_overlay_linear"
+proof_status = "proven"
+# The ordinary overlay pipeline uses sampled depth. CONCORDIA shares the
+# compositing entry and supplies a separate depth and surface-kind routine.
+inputs = ["value:in.uv:0:1", "uniform:U.contour_color:0:1", "uniform:U.contour_params:-65536:65536", "uniform:U.depth_params:-65536:65536", "uniform:U.halo_color:0:1", "uniform:U.halo_params:-65536:65536", "uniform:U.overlay_params:-65536:65536", "uniform:U.overlay_uv:-65536:65536", "texture:overlay_tex:0:1:2:min1:min1", "sampler:overlay_samp", "texture:height_tex:-65536:65536:2:min1:min1", "sampler:height_samp", "texture:height_coverage:-65536:65536:2:min1:min1", "texture:depth_tex:0:1:2:min1:min1", "sampler:depth_samp"]
+# Independent intervals overapproximate normalized premultiplied colours.
+# The target clamps to its sRGB attachment range.
+outputs = ["location0:-1:4"]

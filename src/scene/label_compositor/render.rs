@@ -1,4 +1,5 @@
 use super::LabelCompositor;
+use crate::core::color_composite::LinearPremultiplied;
 use crate::core::gpu_timing::OneShotTiming;
 use crate::core::resource_tracker::tracked_create_buffer;
 use numpy::{ndarray::Array3, IntoPyArray, PyArray3};
@@ -7,6 +8,36 @@ use pyo3::prelude::*;
 #[pymethods]
 impl LabelCompositor {
     fn render_rgba<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<u8>>> {
+        let linear_light = self.linear_light;
+        let rgba = self.render_pixels(|row, pixels| {
+            if linear_light {
+                for pixel in linear_pixels(row) {
+                    pixels.extend_from_slice(&LinearPremultiplied(pixel).srgb8());
+                }
+            } else {
+                pixels.extend_from_slice(row);
+            }
+        })?;
+        Ok(rgba.into_pyarray_bound(py))
+    }
+
+    /// Read the float attachment as linear premultiplied RGBA.
+    fn _render_rgba_linear<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f32>>> {
+        if !self.linear_light {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "linear RGBA readback requires a linear-light label compositor",
+            ));
+        }
+        let rgba = self.render_pixels(|row, pixels| pixels.extend(linear_pixels(row).flatten()))?;
+        Ok(rgba.into_pyarray_bound(py))
+    }
+}
+
+impl LabelCompositor {
+    fn render_pixels<T>(
+        &mut self,
+        mut read_row: impl FnMut(&[u8], &mut Vec<T>),
+    ) -> PyResult<Array3<T>> {
         let _allocation_scope = self.allocation_owner.activate();
         let capture = crate::core::certificate::begin_render_capture_with_resources(
             "anamnesis.label.composite",
@@ -27,11 +58,15 @@ impl LabelCompositor {
                     view: &self.color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.02,
-                            g: 0.02,
-                            b: 0.03,
-                            a: 1.0,
+                        load: wgpu::LoadOp::Clear(if self.linear_light {
+                            wgpu::Color::TRANSPARENT
+                        } else {
+                            wgpu::Color {
+                                r: 0.02,
+                                g: 0.02,
+                                b: 0.03,
+                                a: 1.0,
+                            }
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -57,14 +92,20 @@ impl LabelCompositor {
             });
             if self.overlay_enabled {
                 if let Some(overlay) = &self.overlay_renderer {
-                    crate::core::shader_registry::record_shader_use("overlays_shader");
+                    crate::core::shader_registry::record_shader_use(if self.linear_light {
+                        "overlays_linear_shader"
+                    } else {
+                        "overlays_shader"
+                    });
                     overlay.render(&mut pass);
                     draws += 1;
                 }
             }
             if self.text_overlay_enabled && !self.text_instances.is_empty() {
                 if let Some(text) = &mut self.text_overlay_renderer {
-                    crate::core::shader_registry::record_shader_use("text_overlay_shader");
+                    crate::core::shader_registry::record_shader_use(
+                        crate::core::text_overlay::text_overlay_shader_label(self.linear_light),
+                    );
                     text.set_resolution(self.width, self.height);
                     text.set_alpha(self.text_overlay_alpha);
                     text.set_enabled(true);
@@ -82,7 +123,7 @@ impl LabelCompositor {
             }
         }
         timing.end(&mut encoder, scope, draws);
-        let unpadded = self.width * 4;
+        let unpadded = self.width * if self.linear_light { 8 } else { 4 };
         let padded = crate::core::gpu::align_copy_bpr(unpadded);
         let readback = tracked_create_buffer(
             &g.device,
@@ -128,10 +169,10 @@ impl LabelCompositor {
             .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?
             .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
         let data = slice.get_mapped_range();
-        let mut pixels = Vec::with_capacity(unpadded as usize * self.height as usize);
+        let mut pixels = Vec::with_capacity(self.width as usize * self.height as usize * 4);
         for row in 0..self.height as usize {
             let start = row * padded as usize;
-            pixels.extend_from_slice(&data[start..start + unpadded as usize]);
+            read_row(&data[start..start + unpadded as usize], &mut pixels);
         }
         drop(data);
         readback.unmap();
@@ -145,8 +186,28 @@ impl LabelCompositor {
             }
         }
         capture.finish();
-        let array = Array3::from_shape_vec((self.height as usize, self.width as usize, 4), pixels)
-            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
-        Ok(array.into_pyarray_bound(py))
+        Array3::from_shape_vec((self.height as usize, self.width as usize, 4), pixels)
+            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))
+    }
+}
+
+fn linear_pixels(row: &[u8]) -> impl Iterator<Item = [f32; 4]> + '_ {
+    row.chunks_exact(8).map(|pixel| {
+        std::array::from_fn(|i| half::f16::from_le_bytes([pixel[2 * i], pixel[2 * i + 1]]).to_f32())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::linear_pixels;
+
+    #[test]
+    fn linear_label_readback_preserves_sub_byte_coverage() {
+        let expected = [0.0009765625, 0.0, 0.001953125, 0.001953125];
+        let row: Vec<_> = expected
+            .into_iter()
+            .flat_map(|value| half::f16::from_f32(value).to_le_bytes())
+            .collect();
+        assert_eq!(linear_pixels(&row).collect::<Vec<_>>(), [expected]);
     }
 }

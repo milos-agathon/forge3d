@@ -83,10 +83,14 @@ fn cartographic_coverage(
             occlusion_query_set: None,
         });
     }
-    super::overlays::draw(&mut encoder, &vector_view, &state.vector_batches);
-    let labels = super::labels::render_labels(scene, &mut encoder, labels, &state.label_batches)?;
+    let mut vectors = super::cartography::Cartography::new(vectors);
+    let mut labels = super::cartography::Cartography::new(labels);
+    super::overlays::composite(scene, &mut encoder, &mut vectors, &state.vector_batches)?;
+    super::labels::render_labels(scene, &mut encoder, &mut labels, &state.label_batches)?;
+    vectors.publish(scene, &mut encoder)?;
+    labels.publish(scene, &mut encoder)?;
     scene.queue.submit(Some(encoder.finish()));
-    Ok((labels, vectors))
+    Ok((labels.output, vectors.output))
 }
 
 fn analytic_ao_resolve(scene: &TerrainScene, state: &ConcordiaFrame) -> Result<Vec<f32>> {

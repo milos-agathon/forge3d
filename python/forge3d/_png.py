@@ -242,7 +242,24 @@ def _decode_row_to_rgba(
     raise ValueError(f"Unsupported PNG color type: {color_type}")
 
 
-def decode_png(data: bytes, *, require_rgba8: bool = False) -> np.ndarray:
+def _decode_row_rgba16(row: bytes, width: int, color_type: int, trns: bytes | None) -> np.ndarray:
+    samples = _SAMPLES_PER_PIXEL[color_type]
+    raw = np.frombuffer(row, dtype=">u2").reshape(width, samples)
+    if color_type == 6:
+        return raw.astype(np.uint16)
+    rgba = np.empty((width, 4), dtype=np.uint16)
+    rgba[:, :3] = raw[:, :1] if color_type in (0, 4) else raw
+    if color_type == 4:
+        rgba[:, 3] = raw[:, 1]
+    else:
+        rgba[:, 3] = 65535
+        if trns is not None:
+            transparent = np.frombuffer(trns, dtype=">u2", count=samples)
+            rgba[np.all(raw == transparent, axis=1), 3] = 0
+    return rgba
+
+
+def decode_png(data: bytes, *, require_rgba8: bool = False, preserve_bit_depth: bool = False) -> np.ndarray:
     if data[:8] != _PNG_SIGNATURE:
         raise ValueError("Not a PNG file")
 
@@ -300,7 +317,10 @@ def decode_png(data: bytes, *, require_rgba8: bool = False) -> np.ndarray:
         raise ValueError("Expected an 8-bit RGBA PNG")
 
     raw = zlib.decompress(bytes(idat))
-    output = np.empty((height, width, 4), dtype=np.uint8)
+    keep_16bit = preserve_bit_depth and bit_depth == 16
+    if keep_16bit and color_type not in (0, 2, 4, 6):
+        raise ValueError("Invalid color type for a 16-bit PNG")
+    output = np.empty((height, width, 4), dtype=np.uint16 if keep_16bit else np.uint8)
     passes = ((0, 0, 1, 1),) if interlace == 0 else _ADAM7_PASSES
 
     offset = 0
@@ -315,8 +335,11 @@ def decode_png(data: bytes, *, require_rgba8: bool = False) -> np.ndarray:
         rows = _unfilter_rows(raw[offset : offset + scan_size], pass_width, pass_height, bit_depth, color_type)
         offset += scan_size
 
-        decoded = np.empty((pass_height, pass_width, 4), dtype=np.uint8)
+        decoded = np.empty((pass_height, pass_width, 4), dtype=output.dtype)
         for row_index, row in enumerate(rows):
+            if keep_16bit:
+                decoded[row_index] = _decode_row_rgba16(row, pass_width, color_type, trns)
+                continue
             decoded[row_index] = _decode_row_to_rgba(
                 row,
                 pass_width,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import numpy as np
+from ._rgba_composite import RgbaLayer
 
 
 def vector_batches(recipe, projected):
@@ -24,15 +25,22 @@ def vector_batches(recipe, projected):
     surface_uv = None
     terrain_dx = terrain_dy = None
     batches = []
+    linear_light = ms._uses_linear_compositing(recipe)
+    blank = np.zeros((height, width, 4), dtype=np.float64 if linear_light else np.uint8)
+    canvas = RgbaLayer(blank, "linear", "premultiplied") if linear_light else blank
     for layer in layers:
         style_payload = copy.deepcopy(layer.to_dict())
         for value in style_payload.get('features') or ():
             value.pop('_terrain_draped', None)
         fallback_rgb = ms._render_rgb(style_payload, salt='vector')
         parts = []
+        fill_only = linear_light and ms._vector_has_fill_only_style(layer)
         for feature in layer.features or ():
-            if (feature['geometry']['type'] in ('Polygon', 'MultiPolygon')
-                    and not feature.get('_terrain_fill_only') and not feature.get('_terrain_stroke_only')):
+            polygon = feature['geometry']['type'] in ('Polygon', 'MultiPolygon')
+            if polygon and fill_only:
+                if not feature.get('_terrain_stroke_only'):
+                    parts.append(dict(feature, _terrain_fill_only=True))
+            elif polygon and not feature.get('_terrain_fill_only') and not feature.get('_terrain_stroke_only'):
                 # Fill and outline can have different visible depths. A hidden
                 # outline must reveal its fill, not erase the whole pixel.
                 parts.extend((dict(feature, _terrain_fill_only=True),
@@ -44,11 +52,13 @@ def vector_batches(recipe, projected):
             one_layer.features = (feature,)
             one_recipe = copy.copy(projected)
             one_recipe.layers = (one_layer,)
-            rgba, drawn = ms._composite_python_precise_vector_layers(
-                np.zeros((height, width, 4), dtype=np.uint8), one_recipe, [one_layer],
-                clip_to_geometry=True, fallback_rgb=fallback_rgb)
+            raster, drawn = ms._composite_python_precise_vector_layers(
+                canvas, one_recipe, [one_layer],
+                clip_to_geometry=True, fallback_rgb=fallback_rgb,
+                linear_light=linear_light)
             if not drawn:
                 raise ValueError(f'vector {layer.layer_id} has no authored coverage')
+            rgba = raster.data if linear_light else raster
             if not rgba[..., 3].any():
                 continue
             if projected is not recipe and terrain_depth is None:
@@ -125,7 +135,8 @@ def vector_batches(recipe, projected):
                             + terrain_dy[yy, xx]*np.abs(offset_y) + 4*np.finfo(np.float32).eps)
                     hidden = depth[yy, xx] > terrain_depth[yy, xx] + bias
                     rgba[yy[hidden], xx[hidden]] = 0
-            batches.append({'rgba': np.ascontiguousarray(rgba), 'depth': np.ascontiguousarray(depth),
+            batches.append({'rgba': np.ascontiguousarray(rgba, dtype=np.float32 if linear_light else np.uint8),
+                            'depth': np.ascontiguousarray(depth), 'linear_light': linear_light,
                             'depth_test': projected is not recipe, 'layer': str(layer.layer_id),
                             'terrain_draped': bool(feature.get('_terrain_draped'))})
     return batches
@@ -135,9 +146,15 @@ def furniture_batches(recipe):
     from . import map_scene as ms
     if recipe.map_furniture is None:
         return []
-    rgba = np.zeros((recipe.output.height, recipe.output.width, 4), dtype=np.uint8)
-    ms._compose_furniture(rgba, recipe)
-    return [{'rgba': rgba, 'depth_test': False, 'layer': 'map_furniture'}]
+    from ._map_scene_render import _compose_furniture_layers
+
+    linear_light = ms._uses_linear_compositing(recipe)
+    rgba = np.zeros((recipe.output.height, recipe.output.width, 4),
+                    dtype=np.float64 if linear_light else np.uint8)
+    canvas = RgbaLayer(rgba, "linear", "premultiplied") if linear_light else rgba
+    _compose_furniture_layers(canvas, recipe, recipe.map_furniture)
+    return [{'rgba': rgba.astype(np.float32) if linear_light else rgba,
+             'depth_test': False, 'layer': 'map_furniture', 'linear_light': linear_light}]
 
 
 def building_world_triangles(projector):
@@ -247,7 +264,7 @@ def is_cartographic_landmark(layer):
 def landmark_batches(recipe):
     """Author the existing screen-image style before rendering; GPU blends it.
 
-    These bytes come only from the asset and recipe, never a rendered frame.
+    The input pixels come from the authored asset and recipe.
     The existing vertical color ramp is an image style, not PBR lighting.
     """
     from . import map_scene as ms
@@ -256,6 +273,7 @@ def landmark_batches(recipe):
     from ._png import load_png_rgba
     batches=[];materials_count=0;primitives_count=0;assets=[];stages={}
     width,height=recipe.output.width,recipe.output.height
+    linear_light = ms._uses_linear_compositing(recipe)
     for layer in recipe.layers:
         if not isinstance(layer,ms.BuildingLayer) or not is_cartographic_landmark(layer):
             continue
@@ -274,17 +292,24 @@ def landmark_batches(recipe):
             raise ValueError("cartographic landmark rectangle must be finite")
         left,top,right,bottom=ms._screen_rect_pixels(rect,width=width,height=height)
         target_h,target_w=bottom-top,right-left
-        yy=np.linspace(0,texture.shape[0]-1,target_h).astype(np.int32)
-        xx=np.linspace(0,texture.shape[1]-1,target_w).astype(np.int32)
-        sampled=texture[np.ix_(yy,xx)].astype(np.float32)
-        sampled[...,:3]*=np.linspace(1.08,0.78,target_h,dtype=np.float32)[:,None,None]
         opacity=float(intents[0].get("opacity",1.0))
         if not np.isfinite(opacity) or not 0.0<=opacity<=1.0:
             raise ValueError("cartographic landmark opacity must be finite in [0,1]")
-        sampled[...,3]*=opacity
-        rgba=np.zeros((height,width,4),dtype=np.uint8)
-        rgba[top:bottom,left:right]=np.clip(sampled,0,255).astype(np.uint8)
-        batches.append({"rgba":rgba,"depth_test":False,"layer":str(layer.layer_id)})
+        shade = np.linspace(1.08,0.78,target_h,dtype=np.float32)[:,None]
+        if linear_light:
+            working = ms._prepare_landmark_texture_linear(texture, (target_w, target_h), shade, opacity)
+            rgba = np.zeros((height, width, 4), dtype=np.float32)
+            rgba[top:bottom, left:right] = working.data
+        else:
+            yy=np.linspace(0,texture.shape[0]-1,target_h).astype(np.int32)
+            xx=np.linspace(0,texture.shape[1]-1,target_w).astype(np.int32)
+            sampled=texture[np.ix_(yy,xx)].astype(np.float32)
+            sampled[...,:3]*=shade[...,None]
+            sampled[...,3]*=opacity
+            rgba = np.zeros((height, width, 4), dtype=np.uint8)
+            rgba[top:bottom, left:right] = np.clip(sampled, 0, 255).astype(np.uint8)
+        batches.append({"rgba": rgba, "depth_test": False, "layer": str(layer.layer_id),
+                        "linear_light": linear_light})
         materials_count+=len(materials)
         primitives_count+=len(primitives) if primitives else int(np.asarray(mesh.indices).size//3)
         assets.append(str(metadata.get("source_id") or Path(gltf_path).stem))

@@ -191,6 +191,10 @@ pub(super) fn parse_material_layer_settings(
             roughness_path,
             mask_path,
             albedo_path,
+            albedo_linear_light: materials
+                .getattr("albedo_linear_light")
+                .and_then(|v| v.extract())
+                .unwrap_or(false),
             snow_enabled,
             snow_altitude_min,
             snow_altitude_blend,
