@@ -23,7 +23,7 @@ from .terrain_materials import (MaterialGrid, MaterialTexture, MaterialMask, Ter
                                 TerrainMaterialRecipe, PreparedTerrainMaterial, TerrainMaterialStyle)
 from .geospatial_materials import GeospatialMaterialRecipe, MaterialLayer, MaterialEvaluation, MaterialRasterStyle
 
-__version__ = "1.52.0"
+__version__ = "1.53.0"
 version = __version__
 
 import numpy as np

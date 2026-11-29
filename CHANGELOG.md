@@ -6,15 +6,41 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [1.53.0]
+
+### Added
+
+- CONTINUA adds opt-in checkpoint and resume for native terrain accumulation, including progress controls and validated reuse of completed or partially rendered poster tiles. Per-render certificate export retains the originating render's attribution during nested and concurrent work. [#317](https://github.com/milos-agathon/forge3d/pull/317)
+- LITTERA shares compiled glyph placement, rotation and halos between native labels and `MapScene.label_svg()`. Compiled label plans round-trip to byte-identical SVG. The RGBA atlas is opt-in, and the hosted CPU shaping comparison covers the pinned 221-case corpus on Linux, macOS and Windows. [#309](https://github.com/milos-agathon/forge3d/pull/309)
+- C01 adds geospatial material authoring for terrain and aligned raster and vector layers, with material controls and native offscreen output. See the [geospatial materials guide](docs/guides/geospatial_materials.md) and [#308](https://github.com/milos-agathon/forge3d/pull/308).
+- ARGUS audits numbered source PNGs and CHRONOS manifests for temporal and localized film defects. Declared cuts and holds guide the analysis. It retains single-frame shots, reports missing frame numbers, and writes deterministic JSON and evidence PNGs while preserving source manifests and frames. [#334](https://github.com/milos-agathon/forge3d/pull/334)
+- EXTREMA inspects source DEM validity and elevations for voids, spikes, striping, seams, quantization and flat fills. Preparation recipes can declare localized repairs, record changed cells and statistics, and replay the same operations. The existing `forge3d.io.fill_nodata` continues to return an array. [#332](https://github.com/milos-agathon/forge3d/pull/332)
+- CATEGORIA adds opt-in `display_sampling="area_majority"` for categorical rasters. Priority classes and minimum coverage apply to source-area votes, and the renderer selects integer class IDs before looking up palette colours. Supported paths include resident MapScene, viewer, streamed terrain and traced albedo. Nearest sampling remains the default. Resident, streamed and traced certificates record the sampling rule. Viewer snapshots retain their certificate exclusion. [#336](https://github.com/milos-agathon/forge3d/pull/336)
+- ALPHA adds opt-in `compositing_mode="linear_light"` for MapScene and ordered rendering. Set `FORGE3D_VIEWER_COMPOSITING_MODE=linear_light` when launching the viewer. Supported transparent layers use premultiplied linear-light composition and resampling. Legacy compositing remains the default. See the [composition guide](docs/guides/ordered_map_composition.md) and [#335](https://github.com/milos-agathon/forge3d/pull/335).
+
 ### Changed
-- C01 uses the same native 3D buildings at one sample, during offline accumulation and in HDR output. Multisample/HDR building size, shape and brightness therefore change from the former post-tonemap composite; HDR now retains building radiance. Milos accepted this compatibility change. See [C01 release notes](docs/guides/c01_release_notes.md).
+
+- C01 uses the same native 3D buildings at one sample, during offline accumulation and in HDR output. Multisample/HDR building size, shape and brightness therefore change from the former post-tonemap composite. HDR now retains building radiance. Milos accepted this compatibility change. See [C01 release notes](docs/guides/c01_release_notes.md).
 - MapScene retains its fixed `msaa_samples=1` and `render_scale=1.0` behavior. Recipe `lighting.settings["cli_params"]` sampling keys remain stored but are ignored with a `UserWarning`, including when explicitly set to the default values. Provenance remains supported under its existing one-shot contract. Direct renderer sampling controls are unchanged.
 
 ### Deprecated
-- `SamplingSettings.address_u`, `address_v` and `address_w` have no effect and are retained for source/serialized compatibility until a future release. Non-default values (`ClampToEdge` or `MirrorRepeat`, compared with the historical `Repeat` default) emit `DeprecationWarning` on construction or assignment. Frame resolves always clamp; these fields do not control material texture tiling.
+
+- `SamplingSettings.address_u`, `address_v` and `address_w` have no effect and are retained for source/serialized compatibility until a future release. Non-default values (`ClampToEdge` or `MirrorRepeat`, compared with the historical `Repeat` default) emit `DeprecationWarning` on construction or assignment. Frame resolves always clamp. These fields leave material texture tiling unchanged.
 
 ### Fixed
-- Scaled terrain beauty/AOV resolves clamp frame edges instead of wrapping colour from the opposite edge. Material texture tiling is unchanged; unscaled standard recipe images are unaffected. This also prevents opposite-edge scatter leakage into denoiser guides.
+
+- VACUUM preserves explicit GeoTIFF masks and file nodata rules at source precision through band and window reads, warping, terrain derivatives and GPU rendering. It protects valid values from nodata marker collisions during Float32 conversion. [#330](https://github.com/milos-agathon/forge3d/pull/330)
+- MapScene anchors building footprints and physical heights to the terrain grid, including projected, geographic and rotated grids. Screen-space depth uses the native elevation frame, and file-backed metadata resolves CRS, affine and dimensions independently. [#313](https://github.com/milos-agathon/forge3d/pull/313)
+- CONCORDIA respects VACUUM's nodata support when sampling the terrain for shared-frame ambient occlusion. [#337](https://github.com/milos-agathon/forge3d/pull/337)
+- MapScene uses its established sample-space camera when in-memory terrain supplies bounds for layout without a registered grid or a measured span. This preserves the framing of labels, point clouds, tiles and local building meshes. CRS-declared building footprints still use the metric terrain frame. [#339](https://github.com/milos-agathon/forge3d/pull/339) · [#342](https://github.com/milos-agathon/forge3d/pull/342)
+- OBLIQUA restores the material fallback for each masked albedo texel before bilinear interpolation. VACUUM terrain coverage retains its separate geometry mask and its ray and viewer checks now run in the required physical lane. [#341](https://github.com/milos-agathon/forge3d/pull/341)
+- The viewer shader validation uses the same assembled shader as the renderer. The text dependency audit runs on Python 3.10 with pytest's existing TOML parser. [#338](https://github.com/milos-agathon/forge3d/pull/338)
+- Scaled terrain beauty/AOV resolves clamp frame edges instead of wrapping colour from the opposite edge. Material texture tiling and unscaled standard recipe images are unchanged. This also prevents opposite-edge scatter leakage into denoiser guides.
+
+### Platform and backend evidence
+
+- The anchoring, thematic raster, and compositing checks for this release used an NVIDIA GeForce RTX 3070 with Vulkan driver 610.60 on Windows. Qualification for other physical adapters and backends remains open.
+- C01 F6 performance qualification remains open. Earlier timing runs shared the host with other work, and pass-scoped hardware texture-fetch counts are still pending.
 
 ## [1.52.0]
 
