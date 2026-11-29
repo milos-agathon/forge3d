@@ -365,9 +365,9 @@ def load_dem(
     if fill_nodata_values and nodata is not None and valid_mask.any():
         invalid = ~_valid_dem_mask(data, nodata)
         data, method = _fill_nodata_with_method(data, float(nodata), method=fill_method)
+        nodata = None  # No more nodata after filling
         filled_count = int(np.count_nonzero(invalid & _valid_dem_mask(data, nodata)))
         fill_record.update(method=method if filled_count else None, cells_filled=filled_count)
-        nodata = None  # No more nodata after filling
 
     valid_mask = _valid_dem_mask(data, nodata)
     valid_data = data[valid_mask]

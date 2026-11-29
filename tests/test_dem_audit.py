@@ -149,6 +149,22 @@ def test_original_file_mask_scale_nodata_and_loader_fill(tmp_path, monkeypatch):
     assert path.read_bytes() == before
 
 
+def test_loader_counts_a_fill_that_equals_the_former_nodata_marker(tmp_path):
+    path = tmp_path / "zero_nodata.tif"
+    a = np.array([[-1, -1, -1], [1, 0, 1], [1, 1, 1]], dtype="float32")
+    with rasterio.open(
+        path, "w", driver="GTiff", height=3, width=3, count=1,
+        dtype=a.dtype, transform=TRANSFORM, nodata=0,
+    ) as ds:
+        ds.write(a, 1)
+
+    filled = load_dem(path, fill_method="linear")
+    np.testing.assert_array_equal(filled.data, a)
+    assert filled.fill_record == dict(
+        requested=True, requested_method="linear", method="linear", cells_filled=1
+    )
+
+
 def test_named_repairs_replay_locality_and_statistics(tmp_path):
     _, _, z = surfaces()
     path = tmp_path / "input.npy"
