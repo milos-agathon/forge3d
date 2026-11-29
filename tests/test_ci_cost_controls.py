@@ -861,6 +861,76 @@ def test_full_windows_python_requires_physical_adapter_without_reducing_coverage
     assert "--ignore" not in full["run"] and " -k " not in full["run"]
 
 
+def test_approved_physical_python_routing_has_a_required_nvidia_destination(
+    tmp_path, monkeypatch
+) -> None:
+    from scripts.ci_required_nvidia_python import REQUIRED_CASES
+
+    workflow = _workflow_data("test-python-wheel.yml")
+    route = next(
+        step for step in workflow["jobs"]["test"]["steps"]
+        if step.get("id") == "physical-test-routing"
+    )
+    assert route["if"] == "inputs.test_mode == 'full' && !inputs.physical_windows_gpu"
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    for runner in ("Linux", "macOS", "Windows"):
+        monkeypatch.setenv("RUNNER_OS", runner)
+        output.write_text("", encoding="utf-8")
+        exec(compile(route["run"], "physical-test-routing", "exec"), {})
+        options = output.read_text(encoding="utf-8").removeprefix("args=").split()
+        selected = {selector for selector in REQUIRED_CASES if f"--deselect={selector}" in options}
+        assert selected == (set(REQUIRED_CASES) if runner != "Windows" else set())
+    assert sum(REQUIRED_CASES.values()) == 90
+
+    jobs = _workflow_data("ci.yml")["jobs"]
+    physical = jobs["test-golden-images-nvidia"]
+    names = [step.get("name") for step in physical["steps"]]
+    routed = names.index("Run approved physical-only Python render cases")
+    assert names.index("Require physical NVIDIA Vulkan terrain adapter") < routed
+    assert "test-golden-images-nvidia" in jobs["full-acceptance-summary"]["needs"]
+    step = physical["steps"][routed]
+    assert "python -m scripts.ci_required_nvidia_python --artifact-dir" in step["run"]
+    assert "exit $LASTEXITCODE" in step["run"]
+    assert "if" not in step and "continue-on-error" not in step
+
+
+def test_required_physical_python_receipt_rejects_missing_groups_and_skips(tmp_path) -> None:
+    from xml.etree import ElementTree
+    import pytest
+
+    from scripts.ci_required_nvidia_python import (
+        JUnitValidationError,
+        REQUIRED_CASES,
+        verify_required_cases,
+    )
+
+    suite = ElementTree.Element("testsuite")
+    for selector, count in REQUIRED_CASES.items():
+        path, _, function = selector.partition("::")
+        classname = Path(path).with_suffix("").as_posix().replace("/", ".")
+        for index in range(count):
+            ElementTree.SubElement(
+                suite, "testcase", classname=classname, name=f"{function or 'test_case'}[{index}]"
+            )
+    report = tmp_path / "junit.xml"
+    ElementTree.ElementTree(suite).write(report)
+    assert verify_required_cases(report) == 90
+
+    case = suite[0]
+    original = case.attrib["classname"]
+    case.set("classname", "tests.unrelated")
+    ElementTree.ElementTree(suite).write(report)
+    with pytest.raises(JUnitValidationError, match="test_categoria_gpu.py"):
+        verify_required_cases(report)
+    case.set("classname", original)
+    ElementTree.SubElement(case, "skipped")
+    ElementTree.ElementTree(suite).write(report)
+    with pytest.raises(JUnitValidationError, match="zero-skip"):
+        verify_required_cases(report)
+
+
 def test_hosted_full_python_requires_every_shard_and_keeps_the_time_limit() -> None:
     import json
 
