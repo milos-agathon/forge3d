@@ -881,6 +881,9 @@ def test_hosted_full_python_requires_every_shard_and_keeps_the_time_limit() -> N
 
     full = next(step for step in run["steps"] if step.get("name") == "Run full default Python lane")
     assert "matrix.shard != 'all' && format('-p scripts.ci_pytest_shards" in full["run"]
+    receipt = next(step for step in run["steps"] if step.get("name") == "Upload hosted Python collection receipt")
+    assert receipt["with"]["path"] == "python-full-shard.json"
+    assert receipt["with"]["if-no-files-found"] == "error"
     verify = jobs["verify-hosted-full-shards"]
     assert verify["if"] == (
         "inputs.test_mode == 'full' && !inputs.physical_windows_gpu && "
@@ -946,6 +949,9 @@ def test_hosted_python_shard_receipts_prove_coverage_after_filters(tmp_path: Pat
             text=True,
         )
         assert run.returncode == 0, run.stdout + run.stderr
+        collection = reports / f"{index}-collection"
+        collection.mkdir()
+        (checkout / RECEIPT).rename(collection / RECEIPT)
 
     version = f"{sys.version_info.major}.{sys.version_info.minor}"
     verify_coverage(reports, [version])

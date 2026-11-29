@@ -67,7 +67,10 @@ def verify_coverage(directory: Path, versions: list[str]) -> None:
     by_version = {}
     for path in sorted(directory.rglob(RECEIPT)):
         receipt = json.loads(path.read_text(encoding="utf-8"))
-        outcomes = ElementTree.parse(path.with_name(JUNIT)).findall(".//testcase")
+        if not path.parent.name.endswith("-collection"):
+            raise ValueError(f"Unexpected collection artifact name: {path.parent.name}")
+        junit = path.parent.with_name(path.parent.name.removesuffix("-collection")) / JUNIT
+        outcomes = ElementTree.parse(junit).findall(".//testcase")
         if not receipt["selected"] or len(outcomes) != len(receipt["selected"]):
             raise ValueError(f"{path.parent.name} has a missing or incomplete JUnit report")
         by_version.setdefault(receipt["python"], []).append(receipt)

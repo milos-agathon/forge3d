@@ -282,10 +282,17 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: python-full-${{ runner.os }}-${{ matrix.python-version }}${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}
-          path: |
-            python-full-junit.xml
-            python-full-shard.json
+          path: python-full-junit.xml
           if-no-files-found: warn
+          retention-days: 1
+
+      - name: Upload hosted Python collection receipt
+        if: always() && inputs.test_mode == 'full' && matrix.shard != 'all'
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-full-${{ runner.os }}-${{ matrix.python-version }}-${{ matrix.shard }}-collection
+          path: python-full-shard.json
+          if-no-files-found: error
           retention-days: 1
 
   verify-hosted-full-shards:
