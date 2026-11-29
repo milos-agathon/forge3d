@@ -193,8 +193,15 @@ impl Viewer {
     ) -> anyhow::Result<()> {
         let size = tex.size();
         let data = self.read_snapshot_rgba8(tex)?;
-        image_write::write_png_rgba8(Path::new(path), &data, size.width, size.height)
-            .context("failed to write PNG")
+        let colour = image_write::PngColour::from_linear_render_target(tex.format());
+        image_write::write_png_rgba8_encoded(
+            Path::new(path),
+            &data,
+            size.width,
+            size.height,
+            colour,
+        )
+        .context("failed to write PNG")
     }
 
     fn read_snapshot_rgba8(&self, tex: &wgpu::Texture) -> anyhow::Result<Vec<u8>> {

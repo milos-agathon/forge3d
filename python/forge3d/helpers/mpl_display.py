@@ -10,9 +10,15 @@ in matplotlib figures with proper aspect ratio, extent handling, and
 DPI awareness while avoiding unnecessary memory copies.
 """
 
+from io import BytesIO
+import os
+from pathlib import Path
+
 from typing import Optional, Tuple, Union, Any
 import numpy as np
 import warnings
+
+from .._png import _colour_chunks, _insert_colour_chunks
 
 # Optional matplotlib dependency
 try:
@@ -341,6 +347,24 @@ def imshow_rgba_subplots(
     return fig, images
 
 
+def _save_figure(fig, output_path, *, colour, **options):
+    """Write a figure with the declaration of its display canvas and keep Matplotlib metadata."""
+    is_path = isinstance(output_path, (str, os.PathLike))
+    suffix = os.path.splitext(output_path)[1][1:] if is_path else ""
+    filetype = suffix or fig.canvas.get_default_filetype()
+    if filetype.lower() == "png":
+        buffer = BytesIO()
+        fig.savefig(buffer, format="png", **options)
+        png = _insert_colour_chunks(buffer.getvalue(), _colour_chunks(colour, 6))
+        if is_path:
+            destination = output_path if suffix else str(output_path).rstrip(".") + "." + filetype
+            Path(destination).write_bytes(png)
+        else:
+            output_path.write(png)
+    else:
+        fig.savefig(output_path, **options)
+
+
 def save_rgba_comparison(
     rgba_arrays: list,
     output_path: str,
@@ -350,7 +374,7 @@ def save_rgba_comparison(
     **kwargs
 ) -> None:
     """
-    Save comparison of multiple RGBA arrays to file.
+    Save a Matplotlib figure comparing display RGB(A) samples. PNG figures declare sRGB.
     
     Args:
         rgba_arrays: List of RGBA arrays to compare
@@ -371,11 +395,11 @@ def save_rgba_comparison(
     )
     
     try:
-        fig.savefig(output_path, dpi=dpi, bbox_inches='tight')
-        plt.close(fig)
+        _save_figure(fig, output_path, colour="srgb", dpi=dpi, bbox_inches="tight")
     except Exception as e:
-        plt.close(fig)
         raise ValueError(f"Failed to save comparison to {output_path}: {e}") from e
+    finally:
+        plt.close(fig)
 
 
 # Convenience functions for common use cases

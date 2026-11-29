@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from .offscreen import save_png_deterministic
+from .._png import PngColour
 
 
 class FrameDumper:
@@ -20,8 +21,8 @@ class FrameDumper:
         dumper = FrameDumper(output_dir="frames", prefix="render")
         dumper.start_recording()
         for i in range(100):
-            rgba = render_frame(i)
-            dumper.capture_frame(rgba)
+            rgba, colour = render_frame(i)
+            dumper.capture_frame(rgba, colour=colour)
         dumper.stop_recording()
     """
 
@@ -46,11 +47,12 @@ class FrameDumper:
         self.frame_count = 0
         self.recording = True
 
-    def capture_frame(self, rgba: np.ndarray) -> Path:
+    def capture_frame(self, rgba: np.ndarray, *, colour: PngColour) -> Path:
         """Capture a single frame to disk.
 
         Args:
             rgba: RGBA array (H, W, 4) uint8 or float32
+            colour: Encoding of the supplied RGB samples
 
         Returns:
             Path to saved frame
@@ -64,7 +66,7 @@ class FrameDumper:
         filename = f"{self.prefix}_{self.frame_count:04d}.png"
         path = self.output_dir / filename
 
-        save_png_deterministic(str(path), rgba)
+        save_png_deterministic(str(path), rgba, colour=colour)
         self.frame_count += 1
 
         return path
@@ -93,7 +95,9 @@ class FrameDumper:
 def dump_frame_sequence(
     frames: list[np.ndarray],
     output_dir: str | Path = "frames",
-    prefix: str = "frame"
+    prefix: str = "frame",
+    *,
+    colour: PngColour,
 ) -> int:
     """Convenience function to dump a list of frames.
 
@@ -101,6 +105,7 @@ def dump_frame_sequence(
         frames: List of RGBA arrays
         output_dir: Output directory
         prefix: Filename prefix
+        colour: Encoding supplied by the frame producer
 
     Returns:
         Number of frames written
@@ -109,6 +114,6 @@ def dump_frame_sequence(
     dumper.start_recording()
 
     for rgba in frames:
-        dumper.capture_frame(rgba)
+        dumper.capture_frame(rgba, colour=colour)
 
     return dumper.stop_recording()

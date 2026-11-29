@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 import numpy as np
+from PIL import Image
 import pytest
 
 import forge3d
@@ -81,7 +82,7 @@ def test_declared_hold_still_reports_missing_frame_number(tmp_path):
 @pytest.mark.parametrize(("count", "cuts"), [(1, ()), (3, (2,))])
 def test_one_frame_shots_keep_their_frame_record(tmp_path, count, cuts):
     for index, frame in enumerate(list(frames("static"))[:count]):
-        save_png(tmp_path / f"frame_{index}.png", frame)
+        save_png(tmp_path / f"frame_{index}.png", frame, colour="srgb")
     report = audit(tmp_path, cuts=cuts, out_dir=tmp_path / "result")
     assert report["findings"] == []
     assert [row["frame_index"] for row in report["measures"]] == list(range(count))
@@ -99,7 +100,7 @@ def test_simultaneous_pops_have_independent_regions_scores_and_evidence(tmp_path
         if index == INJECT_AT:
             for x0, y0, x1, y1 in regions:
                 frame[y0:y1, x0:x1] = [235, 35, 201]
-        save_png(tmp_path / f"frame_{index}.png", frame)
+        save_png(tmp_path / f"frame_{index}.png", frame, colour="srgb")
     output = tmp_path / "result"
     findings = audit(tmp_path, out_dir=output)["findings"]
     assert [(f["frame_index"], f["class"]) for f in findings] == [
@@ -113,6 +114,11 @@ def test_simultaneous_pops_have_independent_regions_scores_and_evidence(tmp_path
         assert dict(finding["time_series"]["points"])[INJECT_AT] == finding["score"]
         crop = load_png_rgba(output / finding["evidence"]["at"])
         assert crop.shape[:2] == (bottom - top, right - left)
+        source = load_png_rgba(tmp_path / f"frame_{INJECT_AT}.png")
+        np.testing.assert_array_equal(crop, source[top:bottom, left:right])
+        for filename in finding["evidence"].values():
+            with Image.open(output / filename) as image:
+                assert image.info["srgb"] == 1
     assert findings[0]["score"] != findings[1]["score"]
     assert set(findings[0]["evidence"].values()).isdisjoint(
         findings[1]["evidence"].values()
@@ -158,7 +164,7 @@ def test_manifest_uses_record_indices_and_declared_timeline(tmp_path):
         image = (
             f"tile-{COUNT - i}.png"  # File numbers run backwards; manifest order wins.
         )
-        save_png(source / image, frame)
+        save_png(source / image, frame, colour="srgb")
         records.append(
             {
                 "frame_index": 100 + 2 * i,
@@ -195,7 +201,7 @@ def test_manifest_uses_record_indices_and_declared_timeline(tmp_path):
 
 def test_numeric_directory_reports_source_number(tmp_path):
     for index, image in zip((2, 10, 11), list(frames("static", "bright_flash"))[9:12]):
-        save_png(tmp_path / f"frame_{index}.png", image)
+        save_png(tmp_path / f"frame_{index}.png", image, colour="srgb")
     result = audit(tmp_path)
     assert [row["frame_index"] for row in result["measures"]] == [2, 10, 11]
     assert [(f["frame_index"], f["class"]) for f in result["findings"]] == [
@@ -207,7 +213,7 @@ def test_report_cannot_replace_input_manifest(tmp_path):
     records = []
     for i, frame in enumerate(list(frames("static"))[:3]):
         name = f"frame_{i}.png"
-        save_png(tmp_path / name, frame)
+        save_png(tmp_path / name, frame, colour="srgb")
         records.append(
             {"frame_index": i, "image": name, "width": SIZE[0], "height": SIZE[1]}
         )
@@ -235,7 +241,7 @@ def test_evidence_cannot_replace_input_manifest(tmp_path):
     records = []
     for i, frame in enumerate(list(frames("static", "bright_flash"))[9:12]):
         name = f"frame_{i}.png"
-        save_png(source / name, frame)
+        save_png(source / name, frame, colour="srgb")
         records.append(
             {"frame_index": i, "image": name, "width": SIZE[0], "height": SIZE[1]}
         )
@@ -314,7 +320,7 @@ def test_cli_status_and_byte_repeatable_evidence(tmp_path):
 
 def test_duplicate_numbers_and_mislabeled_images_are_rejected(tmp_path):
     frame = next(frames("static"))
-    save_png(tmp_path / "before_10.png", frame)
+    save_png(tmp_path / "before_10.png", frame, colour="srgb")
     bad = tmp_path / "after_10.png"
     bad.write_bytes(b"not a PNG")
     with pytest.raises(ValueError, match="sorted and unique"):
@@ -335,7 +341,7 @@ def test_pairwise_luminance_and_second_difference_use_decoded_pixels(tmp_path):
     halfway = dark.copy()
     halfway[:2] = light[:2]
     for i, image in enumerate((dark, halfway, light)):
-        save_png(tmp_path / f"frame_{i}.png", image)
+        save_png(tmp_path / f"frame_{i}.png", image, colour="srgb")
     report = audit(tmp_path)
     one, two, three = report["measures"]
     expected = float((relative_luminance(light) - relative_luminance(dark)).mean() / 2)
@@ -371,9 +377,9 @@ def test_temporal_spectrum_resolves_different_frequencies_per_tile():
 def test_changed_fraction_counts_source_pixels_after_preview_downsampling(tmp_path):
     rgba = np.zeros((2, 384, 4), dtype=np.uint8)
     rgba[..., 3] = 255
-    save_png(tmp_path / "frame_0.png", rgba)
+    save_png(tmp_path / "frame_0.png", rgba, colour="srgb")
     rgba[0, 0] = [255, 255, 255, 128]
-    save_png(tmp_path / "frame_1.png", rgba)
+    save_png(tmp_path / "frame_1.png", rgba, colour="srgb")
     report = audit(tmp_path)
     assert report["analysis_resolution"] == [192, 1]
     transition = report["measures"][1]
@@ -386,7 +392,7 @@ def test_changed_fraction_counts_source_pixels_after_preview_downsampling(tmp_pa
 def test_line_persistence_requires_motion_beyond_exposure(tmp_path):
     for i, frame in enumerate(frames("daylight")):
         frame[8:100, 84:86] = 255
-        save_png(tmp_path / f"frame_{i}.png", frame)
+        save_png(tmp_path / f"frame_{i}.png", frame, colour="srgb")
     assert audit(tmp_path)["findings"] == []
 
 
@@ -410,7 +416,7 @@ def test_all_seven_evidence_types_are_byte_repeatable(tmp_path):
             cuts.append(offset)
         for i, frame in enumerate(frames(story, defect)):
             number = offset + i + (defect == "drop_numbered" and i >= INJECT_AT)
-            save_png(source / f"frame_{number}.png", frame)
+            save_png(source / f"frame_{number}.png", frame, colour="srgb")
         expected.append((offset + INJECT_AT, label))
 
     one, two = tmp_path / "first", tmp_path / "second"

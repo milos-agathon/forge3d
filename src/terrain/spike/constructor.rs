@@ -283,6 +283,8 @@ impl TerrainSpike {
             _grid: grid,
             device,
             queue,
+            adapter_info: adapter.get_info(),
+            capabilities,
             tp,
             bg0_globals,
             bg1_height,

@@ -329,7 +329,13 @@ pub fn write_glossy_png(preset: &SsrScenePreset, output: &Path) -> anyhow::Resul
         }
     }
 
-    image_write::write_png_rgba8_small(output, &pixels, width, height)?;
+    image_write::write_png_rgba8_small_encoded(
+        output,
+        &pixels,
+        width,
+        height,
+        image_write::PngColour::Srgb,
+    )?;
     Ok(())
 }
 

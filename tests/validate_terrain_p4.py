@@ -266,6 +266,8 @@ def validate_p4(
     Returns:
         Dictionary of milestone results
     """
+    from forge3d._png import save_pillow_image
+
     if not image_path.exists():
         print(f"Error: Image not found: {image_path}")
         sys.exit(1)
@@ -329,7 +331,7 @@ def validate_p4(
         # Save binary mask (white=USED terrain, black=EXCLUDED water+shoreline)
         water_mask_path = output_dir / "water_mask.png"
         mask_img = np.where(used_mask, 255, 0).astype(np.uint8)
-        Image.fromarray(mask_img, mode='L').save(water_mask_path)
+        save_pillow_image(Image.fromarray(mask_img, mode="L"), water_mask_path, colour="data")
         
         # Save overlay (red tint on excluded pixels)
         overlay_path = output_dir / "water_mask_overlay.png"
@@ -337,7 +339,7 @@ def validate_p4(
         overlay_rgb[excluded_mask, 0] = 255  # Red channel = 255 for excluded
         overlay_rgb[excluded_mask, 1] = overlay_rgb[excluded_mask, 1] // 2
         overlay_rgb[excluded_mask, 2] = overlay_rgb[excluded_mask, 2] // 2
-        Image.fromarray(overlay_rgb, mode='RGB').save(overlay_path)
+        save_pillow_image(Image.fromarray(overlay_rgb, mode='RGB'), overlay_path, colour="srgb")
         
         if verbose:
             print(f"Water mask saved: {water_mask_path}")

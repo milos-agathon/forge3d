@@ -55,11 +55,12 @@ impl Viewer {
             norm_rgba8[o8 + 2] = b;
             norm_rgba8[o8 + 3] = 255;
         }
-        crate::util::image_write::write_png_rgba8(
+        crate::util::image_write::write_png_rgba8_encoded(
             &out_dir.join("p5_gbuffer_normals.png"),
             &norm_rgba8,
             w,
             h,
+            crate::util::image_write::PngColour::Data,
         )?;
 
         // Material: Rgba8Unorm -> PNG
@@ -72,11 +73,12 @@ impl Viewer {
             wgpu::TextureFormat::Rgba8Unorm,
         )
         .context("read material")?;
-        crate::util::image_write::write_png_rgba8(
+        crate::util::image_write::write_png_rgba8_encoded(
             &out_dir.join("p5_gbuffer_material.png"),
             &mat_bytes,
             w,
             h,
+            crate::util::image_write::PngColour::Data,
         )?;
 
         // Depth HZB mips grid
@@ -175,11 +177,12 @@ impl Viewer {
             staging.unmap();
             xoff += *mw;
         }
-        crate::util::image_write::write_png_rgba8(
+        crate::util::image_write::write_png_rgba8_encoded(
             &out_dir.join("p5_gbuffer_depth_mips.png"),
             &grid,
             grid_w,
             grid_h,
+            crate::util::image_write::PngColour::Data,
         )?;
 
         // Compute acceptance metrics

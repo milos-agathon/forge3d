@@ -59,6 +59,9 @@ def test_mixed_defects_locations_measures_and_inspection_sheet(tmp_path):
     assert f["quantization"]["step"] == 0.25
     assert f["quantization"]["analysis_bounds"] == [0, 0, 96, 96]
     report.save(tmp_path / "inspection")
+    with Image.open(tmp_path / "inspection.png") as image:
+        assert image.info["srgb"] == 1
+        np.testing.assert_array_equal(np.asarray(image), np.asarray(report.hillshade))
     saved = json.loads((tmp_path / "inspection.json").read_text())
     assert (
         saved["findings"] == report.findings

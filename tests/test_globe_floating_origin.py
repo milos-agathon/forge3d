@@ -98,8 +98,10 @@ def orbis_descent_evidence():
 
     score = float(ssim(actual[..., :3], expected[..., :3], data_range=255.0))
     mad = float(np.mean(np.abs(actual[..., :3].astype(np.float64) - expected[..., :3])))
+    from forge3d._png import save_pillow_image
+
     png_buffer = BytesIO()
-    Image.fromarray(actual, mode="RGBA").save(png_buffer, format="PNG")
+    save_pillow_image(Image.fromarray(actual, mode="RGBA"), png_buffer, format="PNG", colour="srgb")
     actual_png = png_buffer.getvalue()
     evidence = {
         "target": {

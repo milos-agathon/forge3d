@@ -38,10 +38,12 @@ def _update_goldens_enabled() -> bool:
     return os.environ.get("FORGE3D_UPDATE_AETHER_GOLDEN") == "1"
 
 
-def _assert_or_update_golden(actual: np.ndarray, golden: Path = GOLDEN) -> None:
+def _assert_or_update_golden(actual: np.ndarray, golden: Path = GOLDEN, *, colour="srgb") -> None:
+    from forge3d._png import save_pillow_image
+
     if _update_goldens_enabled():
         golden.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(actual, mode="RGB").save(golden)
+        save_pillow_image(Image.fromarray(actual, mode="RGB"), golden, colour=colour)
 
     assert golden.is_file(), (
         f"missing AETHER golden {golden}; regenerate only with "
@@ -88,7 +90,7 @@ def test_active_gpu_sky_matches_committed_sunset_golden(tmp_path: Path) -> None:
             np.asarray(frame.to_numpy(), dtype=np.uint8)[:SIZE, :SIZE, :3]
         )
     _assert_or_update_golden(
-        np.concatenate(panels, axis=1), GPU_GOLDENS[aether_physical_backend()]
+        np.concatenate(panels, axis=1), GPU_GOLDENS[aether_physical_backend()], colour=frame.colour_encoding
     )
 
 

@@ -10,6 +10,7 @@ import warnings
 
 import numpy as np
 
+from ._png import save_pillow_image
 from ._raster_sampling import read_band_validity
 from .diagnostics import Diagnostic
 
@@ -381,7 +382,7 @@ class AuditReport:
             json.dumps({**self.metadata, "findings": self.findings}, allow_nan=False),
             encoding="utf-8",
         )
-        self.hillshade.save(path.with_suffix(".png"))
+        save_pillow_image(self.hillshade, path.with_suffix(".png"), colour="srgb")
 
 
 def audit(

@@ -69,6 +69,8 @@ def fake_renderer(monkeypatch, tmp_path) -> list[float]:
 def test_output_destination_change_hits_and_writes_requested_target(
     fake_renderer, tmp_path
 ):
+    from forge3d._png import read_png_colour
+
     first_path = tmp_path / "first.png"
     second_path = tmp_path / "second.png"
     first = _scene(first_path)
@@ -83,6 +85,9 @@ def test_output_destination_change_hits_and_writes_requested_target(
     assert second.last_render_metadata["cache_hit"] is True
     assert second.last_render_path == str(second_path)
     assert first_path.read_bytes() == second_path.read_bytes()
+    assert read_png_colour(second_path).cicp == (1, 4, 0, 1)
+    assert first.last_render_metadata["color_space"] == "gamma-2.2"
+    assert second.last_render_metadata["color_space"] == "gamma-2.2"
 
 
 def test_prior_effects_off_label_visibility_cache_is_invalidated(

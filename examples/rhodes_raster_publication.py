@@ -79,6 +79,8 @@ def qgis_legend(project):
 
 
 def compare(root, camera_dir):
+    from forge3d._png import save_pillow_image
+
     qgis = json.loads((root / "qgis" / "metrics.json").read_text())
     adaptation = json.loads((root / "qgis-3d" / "setup-cost.json").read_text())
     launches = json.loads(
@@ -116,7 +118,7 @@ def compare(root, camera_dir):
         inset = Image.fromarray(palette[classes]).resize(
             (280, 280), Image.Resampling.NEAREST
         )
-        inset.save(qgis_output / "reference-inset.png")
+        save_pillow_image(inset, qgis_output / "reference-inset.png", colour="srgb")
         setup_seconds = time.perf_counter() - start
         layout_seconds = 0.0
         for index, (frame, pose) in enumerate(
@@ -137,7 +139,7 @@ def compare(root, camera_dir):
                 assert digest(forge / frame["frame"]) == frame["sha256"]
                 start = time.perf_counter()
                 path = qgis_output / f"plate-{index:03d}.png"
-                publication_plate(image, inset, stem[:10], legend).save(path)
+                save_pillow_image(publication_plate(image, inset, stem[:10], legend), path, colour="srgb", sources=(native,))
                 layout_seconds += time.perf_counter() - start
             with (
                 Image.open(path) as a,

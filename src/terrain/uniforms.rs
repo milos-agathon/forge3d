@@ -16,6 +16,17 @@ const _: () = assert!(::std::mem::size_of::<TerrainUniforms>() == 176);
 const _: () = assert!(::std::mem::align_of::<TerrainUniforms>() == 16);
 
 impl TerrainUniforms {
+    /// Leave the transfer to the sRGB attachment for a TerrainSpike PNG.
+    pub(super) fn with_linear_output(mut self) -> Self {
+        // TerrainSpike packs a four-bit skirt mask into an exact float.
+        // Adding 16 sets the next bit, matching terrain_minimal.wgsl.
+        const OUTPUT_LINEAR: f32 = 16.0;
+        if self._pad_tail[3] < OUTPUT_LINEAR {
+            self._pad_tail[3] += OUTPUT_LINEAR;
+        }
+        self
+    }
+
     /// Note: `h_range = max - min` (pass a single range, not min/max separately)
     pub fn new(
         view: glam::Mat4,

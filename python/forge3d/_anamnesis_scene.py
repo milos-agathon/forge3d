@@ -950,12 +950,17 @@ class _SceneExecution:
         return canonical_json_bytes(state, error_context="native ANAMNESIS frozen label plans")
 
     def labels(self, state, frame, inputs):
-        from .map_scene import _composite_native_label_layers, MapSceneNativeUnavailable, diagnostic_block
-        output = self.scenes[frame].recipe.output
+        from .map_scene import (
+            _composite_native_label_layers, _uses_linear_compositing,
+            MapSceneNativeUnavailable, diagnostic_block,
+        )
+
+        recipe = self.scenes[frame].recipe
+        output = recipe.output
         base = np.frombuffer(inputs[0], dtype=np.uint8).reshape(output.height, output.width, 4).copy()
         try:
             rgba, rendered = _composite_native_label_layers(
-                base, self.scenes[frame].recipe, self.label_plans[frame],
+                base, recipe, self.label_plans[frame],
                 atlas_sources=self.atlases[frame],
                 scene_factory=self.label_compositor if self.cache_requested else None,
                 atlas_data=self.atlas_data[frame] if self.cache_requested else None,
@@ -964,7 +969,11 @@ class _SceneExecution:
                 raise MapSceneNativeUnavailable(diagnostic_block(layer="labels", reason="native label composition is unavailable", required_native="native text compositor"))
             _reject_gpu_errors()
             if self.render_results is not None and frame in self.render_results:
-                self.render_results[frame] = replace(self.render_results[frame], rgba=rgba)
+                result = self.render_results[frame]
+                metadata = result.metadata
+                if metadata.get("color_space") != "data" and _uses_linear_compositing(recipe):
+                    metadata = dict(metadata, color_space="srgb")
+                self.render_results[frame] = replace(result, rgba=rgba, metadata=metadata)
             return rgba.tobytes()
         except BaseException:
             _LABEL_COMPOSITOR.entry = None
@@ -973,7 +982,10 @@ class _SceneExecution:
 
     def output(self, state, frame, inputs):
         from .helpers.offscreen import rgba_to_png_bytes
-        output = self.scenes[frame].recipe.output
+        from .map_scene import _mapscene_beauty_png_colour, _uses_linear_compositing
+
+        recipe = self.scenes[frame].recipe
+        output = recipe.output
         suffix = "." + str(output.format).lower() if output is not None else ".png"
         if not self.cache_eligible:
             path = self.scratch / (str(frame) + suffix)
@@ -981,7 +993,11 @@ class _SceneExecution:
             return path.read_bytes()
         else:
             rgba = np.frombuffer(inputs[0], dtype=np.uint8).reshape(output.height, output.width, 4)
-            return rgba_to_png_bytes(rgba, bit_depth=output.bit_depth)
+            labels_in_srgb = _uses_linear_compositing(recipe) and _has_accepted_labels(self.label_plans[frame])
+            colour = _mapscene_beauty_png_colour(recipe)
+            if colour != "data" and labels_in_srgb:
+                colour = "srgb"
+            return rgba_to_png_bytes(rgba, bit_depth=output.bit_depth, colour=colour)
 
 
 def try_render_sequence(recipe, frames, cache, *, dry_run, max_bytes, verify_reads, capabilities):

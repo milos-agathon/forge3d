@@ -23,9 +23,7 @@ import numpy as np
 import rasterio
 from PIL import Image, ImageFilter
 from rasterio.enums import Resampling
-from rasterio.io import MemoryFile
 from rasterio.transform import from_bounds
-from rasterio.warp import reproject, transform as warp_transform, transform_bounds
 from rasterio.windows import Window
 
 from _import_shim import ensure_repo_import
@@ -161,6 +159,8 @@ def _expand_bounds_to_square(
 def _project_bounds_wgs84_to_3857(
     bounds_wgs84: tuple[float, float, float, float],
 ) -> tuple[float, float, float, float]:
+    from rasterio.warp import transform_bounds
+
     return tuple(
         float(value)
         for value in transform_bounds("EPSG:4326", RENDER_CRS, *bounds_wgs84, densify_pts=21)
@@ -170,6 +170,8 @@ def _project_bounds_wgs84_to_3857(
 def _project_bounds_3857_to_wgs84(
     bounds_3857: tuple[float, float, float, float],
 ) -> tuple[float, float, float, float]:
+    from rasterio.warp import transform_bounds
+
     return tuple(
         float(value)
         for value in transform_bounds(RENDER_CRS, "EPSG:4326", *bounds_3857, densify_pts=21)
@@ -181,6 +183,8 @@ def _square_bounds_from_center_wgs84(
     *,
     side_length_m: float,
 ) -> tuple[float, float, float, float]:
+    from rasterio.warp import transform as warp_transform
+
     cx, cy = warp_transform("EPSG:4326", RENDER_CRS, [center_wgs84[0]], [center_wgs84[1]])
     half = 0.5 * float(side_length_m)
     return (float(cx[0] - half), float(cy[0] - half), float(cx[0] + half), float(cy[0] + half))
@@ -382,6 +386,8 @@ def _download_three_dep_dem(
     cache_dir: Path,
     force: bool,
 ) -> tuple[Path, np.ndarray]:
+    from rasterio.io import MemoryFile
+
     span_x = float(bounds_3857[2] - bounds_3857[0])
     span_y = float(bounds_3857[3] - bounds_3857[1])
     if dem_size is None:
@@ -457,6 +463,8 @@ def _download_three_dep_dem(
 def _query_nhd_flowlines_3857(
     bounds_wgs84: tuple[float, float, float, float],
 ) -> list[np.ndarray]:
+    from rasterio.warp import transform as warp_transform
+
     params = {
         "f": "json",
         "where": "FTYPE = 460",
@@ -501,6 +509,8 @@ def _build_rem(
     river_spacing_m: float,
     idw_power: float,
 ) -> np.ndarray:
+    from rasterio.warp import reproject
+
     coarse_shape = (dem.shape[0] // aggregate_factor, dem.shape[1] // aggregate_factor)
     flowline_paths = _query_nhd_flowlines_3857(bounds_wgs84)
     flowline_paths = _filter_paths_to_main_corridor(
@@ -768,6 +778,16 @@ def _compose_final_rgb(
     return np.asarray(final, dtype=np.uint8)
 
 
+def _write_relief_map(output_path: Path, base_rgb: np.ndarray, relief_rgba: np.ndarray) -> None:
+    final_rgb = _compose_final_rgb(base_rgb, relief_rgba)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.suffix.lower() == ".png":
+        # Relief modulates the brightness of the display-space Rocket palette.
+        f3d.numpy_to_png(output_path, final_rgb, colour="srgb")
+    else:
+        Image.fromarray(final_rgb).save(output_path)
+
+
 def main() -> int:
     args = parse_args()
     if args.dem_size is not None and args.dem_size <= 0:
@@ -842,10 +862,7 @@ def main() -> int:
         zscale=float(args.zscale),
         cache_dir=cache_dir,
     )
-    final_rgb = _compose_final_rgb(base_rgb, relief_rgba)
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(final_rgb, mode="RGB").save(output_path)
+    _write_relief_map(output_path, base_rgb, relief_rgba)
     print(f"[artifact] Render: {output_path}")
     return 0
 

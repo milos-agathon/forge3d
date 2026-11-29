@@ -2067,6 +2067,8 @@ def render_preview(
     height: int,
     supersample: int = 2,
 ) -> None:
+    from forge3d._png import save_pillow_image
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     supersample = max(1, int(supersample))
     render_width = max(1, width * supersample)
@@ -2477,7 +2479,7 @@ def render_preview(
     icc_profile = srgb_icc_profile_bytes()
     if icc_profile is not None:
         save_kwargs["icc_profile"] = icc_profile
-    image.save(out_path, **save_kwargs)
+    save_pillow_image(image, out_path, colour="srgb", **save_kwargs)
 
 
 def main() -> int:

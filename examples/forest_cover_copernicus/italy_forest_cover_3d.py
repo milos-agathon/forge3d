@@ -1020,6 +1020,8 @@ def _forest_rgba(forest: np.ndarray, valid: np.ndarray) -> np.ndarray:
 
 
 def _build_overlay(forest_path: Path, output: Path, *, force: bool) -> Path:
+    from forge3d._png import save_pillow_image
+
     if _is_fresh(output, [forest_path]) and _overlay_is_current(output) and not force:
         return output
     with rasterio.open(forest_path) as forest_src:
@@ -1029,7 +1031,7 @@ def _build_overlay(forest_path: Path, output: Path, *, force: bool) -> Path:
         forest_data = _reference_style_forest_cover(forest_data, valid)
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(_forest_rgba(forest_data, valid), mode="RGBA").save(output)
+    save_pillow_image(Image.fromarray(_forest_rgba(forest_data, valid), mode="RGBA"), output, colour="srgb")
     _overlay_style_path(output).write_text(OVERLAY_STYLE_VERSION + "\n", encoding="utf-8")
     return output
 
@@ -1837,7 +1839,10 @@ def _composite_reference_contact_shadows(
     canvas.alpha_composite(warm_umbra)
 
 
-def _compose_snapshot(raw, output_path: Path) -> None:
+def _compose_snapshot(raw, output_path: Path, *, colour_source=None) -> None:
+    from forge3d._png import save_pillow_image
+
+    source = raw if colour_source is None else colour_source
     raw = raw.convert("RGBA") if isinstance(raw, Image.Image) else Image.open(raw).convert("RGBA")
     subject = _crop_subject(raw)
     canvas = Image.new("RGBA", COMPOSE_CANVAS_SIZE, (*MAP_BACKGROUND_RGB, 255))
@@ -1857,7 +1862,7 @@ def _compose_snapshot(raw, output_path: Path) -> None:
         final = canvas.convert("RGB")
         if final.size != SNAPSHOT_SIZE:
             final = final.resize(SNAPSHOT_SIZE, resample=Image.Resampling.LANCZOS)
-        final.save(output_path)
+        save_pillow_image(final, output_path, colour="srgb", sources=(source,))
         return
 
     draw = ImageDraw.Draw(canvas)
@@ -1896,7 +1901,7 @@ def _compose_snapshot(raw, output_path: Path) -> None:
 
     canvas = _apply_final_canvas_terrain_tone(canvas)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.convert("RGB").save(output_path)
+    save_pillow_image(canvas.convert("RGB"), output_path, colour="srgb", sources=(source,))
 
 
 def _render(
@@ -1969,7 +1974,7 @@ def _render(
                 height=RENDER_SNAPSHOT_SIZE[1],
             )
         raw = _combine_render_passes(palette_raw, relief_raw, palette_raw)
-        _compose_snapshot(raw, snapshot_path)
+        _compose_snapshot(raw, snapshot_path, colour_source=palette_raw)
 
 
 REQUESTED_BATCH = (

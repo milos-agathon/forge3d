@@ -100,7 +100,13 @@ impl Viewer {
         }
 
         let out_path = out_dir.join("p5_gi_stack_ablation.png");
-        image_write::write_png_rgba8_small(&out_path, &combined, out_w, out_h)?;
+        image_write::write_png_rgba8_small_encoded(
+            &out_path,
+            &combined,
+            out_w,
+            out_h,
+            image_write::PngColour::from_linear_render_target(self.config.format),
+        )?;
         println!("[P5] Wrote {}", out_path.display());
 
         // Record GI composition parameters and timings into p5_meta.json

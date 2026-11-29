@@ -1,5 +1,7 @@
 impl Scene {
     pub(super) fn render_png_impl(&mut self, path: &PathBuf) -> PyResult<()> {
+        use crate::util::image_write::write_rgba8_image;
+
         #[cfg(feature = "extension-module")]
         self.ensure_legacy_scene_atmosphere_unconfigured()?;
         let (certificate_capture, _allocation_scope) =
@@ -22,14 +24,15 @@ impl Scene {
         // and freeze this render's capture (one render = one capture).
         self.record_render_timings(&mut timing);
         self.store_render_timing(timing);
-        self.finish_certificate_capture(certificate_capture);
-
         self.apply_runtime_postfx_cpu(&mut pixels);
 
-        let img = image::RgbaImage::from_raw(self.width, self.height, pixels)
-            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("Invalid image buffer"))?;
-        img.save(path)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        let colour = self.scene_colour();
+        if write_rgba8_image(path, pixels, self.width, self.height, colour)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?
+        {
+            crate::core::certificate::record_output("png", colour.encoding());
+        }
+        self.finish_certificate_capture(certificate_capture);
         Ok(())
     }
 
@@ -255,28 +258,8 @@ impl Scene {
                 }
             }
 
-            if let Some(ref ov) = self.overlay_renderer {
-                crate::core::shader_registry::record_shader_use("overlays_shader");
-                ov.render(&mut rp);
-            }
-
-            if self.text_overlay_enabled {
-                if let Some(ref mut tr) = self.text_overlay_renderer {
-                    crate::core::shader_registry::record_shader_use("text_overlay_shader");
-                    let g = crate::core::gpu::try_ctx()?;
-                    tr.set_resolution(self.width, self.height);
-                    tr.set_alpha(self.text_overlay_alpha);
-                    tr.set_enabled(true);
-                    tr.set_label_starts(&self.text_label_starts);
-                    if !self.text_instances.is_empty() {
-                        let inst = self.text_instances.clone();
-                        tr.upload_instances(&g.device, &g.queue, &inst)?;
-                    }
-                    tr.upload_uniforms(&g.queue);
-                    tr.render(&mut rp);
-                }
-            }
         }
+        self.encode_display_overlays(encoder)?;
         scene_ts_end(timing, encoder, main_scope, 1);
 
         if self.text_overlay_enabled {

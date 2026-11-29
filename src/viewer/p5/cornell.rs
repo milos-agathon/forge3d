@@ -107,11 +107,12 @@ impl Viewer {
         } else {
             (out_w, out_h, &out)
         };
-        crate::util::image_write::write_png_rgba8_small(
+        crate::util::image_write::write_png_rgba8_small_encoded(
             &out_dir.join("p5_ssao_cornell.png"),
             data_ref,
             final_w,
             final_h,
+            crate::util::image_write::PngColour::from_linear_render_target(self.config.format),
         )?;
         if final_w != out_w || final_h != out_h {
             println!(

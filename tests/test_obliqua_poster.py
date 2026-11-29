@@ -555,7 +555,9 @@ def test_poster_equivalence_se_europe_spike(obliqua_artifact_dir):
     mean_delta = float(np.mean(delta[subject_mask]))
     from PIL import Image
     diff = np.clip(delta / max(float(delta.max()), 1e-6) * 255.0, 0, 255).astype(np.uint8)
-    Image.fromarray(diff, mode="L").save(obliqua_artifact_dir / "delta_e2000.png")
+    from forge3d._png import save_pillow_image
+
+    save_pillow_image(Image.fromarray(diff, mode="L"), obliqua_artifact_dir / "delta_e2000.png", colour="data")
     metrics = {
         "mean_delta_e2000": mean_delta,
         "fixture_input_hashes": SE_EUROPE.fixture_input_hashes(),

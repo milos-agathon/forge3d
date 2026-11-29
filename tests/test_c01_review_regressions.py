@@ -25,14 +25,16 @@ def test_mapscene_accepts_native_triplanar_repeat_for_motion_fixture():
     assert config.triplanar.scale == 1/32
 
 
-def _retain(name, **arrays):
+def _retain(name, beauty_encodings, **arrays):
+    from forge3d._png import save_png
+
     if os.environ.get("FORGE3D_C01_ARTIFACT_DIR"):
         out = Path(os.environ["FORGE3D_C01_ARTIFACT_DIR"]) / name
         out.mkdir(parents=True, exist_ok=True)
         for key, value in arrays.items():
             np.save(out / (key + ".npy"), value)
             if value.dtype == np.uint8 and value.ndim == 3:
-                Image.fromarray(value).save(out / (key + ".png"))
+                save_png(out / (key + ".png"), value, colour=beauty_encodings.get(key, "data"))
 
 
 @pytest.mark.parametrize("protected", (False, True), ids=("legacy-clouds", "protected-and-lit-clouds"))
@@ -82,7 +84,7 @@ def test_cloud_hdr_keeps_radiance_outside_exact_paint(tmp_path, monkeypatch, pro
     hdr, exported, pixels = (captured[k] for k in ("hdr", "exported", "pixels"))
     exact = np.all(pixels == (40, 60, 20, 255), axis=-1) if protected else np.zeros(hdr.shape[:2], bool)
     assert (~exact).any()
-    _retain("hdr-" + str(protected), hdr=hdr, exported=exported, pixels=pixels, exact=exact)
+    _retain("hdr-" + str(protected), {"pixels": scene.last_render_metadata["color_space"]}, hdr=hdr, exported=exported, pixels=pixels, exact=exact)
     np.testing.assert_array_equal(exported[~exact], hdr[~exact])
     np.testing.assert_array_equal(captured["mask"], exact)
     if protected:
@@ -138,7 +140,7 @@ def test_legacy_buildings_samples4_atrous_preserves_building_pixels(tmp_path, mo
             params, heights, settings=ms._mapscene_offline_settings(recipe.output))
         return ms._MapSceneNativeRenderResult(rgba=ms._frame_to_rgba(result.frame, recipe.output),
             hdr_frame=result.hdr_frame, aov_frame=result.aov_frame,
-            metadata={**(batches[1] if batches is not None else {}), **result.metadata})
+            metadata={**(batches[1] if batches is not None else {}), **result.metadata, "color_space": result.frame.colour_encoding})
     from forge3d import offline
     references = []
     original = offline._scatter_terrain_reference
@@ -179,6 +181,7 @@ def test_legacy_buildings_samples4_atrous_preserves_building_pixels(tmp_path, mo
     assert filtered.metadata["denoiser_used"] == "atrous"
     prefix = "legacy-buildings" if route == "direct" else "mapscene-buildings"
     _retain(f"{prefix}-{camera_mode}-msaa{msaa}-scale{render_scale}",
+        {"ordinary": ordinary.metadata["color_space"], "filtered": filtered.metadata["color_space"]},
         ordinary=ordinary.rgba, filtered=filtered.rgba, building=building, expanded=expanded,
         guide=guide, native_terrain=native_terrain, before_hdr=before_hdr, after_hdr=after_hdr, terrain_only_hdr=clean_hdr,
         scatter_contribution=contribution, guided_leaks=guide & contribution,
@@ -247,7 +250,8 @@ def test_direct_offline_vegetation_atrous_preserves_scatter_pixels(msaa, render_
     oracle_off_hdr = np.asarray(oracle_off.hdr_frame.to_numpy_f32()).copy()
     contribution = np.any(oracle_on_hdr[...,:3] != oracle_off_hdr[...,:3], axis=-1)
     guided = np.any(normals[-1] != 0, axis=-1)
-    _retain(f"vegetation-{camera_mode}-msaa{msaa}-scale{render_scale}", ordinary=before, filtered=after, scatter=scatter, expanded=expanded,
+    _retain(f"vegetation-{camera_mode}-msaa{msaa}-scale{render_scale}",
+            {"ordinary": ordinary.frame.colour_encoding, "filtered": denoised.frame.colour_encoding}, ordinary=before, filtered=after, scatter=scatter, expanded=expanded,
             guide_normals=normals[-1], native_terrain=native_terrain, before_hdr=before_hdr, after_hdr=after_hdr,
             terrain_only_hdr=clean_hdr, scatter_contribution=contribution, guided_leaks=guided & contribution,
             oracle_on_hdr=oracle_on_hdr, oracle_off_hdr=oracle_off_hdr)
@@ -315,7 +319,7 @@ def test_hdr_paint_excludes_later_title_and_label(tmp_path, monkeypatch):
     exact=np.all(captured["rgba"]==swatch,axis=-1)
     overlays=(captured["label_changed"]|captured["furniture_changed"]) & ~exact
     assert (overlays & captured["paint_before_overlays"]).any() and exact.any()
-    _retain("hdr-overlaid-paint",**{k:v for k,v in captured.items() if isinstance(v,np.ndarray)})
+    _retain("hdr-overlaid-paint", {"rgba": scene.last_render_metadata["color_space"]}, **{k:v for k,v in captured.items() if isinstance(v,np.ndarray)})
     np.testing.assert_array_equal(captured["exr"][overlays],captured["hdr"][overlays])
     np.testing.assert_array_equal(captured["mask"],exact)
     np.testing.assert_array_equal(captured["exr"][exact,:3],
@@ -341,15 +345,15 @@ def test_protected_paint_visibility_is_denoiser_invariant_with_ignored_sampling_
     original=ms._render_native_offscreen_result
     def observe(*args,**kwargs):
         result=original(*args,**kwargs)
-        frames.append((result.rgba.copy(),result.hdr_overlay_mask.copy()))
+        frames.append((result.rgba.copy(),result.hdr_overlay_mask.copy(),result.metadata["color_space"]))
         return result
     monkeypatch.setattr(ms,"_render_native_offscreen_result",observe)
     with ms._shared_terrain_render_context():
         for denoiser in ("none","atrous"):
             with pytest.warns(UserWarning, match="MapScene.*ignores"):
                 f3d.MapScene(recipe=replace(recipe,output=replace(recipe.output,denoiser=denoiser))).render(tmp_path/(denoiser+".png"))
-    (before,paint_before),(after,paint_after)=frames
-    _retain("protected-fixed-sampling",ordinary=before,filtered=after,
+    (before,paint_before,before_encoding),(after,paint_after,after_encoding)=frames
+    _retain("protected-fixed-sampling", {"ordinary": before_encoding, "filtered": after_encoding}, ordinary=before,filtered=after,
         paint_before=paint_before,paint_after=paint_after)
     assert paint_after.any() and (~paint_after).any()
     np.testing.assert_array_equal(paint_before,paint_after)
@@ -423,4 +427,4 @@ def test_mapscene_ignores_recipe_sampling_in_every_visibility_route(tmp_path,mon
     assert terrain.any() and np.isfinite(uv[terrain]).all()
     if content=="paint":
         assert np.all(frames[0].rgba[terrain] == (40,60,20,255))
-    _retain(f"fixed-visibility-{content}-s{samples}-b{buildings}",rgba=frames[0].rgba,terrain=terrain,depth=depth)
+    _retain(f"fixed-visibility-{content}-s{samples}-b{buildings}", {"rgba": frames[0].metadata["color_space"]}, rgba=frames[0].rgba,terrain=terrain,depth=depth)

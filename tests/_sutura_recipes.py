@@ -51,7 +51,7 @@ def _write_raster_overlay(tmp_path: Path) -> Path:
     raster[..., 2] = np.linspace(200, 40, 32).astype(np.uint8)[:, None]
     raster[..., 3] = 255
     path = tmp_path / "sutura_overlay.png"
-    save_png_deterministic(path, raster)
+    save_png_deterministic(path, raster, colour="data")
     return path
 
 

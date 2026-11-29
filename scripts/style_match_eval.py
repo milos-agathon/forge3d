@@ -434,7 +434,9 @@ def compute_region_metrics_excluding(
 # Outputs
 # -----------------------------
 
-def save_ab_side_by_side(ref_u8: np.ndarray, cand_u8: np.ndarray, out_path: str) -> None:
+def save_ab_side_by_side(ref_u8: np.ndarray, cand_u8: np.ndarray, out_path: str, *, sources=()) -> None:
+    from forge3d._png import save_pillow_image
+
     ref_img = Image.fromarray(ref_u8, mode="RGB")
     cand_img = Image.fromarray(cand_u8, mode="RGB")
     H = max(ref_img.height, cand_img.height)
@@ -442,10 +444,12 @@ def save_ab_side_by_side(ref_u8: np.ndarray, cand_u8: np.ndarray, out_path: str)
     out = Image.new("RGB", (W, H), (0, 0, 0))
     out.paste(ref_img, (0, 0))
     out.paste(cand_img, (ref_img.width, 0))
-    out.save(out_path)
+    save_pillow_image(out, out_path, colour="srgb", sources=sources)
 
 
 def save_diff_heatmap(ref_rgb01: np.ndarray, cand_rgb01: np.ndarray, out_path: str) -> None:
+    from forge3d._png import save_pillow_image
+
     ref_y = luma_bt709(ref_rgb01)
     cand_y = luma_bt709(cand_rgb01)
     diff = np.abs(ref_y - cand_y)
@@ -453,7 +457,7 @@ def save_diff_heatmap(ref_rgb01: np.ndarray, cand_rgb01: np.ndarray, out_path: s
     scale = max(0.25, p99)
     img = np.clip(diff / scale, 0.0, 1.0)
     u8 = (img * 255.0).astype(np.uint8)
-    Image.fromarray(u8, mode="L").save(out_path)
+    save_pillow_image(Image.fromarray(u8, mode="L"), out_path, colour="data")
 
 
 def write_summary_md(metrics: Dict[str, object], out_path: str) -> None:
@@ -593,7 +597,7 @@ def main() -> int:
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2, sort_keys=False)
 
-    save_ab_side_by_side(ref_u8, cand_u8, os.path.join(args.outdir, "ab_side_by_side.png"))
+    save_ab_side_by_side(ref_u8, cand_u8, os.path.join(args.outdir, "ab_side_by_side.png"), sources=(args.ref, args.cand))
     save_diff_heatmap(ref_rgb01, cand_rgb01, os.path.join(args.outdir, "diff_heatmap.png"))
     write_summary_md(metrics, os.path.join(args.outdir, "style_match_summary.md"))
 
@@ -602,4 +606,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
     raise SystemExit(main())

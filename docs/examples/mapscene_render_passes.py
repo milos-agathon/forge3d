@@ -52,8 +52,8 @@ def compose_example(output: Path, width: int = 256, height: int = 192) -> dict:
                                  "backend": "native_vector_oit"}
     if not (overlay[..., 3] > 0).any() or not (overlay[..., 3] == 0).any():
         raise RuntimeError("native overlay must contain both coverage and transparency")
-    save_png_deterministic(output / "overlay.png", overlay)
     # OIT resolves straight RGB into Rgba8Unorm, without an sRGB transfer.
+    save_png_deterministic(output / "overlay.png", overlay, colour="linear")
     images["vectors"] = f3d.RenderPassInput(overlay, color_space="linear")
     passes = [f3d.RenderPassSpec("color", "color", ("color_image",)),
               f3d.RenderPassSpec("relief", "relief", ("color", "relief_image"), "multiply", {"opacity": 0.5}),

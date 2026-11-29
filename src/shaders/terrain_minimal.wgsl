@@ -45,6 +45,9 @@ fn covered_height(uv: vec2<f32>) -> vec2<f32> {
 
 fn analytic_height(x: f32, z: f32) -> f32 { return sin(x * 1.3) * 0.25 + cos(z * 1.1) * 0.25; }
 
+// globals._pad_tail.w packs four skirt bits followed by this output flag.
+const OUTPUT_LINEAR: u32 = 1u << 4u;
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
   let spacing      = max(globals.spacing_h_exag_pad.x, 1e-8);
@@ -131,7 +134,12 @@ fn fs_main(in: VsOut) -> FsOut {
   let view_pos = (globals.view * vec4<f32>(world, 1.0)).xyz;
   let linear_depth = max(-view_pos.z, 0.0);
   var out: FsOut;
-  out.color = vec4<f32>(pow(lit / (1.0 + lit), vec3<f32>(1.0/2.2)), 1.0);
+  let mapped = lit / (1.0 + lit);
+  var color = mapped;
+  if ((u32(globals._pad_tail.w) & OUTPUT_LINEAR) == 0u) {
+    color = pow(mapped, vec3<f32>(1.0/2.2));
+  }
+  out.color = vec4<f32>(color, 1.0);
   out.normal_depth = vec4<f32>(normal_ws * 0.5 + vec3<f32>(0.5), linear_depth);
   // E1: no-op read from PageTable to keep binding live
   if (arrayLength(&PageTable) > 0u) {

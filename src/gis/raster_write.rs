@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -5,7 +6,7 @@ use std::path::{Path, PathBuf};
 use tiff::encoder::colortype;
 use tiff::encoder::compression::{Compression, Deflate, Lzw, Packbits, Uncompressed};
 use tiff::encoder::{DirectoryEncoder, TiffEncoder, TiffKind, TiffValue};
-use tiff::tags::Tag;
+use tiff::tags::{Tag, Type};
 
 use crate::gis::error::{GisError, GisResult};
 use crate::gis::raster_info::read_raster_info;
@@ -15,6 +16,22 @@ const FORGE3D_NODATA_PREFIX: &str = "forge3d:nodata_per_band=";
 /// Private TIFF ASCII tag (32768–65535 range) carrying the MENSURA vertical
 /// datum, so `height_system` survives a GeoTIFF write→read round trip.
 pub(crate) const FORGE3D_HEIGHT_SYSTEM_TAG: u16 = 65001;
+const ICC_PROFILE_TAG: Tag = Tag::Unknown(34675);
+
+struct IccProfileTag<'a>(&'a [u8]);
+
+impl TiffValue for IccProfileTag<'_> {
+    const BYTE_LEN: u8 = 1;
+    const FIELD_TYPE: Type = Type::UNDEFINED;
+
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn data(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(self.0)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum RasterData {
@@ -351,8 +368,35 @@ impl CreationOptions {
 pub fn write_raster(
     path: impl AsRef<Path>,
     array: RasterArray,
-    mut options: WriteRasterOptions,
+    options: WriteRasterOptions,
 ) -> GisResult<RasterInfo> {
+    write_raster_with_icc(path, array, options, None)
+}
+
+pub(crate) fn write_raster_with_icc(
+    path: impl AsRef<Path>,
+    array: RasterArray,
+    mut options: WriteRasterOptions,
+    icc_profile: Option<&[u8]>,
+) -> GisResult<RasterInfo> {
+    if let Some(profile) = icc_profile {
+        if !matches!(array.bands, 3 | 4)
+            || matches!(array.data, RasterData::I16(_) | RasterData::I32(_))
+        {
+            return Err(GisError::InvalidArgument(
+                "an RGB ICC profile requires a supported RGB or RGBA raster".into(),
+            ));
+        }
+        if profile.len() < 132
+            || &profile[16..20] != b"RGB "
+            || &profile[36..40] != b"acsp"
+            || u32::from_be_bytes(profile[..4].try_into().unwrap()) as usize != profile.len()
+        {
+            return Err(GisError::InvalidArgument(
+                "invalid RGB ICC profile header".into(),
+            ));
+        }
+    }
     let path = path.as_ref();
     validate_driver(&options.driver)?;
     validate_output_path(path, options.overwrite)?;
@@ -360,8 +404,20 @@ pub fn write_raster(
     validate_nodata(&array, &options.nodata)?;
 
     write_verified_tiff(
-        path, (array.bands, array.height, array.width), array.dtype().name(), &options,
-        |write_path| write_tiff(write_path, &array, &options),
+        path,
+        (array.bands, array.height, array.width),
+        array.dtype().name(),
+        &options,
+        |write_path| {
+            write_tiff(
+                write_path,
+                &array,
+                TiffTags {
+                    options: &options,
+                    icc_profile,
+                },
+            )
+        },
     )
 }
 
@@ -573,20 +629,25 @@ fn validate_nodata(array: &RasterArray, nodata: &[Option<f64>]) -> GisResult<()>
     Ok(())
 }
 
-fn write_tiff(path: &Path, array: &RasterArray, options: &WriteRasterOptions) -> GisResult<()> {
+struct TiffTags<'a> {
+    options: &'a WriteRasterOptions,
+    icc_profile: Option<&'a [u8]>,
+}
+
+fn write_tiff(path: &Path, array: &RasterArray, tags: TiffTags<'_>) -> GisResult<()> {
     let file = File::create(path).map_err(|err| GisError::WriteFailed(err.to_string()))?;
     let mut encoder =
         TiffEncoder::new(file).map_err(|err| GisError::WriteFailed(err.to_string()))?;
-    match options.creation_options.compression {
+    match tags.options.creation_options.compression {
         CompressionChoice::None => {
-            write_tiff_with_compression::<Uncompressed>(&mut encoder, array, options)
+            write_tiff_with_compression::<Uncompressed>(&mut encoder, array, &tags)
         }
-        CompressionChoice::Lzw => write_tiff_with_compression::<Lzw>(&mut encoder, array, options),
+        CompressionChoice::Lzw => write_tiff_with_compression::<Lzw>(&mut encoder, array, &tags),
         CompressionChoice::Deflate => {
-            write_tiff_with_compression::<Deflate>(&mut encoder, array, options)
+            write_tiff_with_compression::<Deflate>(&mut encoder, array, &tags)
         }
         CompressionChoice::Packbits => {
-            write_tiff_with_compression::<Packbits>(&mut encoder, array, options)
+            write_tiff_with_compression::<Packbits>(&mut encoder, array, &tags)
         }
     }
 }
@@ -594,99 +655,99 @@ fn write_tiff(path: &Path, array: &RasterArray, options: &WriteRasterOptions) ->
 fn write_tiff_with_compression<D>(
     encoder: &mut TiffEncoder<File>,
     array: &RasterArray,
-    options: &WriteRasterOptions,
+    tags: &TiffTags<'_>,
 ) -> GisResult<()>
 where
     D: Compression + Default,
 {
     match &array.data {
         RasterData::U8(data) => match array.bands {
-            1 => write_image::<colortype::Gray8, u8, D>(encoder, array, options, data),
+            1 => write_image::<colortype::Gray8, u8, D>(encoder, array, tags, data),
             3 => write_image::<colortype::RGB8, u8, D>(
                 encoder,
                 array,
-                options,
+                tags,
                 &interleave_bhw(data, array),
             ),
             4 => write_image::<colortype::RGBA8, u8, D>(
                 encoder,
                 array,
-                options,
+                tags,
                 &interleave_bhw(data, array),
             ),
-            _ => write_manual_if_uncompressed::<u8>(encoder, array, options, data),
+            _ => write_manual_if_uncompressed::<u8>(encoder, array, tags.options, data),
         },
         RasterData::I16(data) => match array.bands {
-            1 => write_image::<colortype::GrayI16, i16, D>(encoder, array, options, data),
-            _ => write_manual_if_uncompressed::<i16>(encoder, array, options, data),
+            1 => write_image::<colortype::GrayI16, i16, D>(encoder, array, tags, data),
+            _ => write_manual_if_uncompressed::<i16>(encoder, array, tags.options, data),
         },
         RasterData::U16(data) => match array.bands {
-            1 => write_image::<colortype::Gray16, u16, D>(encoder, array, options, data),
+            1 => write_image::<colortype::Gray16, u16, D>(encoder, array, tags, data),
             3 => write_image::<colortype::RGB16, u16, D>(
                 encoder,
                 array,
-                options,
+                tags,
                 &interleave_bhw(data, array),
             ),
             4 => write_image::<colortype::RGBA16, u16, D>(
                 encoder,
                 array,
-                options,
+                tags,
                 &interleave_bhw(data, array),
             ),
-            _ => write_manual_if_uncompressed::<u16>(encoder, array, options, data),
+            _ => write_manual_if_uncompressed::<u16>(encoder, array, tags.options, data),
         },
         RasterData::I32(data) => match array.bands {
-            1 => write_image::<colortype::GrayI32, i32, D>(encoder, array, options, data),
-            _ => write_manual_if_uncompressed::<i32>(encoder, array, options, data),
+            1 => write_image::<colortype::GrayI32, i32, D>(encoder, array, tags, data),
+            _ => write_manual_if_uncompressed::<i32>(encoder, array, tags.options, data),
         },
         RasterData::U32(data) => match array.bands {
-            1 => write_image::<colortype::Gray32, u32, D>(encoder, array, options, data),
+            1 => write_image::<colortype::Gray32, u32, D>(encoder, array, tags, data),
             3 => write_image::<colortype::RGB32, u32, D>(
                 encoder,
                 array,
-                options,
+                tags,
                 &interleave_bhw(data, array),
             ),
             4 => write_image::<colortype::RGBA32, u32, D>(
                 encoder,
                 array,
-                options,
+                tags,
                 &interleave_bhw(data, array),
             ),
-            _ => write_manual_if_uncompressed::<u32>(encoder, array, options, data),
+            _ => write_manual_if_uncompressed::<u32>(encoder, array, tags.options, data),
         },
         RasterData::F32(data) => match array.bands {
-            1 => write_image::<colortype::Gray32Float, f32, D>(encoder, array, options, data),
+            1 => write_image::<colortype::Gray32Float, f32, D>(encoder, array, tags, data),
             3 => write_image::<colortype::RGB32Float, f32, D>(
                 encoder,
                 array,
-                options,
+                tags,
                 &interleave_bhw(data, array),
             ),
             4 => write_image::<colortype::RGBA32Float, f32, D>(
                 encoder,
                 array,
-                options,
+                tags,
                 &interleave_bhw(data, array),
             ),
-            _ => write_manual_if_uncompressed::<f32>(encoder, array, options, data),
+            _ => write_manual_if_uncompressed::<f32>(encoder, array, tags.options, data),
         },
         RasterData::F64(data) => match array.bands {
-            1 => write_image::<colortype::Gray64Float, f64, D>(encoder, array, options, data),
+            1 => write_image::<colortype::Gray64Float, f64, D>(encoder, array, tags, data),
             3 => write_image::<colortype::RGB64Float, f64, D>(
                 encoder,
                 array,
-                options,
+                tags,
                 &interleave_bhw(data, array),
             ),
             4 => write_image::<colortype::RGBA64Float, f64, D>(
                 encoder,
                 array,
-                options,
+                tags,
                 &interleave_bhw(data, array),
             ),
-            _ => write_manual_if_uncompressed::<f64>(encoder, array, options, data),
+            _ => write_manual_if_uncompressed::<f64>(encoder, array, tags.options, data),
         },
     }
 }
@@ -694,7 +755,7 @@ where
 fn write_image<C, T, D>(
     encoder: &mut TiffEncoder<File>,
     array: &RasterArray,
-    options: &WriteRasterOptions,
+    tags: &TiffTags<'_>,
     data: &[T],
 ) -> GisResult<()>
 where
@@ -706,7 +767,13 @@ where
     let mut image = encoder
         .new_image_with_compression::<C, D>(array.width as u32, array.height as u32, D::default())
         .map_err(|err| GisError::WriteFailed(err.to_string()))?;
-    write_geotiff_tags(image.encoder(), options)?;
+    write_geotiff_tags(image.encoder(), tags.options)?;
+    if let Some(profile) = tags.icc_profile {
+        image
+            .encoder()
+            .write_tag(ICC_PROFILE_TAG, IccProfileTag(profile))
+            .map_err(|err| GisError::WriteFailed(err.to_string()))?;
+    }
     image
         .write_data(data)
         .map_err(|err| GisError::WriteFailed(err.to_string()))

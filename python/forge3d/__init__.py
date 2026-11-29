@@ -31,6 +31,7 @@ import numpy as np
 from . import terrain
 from .terrain import VTStore, open_vt_store
 
+from ._png import PngColour as _PngColour, PngColourMetadata as _PngColourMetadata
 from ._png import load_png_rgba as _load_png_rgba
 from ._png import save_png as _save_png
 
@@ -462,14 +463,21 @@ class Renderer:
         cache: str | Path | None = None,
     ) -> None:
         """Render triangle to PNG file."""
-        numpy_to_png(path, self.render_triangle_rgba(certificate=certificate, cache=cache))
+        from .certificate import _emit_current_render_certificate
+
+        colour = "srgb"
+        numpy_to_png(path, self.render_triangle_rgba(cache=cache), colour=colour)
+        _emit_current_render_certificate(certificate, output={"format": "png", "encoding": colour})
 
 
 # -----------------------------------------------------------------------------
 # Image I/O utilities
 # -----------------------------------------------------------------------------
-def numpy_to_png(path, array: np.ndarray) -> None:
-    """Save an existing numpy array as PNG.
+def numpy_to_png(path, array: np.ndarray, *, colour: _PngColour) -> None:
+    """Save an existing numpy array as PNG in its supplied sample encoding.
+
+    Pass ``colour="gamma-1.8"`` for a power transfer with exponent 1.8.
+    Use ``colour="data"`` for numeric samples.
 
     Outside CENSOR's render-certificate scope: array-to-PNG I/O executes no
     render.
@@ -482,16 +490,21 @@ def numpy_to_png(path, array: np.ndarray) -> None:
     if arr.dtype != np.uint8:
         raise RuntimeError("Array must be uint8")
 
-    _save_png(path, arr)
+    _save_png(path, arr, colour=colour)
 
 
-def png_to_numpy(path) -> np.ndarray:
+def png_to_numpy(
+    path, *, return_colour: bool = False,
+) -> np.ndarray | tuple[np.ndarray, _PngColourMetadata | None]:
     """Load an existing PNG into a numpy array.
+
+    With ``return_colour=True``, return the pixels and their declaration
+    (or ``None`` for an untagged file). Pixel samples undergo no colour conversion.
 
     Outside CENSOR's render-certificate scope: PNG-to-array I/O executes no
     render.
     """
-    return _load_png_rgba(path)
+    return _load_png_rgba(path, return_colour=return_colour)
 
 
 def dem_stats(heightmap: np.ndarray) -> dict:

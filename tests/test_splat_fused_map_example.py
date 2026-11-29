@@ -255,6 +255,14 @@ def test_default_run_nonblank_and_deterministic(tmp_path):
     sheet1 = out1 / "splat_fused_map.png"
     sheet2 = out2 / "splat_fused_map.png"
     assert sheet1.exists() and sheet1.stat().st_size > 10000, "sheet PNG is missing or blank"
+    from PIL import Image
+    from forge3d._png import read_png_colour
+
+    for image_path in (beauty_path, sheet1):
+        assert read_png_colour(image_path).encoding == splat.FUSED_COLOUR_ENCODING
+        with Image.open(image_path) as image:
+            assert image.info["gamma"] == 1.0
+            assert image.info["icc_profile"]
     s1 = hashlib.sha256(sheet1.read_bytes()).hexdigest()
     s2 = hashlib.sha256(sheet2.read_bytes()).hexdigest()
     assert s1 == s2, "the map sheet is not byte-identical across reruns"

@@ -422,6 +422,9 @@ class TestMapPlateIntegration:
         return rgba
 
     def test_full_plate_composition(self, sample_colormap, tmp_path):
+        from PIL import Image
+        from forge3d._png import read_png_colour
+
         plate = MapPlate(MapPlateConfig(
             width=800,
             height=600,
@@ -442,4 +445,7 @@ class TestMapPlateIntegration:
         assert composed.shape == (600, 800, 4)
         output_path = tmp_path / "integration_test.png"
         plate.export_png(output_path)
-        assert output_path.exists()
+        with Image.open(output_path) as exported:
+            assert exported.info["srgb"] == 1
+            np.testing.assert_array_equal(np.array(exported), composed)
+        assert read_png_colour(output_path).cicp == (1, 13, 0, 1)

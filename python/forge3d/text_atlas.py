@@ -163,7 +163,7 @@ def save_atlas(
     metrics = Path(json_path)
     png.parent.mkdir(parents=True, exist_ok=True)
     metrics.parent.mkdir(parents=True, exist_ok=True)
-    save_png(png, atlas.image)
+    save_png(png, atlas.image, colour="data")
     canonical = validate_atlas_metrics(atlas.metrics)
     # Runtime timing is useful diagnostics but is not part of atlas identity.
     # Normalize it at the persistence boundary so independent processes write

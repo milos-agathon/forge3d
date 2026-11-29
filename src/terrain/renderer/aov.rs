@@ -1752,6 +1752,13 @@ impl TerrainScene {
             aov_frame
         };
 
+        let colour = Self::terrain_output_colour(params, presentation_enabled);
+        let format = if self.color_format == wgpu::TextureFormat::Rgba16Float {
+            "rgba16f"
+        } else {
+            "rgba8"
+        };
+        crate::core::certificate::record_output(format, colour.encoding());
         let beauty_frame = crate::Frame::new(
             self.device.clone(),
             self.queue.clone(),
@@ -1759,6 +1766,7 @@ impl TerrainScene {
             final_width,
             final_height,
             self.color_format,
+            colour,
         );
 
         Ok((beauty_frame, aov_frame))

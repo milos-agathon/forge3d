@@ -6,16 +6,22 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence, TYPE_CHECKING
 import sys
 import numpy as np
 
 from .._canonical_json import canonical_json_bytes
+from .._png import PngColour, _colour_chunks, save_pillow_image
 from .._png import encode_png as _encode_png
 from .._png import save_png as _save_png
 from ..path_tracing import render_rgba as _fallback_render_rgba
 
 from .._native import get_native_symbol
+
+if TYPE_CHECKING:
+    from PIL.Image import Image
 
 # Keep recognizing existing objects if refresh changes the Scene class.
 _ImportedNativeScene = get_native_symbol("Scene")
@@ -55,6 +61,28 @@ def render_offscreen_rgba(
     Otherwise, falls back to the deterministic CPU path tracer
     (``forge3d.path_tracing.render_rgba``).
     """
+    if cache is not None and _is_native_scene(scene) and int(width) > 0 and int(height) > 0:
+        from .._cache_policy import report_cache_bypass
+
+        report_cache_bypass(cache, "helpers.offscreen.render_offscreen_rgba")
+    return _render_offscreen_rgba_with_colour(
+        width, height, scene=scene, camera=camera, seed=seed, frames=frames,
+        denoiser=denoiser, certificate=certificate, cache=cache,
+    )[0]
+
+
+def _render_offscreen_rgba_with_colour(
+    width: int,
+    height: int,
+    *,
+    scene: Any | None = None,
+    camera: Optional[Mapping[str, Any]] = None,
+    seed: int = 1,
+    frames: int = 1,
+    denoiser: str = "off",
+    certificate: bool | str = False,
+    cache: str | None = None,
+) -> tuple[np.ndarray, PngColour]:
     w = int(width)
     h = int(height)
     if w <= 0 or h <= 0:
@@ -62,10 +90,9 @@ def render_offscreen_rgba(
 
     # --- Native path: Scene.render_rgba() is an instance method. ---
     if _is_native_scene(scene):
-        from .._cache_policy import report_cache_bypass
-        report_cache_bypass(cache, "helpers.offscreen.render_offscreen_rgba")
         try:
-            return scene.render_rgba(certificate=certificate, cache=None)
+            rgba = scene.render_rgba(certificate=certificate, cache=None)
+            return rgba, getattr(scene, "colour_encoding", "gamma-2.2")
         except (RuntimeError, OSError) as exc:
             print(
                 f"[forge3d] native render_rgba failed, using CPU fallback: {exc}",
@@ -85,7 +112,7 @@ def render_offscreen_rgba(
         )
 
     if cache is None or certificate or (scene is not None and not isinstance(scene, Mapping)):
-        return render_cpu()
+        return render_cpu(), "linear"
 
     from ..anamnesis import render_sequence
 
@@ -113,7 +140,7 @@ def render_offscreen_rgba(
         ),
         capabilities={},
     )
-    return np.frombuffer(result.frame_blobs[0], dtype=np.uint8).reshape(h, w, 4).copy()
+    return np.frombuffer(result.frame_blobs[0], dtype=np.uint8).reshape(h, w, 4).copy(), "linear"
 
 
 def _png_array_for_bit_depth(rgba: np.ndarray, bit_depth: int) -> np.ndarray:
@@ -137,25 +164,41 @@ def _png_array_for_bit_depth(rgba: np.ndarray, bit_depth: int) -> np.ndarray:
     return data.astype(np.uint16)
 
 
-def save_png_deterministic(path: str | bytes | "os.PathLike[str]", rgba: np.ndarray, *, bit_depth: int = 8) -> None:
+def save_png_deterministic(
+    path: str | bytes | "os.PathLike[str]", rgba: np.ndarray, *,
+    bit_depth: int = 8, colour: PngColour,
+) -> None:
     """Save RGBA as PNG with deterministic bytes for hashing.
 
-    Ensures stable PNG output by using fixed parameters and avoiding metadata.
+    Supply the producer's encoding, or use ``colour="data"`` for numeric samples.
     """
     if not isinstance(rgba, np.ndarray) or rgba.ndim != 3 or rgba.shape[2] not in (3, 4):
         raise ValueError("rgba must be numpy array with shape (H,W,3|4)")
 
     arr = _png_array_for_bit_depth(rgba, int(bit_depth))
-    _save_png(path, arr, compress_level=6)
+    _save_png(path, arr, colour=colour, compress_level=6)
 
 
-def rgba_to_png_bytes(rgba: np.ndarray, *, bit_depth: int = 8) -> bytes:
-    """Convert RGBA array to PNG bytes deterministically."""
+def rgba_to_png_bytes(
+    rgba: np.ndarray, *, bit_depth: int = 8, colour: PngColour,
+) -> bytes:
+    """Convert RGBA to deterministic PNG bytes in the supplied encoding."""
     arr = _png_array_for_bit_depth(rgba, int(bit_depth))
-    return _encode_png(arr, compress_level=6)
+    return _encode_png(arr, colour=colour, compress_level=6)
 
 
-def save_png_with_exif(path: str | bytes | "os.PathLike[str]", rgba: np.ndarray, metadata: Optional[Mapping[str, Any]] = None) -> None:
+def _save_rgb_png_preserving_colour(
+    path: Path, image: Image, sources: Sequence[Path], *, colour_if_untagged: PngColour | None,
+) -> None:
+    """Save an RGB composite in the common encoding of its source PNGs."""
+    save_pillow_image(image, path, colour=colour_if_untagged, sources=sources)
+
+
+
+def save_png_with_exif(
+    path: str | bytes | "os.PathLike[str]", rgba: np.ndarray,
+    metadata: Optional[Mapping[str, Any]] = None, *, colour: PngColour,
+) -> None:
     """Save RGBA as PNG with EXIF metadata.
 
     Embeds camera and exposure metadata in PNG for reproducibility and documentation.
@@ -166,6 +209,7 @@ def save_png_with_exif(path: str | bytes | "os.PathLike[str]", rgba: np.ndarray,
         metadata: Optional dict with keys:
             - camera: dict with eye, target, up, fov_deg
             - exposure: dict with mode, stops, gamma
+        colour: Encoding supplied by the frame producer
 
     Example:
         metadata = {
@@ -181,7 +225,7 @@ def save_png_with_exif(path: str | bytes | "os.PathLike[str]", rgba: np.ndarray,
                 "gamma": 2.2
             }
         }
-        save_png_with_exif("render.png", rgba, metadata)
+        save_png_with_exif("render.png", rgba, metadata, colour="srgb")
     """
     try:
         from PIL import Image
@@ -235,5 +279,11 @@ def save_png_with_exif(path: str | bytes | "os.PathLike[str]", rgba: np.ndarray,
         if "software" in metadata:
             pnginfo.add_text("Software", str(metadata["software"]))
 
-    # Write PNG with metadata
-    img.save(path, format="PNG", pnginfo=pnginfo, optimize=False, compress_level=6)
+    # Pillow writes the existing text chunks. Insert the same colour
+    # declaration used by the in-tree encoder immediately after IHDR.
+    buffer = BytesIO()
+    img.save(buffer, format="PNG", pnginfo=pnginfo, optimize=False, compress_level=6)
+    payload = buffer.getvalue()
+    chunks = _colour_chunks(colour, 6 if mode == "RGBA" else 2)
+    with open(path, "wb") as file:
+        file.write(b"".join((payload[:33], *chunks, payload[33:])))

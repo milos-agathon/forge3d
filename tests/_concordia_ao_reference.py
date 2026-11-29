@@ -173,11 +173,13 @@ def ao_reference_metrics():
         "contact_depth_reference_agreement":agreement,"scores":scores,
         "ablation_certificates":{name:item.metadata["native_pipeline"] for name,(item,_) in variants.items()}}
     images={"reference":expected,**observed,"roi":roi,"contact":contact,"ridge":ridge,
-        "nonoccluded":nonoccluded,"rgba_off":variants["off"][0].rgba,"reference_contact_visibility":reference_contact,"native_contact_visibility":data["gtao_raw"],"rgba":result.rgba}
+        "nonoccluded":nonoccluded,"rgba_off":variants["off"][0].rgba,"reference_contact_visibility":reference_contact,"native_contact_visibility":data["gtao_raw"],"rgba":result.rgba,"colour":result.metadata["color_space"],"colour_off":variants["off"][0].metadata["color_space"]}
     return metrics,images
 
 
 def write_ao_evidence(metrics,data,directory):
+    from forge3d._png import save_pillow_image
+
     import json
     from pathlib import Path
     from PIL import Image
@@ -186,11 +188,11 @@ def write_ao_evidence(metrics,data,directory):
     np.savez_compressed(directory/"ao-reference-data.npz",**data)
     for name in ("reference","combined","gtao_only","height_only"):
         image=Image.fromarray(np.round(np.clip(data[name],0,1)*255).astype(np.uint8))
-        image.save(directory/(name+".png"))
+        save_pillow_image(image, directory/(name+".png"), colour="data")
         for crop in ("contact","ridge"):
             yy,xx=np.nonzero(data[crop])
             if len(xx):
-                image.crop((int(xx.min()),int(yy.min()),int(xx.max()+1),int(yy.max()+1))).save(directory/(name+"-"+crop+".png"))
-    Image.fromarray(data["rgba"]).save(directory/"ao-mixed-beauty.png")
-    Image.fromarray(data["rgba_off"]).save(directory/"ao-off-beauty.png")
-    Image.fromarray(data["nonoccluded"].astype(np.uint8)*255).save(directory/"nonoccluded-reference-roi.png")
+                save_pillow_image(image.crop((int(xx.min()),int(yy.min()),int(xx.max()+1),int(yy.max()+1))), directory/(name+"-"+crop+".png"), colour="data")
+    save_pillow_image(Image.fromarray(data["rgba"]), directory/"ao-mixed-beauty.png", colour=data["colour"])
+    save_pillow_image(Image.fromarray(data["rgba_off"]), directory/"ao-off-beauty.png", colour=data["colour_off"])
+    save_pillow_image(Image.fromarray(data["nonoccluded"].astype(np.uint8)*255), directory/"nonoccluded-reference-roi.png", colour="data")

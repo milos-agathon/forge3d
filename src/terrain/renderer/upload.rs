@@ -19,6 +19,33 @@ fn color_debug_modes(params_debug_mode: u32) -> (i32, i32) {
 }
 
 impl TerrainScene {
+    fn uses_srgb_terrain_output(params: &render_params::TerrainRenderParams) -> bool {
+        let sky = &params.decoded().sky;
+        params.output_srgb_eotf || (sky.enabled && sky.model == 3)
+    }
+
+    pub(super) fn terrain_output_colour(
+        params: &render_params::TerrainRenderParams,
+        media_presentation: bool,
+    ) -> crate::util::image_write::PngColour {
+        use crate::util::image_write::PngColour;
+        if media_presentation {
+            return PngColour::Srgb;
+        }
+        if color_debug_modes(params.debug_mode).1 > 0 {
+            return PngColour::Data;
+        }
+        if Self::uses_srgb_terrain_output(params) {
+            return PngColour::Srgb;
+        }
+        let gamma = params.gamma().max(0.1);
+        if gamma == 1.0 {
+            PngColour::Linear
+        } else {
+            PngColour::Gamma(gamma)
+        }
+    }
+
     pub(super) fn coarse_ao_required(&self, params: &render_params::TerrainRenderParams) -> bool {
         // Binding 12 is read only by weighted coarse AO and DBG_RAW_SSAO (28).
         // Use the same parameter/environment precedence as the shading uniform.
@@ -91,12 +118,11 @@ impl TerrainScene {
         // AETHER's sky blit uses the exact IEC sRGB transfer. Force the same
         // presentation contract for terrain whenever the spectral sky is
         // active so a single frame cannot mix exact sRGB and legacy gamma 2.2.
-        let output_srgb_eotf =
-            if params.output_srgb_eotf || (decoded.sky.enabled && decoded.sky.model == 3) {
-                1.0
-            } else {
-                0.0
-            };
+        let output_srgb_eotf = if Self::uses_srgb_terrain_output(params) {
+            1.0
+        } else {
+            0.0
+        };
         let offline_hdr_flag = if offline_hdr_output { 1.0 } else { 0.0 };
 
         let mut binding = OverlayBinding {

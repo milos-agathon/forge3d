@@ -1004,8 +1004,10 @@ def _build_rem_overlay(
 
 
 def _save_overlay_png(path: Path, rgb: np.ndarray) -> Path:
+    from forge3d._png import save_pillow_image
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(np.asarray(rgb, dtype=np.uint8), mode="RGB").save(path)
+    save_pillow_image(Image.fromarray(np.asarray(rgb, dtype=np.uint8), mode="RGB"), path, colour="srgb")
     return path
 
 
@@ -1082,6 +1084,8 @@ def _compose_snapshot(
     aoi_width_m: float,
     aoi_height_m: float,
 ) -> None:
+    from forge3d._png import save_pillow_image
+
     raw = Image.open(raw_path).convert("RGBA")
     width, height = raw.size
     canvas = Image.new("RGBA", (width, height), (255, 255, 255, 255))
@@ -1209,7 +1213,7 @@ def _compose_snapshot(
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(output_path)
+    save_pillow_image(canvas, output_path, colour="srgb", sources=(raw_path,))
 
 
 def _yaw_quaternion_deg(yaw_deg: float) -> tuple[float, float, float, float]:

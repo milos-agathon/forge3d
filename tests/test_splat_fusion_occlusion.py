@@ -124,7 +124,7 @@ def dod(tmp_path_factory):
     if ARTIFACT_DIR:
         out = Path(ARTIFACT_DIR)
         out.mkdir(parents=True, exist_ok=True)
-        f3d.numpy_to_png(str(out / "py_fused_beauty.png"), fused.rgba)
+        f3d.numpy_to_png(str(out / "py_fused_beauty.png"), fused.rgba, colour=splat.FUSED_COLOUR_ENCODING)
     return m, field, fused, reference
 
 
@@ -224,7 +224,7 @@ def test_fused_golden_image():
     )
     if UPDATE_GOLDENS:
         GOLDEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-        f3d.numpy_to_png(str(GOLDEN_PATH), rgba)
+        f3d.numpy_to_png(str(GOLDEN_PATH), rgba, colour=splat.FUSED_COLOUR_ENCODING)
         pytest.skip(f"updated {GOLDEN_PATH}")
     assert GOLDEN_PATH.exists(), (
         f"Missing fused golden {GOLDEN_PATH}. "

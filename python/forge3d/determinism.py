@@ -197,12 +197,17 @@ def _render_reference_inprocess(
         params=params,
         heightmap=heightmap,
         target=None,
-        certificate=certificate,
     )
 
     out_png = Path(out_png)
     out_png.parent.mkdir(parents=True, exist_ok=True)
     frame.save(str(out_png))
+    if certificate:
+        from .certificate import _emit_current_render_certificate
+
+        _emit_current_render_certificate(
+            certificate, output={"format": "png", "encoding": frame.colour_encoding}
+        )
     return hashlib.sha256(out_png.read_bytes()).hexdigest()
 
 

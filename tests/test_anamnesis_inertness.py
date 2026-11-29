@@ -567,7 +567,7 @@ def test_cached_material_identity_tracks_uploaded_resources(tmp_path, monkeypatc
     def write_textures(color):
         pixels = np.full((2, 2, 4), color, dtype=np.uint8)
         for material in ("rock", "grass", "dirt", "snow"):
-            f3d.numpy_to_png(texture_dir / f"{material}_albedo.png", pixels)
+            f3d.numpy_to_png(texture_dir / f"{material}_albedo.png", pixels, colour="data")
 
     write_textures((255, 0, 0, 255))
     original_material = f3d.MaterialSet.terrain_default()
@@ -607,7 +607,7 @@ def test_cached_material_identity_tracks_uploaded_resources(tmp_path, monkeypatc
     def solid_strip(width):
         pixels = np.full((1, width, 4), (0, 0, 255, 255), dtype=np.uint8)
         for name in ("rock", "grass", "dirt", "snow"):
-            f3d.numpy_to_png(texture_dir / f"{name}_albedo.png", pixels)
+            f3d.numpy_to_png(texture_dir / f"{name}_albedo.png", pixels, colour="data")
         return f3d.MaterialSet.terrain_default()
 
     oversized, oversized_report = render(solid_strip(4097), tmp_path / "resized-cache")

@@ -2222,6 +2222,8 @@ def test_viewer_set_msaa_no_module_level_native_dependency():
 def test_frame_importable():
     """P0.3 alias: Frame is registered and importable."""
     TestOrphanedClassesRegistered().test_frame_registered()
+    assert hasattr(f3d.Frame, "colour_encoding")
+    assert hasattr(f3d.Scene, "colour_encoding")
 
 
 def test_sdf_classes_importable():

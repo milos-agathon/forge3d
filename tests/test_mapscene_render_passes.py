@@ -135,6 +135,9 @@ def test_invalid_graph_rejected_before_output(tmp_path):
 
 
 def test_public_bundle_replay_is_bitexact_and_uses_frozen_plan(tmp_path, monkeypatch):
+    from PIL import Image
+    from forge3d._png import read_png_colour
+
     source = np.array([[[.25, .5, .75, .5]]])
     inputs = {"a": f3d.RenderPassInput(source), "b": f3d.RenderPassInput(np.array([[[.5, .25, .125, .5]]]))}
     passes = [f3d.RenderPassSpec("color", "color", ("a",), color_space="srgb"),
@@ -167,6 +170,11 @@ def test_public_bundle_replay_is_bitexact_and_uses_frozen_plan(tmp_path, monkeyp
     assert manifest_to_json(manifest_from_json(text)) == text
     assert loaded.last_render_backend == "python_ordered_rgba_composition"
     assert np.asarray(load_png_rgba(tmp_path / "first.png")).shape == (1, 1, 4)
+    for name in ("first", "repeat", "replay"):
+        path = tmp_path / f"{name}.png"
+        assert read_png_colour(path).encoding == scene.last_render_metadata["color_space"] == "srgb"
+        with Image.open(path) as independent:
+            assert independent.info["srgb"] == 1
 
 
 def test_composition_bundle_retains_unpersisted_terrain_descriptor(tmp_path, monkeypatch):

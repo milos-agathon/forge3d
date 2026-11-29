@@ -3,6 +3,7 @@
 //! Centralizes channel naming and validation for EXR write paths.
 
 use anyhow::{ensure, Context, Result};
+use exr::meta::attribute::{AttributeValue, Chromaticities};
 use exr::prelude::*;
 use std::path::Path;
 
@@ -158,17 +159,55 @@ pub fn write_exr_f32_channels(
     height: u32,
     channels: Vec<ExrChannelData>,
 ) -> Result<()> {
+    write_exr_f32_channels_with_beauty_encoding(path, width, height, channels, "linear")
+}
+
+pub(crate) fn write_exr_f32_channels_with_beauty_encoding(
+    path: &Path,
+    width: u32,
+    height: u32,
+    channels: Vec<ExrChannelData>,
+    beauty_transfer: &str,
+) -> Result<()> {
     ensure!(width > 0 && height > 0, "EXR dimensions must be positive");
     ensure!(!channels.is_empty(), "EXR requires at least one channel");
 
     let expected_pixels = pixel_count(width, height)?;
     let mut list = SmallVec::<[AnyChannel<FlatSamples>; 4]>::new();
+    let mut colour_channels = Vec::new();
     for channel in channels {
+        if let Some((prefix, component)) = channel.name.rsplit_once('.') {
+            if matches!(component, "R" | "G" | "B") {
+                let transfer = match prefix.to_ascii_lowercase().as_str() {
+                    "beauty" if beauty_transfer != "data" => Some(beauty_transfer),
+                    "albedo" | "in_scatter" | "inscatter" | "direct" | "indirect" | "emission" => {
+                        Some("linear")
+                    }
+                    _ => None,
+                };
+                if let Some(transfer) = transfer {
+                    colour_channels.push(format!("{}={transfer}", channel.name));
+                }
+            }
+        }
         list.push(to_any_channel(channel, expected_pixels)?);
     }
 
     let channels = AnyChannels::sort(list);
-    let image = Image::from_channels((width as usize, height as usize), channels);
+    let mut image = Image::from_channels((width as usize, height as usize), channels);
+    if !colour_channels.is_empty() {
+        image.attributes.chromaticities = Some(Chromaticities {
+            red: Vec2(0.64, 0.33),
+            green: Vec2(0.30, 0.60),
+            blue: Vec2(0.15, 0.06),
+            white: Vec2(0.3127, 0.3290),
+        });
+        colour_channels.sort_unstable();
+        image.attributes.other.insert(
+            Text::from("forge3dColourChannels"),
+            AttributeValue::Text(Text::from(colour_channels.join(",").as_str())),
+        );
+    }
     image
         .write()
         .to_file(path)
@@ -182,6 +221,17 @@ pub fn write_exr_rgba_f32(
     height: u32,
     data: &[f32],
     prefix: &str,
+) -> Result<()> {
+    write_exr_rgba_f32_with_beauty_encoding(path, width, height, data, prefix, "linear")
+}
+
+pub(crate) fn write_exr_rgba_f32_with_beauty_encoding(
+    path: &Path,
+    width: u32,
+    height: u32,
+    data: &[f32],
+    prefix: &str,
+    beauty_transfer: &str,
 ) -> Result<()> {
     let expected_pixels = pixel_count(width, height)?;
     let (r, g, b, a) = split_rgba(data, expected_pixels)?;
@@ -208,7 +258,7 @@ pub fn write_exr_rgba_f32(
             quantize_linearly: specs[3].quantize_linearly,
         },
     ];
-    write_exr_f32_channels(path, width, height, channels)
+    write_exr_f32_channels_with_beauty_encoding(path, width, height, channels, beauty_transfer)
 }
 
 pub fn write_exr_rgb_f32_from_rgba(

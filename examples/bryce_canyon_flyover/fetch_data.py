@@ -75,6 +75,8 @@ def context_dem(lidar: np.ndarray) -> np.ndarray:
 
 
 def naip(path: Path, left: float, top: float, size_m: float, px: int) -> None:
+    from forge3d._png import save_pillow_image
+
     bbox = (left, top - size_m, left + size_m, top)
     query = urllib.parse.urlencode({
         "bbox": ",".join(map(str, bbox)), "bboxSR": 26912, "imageSR": 26912, "size": f"{px},{px}",
@@ -90,7 +92,7 @@ def naip(path: Path, left: float, top: float, size_m: float, px: int) -> None:
     if image.size != (px, px) or np.asarray(image.getchannel("A")).min() < 255:
         raise RuntimeError(f"{path.name}: NAIP image is the wrong size or has gaps")
     tmp = path.with_suffix(".part.png")
-    image.convert("RGB").save(tmp)
+    save_pillow_image(image.convert("RGB"), tmp, colour="srgb", sources=(image,))
     tmp.replace(path)
     print(f"wrote {path.name}")
 
@@ -111,4 +113,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
     main()

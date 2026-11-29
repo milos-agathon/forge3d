@@ -285,7 +285,7 @@ def test_missing_page_write_failure_preserves_existing_files(publication, monkey
     output = tmp_path / "series"
     recipe.render_times(track, ["2024-01-01T00:00:00Z"], [page], output)
     before = {p.relative_to(output): p.read_bytes() for p in output.rglob("*") if p.is_file()}
-    def fail(path, image):
+    def fail(path, image, *, colour):
         path.write_bytes(b"incomplete PNG")
         raise OSError("Interrupted write")
     monkeypatch.setattr(module, "save_png", fail)
@@ -343,7 +343,7 @@ def fake_render(monkeypatch):
         xx = np.arange(scene.recipe.output.width) * rgba.shape[1] // scene.recipe.output.width
         frame = rgba[yy[:, None], xx].copy()
         frame[..., :3] = np.rint(frame[..., :3] * observed.gain)
-        save_png(path, frame)
+        save_png(path, frame, colour="srgb")
         scene.last_render_backend = "unit-test-fixture"
         scene.last_render_metadata = {"cache_argument": str(cache)}
         observed.append(scene)

@@ -548,7 +548,7 @@ def terrain_raster_drape(recipe, heightmap):
             rgba = np.clip(np.rint(accum * 255.0), 0, 255).astype(np.uint8)
         with tempfile.TemporaryDirectory(prefix='forge3d-terrain-drape-') as directory:
             path = Path(directory) / 'albedo.png'
-            save_png_deterministic(path, rgba)
+            save_png_deterministic(path, rgba, colour="srgb")
             yield str(path), len(layers)
     finally:
         reservation.close()
@@ -638,11 +638,11 @@ def material_surface_maps(recipe):
                 data[..., 1] *= -1
             rgba = _channel_rgba(name, data)
             path = Path(directory) / (name + ".png")
-            save_png_deterministic(path, rgba)
+            save_png_deterministic(path, rgba, colour="data")
             maps[name + "_path"] = str(path)
         if mask is not None and not mask.all():
             path = Path(directory) / "mask.png"
-            save_png_deterministic(path, _channel_rgba("roughness", mask))
+            save_png_deterministic(path, _channel_rgba("roughness", mask), colour="data")
             maps["mask_path"] = str(path)
         metadata["material_maps"] = maps
         yield replace(recipe, terrain=replace(recipe.terrain, metadata=metadata))

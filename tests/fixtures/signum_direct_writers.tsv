@@ -1,0 +1,138 @@
+file	function	expression	count	disposition
+tests/test_alpha_source_gate.py	test_golden_accounting_refuses_missing_fixtures_and_legacy_pixel_changes	Image.fromarray(np.array([[[1, 0, 0, 255]]], dtype=np.uint8)).save(path)	1	Corrupted accounting input fixture
+tests/test_alpha_source_gate.py	test_golden_accounting_refuses_missing_fixtures_and_legacy_pixel_changes	Image.fromarray(rgba).save(path)	1	Independent accounting input fixture
+tests/test_mapscene_alpha.py	test_concordia_landmark_upload_retains_unquantized_resized_coverage	Image.fromarray(texture).save(path)	1	Landmark texture input fixture
+tests/test_mapscene_alpha.py	test_terrain_raster_drape_composes_two_translucent_images	Image.fromarray(np.broadcast_to(np.array(rgba, dtype=np.uint8), (4, 4, 4))).save(path)	1	Raster drape input fixture
+tests/test_mapscene_native_pipeline.py	landmark	image.save(path)	1	Landmark texture input fixture
+examples/c03_semantic_scale.py	source_inputs	prepared.save(out / 'prepared')	1	Serialized object or non-PNG export
+examples/c05_qgis.py	compare	job.renderedImage().save(str(out / 'registered-plan.png'))	1	External QGIS comparator uses QImage
+examples/c05_real_data.py	prepare	prepared.save(directory / 'prepared')	1	Serialized object or non-PNG export
+examples/c05_real_data.py	prepare	recipe.save(directory / 'recipe.json')	1	Serialized object or non-PNG export
+examples/c05_render.py	render	images[0].save(output / 'flyover.webp', save_all=True, append_images=images[1:], duration=1000 / path['fps'], loop=0, lossless=True)	1	Other image format
+examples/c05_report.py	sequence	images[0].save(stream, format='WEBP', save_all=True, append_images=images[1:], duration=1000 / expected['fps'], loop=0, lossless=True)	1	Other image format
+examples/california_cigar_smoke_demo.py	_save_background_residual_audit_sheet	_compose_labeled_sheet(items, columns=2).convert('RGB').save(Path(cache_dir) / 'background_residual_audit_sheet.jpg', quality=92)	1	Other image format
+examples/california_cigar_smoke_demo.py	_write_worst_reference_exact_frames	sheet.convert('RGB').save(worst_dir / f'rank_{rank:02d}_frame_{frame_index:04d}.jpg', quality=90)	1	Other image format
+examples/california_fire_smoke_effect.py	_save_palette_image	image.save(path)	1	Non-PNG branch
+examples/california_fire_smoke_effect.py	render_smoke_frame_with_forge3d	image.save(output)	1	Non-PNG branch
+examples/dixie_observation_qgis.py	render	image.save(str(output / f'frame_{index:08d}.png'))	1	External QGIS comparator uses QImage
+examples/dixie_observation_qgis.py	render	image.save(str(output / f'map_{index:08d}.png'))	1	External QGIS comparator uses QImage
+examples/measured_sections/qgis_compare.py	main	background.save(str(args.output / 'map.png'))	1	External QGIS comparator uses QImage
+examples/measured_sections/qgis_compare.py	main	plate.save(str(args.output / 'section.png'))	1	External QGIS comparator uses QImage
+examples/measured_sections/qgis_compare.py	plate_image	p.save()	1	Qt painter state
+examples/platte_rem_forge3d.py	_write_relief_map	Image.fromarray(final_rgb).save(output_path)	1	Non-PNG branch
+examples/population_spike_worldpop/poland_population_spikes.py	write_clean_tiff	Image.fromarray(np.ascontiguousarray(data, dtype=np.float32)).save(str(CLEAN_DEM), format='TIFF', compression='raw')	1	Other image format
+examples/prepare_scene.py	main	prepared.save(args.output)	1	Serialized object or non-PNG export
+examples/rhodes_raster_qgis.py	<module>	job.renderedImage().save(str(output / (stem + '.png')))	1	External QGIS comparator uses QImage
+examples/splat_fused_map.py	main	frames[0].save(gif_path, save_all=True, append_images=frames[1:], duration=110, loop=0, optimize=True)	1	Other image format
+examples/terrain_material_recipe.py	run	material.save(output / 'recipe.json')	1	Serialized object or non-PNG export
+python/forge3d/_png.py	save_pillow_image	image.save(output, format='PNG', icc_profile=None, **options)	1	PNG bytes receive colour declarations before delivery
+python/forge3d/_png.py	save_pillow_image	image.save(path, format=format, **options)	1	Non-PNG branch
+python/forge3d/bundle.py	save_bundle	manifest.save(bundle_path / 'manifest.json')	1	Serialized object or non-PNG export
+python/forge3d/chronos.py	render_flythrough	manifest.save(out_dir / 'flythrough_manifest.json')	1	Serialized object or non-PNG export
+python/forge3d/determinism.py	_render_reference_inprocess	frame.save(str(out_png))	1	Native Frame.save carries renderer encoding
+python/forge3d/helpers/mpl_display.py	_save_figure	fig.savefig(buffer, format='png', **options)	1	PNG bytes receive colour declarations before delivery
+python/forge3d/helpers/mpl_display.py	_save_figure	fig.savefig(output_path, **options)	1	Non-PNG branch
+python/forge3d/helpers/offscreen.py	save_png_with_exif	img.save(buffer, format='PNG', pnginfo=pnginfo, optimize=False, compress_level=6)	1	PNG bytes receive colour declarations before delivery
+python/forge3d/map_scene.py	_finalize_native_result	hdr_frame.save(str(hdr_path))	1	Serialized object or non-PNG export
+python/forge3d/terrain_demo.py	run	frame.save(str(args.output))	1	Native Frame.save carries renderer encoding
+python/forge3d/viewer.py	_write_temp_tiff_from_array	Image.fromarray(np.ascontiguousarray(array), mode='F').save(temp_path, format='TIFF')	1	Other image format
+src/external_image/decode.rs	actual_png_jpeg_and_invalid_bytes	.save(&path)	2	Decoder or material-map input fixture
+src/path_tracing/hybrid_compute/render_terrain.rs	render_terrain_reference_inner	.save(device, queue, progress, &state_resources)	1	Integrator checkpoint
+src/path_tracing/io.rs	write_png	.save(path)	1	Single-channel uint8 AOV data
+src/terrain/renderer/draw/setup/context.rs	material_map_decode_uses_owned_snapshot_without_reopening_source	.write_to(&mut bytes, image::ImageFormat::Png)	1	Decoder or material-map input fixture
+src/util/image_write.rs	metadata_only_preserves_native_rgba8_and_rgba16_png	.write_image(samples, 1, 1, colour_type.into())	2	Codec reference bytes for identity test
+src/util/image_write.rs	metadata_only_preserves_native_rgba8_and_rgba16_png	PngEncoder::new(&mut original)	1	Codec reference bytes for identity test
+src/util/image_write.rs	metadata_only_preserves_native_rgba8_and_rgba16_png	PngEncoder::new(&mut writer)	1	Codec reference bytes for identity test
+src/util/image_write.rs	write_png	.write_image(data, width, height, sample_type.into())	1	Native encoder applies producer colour chunks
+src/util/image_write.rs	write_png	PngEncoder::new_with_quality(&mut writer, compression, filter)	1	Native encoder applies producer colour chunks
+src/util/image_write.rs	write_rgba8_image	.save(path)	1	Alternate image format
+tests/anamnesis_native_mutations.py	_activate_optional_inputs	Image.fromarray(np.full((2, 2, 4), 128, dtype=np.uint8)).save(path)	1	Test input or input mutation (see named fixture)
+tests/anamnesis_native_mutations.py	_mutation_config	Image.fromarray(pixels).save(path)	1	Test input or input mutation (see named fixture)
+tests/anamnesis_native_mutations.py	run_native_mutations	Image.fromarray(pixels).save(changed_file)	1	Test input or input mutation (see named fixture)
+tests/test_anamnesis_inertness.py	_hdr_cache_worker	frame.save(str(export))	1	Native Frame.save carries renderer encoding
+tests/test_anamnesis_portability.py	portability_check	Image.frombytes('RGBA', (1, 1), pixels).save(image)	1	Test input or input mutation (see named fixture)
+tests/test_anamnesis_scene.py	result	Image.new('RGBA', (13, 7), (0, 0, 255, 255)).save(texture)	1	Test input or input mutation (see named fixture)
+tests/test_anamnesis_scene.py	test_default_resource_key_tracks_material_sources	Image.new('RGBA', (2, 2), (0, 255, 0, 255)).save(first / 'rock_albedo.png')	1	Test input or input mutation (see named fixture)
+tests/test_anamnesis_scene.py	test_default_resource_key_tracks_material_sources	Image.new('RGBA', (2, 2), color).save(directory / 'rock_albedo.png')	1	Test input or input mutation (see named fixture)
+tests/test_anamnesis_scene.py	test_mapscene_cache_owns_content_and_matches_independent_render	Image.fromarray(np.tile(np.array([255, 0, 0, 255], np.uint8), (16, 16, 1))).save(overlay)	1	Test input or input mutation (see named fixture)
+tests/test_anamnesis_scene.py	test_prepared_material_upload_owns_pixels_before_context_wait	Image.new('RGBA', (13, 7), (255, 0, 0, 255)).save(texture)	1	Test input or input mutation (see named fixture)
+tests/test_anamnesis_scene.py	test_public_scene_sequence_reuses_native_terrain_for_label_edit	Image.fromarray(pixels).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_astro_night_golden.py	test_night_sky_render_is_repeatable_and_certified	first.save(str(first_path))	1	Native Frame.save carries renderer encoding
+tests/test_astro_night_golden.py	test_night_sky_render_is_repeatable_and_certified	second.save(str(second_path))	1	Native Frame.save carries renderer encoding
+tests/test_bundle_render.py	test_bundle_image_hash_verification	img.save(img_path)	3	Test input or input mutation (see named fixture)
+tests/test_bundle_roundtrip.py	test_default_manifest_reader_preserves_future_version_cap	BundleManifest(version=999, name='future', created_at='2026-10-09').save(path)	1	Serialized object or non-PNG export
+tests/test_c01_completion.py	test_albedo_only_recipe_preserves_existing_native_surface_channels	Image.new('RGB', (2, 2), (128, 128, 128)).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_c01_completion.py	test_material_stack_composes_native_channels_and_raster_nodata	Image.new('RGB', (2, 2), (128, 204, 230)).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_c01_completion_gpu.py	test_normal_map_matches_real_tilted_geometry	Image.fromarray(np.tile(encoded, (2, 2, 1))).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_c01_completion_gpu.py	test_original_normal_probe_crop_dilutes_terrain_with_sky	Image.fromarray(np.tile(np.rint((np.asarray(normal) + 1) * 127.5).astype(np.uint8), (2, 2, 1))).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_c01_review_corrections.py	test_antitiling_variance_stays_in_measured_footprint_phase_range	Image.fromarray(pixels).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_c01_review_corrections.py	test_opengl_export_and_native_normal_frames_are_explicit	Image.fromarray(np.full((2, 2, 3), [128, 171, 247], np.uint8)).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_c01_review_corrections.py	test_raster_without_elevation_uses_its_grid_footprint	Image.fromarray(pixels).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_c01_review_corrections.py	test_texture_breaks_32m_period_and_preserves_adjacent_and_halo_bytes	Image.fromarray(np.random.default_rng(0).integers(0, 256, (128, 128, 3), dtype=np.uint8)).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_c01_review_corrections.py	test_texture_grid_footprint_filters_linear_premultiplied_alpha	Image.fromarray(pixels).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_chronos_flythrough.py	test_canonical_manifest_round_trip	manifest.save(path)	2	Serialized object or non-PNG export
+tests/test_dem_audit.py	test_mixed_defects_locations_measures_and_inspection_sheet	report.save(tmp_path / 'inspection')	1	DEM inspection PNG declares sRGB
+tests/test_dem_audit.py	test_named_repairs_replay_locality_and_statistics	prepared.save(tmp_path / 'snapshot')	1	Serialized preparation snapshot
+tests/test_dem_audit.py	test_numpy_repair_declaration_hash_and_replay	recipe.save(tmp_path / 'recipe.json')	1	Serialized preparation recipe
+tests/test_dem_audit.py	test_numpy_scalar_settings_serialize_and_invalid_settings_are_structured	report.save(tmp_path / 'params')	1	DEM inspection PNG declares sRGB
+tests/test_height_system_safety.py	test_terrarium_mosaic_uses_the_orthometric_contract	tile.save(tile_path)	1	Test input or input mutation (see named fixture)
+tests/test_m06_full_geospatial_viewer.py	test_m06_nonzero_origin_effects_orbit_no_flash_and_scatter	Image.new('RGBA', (64, 64), (238, 44, 166, 255)).save(overlay)	1	Test input or input mutation (see named fixture)
+tests/test_m06_full_geospatial_viewer.py	test_m06_scene_review_nth_failure_preserves_live_frame	Image.new('RGBA', (8, 8), (80, 140, 220, 255)).save(overlay)	1	Test input or input mutation (see named fixture)
+tests/test_m06_full_geospatial_viewer.py	test_registered_snapshot_maps_labels_to_its_geotiff_viewport	Image.new('RGBA', (10, 10), (255, 255, 255, 255)).save(atlas)	1	Test input or input mutation (see named fixture)
+tests/test_m06_full_geospatial_viewer.py	test_registered_snapshot_maps_labels_to_its_geotiff_viewport	Image.new('RGBA', (9, 9), (0, 0, 0, 255)).save(drape)	1	Test input or input mutation (see named fixture)
+tests/test_mapscene_building_anchoring.py	test_requested_texture_is_reported_instead_of_drawing_a_scalar_building	Image.new('RGBA', (4, 4), (180, 40, 40, 255)).save(texture)	1	Material-map input fixture
+tests/test_material_preparation_reuse.py	test_scoped_preparation_observes_texture_edits_and_isolates_results	Image.new('RGB', (2, 2), (100, 60, 20)).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_material_preparation_reuse.py	test_scoped_preparation_observes_texture_edits_and_isolates_results	Image.new('RGB', (2, 2), (20, 80, 150)).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_material_resident_cache.py	write	Image.new('RGBA', (size, size), color).save(textures / (name + '_albedo.png'))	1	Test input or input mutation (see named fixture)
+tests/test_material_workflow.py	test_shared_recipe_script_outputs_scene_still_frames_and_meaning	material.save(tmp_path / 'recipe.json')	1	Serialized object or non-PNG export
+tests/test_observation_map.py	test_native_sequence_random_replay_and_same_path_replacement	loaded.save(saved)	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_effective_style_recipe_and_relative_sources_survive_snapshot	prepared.save(tmp_path / 'prepared')	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_fixed_styles_preserve_category_zero_and_transparency	prepared.save(tmp_path / 'prepared')	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_invalid_snapshot_metadata_does_not_publish_partial_folder	prepared.save(tmp_path / 'bad')	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_log1p_style_reuses_recipe_for_previously_unseen_counts	recipe.save(tmp_path / 'recipe.json')	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_oblique_scene_rasters_drape_exactly_like_registered_viewer_textures	prepared.save(tmp_path / 'snapshot')	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_population_state_survives_snapshot_and_viewer_assets	prepared.save(tmp_path / 'snapshot')	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_recipe_canonicalizes_numeric_negative_zero_without_changing_text	Recipe.load(first).save(second)	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_recipe_canonicalizes_numeric_negative_zero_without_changing_text	recipe.save(first)	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_scene_display_assets_do_not_mutate_snapshot	prepared.save(tmp_path / 'snapshot')	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_snapshot_publish_is_atomic_and_retryable	prepared.save(directory)	3	Serialized object or non-PNG export
+tests/test_preparation.py	test_snapshot_reuse_integrity_recipe_revision_and_scene_bundle	prepared.save(tmp_path / 'prepared')	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_snapshot_reuse_integrity_recipe_revision_and_scene_bundle	recipe.save(recipe_path)	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_viewer_assets_register_count_display_and_geographic_vectors	prepared.save(tmp_path / 'prepared')	1	Serialized object or non-PNG export
+tests/test_preparation.py	test_warped_byte_imagery_displays_and_reuses_style_settings	prepared.save(tmp_path / 'prepared')	1	Serialized object or non-PNG export
+tests/test_prepare_scene_cli.py	test_existing_landscape_is_rejected_before_snapshot_and_retry_succeeds	PreparationRecipe(grid, (PreparationSource('dem', height, 'elevation', grid=grid, units='m', vertical_reference='NAP'), PreparationSource('cover', classes, 'categorical', grid=grid)), 'NAP').save(recipe)	1	Serialized object or non-PNG export
+tests/test_publication.py	_set_gdal_metadata	pixels.save(path, tiffinfo=tags)	1	Other image format
+tests/test_signum_png.py	test_matplotlib_comparison_png_preserves_figure	fig.savefig(original, format='png', bbox_inches='tight', dpi=72)	1	Independent pre-change Matplotlib reference
+tests/test_signum_png.py	test_pillow_export_keeps_original_encoded_samples_and_options	original.save(baseline, format='PNG', **options)	1	Independent pre-change Pillow reference
+tests/test_splat_api.py	test_from_arrays_round_trip_and_validation	cloud.save(str(path))	1	Serialized object or non-PNG export
+tests/test_swiss_terrain_landcover_viewer.py	test_compose_snapshot_adds_title_legend_and_caption	raw.save(raw_path)	1	Test input or input mutation (see named fixture)
+tests/test_swiss_terrain_landcover_viewer.py	test_compose_snapshot_requires_distinct_raw_and_output_paths	Image.new('RGBA', (256, 256), (255, 255, 255, 255)).save(raw_path)	1	Test input or input mutation (see named fixture)
+tests/test_terrain_demo.py	test_terrain_demo_synthetic_render	frame.save(str(output_path))	1	Native Frame.save carries renderer encoding
+tests/test_terrain_material_maps.py	_write_rgba_png	Image.fromarray(np.ascontiguousarray(rgba, dtype=np.uint8), mode='RGBA').save(path)	1	Test input or input mutation (see named fixture)
+tests/test_terrain_material_recipes.py	test_adjacent_extents_keep_texture_phase_and_ground_scale	Image.fromarray(np.array([[[255, 10, 20], [20, 255, 10]], [[10, 20, 255], [255, 255, 255]]], np.uint8)).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_terrain_material_recipes.py	test_channel_contracts_reject_ambiguous_and_unconsumed_data	Image.fromarray(np.full((2, 2, 3), 128, dtype=np.uint8)).save(image)	1	Test input or input mutation (see named fixture)
+tests/test_terrain_material_recipes.py	test_linear_channels_composition_scale_assets_and_legacy_bytes	Image.fromarray(np.array([[0, 255], [255, 0]], dtype=np.uint8)).save(roughness_path)	1	Test input or input mutation (see named fixture)
+tests/test_terrain_material_recipes.py	test_linear_channels_composition_scale_assets_and_legacy_bytes	Image.fromarray(np.tile(np.array([[[218, 128, 218]]], dtype=np.uint8), (2, 2, 1))).save(normal_path)	1	Test input or input mutation (see named fixture)
+tests/test_terrain_material_recipes.py	test_linear_channels_composition_scale_assets_and_legacy_bytes	loaded.save(destination / 'recipe.json')	1	Serialized object or non-PNG export
+tests/test_terrain_material_recipes.py	test_linear_channels_composition_scale_assets_and_legacy_bytes	material.save(tmp_path / 'recipe.json')	1	Serialized object or non-PNG export
+tests/test_terrain_material_recipes.py	test_recipe_and_bound_style_canonical_roundtrip	authored.save(tmp_path / 'recipe.json')	1	Serialized object or non-PNG export
+tests/test_terrain_material_recipes.py	test_recipe_and_bound_style_canonical_roundtrip	loaded.save(tmp_path / 'second.json')	1	Serialized object or non-PNG export
+tests/test_terrain_material_recipes.py	test_relative_texture_recipe_reloads_without_rewriting_reference	Image.new('RGB', (2, 2), 'red').save(tmp_path / 'texture.png')	1	Test input or input mutation (see named fixture)
+tests/test_terrain_material_recipes.py	test_relative_texture_recipe_reloads_without_rewriting_reference	authored.save(tmp_path / 'recipe.json')	1	Serialized object or non-PNG export
+tests/test_terrain_material_recipes.py	test_relative_texture_recipe_reloads_without_rewriting_reference	loaded.save(relocated / 'recipe.json')	1	Serialized object or non-PNG export
+tests/test_terrain_material_recipes.py	test_relative_texture_recipe_reloads_without_rewriting_reference	loaded.save(tmp_path / 'second.json')	1	Serialized object or non-PNG export
+tests/test_terrain_material_recipes.py	test_texture_bytes_participate_in_cache_identity	Image.new('RGB', (2, 2), 'blue').save(path)	1	Test input or input mutation (see named fixture)
+tests/test_terrain_material_recipes.py	test_texture_bytes_participate_in_cache_identity	Image.new('RGB', (2, 2), 'red').save(path)	1	Test input or input mutation (see named fixture)
+tests/test_terrain_material_recipes_gpu.py	test_recipe_surface_channels_execute_existing_native_maps	Image.fromarray(np.tile(np.array([[[128, 128, 255]]], np.uint8), (2, 2, 1))).save(normal_path)	1	Test input or input mutation (see named fixture)
+tests/test_terrain_material_recipes_gpu.py	test_recipe_surface_channels_execute_existing_native_maps	Image.fromarray(np.tile(np.array([[[218, 128, 218]]], np.uint8), (2, 2, 1))).save(normal_path)	1	Test input or input mutation (see named fixture)
+tests/test_terrain_scatter.py	_write_heightmap_tiff	pillow.fromarray(np.ascontiguousarray(heightmap, dtype=np.float32)).save(path, format='TIFF')	1	Other image format
+tests/test_terrain_tv13_lod_pipeline.py	test_auto_lod_scatter_produces_nonempty_image	frame.save(png_path)	1	Native Frame.save carries renderer encoding
+tests/test_terrain_viewer_pbr.py	write_ridge_heightmap_tiff	Image.fromarray(np.round(height * 65535.0).astype(np.uint16)).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_terrain_viewer_pbr.py	write_solid_overlay	Image.new('RGBA', (64, 64), rgba).save(path)	1	Test input or input mutation (see named fixture)
+tests/test_turkiye_river_basins_3d.py	test_combine_render_passes_uses_relief_luminance	Image.fromarray(color_arr, mode='RGBA').save(color_path)	1	Test input or input mutation (see named fixture)
+tests/test_turkiye_river_basins_3d.py	test_combine_render_passes_uses_relief_luminance	Image.fromarray(relief_arr, mode='RGBA').save(relief_path)	1	Test input or input mutation (see named fixture)
+tests/test_tv12_offline_quality.py	test_hdr_frame_save_requires_explicit_exr_extension	hdr_frame.save(str(tmp_path / 'terrain_offline_hdr'))	1	Serialized object or non-PNG export
+tests/test_tv22_scatter_wind.py	_write_heightmap_tiff	pillow.fromarray(np.ascontiguousarray(heightmap, dtype=np.float32)).save(path, format='TIFF')	1	Other image format
+tests/test_vacuum_nodata.py	draw	frame.save(str(png_path))	1	Native Frame.save carries renderer encoding
+tests/test_vector_line_viewer.py	test_public_two_segment_terrain_drape_and_offset	Image.fromarray(heights).save(terrain)	1	Test input or input mutation (see named fixture)
+tests/test_widgets.py	snapshot	Image.new('RGBA', (max(int(width or 64), 1), max(int(height or 64), 1)), (32, 64, 96, 255)).save(path)	1	Test input or input mutation (see named fixture)

@@ -40,8 +40,9 @@ A PNG directory is ordered by the numbers at the ends of the filenames.
 CHRONOS supplies frame numbers and relative PNG paths through its manifest.
 Use `frames_dir` (CLI `--frames-dir`) to override the manifest's PNG directory
 or to locate the PNGs for an in-memory `FlythroughManifest`. Frames must have a
-common size. ARGUS measures decoded 8-bit sRGB and composites alpha over black
-for visible differences. Exact repeats compare SHA-256 of the decoded RGBA.
+common size and supply sRGB sample values. ARGUS uses those values without
+colour conversion and composites alpha over black for visible differences.
+Exact repeats compare SHA-256 of the decoded RGBA.
 
 A cut names the first frame of the new shot. An inclusive hold such as
 `73:96` permits repeated frames from 74 through 96. A manifest JSON may also
@@ -55,7 +56,7 @@ flanks establish the same stride, including during holds. In that case the
 `context_roles`. A drop inferred from motion is reported at the first available
 frame showing the jump.
 
-The output directory contains `audit.json` and, for each finding, the
+The output directory contains `audit.json` and, for each finding, sRGB PNGs for the
 available before/at/after crops, a difference heatmap, and a contact sheet with
 the measured time series below the image panels. The plot shows scores in green,
 the cutoff in amber, and the reported frame in blue. Its horizontal axis uses

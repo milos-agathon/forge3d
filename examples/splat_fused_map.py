@@ -86,6 +86,7 @@ ensure_repo_import()
 
 import forge3d as f3d  # noqa: E402
 from forge3d import splat  # noqa: E402
+from forge3d.helpers.offscreen import save_png_with_exif  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "splat_fusion"
@@ -907,6 +908,7 @@ def _compose_sheet(
 ):
     from PIL import Image, ImageDraw  # noqa: E402
 
+    # Use the beauty's linear RGB canvas space for the plate swatches and insets.
     paper = (247, 244, 238)
     ink = (24, 28, 33)
     muted = (104, 109, 116)
@@ -1679,7 +1681,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[certificate] {out_dir / 'certificate.json'}")
 
     beauty_path = out_dir / "splat_fused_beauty.png"
-    f3d.numpy_to_png(beauty_path, result.rgba)
+    f3d.numpy_to_png(beauty_path, result.rgba, colour=splat.FUSED_COLOUR_ENCODING)
 
     hits = {
         kind: int((result.hit_kind == kind).sum()) for kind in (0, 3, 4, 5)
@@ -1782,7 +1784,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         map_rgba, result.hit_kind, result.depth, result.transmittance, camera, meta, args.aovs
     )
     sheet_path = out_dir / "splat_fused_map.png"
-    sheet.save(sheet_path)
+    save_png_with_exif(sheet_path, np.asarray(sheet), colour=splat.FUSED_COLOUR_ENCODING)
     print(f"[sheet] {sheet_path}")
 
     # ---- fly-through ------------------------------------------------------

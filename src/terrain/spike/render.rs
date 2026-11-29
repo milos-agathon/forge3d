@@ -1,4 +1,6 @@
 use super::*;
+use crate::util::image_write::{is_png_path, write_rgba8_image, PngColour};
+use std::path::Path;
 
 #[pymethods]
 impl TerrainSpike {
@@ -9,11 +11,22 @@ impl TerrainSpike {
         path: String,
         certificate: Option<pyo3::Bound<'_, pyo3::PyAny>>,
     ) -> PyResult<()> {
+        let path = Path::new(&path);
         let certificate_capture =
             crate::core::certificate::begin_render_capture("terrain_spike.render_png");
         if let Some(mosaic) = &self.height_mosaic {
             mosaic.record_certificate_usage();
         }
+        // PNGs use the attachment's sRGB transfer for terrain, clear, and
+        // overlays. Upload a fresh copy to retain the legacy mode on other
+        // file formats, even after a PNG from the same TerrainSpike.
+        let uniforms = if is_png_path(path) {
+            self.last_uniforms.with_linear_output()
+        } else {
+            self.last_uniforms
+        };
+        self.queue
+            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
         // Encode pass
         let mut encoder = self
             .device
@@ -185,17 +198,19 @@ impl TerrainSpike {
 
         drop(readback);
 
-        let img = image::RgbaImage::from_raw(self.width, self.height, pixels)
-            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("Invalid image buffer"))?;
-        img.save(path)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        let colour = PngColour::Srgb;
+        if write_rgba8_image(path, pixels, self.width, self.height, colour)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?
+        {
+            crate::core::certificate::record_output("png", colour.encoding());
+        }
         if !timing.record_into_certificate() {
             crate::core::certificate::record_pass("terrain_spike.main", 0.0, 1);
             if self.overlay_renderer.is_some() {
                 crate::core::certificate::record_pass("terrain_spike.overlay", 0.0, 1);
             }
         }
-        certificate_capture.finish();
+        certificate_capture.finish_on_device(&self.adapter_info, &self.capabilities, &self.device);
         crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
         Ok(())
     }

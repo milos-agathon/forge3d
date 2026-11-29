@@ -520,7 +520,7 @@ def frame_path(frames_dir: Path, frame_index: int) -> Path:
 
 def write_frame(path: Path, frame: np.ndarray) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    f3d.numpy_to_png(path, np.ascontiguousarray(frame, dtype=np.uint8))
+    f3d.numpy_to_png(path, np.ascontiguousarray(frame, dtype=np.uint8), colour="srgb")
 
 
 def build_ffmpeg_command(frames_dir: Path, output_path: Path, *, fps: int) -> list[str]:

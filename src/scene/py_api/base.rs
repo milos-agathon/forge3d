@@ -3,6 +3,12 @@ use super::*;
 #[cfg(feature = "extension-module")]
 #[pymethods]
 impl Scene {
+    /// Encoding of the RGB samples written by this Scene.
+    #[getter(colour_encoding)]
+    pub fn py_colour_encoding(&self) -> String {
+        self.scene_colour().encoding()
+    }
+
     #[new]
     #[pyo3(text_signature = "(width, height, grid=128, colormap='viridis')")]
     pub fn new(

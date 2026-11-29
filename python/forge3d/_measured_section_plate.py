@@ -219,7 +219,7 @@ def render_section_plate(section: MeasuredSection, path: Path, directory: Path, 
         _text(canvas, f"Vertical exaggeration {axes['vertical_exaggeration']:.3g}x  /  "
                       "Gray spans = missing samples", 1454, 773, 21, align="right")
 
-        save_png(output / "section.png", canvas)
+        save_png(output / "section.png", canvas, colour="srgb")
         (output / "samples.csv").write_bytes(section.to_csv().encode("utf-8"))
         (output / "samples.json").write_bytes(section.to_json().encode("utf-8"))
         receipt = {

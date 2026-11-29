@@ -898,7 +898,7 @@ def _evidence(
             )
         previews[label] = preview
         images[label] = f"{folder}/{label}.png"
-        save_png(out_dir / images[label], rgba[y0:y1, x0:x1])
+        save_png(out_dir / images[label], rgba[y0:y1, x0:x1], colour="srgb")
     if finding["class"] == "fixed_line":
         heat = np.maximum(0, finding["polarity"] * previews["at"].ridge)
         measure = "screen_space_ridge_luminance_contrast"
@@ -922,7 +922,7 @@ def _evidence(
     )
     heatmap = np.stack((intensity, intensity // 2, np.zeros_like(intensity)), axis=-1)
     images["heatmap"] = f"{folder}/heatmap.png"
-    save_png(out_dir / images["heatmap"], heatmap)
+    save_png(out_dir / images["heatmap"], heatmap, colour="srgb")
 
     yslice, xslice = slice(ys[0], ys[-1] + 1), slice(xs[0], xs[-1] + 1)
     heat_preview = heatmap[
@@ -949,7 +949,7 @@ def _evidence(
     contact[: panels.shape[0], offset : offset + panels.shape[1]] = panels
     contact[panels.shape[0] :] = plot
     images["contact_sheet"] = f"{folder}/contact.png"
-    save_png(out_dir / images["contact_sheet"], contact)
+    save_png(out_dir / images["contact_sheet"], contact, colour="srgb")
     finding.update(evidence=images, heatmap_measure=measure, heatmap_max=maximum)
 
 
@@ -1121,7 +1121,8 @@ def audit(
 
     A cut names the first frame of a new shot. Holds are inclusive frame-number
     pairs and permit repeats within each pair. Manifest annotations and keyword
-    declarations are combined. With out_dir, write audit.json and evidence PNGs.
+    declarations are combined. The audit interprets input sample codes as sRGB
+    without conversion. With out_dir, write audit.json and sRGB evidence PNGs.
     """
     sources, manifest, manifest_path = _sources(frames, frames_dir)
     target = Path(out_dir).resolve() if out_dir is not None else None

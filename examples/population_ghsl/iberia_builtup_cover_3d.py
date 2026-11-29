@@ -314,6 +314,8 @@ def _population_rgba(population: np.ndarray, dem: np.ndarray, valid: np.ndarray)
 
 
 def _build_overlay(pop_path: Path, dem_path: Path, output: Path, *, force: bool) -> Path:
+    from forge3d._png import save_pillow_image
+
     if _is_fresh(output, [pop_path, dem_path]) and not force:
         return output
     with rasterio.open(pop_path) as pop_src, rasterio.open(dem_path) as dem_src:
@@ -329,7 +331,7 @@ def _build_overlay(pop_path: Path, dem_path: Path, output: Path, *, force: bool)
         valid = ~np.asarray(dem.mask)
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(_population_rgba(population, dem_data, valid), mode="RGBA").save(output)
+    save_pillow_image(Image.fromarray(_population_rgba(population, dem_data, valid), mode="RGBA"), output, colour="srgb")
     return output
 
 
@@ -374,6 +376,8 @@ def _crop_subject(image: Image.Image) -> Image.Image:
 
 
 def _compose_snapshot(raw_path: Path, output_path: Path) -> None:
+    from forge3d._png import save_pillow_image
+
     raw = Image.open(raw_path).convert("RGBA")
     subject = _crop_subject(raw)
     canvas = Image.new("RGBA", SNAPSHOT_SIZE, (255, 255, 255, 255))
@@ -410,7 +414,7 @@ def _compose_snapshot(raw_path: Path, output_path: Path) -> None:
         draw.text((canvas.width // 2, caption_y + index * line_gap), line, fill=(0, 0, 0), font=caption_font, anchor="ma")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.convert("RGB").save(output_path)
+    save_pillow_image(canvas.convert("RGB"), output_path, colour="srgb", sources=(raw_path,))
 
 
 def _render(snapshot_path: Path, dem_path: Path, overlay_path: Path) -> None:

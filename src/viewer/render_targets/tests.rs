@@ -474,18 +474,18 @@ fn viewport_resize_is_transactional_and_renders_viewer_frames() {
     assert!(gi_data
         .chunks_exact(4)
         .any(|pixel| pixel[..3].iter().any(|value| *value > 0.0)));
-    let gi_image = image::RgbaImage::from_raw(
+    let gi_pixels: Vec<u8> = gi_data
+        .iter()
+        .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect();
+    crate::util::image_write::write_png_rgba8_default(
+        &evidence.join("resize-gi-hdr-clamped.png"),
+        &gi_pixels,
         320,
         240,
-        gi_data
-            .iter()
-            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
-            .collect(),
+        crate::util::image_write::PngColour::Linear,
     )
     .unwrap();
-    gi_image
-        .save(evidence.join("resize-gi-hdr-clamped.png"))
-        .unwrap();
     let fog_data = crate::core::hdr::read_hdr_texture(
         &viewer.device,
         &viewer.queue,

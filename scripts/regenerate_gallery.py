@@ -36,6 +36,7 @@ from _license_test_keys import sign_test_key
 os.environ.setdefault("FORGE3D_LICENSE_KEY", sign_test_key("PRO", "20991231"))
 
 import forge3d as f3d
+from forge3d._png import save_pillow_image
 from forge3d._license import set_license_key
 from forge3d.export import VectorScene, export_svg
 from forge3d.legend import Legend, LegendConfig
@@ -626,7 +627,7 @@ def render_cityjson_building_preview(
         draw.polygon(polygon, fill=fill)
 
     out_path.unlink(missing_ok=True)
-    canvas.save(out_path, optimize=True)
+    save_pillow_image(canvas, out_path, colour="srgb", optimize=True)
 
 
 # ---------------------------------------------------------------------------
@@ -665,7 +666,7 @@ def compose_titled(
     canvas.paste(base, (0, bar_height))
 
     out_path.unlink(missing_ok=True)
-    canvas.save(out_path, optimize=True)
+    save_pillow_image(canvas, out_path, colour="srgb", sources=(base_path,), optimize=True)
 
 
 # ---------------------------------------------------------------------------
@@ -904,7 +905,7 @@ def render_07_flyover() -> None:
         canvas.paste(frame, (i * frame_w, top_y))
 
     out.unlink(missing_ok=True)
-    canvas.save(out, optimize=True)
+    save_pillow_image(canvas, out, colour="srgb", sources=frame_paths, optimize=True)
     wait_for_file(out)
 
 
@@ -1070,7 +1071,7 @@ def render_08_vector_export() -> None:
               fill=(54, 63, 72, 255), anchor="lm")
 
     out.unlink(missing_ok=True)
-    image.save(out, optimize=True)
+    save_pillow_image(image, out, colour="srgb", optimize=True)
     wait_for_file(out)
 
 
@@ -1160,7 +1161,7 @@ def render_09_shadow_comparison() -> None:
     canvas.paste(right, (panel_w, top_y))
 
     out.unlink(missing_ok=True)
-    canvas.save(out, optimize=True)
+    save_pillow_image(canvas, out, colour="srgb", sources=(left_tmp, right_tmp), optimize=True)
     wait_for_file(out)
 
 

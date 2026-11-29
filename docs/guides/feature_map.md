@@ -75,7 +75,7 @@ renderable.
 
 `examples/` is not just a gallery dump. It spans:
 
-- minimal PNG and array round-trips
+- PNG and array round-trips with preserved colour declarations and untagged numeric rasters
 - baseline terrain viewing
 - raster overlays and terrain composition
 - labels, styles, vector overlays, and picking

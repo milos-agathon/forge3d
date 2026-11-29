@@ -729,6 +729,13 @@ impl TerrainScene {
         }
         self.record_render_timings(&mut timing);
         self.store_render_timing(timing);
+        let colour = Self::terrain_output_colour(params, media_enabled);
+        let format = if self.color_format == wgpu::TextureFormat::Rgba16Float {
+            "rgba16f"
+        } else {
+            "rgba8"
+        };
+        crate::core::certificate::record_output(format, colour.encoding());
         self.finish_certificate_capture(certificate_capture);
         let report = scheduler.into_report();
         let frame = crate::Frame::new(
@@ -738,6 +745,7 @@ impl TerrainScene {
             render_targets.out_width,
             render_targets.out_height,
             self.color_format,
+            colour,
         );
         Ok((frame, report, submitted))
     }

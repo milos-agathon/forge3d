@@ -109,6 +109,8 @@ def generate_dem_mask(dem_path: Path, output_path: Path) -> bool:
     Uses white RGB so that multiply-blend mode preserves terrain colours
     (white * albedo = albedo).  Alpha encodes valid-data (255) vs nodata (0).
     """
+    from forge3d._png import save_pillow_image
+
     if not HAS_RASTERIO:
         print("Error: rasterio is required to generate DEM mask")
         return False
@@ -122,7 +124,7 @@ def generate_dem_mask(dem_path: Path, output_path: Path) -> bool:
             rgba = np.dstack((ones, ones, ones, mask))  # white + alpha
 
             img = Image.fromarray(rgba)
-            img.save(output_path)
+            save_pillow_image(img, output_path, colour="data")
             return True
     except Exception as e:
         print(f"Failed to generate DEM mask: {e}")

@@ -37,15 +37,19 @@ def smooth_dem() -> None:
 
 
 def grade(name: str, saturation: float = 1.3) -> None:
+    from forge3d._png import save_pillow_image
+
     rgb = np.asarray(Image.open(DATA / f"{name}.png").convert("RGB"), dtype=np.float64) / 255.0
     lum = (rgb @ np.array([0.2126, 0.7152, 0.0722]))[..., None]
     rgb = np.clip(lum + (rgb - lum) * saturation, 0.0, 1.0)
     rgb += 0.12 * (rgb - 0.5) * (1.0 - np.abs(2.0 * rgb - 1.0))
-    Image.fromarray((np.clip(rgb, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)).save(DATA / f"{name}_graded.png")
+    save_pillow_image(Image.fromarray((np.clip(rgb, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)), DATA / f"{name}_graded.png", colour="srgb", sources=(DATA / f"{name}.png",))
     print(f"wrote {name}_graded.png")
 
 
 if __name__ == "__main__":
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
     smooth_dem()
     grade("naip_tile_1m")
     grade("naip_context_4m")

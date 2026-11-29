@@ -34,6 +34,8 @@ from matplotlib import cm, colors
 from matplotlib.colors import LightSource
 
 sys.path.insert(0, "python")
+from forge3d._png import save_pillow_image
+from forge3d.helpers.mpl_display import _save_figure
 from forge3d.datasets import mini_dem
 
 REPO = Path(".")
@@ -121,7 +123,7 @@ def _render_3d(heightmap, *, phi=35, theta=55, sun_az=315, sun_el=32,
         fig.text(0.03, 0.95, title, fontsize=13, fontweight='bold',
                  color=title_color, fontfamily='sans-serif', va='top', ha='left')
     if save_path:
-        fig.savefig(save_path, dpi=DPI, bbox_inches='tight', pad_inches=0.02,
+        _save_figure(fig, save_path, colour='srgb', dpi=DPI, bbox_inches='tight', pad_inches=0.02,
                     facecolor=fig.get_facecolor())
         print(f"  Saved: {save_path}")
     plt.close(fig)
@@ -223,7 +225,7 @@ def gallery_02():
     plt.subplots_adjust(left=0, right=1, top=1, bottom=0)
     fig.text(0.03, 0.95, "Mount Fuji · labels from GeoPackage",
              fontsize=13, fontweight='bold', color='#1a1a2e', va='top')
-    fig.savefig(OUT_DIR / "02-mount-fuji-labels.png", dpi=DPI,
+    _save_figure(fig, OUT_DIR / "02-mount-fuji-labels.png", colour="srgb", dpi=DPI,
                 bbox_inches='tight', pad_inches=0.02, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"  Saved: {OUT_DIR / '02-mount-fuji-labels.png'}")
@@ -316,7 +318,7 @@ def gallery_03():
     except Exception:
         font = ImageFont.load_default()
     draw.text((20, 14), "Swiss land-cover · hillshade overlay", fill=(26,26,46), font=font)
-    output.convert("RGB").save(OUT_DIR / "03-swiss-landcover.png")
+    save_pillow_image(output.convert("RGB"), OUT_DIR / "03-swiss-landcover.png", colour="srgb")
     print(f"  Saved: {OUT_DIR / '03-swiss-landcover.png'}")
 
 
@@ -440,7 +442,7 @@ def gallery_04():
     draw.line([(w_out - 200, h_out - 40), (w_out - 140, h_out - 40)], fill=(230, 57, 70), width=3)
     draw.text((w_out - 130, h_out - 48), "Rail network", fill=(60, 60, 80), font=font_sm)
 
-    output.convert("RGB").save(OUT_DIR / "04-luxembourg-rail-network.png")
+    save_pillow_image(output.convert("RGB"), OUT_DIR / "04-luxembourg-rail-network.png", colour="srgb")
     print(f"  Saved: {OUT_DIR / '04-luxembourg-rail-network.png'}")
 
 
@@ -485,7 +487,7 @@ def gallery_06():
     fig.text(0.03, 0.95, f"Mt St Helens · {len(las.points):,} points · LiDAR",
              fontsize=13, fontweight='bold', color='#8ecae6', va='top')
     plt.subplots_adjust(left=0, right=1, top=1, bottom=0)
-    fig.savefig(OUT_DIR / "06-point-cloud.png", dpi=DPI, bbox_inches='tight',
+    _save_figure(fig, OUT_DIR / "06-point-cloud.png", colour='srgb', dpi=DPI, bbox_inches='tight',
                 pad_inches=0.02, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"  Saved: {OUT_DIR / '06-point-cloud.png'}")
@@ -534,7 +536,7 @@ def gallery_07():
     fig.text(0.03, 0.97, "Camera flyover · orbit animation frames",
              fontsize=13, fontweight='bold', color='#1a1a2e', va='top')
     plt.subplots_adjust(left=0, right=1, top=0.90, bottom=0, wspace=0.0)
-    fig.savefig(OUT_DIR / "07-camera-flyover.png", dpi=DPI, bbox_inches='tight',
+    _save_figure(fig, OUT_DIR / "07-camera-flyover.png", colour='srgb', dpi=DPI, bbox_inches='tight',
                 pad_inches=0.02, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"  Saved: {OUT_DIR / '07-camera-flyover.png'}")
@@ -577,7 +579,7 @@ def gallery_08():
     draw.text((30, 24), "Vector export · SVG/PDF output", fill=(26, 26, 46), font=font_lg)
     draw.text((30, 56), "polygons · polylines · labels · contours", fill=(100, 100, 120), font=font_sm)
 
-    img.save(OUT_DIR / "08-vector-export.png")
+    save_pillow_image(img, OUT_DIR / "08-vector-export.png", colour="srgb")
     print(f"  Saved: {OUT_DIR / '08-vector-export.png'}")
 
 
@@ -626,7 +628,7 @@ def gallery_09():
     fig.text(0.03, 0.97, "Shadow comparison · sun position effect",
              fontsize=13, fontweight='bold', color='#1a1a2e', va='top')
     plt.subplots_adjust(left=0, right=1, top=0.90, bottom=0, wspace=0.0)
-    fig.savefig(OUT_DIR / "09-shadow-comparison.png", dpi=DPI, bbox_inches='tight',
+    _save_figure(fig, OUT_DIR / "09-shadow-comparison.png", colour='srgb', dpi=DPI, bbox_inches='tight',
                 pad_inches=0.02, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"  Saved: {OUT_DIR / '09-shadow-comparison.png'}")
@@ -704,7 +706,7 @@ def gallery_10():
     draw.polygon([(na_x, na_y-35), (na_x-12, na_y+8), (na_x+12, na_y+8)], fill=(40,40,40))
     draw.text((na_x-6, na_y+12), "N", fill=(40,40,40), font=font_b)
 
-    plate.save(OUT_DIR / "10-map-plate.png")
+    save_pillow_image(plate, OUT_DIR / "10-map-plate.png", colour="srgb")
     print(f"  Saved: {OUT_DIR / '10-map-plate.png'}")
 
 

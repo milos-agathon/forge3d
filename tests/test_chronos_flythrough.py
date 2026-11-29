@@ -1440,7 +1440,7 @@ def _record_fresh_raster_context(monkeypatch, contexts):
         if content:
             value["raster_content"] = {"0": content}
         contexts.append(json.dumps(value, sort_keys=True))
-        save_png_deterministic(path, np.full((64, 64, 4), 255, dtype=np.uint8))
+        save_png_deterministic(path, np.full((64, 64, 4), 255, dtype=np.uint8), colour="data")
 
     monkeypatch.setattr(f3d.MapScene, "render", capture)
 
@@ -1454,7 +1454,7 @@ def test_reused_compiled_frames_include_current_raster_bytes(monkeypatch, tmp_pa
     scene = _synthetic_scene(output_overrides={"samples": 2})
     path = tmp_path / "source.png"
     pixels = np.full((4, 4, 4), 255, dtype=np.uint8)
-    save_png_deterministic(path, pixels)
+    save_png_deterministic(path, pixels, colour="data")
     scene.recipe.layers = [f3d.RasterOverlay(layer_id="raster", path=str(path), crs="EPSG:32610")]
     from forge3d.chronos import _camera_json, _scene_json
     frame = f3d.compile_frame(0, 7, 2, _camera_json(scene), _scene_json(scene, []))
@@ -1467,7 +1467,7 @@ def test_reused_compiled_frames_include_current_raster_bytes(monkeypatch, tmp_pa
                        certificate_paths=None, cache=tmp_path / "cache")
     context()
     pixels[..., 0] = 0
-    save_png_deterministic(path, pixels)
+    save_png_deterministic(path, pixels, colour="data")
     context()
     assert contexts[0] != contexts[1]
     for value in contexts:

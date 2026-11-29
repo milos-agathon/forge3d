@@ -152,8 +152,9 @@ def _write_recovery_artifacts(
     target: np.ndarray, recovered_rgba: np.ndarray, albedo_true: np.ndarray, albedo_rec: np.ndarray
 ) -> None:
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
-    f3d.numpy_to_png(str(ARTIFACT_DIR / "target.png"), target)
-    f3d.numpy_to_png(str(ARTIFACT_DIR / "recovered.png"), recovered_rgba)
+    # The reference and inverse primal share linear Reinhard output.
+    f3d.numpy_to_png(str(ARTIFACT_DIR / "target.png"), target, colour="linear")
+    f3d.numpy_to_png(str(ARTIFACT_DIR / "recovered.png"), recovered_rgba, colour="linear")
     # Albedo maps as sRGB PNGs (linear -> sRGB encode for inspection).
     def alb_png(a: np.ndarray) -> np.ndarray:
         srgb = np.where(
@@ -163,10 +164,10 @@ def _write_recovery_artifacts(
         return np.dstack([u8, np.full(u8.shape[:2], 255, dtype=np.uint8)])
 
     f3d.numpy_to_png(
-        str(ARTIFACT_DIR / "albedo_ground_truth.png"), alb_png(albedo_true)
+        str(ARTIFACT_DIR / "albedo_ground_truth.png"), alb_png(albedo_true), colour="srgb"
     )
     f3d.numpy_to_png(
-        str(ARTIFACT_DIR / "albedo_recovered.png"), alb_png(albedo_rec)
+        str(ARTIFACT_DIR / "albedo_recovered.png"), alb_png(albedo_rec), colour="srgb"
     )
 
 

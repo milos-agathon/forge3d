@@ -571,6 +571,8 @@ def _classes_to_rgba(classes: np.ndarray, dem: np.ndarray, opacity: float = LAND
 
 
 def _build_overlay(classes_path: Path, dem_path: Path, output_path: Path, *, force: bool) -> tuple[Path, list[int]]:
+    from forge3d._png import save_pillow_image
+
     with rasterio.open(classes_path) as src:
         classes = src.read(1)
     present = [class_id for class_id in LANDCOVER_CLASS_IDS if np.any(classes == class_id)]
@@ -579,7 +581,7 @@ def _build_overlay(classes_path: Path, dem_path: Path, output_path: Path, *, for
     with rasterio.open(dem_path) as dem_src:
         dem = dem_src.read(1, masked=True).filled(np.nan).astype(np.float32)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(_classes_to_rgba(classes, dem), mode="RGBA").save(output_path)
+    save_pillow_image(Image.fromarray(_classes_to_rgba(classes, dem), mode="RGBA"), output_path, colour="srgb")
     return output_path, present
 
 
@@ -676,7 +678,9 @@ def _combine_render_passes(color_raw_path: Path, relief_raw_path: Path) -> Image
     combined[~mask, :3] = 0.0
     return Image.fromarray(np.round(combined * 255.0).astype(np.uint8), mode="RGBA")
 
-def _compose_snapshot(raw: Image.Image, output_path: Path, present_classes: list[int], *, sun_azimuth: float, sun_elevation: float) -> None:
+def _compose_snapshot(raw: Image.Image, output_path: Path, present_classes: list[int], *, sun_azimuth: float, sun_elevation: float, colour_source=None) -> None:
+    from forge3d._png import save_pillow_image
+
     subject = _crop_subject(raw)
     width, height = raw.size
     canvas = Image.new("RGBA", (width, height), COMP["bg"])
@@ -719,7 +723,7 @@ def _compose_snapshot(raw: Image.Image, output_path: Path, present_classes: list
     for index, line in enumerate(CAPTION_LINES):
         draw.text((width // 2, caption_top + index * (getattr(caption_font, "size", 12) + caption_gap)), line, fill=(82, 82, 88), font=caption_font, anchor="ma")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    _trim_background(canvas).save(output_path)
+    save_pillow_image(_trim_background(canvas), output_path, colour="srgb", sources=(raw if colour_source is None else colour_source,))
 
 
 def _render(snapshot_path: Path, dem_path: Path, overlay_path: Path, present_classes: list[int]) -> None:
@@ -756,7 +760,10 @@ def _render(snapshot_path: Path, dem_path: Path, overlay_path: Path, present_cla
             time.sleep(PASS_SETTLE_SECONDS)
             viewer.snapshot(relief_raw, width=SNAPSHOT_SIZE[0], height=SNAPSHOT_SIZE[1])
         raw = _combine_render_passes(color_raw, relief_raw)
-    _compose_snapshot(raw, snapshot_path, present_classes, sun_azimuth=float(terrain_cmd["sun_azimuth"]), sun_elevation=float(terrain_cmd["sun_elevation"]))
+        _compose_snapshot(
+            raw, snapshot_path, present_classes, sun_azimuth=float(terrain_cmd["sun_azimuth"]),
+            sun_elevation=float(terrain_cmd["sun_elevation"]), colour_source=color_raw,
+        )
 
 
 def main() -> int:

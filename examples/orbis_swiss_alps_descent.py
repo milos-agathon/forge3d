@@ -192,6 +192,8 @@ def bake_earth_texture(elevation_m: np.ndarray, *, exaggeration: float = 8.0) ->
 
 def load_earth_texture(etopo: Path | None, cache_dir: Path) -> np.ndarray | None:
     """Bake (or reuse) the ETOPO Earth texture; None without a source."""
+    from forge3d._png import save_pillow_image
+
     if etopo is None or not Path(etopo).is_file():
         print(
             "[ORBIS] no ETOPO source (--etopo / FORGE3D_ETOPO): the Earth outside "
@@ -216,7 +218,7 @@ def load_earth_texture(etopo: Path | None, cache_dir: Path) -> np.ndarray | None
         z = src.read(1, out_shape=(height, EARTH_TEXTURE_WIDTH), resampling=Resampling.average)
     texture = bake_earth_texture(z)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(texture).save(cache)
+    save_pillow_image(Image.fromarray(texture), cache, colour="srgb")
     print(f"[ORBIS] baked {EARTH_TEXTURE_WIDTH}x{height} Earth texture in {time.perf_counter() - started:.1f} s")
     return texture
 
@@ -360,6 +362,8 @@ def annotate_frame(rgba: np.ndarray, waypoint: Sequence[float], progress: float)
 
 
 def contact_sheet(frame_paths: Sequence[Path], output: Path, columns: int = 4, rows: int = 3) -> None:
+    from forge3d._png import save_pillow_image
+
     from PIL import Image
 
     count = columns * rows
@@ -370,7 +374,7 @@ def contact_sheet(frame_paths: Sequence[Path], output: Path, columns: int = 4, r
     for i, path in enumerate(picks):
         cell = Image.open(path).convert("RGB").resize((cell_w, cell_h), Image.LANCZOS)
         sheet.paste(cell, ((i % columns) * cell_w, (i // columns) * cell_h))
-    sheet.save(output)
+    save_pillow_image(sheet, output, colour="srgb", sources=picks)
 
 
 def encode_video(frames_dir: Path, output: Path, fps: int) -> bool:
@@ -440,6 +444,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from forge3d._png import save_pillow_image
+
     args = _parse_args(argv)
     if not DEM_PATH.is_file() or DEM_PATH.stat().st_size < 1024:
         raise SystemExit(f"missing DEM (unrestored LFS pointer?): {DEM_PATH}")
@@ -487,7 +493,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         settled += settle_steps
         image = annotate_frame(frame.to_numpy(), waypoint, index / (len(path) - 1))
         out = frames_dir / f"frame_{len(frame_paths) + (args.hold_start if index else 0):04d}.png"
-        image.save(out)
+        save_pillow_image(image, out, colour="srgb")
         if index == 0:
             for extra in range(1, args.hold_start + 1):
                 shutil.copyfile(out, frames_dir / f"frame_{extra:04d}.png")

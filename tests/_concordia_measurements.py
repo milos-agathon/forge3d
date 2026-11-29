@@ -60,6 +60,8 @@ def cloud_coupling():
 
 
 def write_cloud_evidence(metrics,masks,frames,directory):
+    from forge3d._png import save_pillow_image
+
     import json
     from pathlib import Path
     from PIL import Image
@@ -69,10 +71,10 @@ def write_cloud_evidence(metrics,masks,frames,directory):
     np.savez_compressed(folder/"coverage-masks.npz",**masks)
     cloudy=frames[True,1.0][0].rgba
     clear=frames[False,1.0][0].rgba
-    Image.fromarray(cloudy).save(folder/"clouds-enabled.png")
-    Image.fromarray(clear).save(folder/"clouds-disabled.png")
+    save_pillow_image(Image.fromarray(cloudy), folder/"clouds-enabled.png", colour=frames[True, 1.0][0].metadata["color_space"])
+    save_pillow_image(Image.fromarray(clear), folder/"clouds-disabled.png", colour=frames[False, 1.0][0].metadata["color_space"])
     field=frames[True,1.0][1]["cloud_field"]
-    Image.fromarray(field).save(folder/"shared-cloud-field.png")
+    save_pillow_image(Image.fromarray(field), folder/"shared-cloud-field.png", colour="data")
     # One output pixel around the objective contour exposes the exact
     # boundary used by the displacement gate, on both kinds of receiver.
     coverage=masks["terrain_expected_coverage"]|masks["buildings_expected_coverage"]
@@ -84,7 +86,7 @@ def write_cloud_evidence(metrics,masks,frames,directory):
     yy,xx=np.nonzero(edge)
     if len(xx):
         bounds=(int(xx.min()),int(yy.min()),int(xx.max()+1),int(yy.max()+1))
-        Image.fromarray(cloudy).crop(bounds).save(folder/"cloud-boundary.png")
-        Image.fromarray(clear).crop(bounds).save(folder/"cloud-boundary-clear.png")
+        save_pillow_image(Image.fromarray(cloudy).crop(bounds), folder/"cloud-boundary.png", colour=frames[True, 1.0][0].metadata["color_space"])
+        save_pillow_image(Image.fromarray(clear).crop(bounds), folder/"cloud-boundary-clear.png", colour=frames[False, 1.0][0].metadata["color_space"])
     for name,mask in masks.items():
-        Image.fromarray(mask.astype(np.uint8)*255).save(folder/(name+".png"))
+        save_pillow_image(Image.fromarray(mask.astype(np.uint8)*255), folder/(name+".png"), colour="data")

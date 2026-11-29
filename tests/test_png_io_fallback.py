@@ -23,6 +23,7 @@ def _deny_pillow_imports(monkeypatch) -> None:
     monkeypatch.setattr(builtins, "__import__", guarded_import)
 
 
+@pytest.mark.parametrize("colour", ["data", "srgb"])
 @pytest.mark.parametrize(
     ("src", "expected"),
     [
@@ -70,14 +71,21 @@ def _deny_pillow_imports(monkeypatch) -> None:
         ),
     ],
 )
-def test_public_png_roundtrip_without_pillow(monkeypatch, tmp_path, src, expected):
+def test_public_png_roundtrip_without_pillow(monkeypatch, tmp_path, src, expected, colour):
     _deny_pillow_imports(monkeypatch)
 
     path = tmp_path / "roundtrip.png"
-    f3d.numpy_to_png(path, src)
+    f3d.numpy_to_png(path, src, colour=colour)
     loaded = f3d.png_to_numpy(path)
 
     assert np.array_equal(loaded, expected)
+    pixels, metadata = f3d.png_to_numpy(path, return_colour=True)
+    np.testing.assert_array_equal(pixels, expected)
+    if colour == "srgb":
+        assert metadata.encoding == "srgb"
+        assert metadata.srgb_intent == 1
+    else:
+        assert metadata is None
 
 
 def test_rgba_to_png_bytes_without_pillow(monkeypatch, tmp_path):
@@ -91,7 +99,7 @@ def test_rgba_to_png_bytes_without_pillow(monkeypatch, tmp_path):
         dtype=np.uint8,
     )
 
-    data = rgba_to_png_bytes(src)
+    data = rgba_to_png_bytes(src, colour="data")
     path = tmp_path / "bytes.png"
     path.write_bytes(data)
 

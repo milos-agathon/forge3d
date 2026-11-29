@@ -300,7 +300,7 @@ def _drape_fixture(tmp_path, *, mode, pose):
     pixels[..., 0] = 255
     pixels[..., 3] = 255
     path = tmp_path / "footprint.png"
-    save_png_deterministic(path, pixels)
+    save_png_deterministic(path, pixels, colour="data")
     raster = f3d.RasterOverlay(layer_id="ortho", path=str(path), crs="EPSG:32633",
         metadata={"source_id": "footprint", "width": 32, "height": 32,
                   "bounds": [world[0] - 16, world[1] - 16, world[0] + 16, world[1] + 16]})
@@ -394,7 +394,7 @@ def test_native_drape_vectors_and_world_labels_follow_camera(tmp_path, mode, pos
 def test_transparent_drape_preserves_identical_pixels(tmp_path, mode):
     from forge3d.helpers.offscreen import save_png_deterministic
     scene, raster, _ = _drape_fixture(tmp_path, mode=mode, pose="overhead")
-    save_png_deterministic(raster.path, np.zeros((32, 32, 4), dtype=np.uint8))
+    save_png_deterministic(raster.path, np.zeros((32, 32, 4), dtype=np.uint8), colour="data")
     with map_scene._shared_terrain_render_context():
         plain_path, transparent_path = tmp_path / "plain.png", tmp_path / "transparent.png"
         scene.render(str(plain_path))
@@ -421,7 +421,7 @@ def test_raster_content_invalidates_chronos_and_pixel_cache(tmp_path, record_pro
         pixels = np.zeros((32, 32, 4), dtype=np.uint8)
         pixels[..., 1] = 255
         pixels[..., 3] = 255
-        save_png_deterministic(raster.path, pixels)
+        save_png_deterministic(raster.path, pixels, colour="data")
         second_hash = scene_hash()
         assert first_hash != second_hash
         scene.render(str(tmp_path / "changed.png"), cache=cache)
@@ -759,7 +759,7 @@ def test_unstyled_drape_uses_original_uv_with_d02_height_style(tmp_path, monkeyp
     colors = np.asarray(PALETTE, dtype=np.uint8)
     pixels = np.repeat(np.repeat(colors, 32, axis=0), 32, axis=1)
     source = tmp_path / "drape.png"
-    save_png_deterministic(source, pixels)
+    save_png_deterministic(source, pixels, colour="data")
     layer = f3d.RasterOverlay("drape", path=source, crs="EPSG:3857")
     scene = thematic_scene(np.zeros((96, 96), np.float32), layers=[layer])
     original = map_scene._render_terrain_renderer_result

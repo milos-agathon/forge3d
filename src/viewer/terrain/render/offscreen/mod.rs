@@ -169,6 +169,7 @@ mod registration_tests {
     use crate::core::texture_readback::read_texture_sync;
     use crate::gis::raster_write::{write_raster, RasterArray, RasterData, WriteRasterOptions};
     use crate::gis::types::{AffineTransform, PixelRegistration};
+    use crate::util::image_write::{write_png_rgba8_default, PngColour};
     use crate::viewer::terrain::overlay::BlendMode;
     use crate::viewer::terrain::scene::ViewerTerrainScene;
     use crate::viewer::terrain::vector_overlay::{
@@ -354,12 +355,12 @@ mod registration_tests {
                 .unwrap();
             let vectors = snapshot(&mut scene);
             for (suffix, rgba) in [("drape", base.as_slice()), ("vector", vectors.as_slice())] {
-                image::save_buffer(
-                    root.join(format!("{name}-{suffix}.png")),
+                write_png_rgba8_default(
+                    &root.join(format!("{name}-{suffix}.png")),
                     rgba,
                     VIEW,
                     VIEW,
-                    image::ColorType::Rgba8,
+                    PngColour::from_linear_render_target(format),
                 )
                 .unwrap();
             }
@@ -490,7 +491,12 @@ mod registration_tests {
                 {"class_id": -7, "rgba": priority_color},
             ],
         });
-        for (id, rgba) in [(23, majority_color), (-7, priority_color)] {
+        let grey = (255.0 * (1.055 * 0.5_f64.powf(1.0 / 2.4) - 0.055)).round() as u8;
+        let midgrey = [grey, grey, grey, 255];
+        for (id, rgba) in [(23, majority_color), (23, midgrey), (-7, priority_color)] {
+            if id == 23 {
+                style["classes"][0]["rgba"] = serde_json::json!(rgba);
+            }
             if id == -7 {
                 style["priority_classes"] = serde_json::json!([-7]);
                 style["priority_min_coverage"] = serde_json::json!(0.25);
@@ -508,6 +514,19 @@ mod registration_tests {
                 assert_eq!(shown, rgba, "pixel {index}");
             }
             println!("viewer source class {id} matched {} colours and IDs", VIEW * VIEW);
+            if rgba == midgrey {
+                let path = root.join("categoria-midgrey.png");
+                write_png_rgba8_default(
+                    &path,
+                    &color,
+                    VIEW,
+                    VIEW,
+                    PngColour::from_linear_render_target(texture.format()),
+                )
+                .unwrap();
+                let saved = image::open(path).unwrap().to_rgba8();
+                assert_eq!(saved.as_raw(), &color);
+            }
             assert!(scene.remove_overlay(layer));
         }
     }
@@ -589,12 +608,12 @@ mod registration_tests {
                 "vacuum-viewer",
             )
             .unwrap();
-            image::save_buffer(
-                root.join(format!("{name}.png")),
+            write_png_rgba8_default(
+                &root.join(format!("{name}.png")),
                 &rgba,
                 VIEW,
                 VIEW,
-                image::ColorType::Rgba8,
+                PngColour::from_linear_render_target(format),
             )
             .unwrap();
             let raw = read_texture_sync(

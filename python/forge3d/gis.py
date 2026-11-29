@@ -535,6 +535,7 @@ def write_raster(
     like_info: Any | None = None,
     height_system: str | None = None,
     registration: Literal["area", "point"] | None = None,
+    icc_profile: bytes | None = None,
 ):
     """Write a local GeoTIFF and return reopened metadata.
 
@@ -549,6 +550,9 @@ def write_raster(
     ("ellipsoidal" / "orthometric_egm96" / "chart_datum") as a private GeoTIFF
     tag so it survives a write->read round trip; the default inherits from
     ``like_info`` or stays "unspecified".
+
+    ``icc_profile`` declares the encoding of an RGB or RGBA raster without
+    modifying the samples. Leave it unset for numeric data.
     """
     like_path_value = None if like_path is None else os.fspath(like_path)
     return _require_native().write_raster(
@@ -564,6 +568,7 @@ def write_raster(
         like_info=like_info,
         height_system=height_system,
         **({"registration": registration} if registration is not None else {}),
+        **({"icc_profile": icc_profile} if icc_profile is not None else {}),
     )
 
 

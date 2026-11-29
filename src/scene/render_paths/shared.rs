@@ -1,4 +1,15 @@
 impl Scene {
+    pub(super) fn scene_colour(&self) -> crate::util::image_write::PngColour {
+        use crate::util::image_write::PngColour;
+        if self.terrain_enabled {
+            // terrain.wgsl writes a power transfer into the UNORM target.
+            PngColour::Gamma(2.2)
+        } else {
+            // Overlay-only Scene treats its swatches as display-space RGB.
+            PngColour::Srgb
+        }
+    }
+
     fn fast_softlight_only(&self) -> bool {
         self.width >= 1920
             && self.height >= 1080
@@ -13,6 +24,48 @@ impl Scene {
             && !self.ssr_enabled
             && !self.bloom_enabled
             && !self.dof_enabled
+    }
+
+    fn encode_display_overlays(&mut self, encoder: &mut wgpu::CommandEncoder) -> PyResult<()> {
+        if self.overlay_renderer.is_none() && !self.text_overlay_enabled {
+            return Ok(());
+        }
+
+        // The display pipelines target only the resolved colour attachment.
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("scene-rp-display-overlays"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.color_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        if let Some(ref ov) = self.overlay_renderer {
+            crate::core::shader_registry::record_shader_use("overlays_shader");
+            ov.render(&mut rp);
+        }
+        if self.text_overlay_enabled {
+            if let Some(ref mut tr) = self.text_overlay_renderer {
+                crate::core::shader_registry::record_shader_use("text_overlay_shader");
+                let g = crate::core::gpu::try_ctx()?;
+                tr.set_resolution(self.width, self.height);
+                tr.set_alpha(self.text_overlay_alpha);
+                tr.set_enabled(true);
+                tr.set_label_starts(&self.text_label_starts);
+                if !self.text_instances.is_empty() {
+                    let inst = self.text_instances.clone();
+                    tr.upload_instances(&g.device, &g.queue, &inst)?;
+                }
+                tr.upload_uniforms(&g.queue);
+                tr.render(&mut rp);
+            }
+        }
+        Ok(())
     }
 
     /// Copy the color target to a mappable buffer and read it back to RGBA

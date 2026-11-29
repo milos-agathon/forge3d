@@ -208,6 +208,8 @@ def build_magma_lut_srgb() -> np.ndarray:
 
 def generate_magma_overlay(data: np.ndarray, clip_max: float, valid_mask: np.ndarray) -> Path:
     """Render Magma-colored RGBA overlay from population data."""
+    from forge3d._png import save_pillow_image
+
     magma = get_colormap("forge3d:magma")
     rgba_lut = magma.rgba
 
@@ -224,7 +226,7 @@ def generate_magma_overlay(data: np.ndarray, clip_max: float, valid_mask: np.nda
         * valid_mask.astype(np.uint8)
     )
 
-    Image.fromarray(overlay).save(str(OVERLAY_PATH))
+    save_pillow_image(Image.fromarray(overlay), str(OVERLAY_PATH), colour="srgb")
     print(f"  Overlay saved  : {OVERLAY_PATH}")
     return OVERLAY_PATH
 
@@ -721,6 +723,8 @@ def crop_render_to_content(magma_img: np.ndarray, pad: int = 120) -> Image.Image
 
 def compose_final_plate(magma_img: np.ndarray, clip_max: float) -> None:
     """Compose post-processed render + title + legend into final 4K plate."""
+    from forge3d._png import save_pillow_image
+
     plate_size = SNAP_SIZE
     canvas = Image.new("RGB", (plate_size, plate_size), (3, 3, 5))
     draw = ImageDraw.Draw(canvas)
@@ -772,7 +776,7 @@ def compose_final_plate(magma_img: np.ndarray, clip_max: float) -> None:
         font=attr_font, fill=(80, 80, 88),
     )
 
-    canvas.save(str(FINAL_PATH), "PNG")
+    save_pillow_image(canvas, str(FINAL_PATH), "PNG", colour="srgb")
     print(f"  Final plate    : {FINAL_PATH}")
 
 

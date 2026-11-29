@@ -350,8 +350,13 @@ pub(crate) fn _astro_night_golden_frame(
             width,
             height,
             wgpu::TextureFormat::Rgba8Unorm,
+            crate::util::image_write::PngColour::Srgb,
         ),
     )?;
+    crate::core::certificate::record_output(
+        "rgba8",
+        crate::util::image_write::PngColour::Srgb.encoding(),
+    );
     capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(frame)

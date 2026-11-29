@@ -28,6 +28,8 @@ def plateau_bounds(rgba):
 
 
 def cloud_fixture_measurements(model, directory: Path | None = None):
+    from forge3d._png import save_pillow_image
+
     from _concordia_scene import capture
     import forge3d.map_scene as ms
 
@@ -73,9 +75,9 @@ def cloud_fixture_measurements(model, directory: Path | None = None):
     if directory is not None:
         from PIL import Image
         directory.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(cloudy.rgba).save(directory/"clouds-enabled.png")
-        Image.fromarray(clear.rgba).save(directory/"clouds-disabled.png")
-        Image.fromarray((lit*255).astype(np.uint8)).save(directory/"lit-terrain.png")
-        Image.fromarray(np.clip(difference, 0, 255).astype(np.uint8)).save(directory/"absolute-difference.png")
+        save_pillow_image(Image.fromarray(cloudy.rgba), directory/"clouds-enabled.png", colour=cloudy.metadata["color_space"])
+        save_pillow_image(Image.fromarray(clear.rgba), directory/"clouds-disabled.png", colour=clear.metadata["color_space"])
+        save_pillow_image(Image.fromarray((lit*255).astype(np.uint8)), directory/"lit-terrain.png", colour="data")
+        save_pillow_image(Image.fromarray(np.clip(difference, 0, 255).astype(np.uint8)), directory/"absolute-difference.png", colour="data")
         (directory/"metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     return metrics

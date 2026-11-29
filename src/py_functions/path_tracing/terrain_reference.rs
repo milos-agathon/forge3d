@@ -765,7 +765,13 @@ pub(crate) fn hybrid_render_terrain_reference(
     ])?;
     let luminance_variance_arr = PyArray1::<f32>::from_vec_bound(py, out.luminance_variance)
         .reshape([height as usize, width as usize])?;
+    let beauty_colour = if unlit {
+        crate::util::image_write::PngColour::Srgb
+    } else {
+        crate::util::image_write::PngColour::Linear
+    };
     d.set_item("rgba", rgba)?;
+    d.set_item("colour_encoding", beauty_colour.encoding())?;
     d.set_item("albedo", albedo_arr)?;
     d.set_item("normal", normal_arr)?;
     d.set_item("depth", depth_arr)?;
@@ -830,6 +836,7 @@ pub(crate) fn hybrid_render_terrain_reference(
     d.set_item("solar_elevation_deg", sun_elevation_deg)?;
     // The hybrid_pt.* passes (live gpu_ms when timestamps are granted) are
     // recorded inside HybridPathTracer::render_terrain_reference.
+    crate::core::certificate::record_output("rgba8", beauty_colour.encoding());
     certificate_capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(d.into_py(py))

@@ -680,6 +680,8 @@ def encode_video(frames_dir: Path, output_path: Path, fps: int) -> None:
 
 
 def main() -> int:
+    from forge3d._png import save_pillow_image
+
     args = parse_args()
     width, height = map(int, args.size)
     frame_count = max(1, int(args.frames))
@@ -716,7 +718,7 @@ def main() -> int:
                 clock_start_hour=float(args.clock_start_hour),
                 clock_end_hour=float(args.clock_end_hour),
             )
-            frame.save(frames_dir / f"frame_{frame_index:05d}.png", format="PNG", compress_level=0)
+            save_pillow_image(frame, frames_dir / f"frame_{frame_index:05d}.png", colour="srgb", format="PNG", compress_level=0)
             if frame_index == 0 or (frame_index + 1) % 24 == 0 or frame_index + 1 == frame_count:
                 print(
                     f"[Daycycle] frame {frame_index + 1}/{frame_count} "

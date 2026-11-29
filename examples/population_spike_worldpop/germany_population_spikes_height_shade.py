@@ -85,6 +85,8 @@ def build_lajolla_height_shade_lut_srgb() -> np.ndarray:
 
 def generate_lajolla_overlay(data: np.ndarray, clip_max: float, valid_mask: np.ndarray) -> Path:
     """Render Lajolla-colored RGBA overlay from population density data."""
+    from forge3d._png import save_pillow_image
+
     lajolla = build_lajolla_lut_srgb()
 
     norm = np.clip(data / max(clip_max, 1e-6), 0.0, 1.0)
@@ -97,7 +99,7 @@ def generate_lajolla_overlay(data: np.ndarray, clip_max: float, valid_mask: np.n
     overlay[:, :, 3] = 255 * valid_mask.astype(np.uint8)
 
     OVERLAY_PATH.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(overlay).save(str(OVERLAY_PATH))
+    save_pillow_image(Image.fromarray(overlay), str(OVERLAY_PATH), colour="srgb")
     print(f"  Overlay saved  : {OVERLAY_PATH}")
     return OVERLAY_PATH
 
@@ -308,6 +310,8 @@ def configure_base_module() -> None:
 
 def compose_final_plate(magma_img: np.ndarray, clip_max: float) -> None:
     """Compose post-processed render + title + legend into final 4K plate."""
+    from forge3d._png import save_pillow_image
+
     plate_size = SNAP_SIZE
     canvas = Image.new("RGB", (plate_size, plate_size), PLATE_BG_RGB)
     draw = ImageDraw.Draw(canvas)
@@ -365,7 +369,7 @@ def compose_final_plate(magma_img: np.ndarray, clip_max: float) -> None:
         fill=TEXT_RGB,
     )
 
-    canvas.save(str(FINAL_PATH), "PNG")
+    save_pillow_image(canvas, str(FINAL_PATH), "PNG", colour="srgb")
     print(f"  Final plate    : {FINAL_PATH}")
 
 

@@ -126,14 +126,14 @@ def export_landscape(
         _fail("landscape_material_names", "Layer names must be unique Unreal identifiers.", "Use distinct letter/underscore names followed by letters, digits or underscores.")
     root = Path(directory).resolve()
     root.mkdir(parents=True, exist_ok=False)
-    (root / "height.png").write_bytes(encode_png(samples))
-    (root / "validity.png").write_bytes(encode_png(validity.astype(np.uint8) * 255))
-    (root / "category_validity.png").write_bytes(encode_png(category_valid.astype(np.uint8) * 255))
+    (root / "height.png").write_bytes(encode_png(samples, colour="data"))
+    (root / "validity.png").write_bytes(encode_png(validity.astype(np.uint8) * 255, colour="data"))
+    (root / "category_validity.png").write_bytes(encode_png(category_valid.astype(np.uint8) * 255, colour="data"))
     weightmaps = []
     for class_id, name in sorted(normalized.items()):
         weight = ((category_data == class_id) & category_valid).astype(np.uint8) * 255
         filename = f"layer_{name}.png"
-        (root / filename).write_bytes(encode_png(weight))
+        (root / filename).write_bytes(encode_png(weight, colour="data"))
         weightmaps.append({"class_id": class_id, "material_layer": name, "file": filename,
                            "layer_info": "non_weight_blended", "valid_class_vertices": int(np.count_nonzero(weight))})
     first_x, first_y = grid.xy(0, 0)
