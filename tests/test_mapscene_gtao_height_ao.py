@@ -68,6 +68,23 @@ def test_unobstructed_sloped_plane_has_unit_height_visibility():
     np.testing.assert_allclose(data["height_visibility"][1:-1,1:-1],1.0,atol=1e-4)
 
 
+def test_height_visibility_ignores_nodata_on_a_flat_plane():
+    model = scene(effects=(), cartography=False, height_ao=True)
+    model.recipe.layers = []
+    terrain = np.zeros((32, 32), dtype=np.float32)
+    model.recipe.terrain.data = terrain
+    _, complete = capture(model)
+
+    terrain[8:24, 8:24] = np.nan
+    _, masked = capture(model)
+    assert 0 < np.count_nonzero(masked["surface_kind"] == 1) < np.count_nonzero(
+        complete["surface_kind"] == 1
+    )
+    np.testing.assert_allclose(
+        masked["height_visibility"][1:-1, 1:-1], 1.0, atol=1e-4
+    )
+
+
 def test_nonoccluded_luminance_changes_by_less_than_two_percent():
     from _concordia_ao_reference import ao_reference_metrics
     metrics,_=ao_reference_metrics()
