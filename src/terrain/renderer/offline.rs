@@ -487,8 +487,13 @@ impl TerrainScene {
             height_inputs.terrain_data_hash,
         )?;
 
-        let materials =
-            self.prepare_material_context_with_mode(material_set, &offline_params, &decoded, true, None)?;
+        let materials = self.prepare_material_context_with_mode(
+            material_set,
+            &offline_params,
+            &decoded,
+            true,
+            None,
+        )?;
         let ibl_bind_group = self.prepare_ibl_bind_group(env_maps)?;
         let height_curve_lut_uploaded = if offline_params.height_curve_mode.as_str() == "lut" {
             offline_params
@@ -1632,6 +1637,7 @@ impl TerrainRenderer {
         water_mask: Option<PyReadonlyArray2<'py, f32>>,
         jitter_sequence_samples: Option<u32>,
     ) -> PyResult<()> {
+        self.check_gpu_generation()?;
         if self
             .scene
             .offline_session_active()
@@ -1667,7 +1673,9 @@ impl TerrainRenderer {
                 water_mask,
                 jitter_sequence_samples,
             )
-            .map_err(|e| super::py_api::terrain_render_error("Failed to begin offline accumulation", e))?;
+            .map_err(|e| {
+                super::py_api::terrain_render_error("Failed to begin offline accumulation", e)
+            })?;
 
         let mut guard = self
             .scene
@@ -1684,6 +1692,7 @@ impl TerrainRenderer {
         py: Python<'_>,
         sample_count: u32,
     ) -> PyResult<Py<crate::OfflineBatchResult>> {
+        self.check_gpu_generation()?;
         if sample_count == 0 {
             return Err(PyValueError::new_err("sample_count must be >= 1"));
         }
@@ -1775,7 +1784,7 @@ impl TerrainRenderer {
         if drained {
             self.scene.store_render_timing(timing);
         }
-        self.scene.finish_certificate_capture(certificate_capture);
+        self.scene.finish_certificate_capture(certificate_capture)?;
         Py::new(
             py,
             crate::OfflineBatchResult::new(total_samples, start.elapsed().as_secs_f64() * 1000.0),
@@ -1788,6 +1797,7 @@ impl TerrainRenderer {
         target_variance: f32,
         tile_size: u32,
     ) -> PyResult<Py<crate::OfflineMetrics>> {
+        self.check_gpu_generation()?;
         let mut state = {
             let mut guard = self
                 .scene
@@ -1925,6 +1935,7 @@ impl TerrainRenderer {
         &mut self,
         py: Python<'py>,
     ) -> PyResult<(Py<crate::HdrFrame>, Py<crate::AovFrame>)> {
+        self.check_gpu_generation()?;
         let guard = self
             .scene
             .offline_state
@@ -2109,7 +2120,8 @@ impl TerrainRenderer {
             beauty_texture,
             out_width,
             out_height,
-        );
+        )
+        .with_gpu_generation(Some(self.gpu_generation.clone()));
         let aov_frame = crate::AovFrame::new(
             self.scene.device.clone(),
             self.scene.queue.clone(),
@@ -2124,7 +2136,8 @@ impl TerrainRenderer {
             None,
             out_width,
             out_height,
-        );
+        )
+        .with_gpu_generation(Some(self.gpu_generation.clone()));
         Ok((Py::new(py, hdr_frame)?, Py::new(py, aov_frame)?))
     }
 
@@ -2135,6 +2148,7 @@ impl TerrainRenderer {
         data: PyReadonlyArray3<'py, f32>,
         size: (u32, u32),
     ) -> PyResult<Py<crate::HdrFrame>> {
+        self.check_gpu_generation()?;
         if data.ndim() != 3 {
             return Err(PyValueError::new_err("data must be a 3D float32 array"));
         }
@@ -2173,7 +2187,8 @@ impl TerrainRenderer {
                 texture,
                 width,
                 height,
-            ),
+            )
+            .with_gpu_generation(Some(self.gpu_generation.clone())),
         )
     }
 
@@ -2183,6 +2198,8 @@ impl TerrainRenderer {
         py: Python<'py>,
         hdr_frame: &crate::HdrFrame,
     ) -> PyResult<Py<crate::Frame>> {
+        self.check_gpu_generation()?;
+        hdr_frame.check_gpu_generation()?;
         let (width, height) = hdr_frame.dimensions();
         let (operator_index, white_point, gamma) = {
             let guard = self
@@ -2240,7 +2257,8 @@ impl TerrainRenderer {
             width,
             height,
             OFFLINE_LDR_FORMAT,
-        );
+        )
+        .with_gpu_generation(Some(self.gpu_generation.clone()));
         self.end_offline_accumulation()?;
         Py::new(py, frame)
     }

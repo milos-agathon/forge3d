@@ -935,10 +935,8 @@ fn read_texture_pixels(
             depth_or_array_layers: 1,
         },
     );
-    queue.submit([enc.finish()]);
-    let slice = staging.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::Maintain::Wait);
+    let submission = queue.submit([enc.finish()]);
+    let slice = map_terrain_readback(device, &staging, submission)?;
     let out = {
         let data = slice.get_mapped_range();
         let mut rows = Vec::with_capacity((unpadded as usize) * (height as usize));
@@ -977,10 +975,8 @@ fn read_buffer(
         label: Some("hybrid-pt-terrain-buf-enc"),
     });
     enc.copy_buffer_to_buffer(buffer, 0, &staging, 0, size);
-    queue.submit([enc.finish()]);
-    let slice = staging.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::Maintain::Wait);
+    let submission = queue.submit([enc.finish()]);
+    let slice = map_terrain_readback(device, &staging, submission)?;
     let out = {
         let data = slice.get_mapped_range();
         data.to_vec()
@@ -988,6 +984,24 @@ fn read_buffer(
     staging.unmap();
     drop(staging);
     Ok(out)
+}
+
+pub(super) fn map_terrain_readback<'a>(
+    device: &wgpu::Device,
+    buffer: &'a wgpu::Buffer,
+    submission: wgpu::SubmissionIndex,
+) -> Result<wgpu::BufferSlice<'a>, RenderError> {
+    let slice = buffer.slice(..);
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = send.send(result);
+    });
+    device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+    receive
+        .try_recv()
+        .map_err(RenderError::readback)?
+        .map_err(RenderError::readback)?;
+    Ok(slice)
 }
 
 fn f16_bytes_to_rgb(data: &[u8], width: u32, height: u32) -> Vec<f32> {
@@ -1226,10 +1240,11 @@ impl HybridPathTracer {
         &self,
         desc: &TerrainReferenceDesc,
     ) -> Result<TerrainReferenceOutput, RenderError> {
+        self.context.check_handle()?;
         validate_desc(desc)?;
         if let Some(scene) = &desc.sdf_scene {
             let source = super::sdf_scene::specialize(scene)?;
-            return Self::new_with_source(source)?
+            return Self::new_with_source(source, Arc::clone(&self.context))?
                 .render_terrain_reference_inner(desc, None, None, None)
                 .map(|run| run.output);
         }
@@ -1238,6 +1253,7 @@ impl HybridPathTracer {
     }
 
     pub(crate) fn render_terrain_reference_recoverable(
+        context: Arc<GpuGeneration>,
         desc: &TerrainReferenceDesc,
         options: Option<TerrainCheckpointOptions>,
         on_frame: &mut OnFrame,
@@ -1252,7 +1268,7 @@ impl HybridPathTracer {
         let checkpoint = options
             .map(|options| TerrainCheckpoint::open(options, desc, &source))
             .transpose()?;
-        Self::new_with_source(source)?.render_terrain_reference_inner(
+        Self::new_with_source(source, context)?.render_terrain_reference_inner(
             desc,
             checkpoint,
             Some(on_frame),
@@ -1261,6 +1277,7 @@ impl HybridPathTracer {
     }
 
     pub(crate) fn render_terrain_reference_categorical(
+        context: Arc<GpuGeneration>,
         desc: &TerrainReferenceDesc,
         albedo: &TerrainCategoricalAlbedo,
     ) -> Result<(TerrainReferenceOutput, Vec<u32>), RenderError> {
@@ -1273,7 +1290,7 @@ impl HybridPathTracer {
             None => crate::shader_sources::hybrid_kernel(),
         };
         let categorical_source = crate::shader_sources::hybrid_categorical_terrain(source.clone(), albedo.unlit)?;
-        let run = Self::new_with_source(source)?
+        let run = Self::new_with_source(source, context)?
             .render_terrain_reference_inner(desc, None, None, Some((albedo, &categorical_source)))?;
         let indices = run.class_indices.ok_or_else(|| RenderError::Render("traced categorical class output is unavailable".into()))?;
         Ok((run.output, indices))
@@ -1286,8 +1303,10 @@ impl HybridPathTracer {
         mut on_frame: Option<&mut OnFrame>,
         categorical: Option<(&TerrainCategoricalAlbedo, &str)>,
     ) -> Result<TerrainReferenceRun, RenderError> {
-        let device = &try_ctx()?.device;
-        let queue = &try_ctx()?.queue;
+        let context = &self.context;
+        context.check_live()?;
+        let device = &context.device;
+        let queue = &context.queue;
         let (width, height) = (desc.width, desc.height);
         validate_desc(desc)?;
         let (exposure, sun_intensity, sun_color, env_intensity) = uploaded_radiometry(desc);
@@ -1368,7 +1387,7 @@ impl HybridPathTracer {
                 )
                 .map_err(|e| RenderError::Render(format!("mesh BVH build failed: {e}")))?;
                 let mut scene = HybridScene::mesh_only(vertices, idx.clone(), bvh);
-                scene.prepare_gpu_resources()?;
+                scene.upload_mesh_on(context)?;
                 scene
             }
             None => HybridScene::new(),
@@ -1716,7 +1735,7 @@ impl HybridPathTracer {
         ];
         bg1_entries.extend(
             hybrid_scene
-                .get_mesh_bind_entries()?
+                .get_mesh_bind_entries_on(context)?
                 .into_iter()
                 .enumerate()
                 .map(|(i, mut entry)| {
@@ -1949,7 +1968,8 @@ impl HybridPathTracer {
         // timing every accumulation frame would multiply the pass list);
         // when timestamp queries are unavailable the fallback below records
         // the same labels in the same order with 0.0.
-        let mut timing = crate::core::gpu_timing::OneShotTiming::for_current_device();
+        let mut timing =
+            crate::core::gpu_timing::OneShotTiming::for_device(device.clone(), queue.clone());
         // The checkpoint already passed the original geometry prepass. Its
         // scratch output is consumed only by new accumulation frames.
         if !start.converged {
@@ -2007,6 +2027,7 @@ impl HybridPathTracer {
             base.aov_flags = if base.frame_index == 0 { 0xFF } else { 0 };
         }
         while !converged && frames < desc.max_frames {
+            context.check_live()?;
             base.frame_index = frames;
             base.aov_flags = if frames == 0 { 0xFF } else { 0 };
             queue.write_buffer(&base_ubo, 0, bytemuck::bytes_of(&base));
@@ -2112,6 +2133,7 @@ impl HybridPathTracer {
             // tiles otherwise queue a whole convergence window of terrain
             // dispatches. The window still controls statistics readback below.
             device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+            context.check_live()?;
             frames += 1;
             frames_dispatched += 1;
 
@@ -2131,7 +2153,6 @@ impl HybridPathTracer {
                 converged = frames >= desc.min_frames && variance < desc.variance_threshold;
             }
             if let Some(on_frame) = on_frame.as_mut() {
-                try_ctx()?;
                 let progress = FrameProgress {
                     frames,
                     variance_at,
@@ -2146,6 +2167,7 @@ impl HybridPathTracer {
                     }
                 }
                 on_frame(progress, published)?;
+                context.check_live()?;
             }
         }
         if start.frames > 0 {
@@ -2216,7 +2238,8 @@ impl HybridPathTracer {
         // bind groups, reservoir reuse, and accumulation layout stay untouched.
         let mut aether_post_timing = None;
         if let Some(post) = aether_post.as_ref() {
-            let mut post_timing = crate::core::gpu_timing::OneShotTiming::for_current_device();
+            let mut post_timing =
+                crate::core::gpu_timing::OneShotTiming::for_device(device.clone(), queue.clone());
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("hybrid-pt-aether-post-encoder"),
             });
@@ -2394,6 +2417,7 @@ impl HybridPathTracer {
             }
         }
 
+        context.check_live()?;
         let variance = luminance_variance.iter().copied().fold(0.0f32, f32::max);
 
         Ok(TerrainReferenceRun {

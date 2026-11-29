@@ -30,7 +30,10 @@ pub(crate) fn vector_render_pick_map_py(
 
     // CENSOR F-04: live per-pass timing for the certificate; falls back to a
     // 0.0 pass record when TIMESTAMP_QUERY is not granted.
-    let mut timing = crate::core::gpu_timing::OneShotTiming::for_current_device();
+    let mut timing = crate::core::gpu_timing::OneShotTiming::for_device(
+        scene.device.clone(),
+        scene.queue.clone(),
+    );
     let pick_scope = timing.begin(&mut encoder, "vector.pick");
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -79,6 +82,7 @@ pub(crate) fn vector_render_pick_map_py(
     if !timing.record_into_certificate() {
         crate::core::certificate::record_pass("vector.pick", 0.0, 1);
     }
+    finish_vector_gpu(&scene.gpu)?;
     _certificate_capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(result)
@@ -252,6 +256,7 @@ pub(crate) fn vector_render_oit_and_pick_py(
             crate::core::certificate::record_pass("vector.oit.compose", 0.0, 1);
             crate::core::certificate::record_pass("vector.pick", 0.0, 1);
         }
+        finish_vector_gpu(&scene.gpu)?;
         _certificate_capture.finish();
         crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
         Ok((rgba, ids))

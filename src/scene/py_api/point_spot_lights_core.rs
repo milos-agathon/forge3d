@@ -7,7 +7,7 @@ impl Scene {
     #[pyo3(text_signature = "($self, max_lights=32)")]
     pub fn enable_point_spot_lights(&mut self, max_lights: Option<usize>) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         let max_lights = max_lights.unwrap_or(32);
         let renderer =
             crate::core::point_spot_lights::PointSpotLightRenderer::new(&g.device, max_lights)?;

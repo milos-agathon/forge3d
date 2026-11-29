@@ -5,6 +5,7 @@ use numpy::{PyReadonlyArray3, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
 pub(super) fn upload_atlas(
+    g: &crate::core::gpu::GpuContext,
     allocation_owner: &AllocationOwner,
     renderer: Option<&mut TextOverlayRenderer>,
     atlas: &pyo3::types::PyAny,
@@ -44,7 +45,6 @@ pub(super) fn upload_atlas(
             "channels=4 requires RGBA MSDF data with the scalar SDF in alpha",
         ));
     }
-    let g = crate::core::gpu::try_ctx()?;
     // Convert to RGBA8
     let mut rgba: Vec<u8> = Vec::with_capacity((h * w * 4) as usize);
     if c == 4 {

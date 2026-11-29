@@ -19,7 +19,7 @@ impl Scene {
             }
         };
 
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         let mut renderer = crate::core::clouds::CloudRenderer::new(
             &g.device,
             TEXTURE_FORMAT,

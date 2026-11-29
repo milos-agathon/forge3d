@@ -1,4 +1,4 @@
-use crate::core::gpu::{try_ctx, wait_for_device_idle, GpuContext};
+use crate::core::gpu::{try_ctx_generation, wait_for_device_idle, GpuContext, GpuGeneration};
 use crate::core::overlay_layer::OverlayLayer;
 use crate::core::resource_tracker::{
     tracked_create_buffer, tracked_create_buffer_init, TrackedBuffer, TrackedTexture,
@@ -50,7 +50,7 @@ fn initialized(
     .map_err(gpu_error)
 }
 
-fn scoped<T>(ctx: &GpuContext, operation: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+fn scoped<T>(ctx: &GpuGeneration, operation: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
     ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let result = operation();
@@ -59,12 +59,13 @@ fn scoped<T>(ctx: &GpuContext, operation: impl FnOnce() -> PyResult<T>) -> PyRes
     if let Some(error) = validation.or(memory) {
         return Err(gpu_error(error));
     }
-    try_ctx()?;
+    ctx.check_live()?;
     result
 }
 
 #[pyclass(module = "forge3d._forge3d", name = "_ResidentRasterRecipe")]
 pub(crate) struct ResidentRasterRecipe {
+    gpu_generation: Arc<GpuGeneration>,
     normalize: wgpu::ComputePipeline,
     classify: wgpu::ComputePipeline,
     inputs: Option<Inputs>,
@@ -149,7 +150,8 @@ fn submit(
 impl ResidentRasterRecipe {
     #[new]
     fn new() -> PyResult<Self> {
-        let ctx = try_ctx()?;
+        let gpu_generation = try_ctx_generation()?;
+        let ctx = gpu_generation.as_ref();
         if !crate::core::gpu::is_physical_proof_adapter(
             &ctx.adapter.get_info(),
             ctx.software_fallback,
@@ -182,6 +184,7 @@ impl ResidentRasterRecipe {
             ))
         })?;
         Ok(Self {
+            gpu_generation,
             normalize,
             classify,
             inputs: None,
@@ -205,7 +208,8 @@ impl ResidentRasterRecipe {
         }
         let [height, width] = [a.shape()[0], a.shape()[1]].map(|n| u32::try_from(n).unwrap_or(0));
         let pixels = u64::from(width) * u64::from(height);
-        let ctx = try_ctx()?;
+        let gpu = self.gpu_generation.checked_lease()?;
+        let ctx = gpu.as_ref();
         let limits = ctx.device.limits();
         if pixels == 0
             || pixels > u64::from(u32::MAX)
@@ -318,7 +322,8 @@ impl ResidentRasterRecipe {
         right: bool,
         digest: [u8; 32],
     ) -> PyResult<()> {
-        let ctx = try_ctx()?;
+        let gpu = self.gpu_generation.checked_lease()?;
+        let ctx = gpu.as_ref();
         let input = self
             .inputs
             .as_mut()
@@ -393,10 +398,10 @@ impl ResidentRasterRecipe {
     fn overlay(&self) -> PyResult<OverlayLayer> {
         let input = self.input()?;
         input.ready()?;
-        let ctx = try_ctx()?;
+        let ctx = &self.gpu_generation;
         let hash = input.hash.expect("checked by ready");
         let lut = ColormapLUT::from_raster_texture(&ctx.device, Arc::clone(&input.texture), hash);
-        Ok(OverlayLayer::from_raster_lut(lut, 1.0))
+        Ok(OverlayLayer::from_raster_lut(lut, 1.0, ctx.clone()))
     }
 
     fn sample(&mut self, row: u32, col: u32) -> PyResult<(Option<f32>, u32)> {
@@ -407,6 +412,7 @@ impl ResidentRasterRecipe {
             return Err(PyValueError::new_err("Sample is outside the raster grid"));
         }
         let result = readback(
+            &self.gpu_generation,
             &input.cells,
             (u64::from(row) * u64::from(width) + u64::from(col)) * 8,
             8,
@@ -421,7 +427,7 @@ impl ResidentRasterRecipe {
     fn counts(&mut self) -> PyResult<Vec<u32>> {
         let source = self.input()?.ready()?;
         let bytes = source.size();
-        let values = readback(source, 0, bytes)?;
+        let values = readback(&self.gpu_generation, source, 0, bytes)?;
         self.readback_bytes += bytes;
         Ok(values)
     }
@@ -430,18 +436,19 @@ impl ResidentRasterRecipe {
         let input = self.input()?;
         input.ready()?;
         let bytes = input.cells.size();
-        let values = readback(&input.cells, 0, bytes)?;
+        let values = readback(&self.gpu_generation, &input.cells, 0, bytes)?;
         self.readback_bytes += bytes;
         Ok(values.into_pyarray_bound(py))
     }
 
     fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let result = PyDict::new_bound(py);
+        let adapter = self.gpu_generation.adapter.get_info();
         result.set_item(
             "backend",
-            format!("{:?}", try_ctx()?.adapter.get_info().backend),
+            format!("{:?}", adapter.backend),
         )?;
-        result.set_item("adapter", try_ctx()?.adapter.get_info().name)?;
+        result.set_item("adapter", adapter.name)?;
         result.set_item("normalization_dispatches", self.normalization_dispatches)?;
         result.set_item("classification_dispatches", self.classification_dispatches)?;
         result.set_item("input_upload_bytes", self.input_upload_bytes)?;
@@ -453,14 +460,14 @@ impl ResidentRasterRecipe {
 
 impl ResidentRasterRecipe {
     fn input(&self) -> PyResult<&Inputs> {
+        self.gpu_generation.check_handle()?;
         self.inputs
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("Raster recipe has no inputs"))
     }
 }
 
-fn readback(source: &TrackedBuffer, offset: u64, size: u64) -> PyResult<Vec<u32>> {
-    let ctx = try_ctx()?;
+fn readback(ctx: &GpuGeneration, source: &TrackedBuffer, offset: u64, size: u64) -> PyResult<Vec<u32>> {
     scoped(ctx, || {
         let staging = buffer(
             ctx,

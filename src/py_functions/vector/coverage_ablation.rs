@@ -106,7 +106,8 @@ pub(crate) fn _vector_render_coverage_ablation_py(
 
     let capture =
         crate::core::certificate::begin_render_capture("_vector_render_coverage_ablation_py");
-    let (device, queue) = gpu_device_queue()?;
+    let gpu = crate::core::gpu::try_ctx_generation()?;
+    let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
     let (final_texture, final_view) = create_rgba_target(
         &device,
         "vf.Vector.LimesAblation.Final",
@@ -132,7 +133,8 @@ pub(crate) fn _vector_render_coverage_ablation_py(
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("vf.Vector.LimesAblation.Encoder"),
     });
-    let mut timing = crate::core::gpu_timing::OneShotTiming::for_current_device();
+    let mut timing =
+        crate::core::gpu_timing::OneShotTiming::for_device(device.clone(), queue.clone());
     let timing_scope = timing.begin(&mut encoder, "vector.coverage.ablation");
     let draw_count;
 
@@ -255,6 +257,7 @@ pub(crate) fn _vector_render_coverage_ablation_py(
     if !timing.record_into_certificate() {
         crate::core::certificate::record_pass("vector.coverage.ablation", 0.0, draw_count);
     }
+    finish_vector_gpu(&gpu)?;
     capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(rgba)

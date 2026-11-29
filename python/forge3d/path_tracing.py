@@ -1389,6 +1389,11 @@ def render_terrain_poster(
     native frames at that cadence. resume=True restores matching completed
     tiles and continues any in-flight tile from its saved frame.
 
+    After confirmed device loss, rendering reopens the same GPU adapter in
+    this process. Completed tiles are kept. The interrupted tile continues
+    from its last verified checkpoint or starts that tile again. Progress
+    callbacks may receive the retried frames again.
+
     on_progress uses the terrain callback convention. tile is the zero-based
     (column, row). tile_complete identifies the boundary after a tile has
     been assembled and its record has been published, if enabled.
@@ -1655,7 +1660,7 @@ def _render_poster_tiles(
                     stats.setdefault("resume_frame", 0)
                     dispatched = stats.setdefault("frames_dispatched", result["frames"])
                     frames_dispatched += dispatched
-                    resumed_tiles += int(resume_tile)
+                    resumed_tiles += int(stats["resumed"])
                     if receipt is not None:
                         checkpoint.save_tile(receipt, window, tile_rgba, stats)
                         if frame_path.exists():

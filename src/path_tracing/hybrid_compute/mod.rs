@@ -3,12 +3,13 @@
 // Extends the existing path tracing compute pipeline with hybrid scene support
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use half::f16;
 
 use crate::core::error::RenderError;
-use crate::core::gpu::{align_copy_bpr, try_ctx};
+use crate::core::gpu::{align_copy_bpr, try_ctx_generation, GpuGeneration};
 use crate::core::resource_tracker::{
     tracked_create_buffer, tracked_create_buffer_init, tracked_create_texture,
 };
@@ -43,11 +44,9 @@ pub use render_terrain::{CameraModel, TerrainReferenceDesc, TerrainReferenceOutp
 #[cfg(feature = "extension-module")]
 pub(crate) use terrain_categorical::TerrainCategoricalAlbedo;
 pub(crate) use terrain_checkpoint::{
-    checkpoint_runtime, FrameProgress, TerrainCheckpointOptions,
+    checkpoint_runtime, checkpoint_runtime_on, FrameProgress, TerrainCheckpointOptions,
 };
-pub use terrain_heightfield::{
-    AlbedoSampling, MinMaxPrecision, TerrainAlbedoMap, TerrainPtScene,
-};
+pub use terrain_heightfield::{AlbedoSampling, MinMaxPrecision, TerrainAlbedoMap, TerrainPtScene};
 
 /// Additional uniforms for hybrid traversal
 #[repr(C)]
@@ -159,6 +158,7 @@ impl Default for HybridTracerParams {
 
 /// Hybrid path tracer implementation
 pub struct HybridPathTracer {
+    context: Arc<GpuGeneration>,
     layouts: HybridBindGroupLayouts,
     pipeline: wgpu::ComputePipeline,
     /// Accumulating terrain-reference entry (`main_terrain`).

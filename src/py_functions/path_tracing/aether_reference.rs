@@ -56,22 +56,20 @@ pub(crate) fn hybrid_render_aether_spectral_reference(
 ) -> PyResult<Py<PyAny>> {
     use crate::path_tracing::hybrid_compute::{AetherSpectralReferenceDesc, HybridPathTracer};
     use numpy::PyArray1;
+    use std::sync::{Arc, Mutex};
 
-    // Pipeline/layout objects are immutable and belong to the process-lifetime
-    // global GPU device. Keep one reference tracer alive across calls: on
-    // Metal, destroying and recreating this large multi-entry pipeline graph
-    // caused later command buffers to complete without executing the selected
-    // entry point. Reusing the device-owned graph also matches the production
-    // renderer lifecycle while every dispatch still binds fresh resources.
-    static AETHER_REFERENCE_TRACER: once_cell::sync::OnceCell<HybridPathTracer> =
-        once_cell::sync::OnceCell::new();
+    // Keep the pipeline graph alive across dispatches on the same device. On
+    // Metal, recreating it between dispatches has caused command buffers to
+    // complete without executing the selected entry point.
+    static AETHER_REFERENCE_TRACER: Mutex<Option<(u64, Arc<HybridPathTracer>)>> =
+        Mutex::new(None);
 
     // The acceptance reference is intentionally recomputed; accepting the
     // keyword keeps the CENSOR/ANAMNESIS public render contract uniform.
     let _ = cache;
     let capture =
         crate::core::certificate::begin_render_capture("hybrid_render_aether_spectral_reference");
-    crate::core::gpu::try_ctx()?;
+    let context = crate::core::gpu::try_ctx_generation()?;
     let dem = heightmap.as_array();
     let (dem_height, dem_width) = (dem.shape()[0] as u32, dem.shape()[1] as u32);
     let vector = |key: &str, default: [f32; 3]| -> PyResult<[f32; 3]> {
@@ -116,7 +114,19 @@ pub(crate) fn hybrid_render_aether_spectral_reference(
         variance_threshold,
         collect_timing,
     };
-    let tracer = AETHER_REFERENCE_TRACER.get_or_try_init(HybridPathTracer::new)?;
+    let tracer = {
+        let mut cached = AETHER_REFERENCE_TRACER
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match cached.as_ref() {
+            Some((generation, tracer)) if *generation == context.number => Arc::clone(tracer),
+            _ => {
+                let tracer = Arc::new(HybridPathTracer::new_on(Arc::clone(&context))?);
+                *cached = Some((context.number, Arc::clone(&tracer)));
+                tracer
+            }
+        }
+    };
     let output = tracer.render_aether_spectral_reference(&desc)?;
     let result = PyDict::new_bound(py);
     let mean_xyz = PyArray1::<f32>::from_vec_bound(py, output.mean_xyz).reshape([
@@ -140,6 +150,7 @@ pub(crate) fn hybrid_render_aether_spectral_reference(
     result.set_item("environment", "black")?;
     result.set_item("wavelength_count", crate::core::atmosphere::NUM_WAVELENGTHS)?;
     result.set_item("max_depth", 6u32)?;
+    context.check_live()?;
     capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(result.into_py(py))

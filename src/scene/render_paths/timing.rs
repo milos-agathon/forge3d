@@ -9,10 +9,8 @@
 // produced it.
 
 impl Scene {
-    pub(super) fn record_terrain_shader_use() {
-        let label = if crate::core::gpu::ctx_if_initialized()
-            .is_some_and(|ctx| ctx.device.limits().max_bind_groups >= 6)
-        {
+    pub(super) fn record_terrain_shader_use(device: &wgpu::Device) {
+        let label = if device.limits().max_bind_groups >= 6 {
             "vf.Terrain.shader.full"
         } else {
             "vf.Terrain.shader.minimal"
@@ -38,8 +36,11 @@ impl Scene {
     pub(super) fn finish_certificate_capture(
         &self,
         capture: crate::core::certificate::RenderCaptureGuard,
-    ) {
+    ) -> pyo3::PyResult<()> {
+        self.gpu_generation.check_live()?;
+        crate::core::certificate::observe_gpu_generation(&self.gpu_generation, false);
         capture.finish();
+        Ok(())
     }
 
     /// Take the render-timing manager out of the scene, lazily constructing it
@@ -49,7 +50,7 @@ impl Scene {
     pub(super) fn take_render_timing(&self) -> Option<crate::core::gpu_timing::GpuTimingManager> {
         let mut guard = self.render_timing.lock().ok()?;
         if guard.is_none() {
-            let g = crate::core::gpu::ctx_if_initialized()?;
+            let g = self.gpu_generation.checked_lease().ok()?;
             if !g
                 .device
                 .features()

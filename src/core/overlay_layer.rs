@@ -15,6 +15,7 @@ pub(crate) enum OverlaySource {
     },
     Raster {
         lut: std::sync::Arc<crate::terrain::ColormapLUT>,
+        gpu_generation: std::sync::Arc<crate::core::gpu::GpuGeneration>,
     },
 }
 
@@ -81,7 +82,7 @@ impl OverlayLayer {
                 "rgba must have nonempty shape (height, width, 4)",
             ));
         }
-        let ctx = crate::core::gpu::try_ctx()?;
+        let ctx = crate::core::gpu::try_ctx_generation()?;
         let width =
             u32::try_from(shape[1]).map_err(|_| PyValueError::new_err("rgba width exceeds u32"))?;
         let height = u32::try_from(shape[0])
@@ -95,7 +96,8 @@ impl OverlayLayer {
             &data,
         )
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        Ok(Self::from_raster_lut(lut, strength))
+        ctx.check_live()?;
+        Ok(Self::from_raster_lut(lut, strength, ctx))
     }
 
     /// MapScene's categorical cells and display palette. Index 0 is nodata.
@@ -125,7 +127,10 @@ impl OverlayLayer {
                 "categorical history requires temporal sampling of a resident raster",
             ));
         }
-        let ctx = crate::core::gpu::try_ctx()?;
+        if let Some(frame) = &previous {
+            frame.check_gpu_generation()?;
+        }
+        let ctx = crate::core::gpu::try_ctx_generation()?;
         let palette = palette.as_array();
         let (entries, channels) = palette.dim();
         let limit = ctx.device.limits().max_texture_dimension_2d as usize;
@@ -169,7 +174,8 @@ impl OverlayLayer {
             });
         }
         lut.categorical = Some(categorical);
-        Ok(Self::from_raster_lut(lut, strength))
+        ctx.check_live()?;
+        Ok(Self::from_raster_lut(lut, strength, ctx))
     }
 
     /// Create an overlay sourced from a 1D colormap.
@@ -196,6 +202,7 @@ impl OverlayLayer {
         }
 
         let blend = parse_blend_mode(blend_mode)?;
+        colormap.gpu_generation.check_handle()?;
 
         Ok(Self {
             source: OverlaySource::Colormap {
@@ -237,7 +244,7 @@ impl OverlayLayer {
     pub fn kind(&self) -> &'static str {
         match &self.source {
             OverlaySource::Colormap { .. } => "Colormap1D",
-            OverlaySource::Raster { lut } if lut.categorical.is_some() => "CategoricalRaster",
+            OverlaySource::Raster { lut, .. } if lut.categorical.is_some() => "CategoricalRaster",
             OverlaySource::Raster { .. } => "RasterRGBA",
         }
     }
@@ -264,15 +271,27 @@ impl OverlayLayer {
 
 #[cfg(feature = "extension-module")]
 impl OverlayLayer {
-    pub(crate) fn from_raster_lut(lut: crate::terrain::ColormapLUT, strength: f32) -> Self {
+    pub(crate) fn from_raster_lut(
+        lut: crate::terrain::ColormapLUT,
+        strength: f32,
+        gpu_generation: std::sync::Arc<crate::core::gpu::GpuGeneration>,
+    ) -> Self {
         Self {
             source: OverlaySource::Raster {
                 lut: std::sync::Arc::new(lut),
+                gpu_generation,
             },
             strength,
             offset: 0.0,
             domain: (0.0, 1.0),
             blend_mode: OverlayBlendMode::Alpha,
+        }
+    }
+
+    pub(crate) fn check_gpu_generation(&self) -> crate::core::error::RenderResult<()> {
+        match &self.source {
+            OverlaySource::Colormap { colormap } => colormap.gpu_generation.check_handle(),
+            OverlaySource::Raster { gpu_generation, .. } => gpu_generation.check_handle(),
         }
     }
 
@@ -293,7 +312,7 @@ impl OverlayLayer {
 
     pub(crate) fn raster_lut(&self) -> Option<std::sync::Arc<crate::terrain::ColormapLUT>> {
         match &self.source {
-            OverlaySource::Raster { lut } => Some(lut.clone()),
+            OverlaySource::Raster { lut, .. } => Some(lut.clone()),
             _ => None,
         }
     }

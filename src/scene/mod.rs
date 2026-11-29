@@ -50,6 +50,7 @@ struct SceneAtmosphereState {
     pyclass(module = "forge3d._forge3d", name = "Scene")
 )]
 pub struct Scene {
+    gpu_generation: std::sync::Arc<crate::core::gpu::GpuGeneration>,
     width: u32,
     height: u32,
     grid: u32,

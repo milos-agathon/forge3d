@@ -201,45 +201,47 @@ pub(crate) fn render_brdf_tile_impl<'py>(
     };
 
     let certificate_capture = crate::core::certificate::begin_render_capture("render_brdf_tile");
-    let ctx = crate::core::gpu::try_ctx()?;
-    let buffer = crate::offscreen::brdf_tile::render_brdf_tile_with_overrides(
-        ctx.device.as_ref(),
-        ctx.queue.as_ref(),
-        model_u32,
-        roughness,
-        width,
-        height,
-        ndf_only,
-        g_only,
-        dfg_only,
-        spec_only,
-        roughness_visualize,
-        exposure,
-        light_intensity,
-        [base_color.0, base_color.1, base_color.2],
-        clearcoat,
-        clearcoat_roughness,
-        sheen,
-        sheen_tint,
-        specular_tint,
-        debug_dot_products,
-        debug_lambert_only,
-        debug_diffuse_only,
-        debug_d,
-        debug_spec_no_nl,
-        debug_energy,
-        debug_angle_sweep,
-        debug_angle_component,
-        debug_no_srgb,
-        output_mode,
-        metallic_override,
-        wi3_debug_mode,
-        wi3_debug_roughness,
-        sphere_sectors,
-        sphere_stacks,
-        &overrides,
-    )
-    .map_err(|e| PyRuntimeError::new_err(format!("Failed to render BRDF tile: {}", e)))?;
+    let ctx = crate::core::gpu::try_ctx_generation()?;
+    let buffer = ctx.run_on_live_device(|| {
+        crate::offscreen::brdf_tile::render_brdf_tile_with_overrides(
+            ctx.device.as_ref(),
+            ctx.queue.as_ref(),
+            model_u32,
+            roughness,
+            width,
+            height,
+            ndf_only,
+            g_only,
+            dfg_only,
+            spec_only,
+            roughness_visualize,
+            exposure,
+            light_intensity,
+            [base_color.0, base_color.1, base_color.2],
+            clearcoat,
+            clearcoat_roughness,
+            sheen,
+            sheen_tint,
+            specular_tint,
+            debug_dot_products,
+            debug_lambert_only,
+            debug_diffuse_only,
+            debug_d,
+            debug_spec_no_nl,
+            debug_energy,
+            debug_angle_sweep,
+            debug_angle_component,
+            debug_no_srgb,
+            output_mode,
+            metallic_override,
+            wi3_debug_mode,
+            wi3_debug_roughness,
+            sphere_sectors,
+            sphere_stacks,
+            &overrides,
+        )
+        .map_err(|e| PyRuntimeError::new_err(format!("Failed to render BRDF tile: {}", e)))
+    })?;
 
     let expected_size = (height * width * 4) as usize;
     if buffer.len() != expected_size {
@@ -258,6 +260,7 @@ pub(crate) fn render_brdf_tile_impl<'py>(
     // The `brdf.tile` pass (live gpu_ms) and `brdf_tile.shader` use are
     // recorded inside `offscreen::brdf_tile::render_brdf_tile` at the point
     // where the pipeline actually executes.
+    crate::core::certificate::observe_gpu_generation(&ctx, false);
     certificate_capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate)?;
 

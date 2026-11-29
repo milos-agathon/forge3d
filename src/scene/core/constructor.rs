@@ -8,7 +8,7 @@ impl Scene {
         let allocation_owner = crate::core::resource_tracker::AllocationOwner::new();
         let _allocation_scope = allocation_owner.activate();
         let grid = grid.unwrap_or(128).max(2);
-        let g = crate::core::gpu::try_ctx()?;
+        let g = crate::core::gpu::try_ctx_generation()?;
 
         let sample_count = 1;
         let (color, color_view) = create_color_texture(&g.device, width, height)?;
@@ -151,7 +151,9 @@ impl Scene {
         text3d_renderer.set_light_dir([0.5, 1.0, 0.3]);
         text3d_renderer.upload_uniforms(&g.queue);
 
+        g.check_handle()?;
         Ok(Self {
+            gpu_generation: g.clone(),
             width,
             height,
             grid,

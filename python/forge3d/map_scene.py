@@ -16,7 +16,6 @@ import threading
 import time
 import warnings
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 
@@ -2119,7 +2118,9 @@ def _frame_to_rgba(frame: Any, output: "OutputSpec", *, pixel_centres: bool = Fa
     return np.ascontiguousarray(rgba)
 
 
-@lru_cache(maxsize=1)
+_TERRAIN_PROBE_SUCCEEDED = threading.Event()
+
+
 def _terrain_renderer_runtime_available() -> bool:
     if (
         os.environ.get("GITHUB_ACTIONS") == "true"
@@ -2127,6 +2128,9 @@ def _terrain_renderer_runtime_available() -> bool:
         and os.environ.get("FORGE3D_ALLOW_HOSTED_WINDOWS_TERRAIN") != "1"
     ):
         return False
+
+    if _TERRAIN_PROBE_SUCCEEDED.is_set():
+        return True
 
     try:
         import forge3d as f3d
@@ -2166,7 +2170,11 @@ def _terrain_renderer_runtime_available() -> bool:
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return result.returncode == 0
+    if result.returncode != 0:
+        return False
+    # A lost device or timed-out probe can recover on the next request.
+    _TERRAIN_PROBE_SUCCEEDED.set()
+    return True
 
 
 class _TerrainRenderResources:
@@ -2183,25 +2191,40 @@ class _TerrainRenderResources:
     """
 
     def __init__(self, f3d: Any) -> None:
+        from ._anamnesis_scene import _gpu_error_epoch
+
         self._f3d = f3d
+        self._gpu_epoch = _gpu_error_epoch()
         self._session = None
         self._renderer = None
         self.material_set = f3d.MaterialSet.terrain_default()
         self._ibl_cache: dict[Any, Any] = {}
 
+    def _discard_invalid_gpu_resources(self) -> None:
+        from ._anamnesis_scene import _gpu_error_epoch
+
+        epoch = _gpu_error_epoch()
+        if epoch != self._gpu_epoch:
+            self._renderer = None
+            self._session = None
+            self._gpu_epoch = epoch
+
     @property
     def session(self) -> Any:
+        self._discard_invalid_gpu_resources()
         if self._session is None:
             self._session = self._f3d.Session(window=False)
         return self._session
 
     @property
     def renderer(self) -> Any:
+        self._discard_invalid_gpu_resources()
         if self._renderer is None:
             self._renderer = self._f3d.TerrainRenderer(self.session)
         return self._renderer
 
     def anamnesis_resource_fingerprint(self, environment: Any, *, context_ready: Any = None) -> bytes | None:
+        self._discard_invalid_gpu_resources()
         if self._renderer is None:
             return self._f3d.TerrainRenderer._anamnesis_default_resource_fingerprint(
                 self.material_set, environment, context_ready,

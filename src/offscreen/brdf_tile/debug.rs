@@ -3,12 +3,14 @@ use std::sync::Once;
 use super::request::PreparedBrdfTileRequest;
 use crate::core::resource_tracker::tracked_create_buffer;
 
-pub(super) fn log_gpu_info_once() {
+pub(super) fn log_gpu_info_once(device: &wgpu::Device) {
     static LOG_GPU_INFO: Once = Once::new();
     LOG_GPU_INFO.call_once(|| {
         // Logging-only diagnostic: skip quietly if the context is unavailable
         // rather than forcing acquisition here.
-        let Ok(gpu_ctx) = crate::core::gpu::try_ctx() else {
+        let Some(gpu_ctx) = crate::core::gpu::current_generation()
+            .filter(|gpu| std::ptr::eq(gpu.device.as_ref(), device))
+        else {
             return;
         };
         let adapter_info = gpu_ctx.adapter.get_info();

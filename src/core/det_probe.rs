@@ -50,11 +50,10 @@ pub const EXPECTED_DET_RASTER_SHA256: &str =
 
 /// Run the canary on the active GPU context. Returns `(raw_bytes, sha256_hex)`.
 ///
-/// Requires an initialized GPU context (`try_ctx()`); callers are expected to
-/// run under deterministic mode with the backend already pinned.
+/// Callers are expected to run under deterministic mode with the backend pinned.
 pub fn run_det_probe() -> RenderResult<(Vec<u8>, String)> {
-    let ctx = crate::core::gpu::try_ctx()?;
-    run_det_probe_on(ctx.device.as_ref(), ctx.queue.as_ref())
+    let ctx = crate::core::gpu::try_ctx_generation()?;
+    ctx.run_on_live_device(|| run_det_probe_on(&ctx.device, &ctx.queue))
 }
 
 /// `run_det_probe` on an explicit device/queue, so the deterministic-mode
@@ -182,8 +181,8 @@ pub(crate) fn run_det_probe_on(
 /// 1024 is already a multiple of 256), so the hash is comparable across
 /// implementations and sensitive to single-ULP differences.
 pub fn run_det_raster() -> RenderResult<(Vec<u8>, String)> {
-    let ctx = crate::core::gpu::try_ctx()?;
-    run_det_raster_on(ctx.device.as_ref(), ctx.queue.as_ref())
+    let ctx = crate::core::gpu::try_ctx_generation()?;
+    ctx.run_on_live_device(|| run_det_raster_on(&ctx.device, &ctx.queue))
 }
 
 /// `run_det_raster` on an explicit device/queue (see [`run_det_probe_on`]).

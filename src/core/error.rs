@@ -47,6 +47,9 @@ pyo3::create_exception!(
 impl RenderError {
     /// Convert RenderError to PyErr with categorized prefixes
     pub fn to_py_err(self) -> PyErr {
+        if let Some(code) = self.device_code() {
+            return Self::coded_py_err(code, &self);
+        }
         // Typed exception mappings for the memory-budget and degraded-capability
         // paths so Python callers can catch them precisely.
         #[cfg(feature = "extension-module")]
@@ -74,6 +77,29 @@ impl RenderError {
     /// Convenience constructors for common error types
     pub fn device<T: ToString>(msg: T) -> Self {
         RenderError::Device(msg.to_string())
+    }
+
+    pub(crate) fn device_coded(code: &str, message: impl std::fmt::Display) -> Self {
+        Self::device(format!("{code}: {message}"))
+    }
+
+    pub(crate) fn device_code(&self) -> Option<&str> {
+        let Self::Device(message) = self else {
+            return None;
+        };
+        let (code, _) = message.split_once(": ")?;
+        matches!(
+            code,
+            "device_lost" | "stale_device_generation" | "device_recovery_adapter_changed"
+        )
+        .then_some(code)
+    }
+
+    pub(crate) fn coded_py_err(code: &str, render_error: &Self) -> PyErr {
+        let error = PyRuntimeError::new_err(render_error.to_string());
+        Python::with_gil(|py| error.value_bound(py).setattr("code", code))
+            .expect("RuntimeError supports attributes");
+        error
     }
 
     pub fn upload<T: ToString>(msg: T) -> Self {

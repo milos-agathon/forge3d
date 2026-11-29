@@ -1,4 +1,6 @@
 use crate::core::error::RenderError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::core::gpu::{GpuGeneration, GpuHandleGeneration};
 use crate::core::memory_tracker::{calculate_texture_size, global_tracker, is_host_visible_usage};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -112,6 +114,19 @@ pub fn register_buffer(size: u64, usage: BufferUsages) -> Result<ResourceHandle,
 #[track_caller]
 pub fn register_texture(width: u32, height: u32, format: TextureFormat) -> ResourceHandle {
     register_texture_bytes(calculate_texture_size(width, height, format))
+}
+
+/// Register a texture under its persistent certificate label while retaining
+/// the current source location in the allocation ledger.
+#[track_caller]
+pub(crate) fn register_texture_labeled(
+    label: &str,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+) -> ResourceHandle {
+    let size = calculate_texture_size(width, height, format);
+    register_texture_with_ledger(size, label.to_owned(), caller_label())
 }
 
 /// Register an exactly sized texture allocation.
@@ -255,6 +270,7 @@ struct OwnerGroupState {
     by_label: BTreeMap<String, u64>,
 }
 
+#[derive(Clone)]
 struct LedgerCapture {
     ids: HashSet<u64>,
     current_host_visible: u64,
@@ -781,6 +797,40 @@ pub fn extend_ledger_capture(owner_ids: &[u64]) {
     ledger().extend_capture(owner_ids);
 }
 
+/// Save the active render's accounting so a failed tile can be discarded.
+#[cfg(all(feature = "extension-module", not(target_arch = "wasm32")))]
+pub(crate) fn ledger_capture_savepoint() -> impl FnOnce() {
+    let ledger = ledger();
+    let thread = thread::current().id();
+    let entries = ledger.entries.lock().unwrap_or_else(|p| p.into_inner());
+    let saved = ledger
+        .captures
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&thread)
+        .cloned();
+    let live_at_start: Vec<_> = saved
+        .iter()
+        .flat_map(|capture| &capture.ids)
+        .filter_map(|id| entries.get(id).map(|entry| (*id, entry.clone())))
+        .collect();
+    move || {
+        if let Some(mut saved) = saved {
+            let entries = ledger.entries.lock().unwrap_or_else(|p| p.into_inner());
+            for (id, entry) in live_at_start {
+                if !entries.contains_key(&id) {
+                    saved.remove(id, &entry);
+                }
+            }
+            ledger
+                .captures
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(thread, saved);
+        }
+    }
+}
+
 /// CENSOR audit F-07: cross-channel accounting invariant.
 ///
 /// Every `ResourceHandle` updates both the ledger and the registry's exact
@@ -898,9 +948,30 @@ pub fn ledger_top_consumers_string(n: usize) -> String {
 pub struct TrackedBuffer {
     inner: wgpu::Buffer,
     _registry: ResourceHandle,
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_generation: Option<std::sync::Arc<GpuHandleGeneration>>,
 }
 
 impl TrackedBuffer {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_gpu_generation(mut self, context: &GpuGeneration) -> Self {
+        self.gpu_generation = Some(context.handles.clone());
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn gpu_generation(&self) -> Option<&GpuHandleGeneration> {
+        self.gpu_generation.as_deref()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn check_gpu_generation(&self) -> Result<(), RenderError> {
+        match &self.gpu_generation {
+            Some(generation) => generation.check_handle(),
+            None => Ok(()),
+        }
+    }
+
     /// Explicit accessor for the wrapped buffer (equivalent to `&*self`).
     pub fn inner(&self) -> &wgpu::Buffer {
         &self.inner
@@ -974,6 +1045,8 @@ pub fn tracked_create_buffer(
     Ok(TrackedBuffer {
         inner: buffer,
         _registry: registry,
+        #[cfg(not(target_arch = "wasm32"))]
+        gpu_generation: None,
     })
 }
 
@@ -999,6 +1072,8 @@ pub fn tracked_create_buffer_init(
     Ok(TrackedBuffer {
         inner: buffer,
         _registry: registry,
+        #[cfg(not(target_arch = "wasm32"))]
+        gpu_generation: None,
     })
 }
 

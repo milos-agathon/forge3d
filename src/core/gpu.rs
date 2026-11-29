@@ -4,7 +4,8 @@
 // RELEVANT FILES: src/vector/polygon.rs, src/vector/point.rs, src/vector/line.rs, src/vector/gpu_extrusion.rs
 use crate::core::error::{RenderError, RenderResult};
 use once_cell::sync::OnceCell;
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub struct GpuContext {
     pub instance: Arc<wgpu::Instance>,
@@ -21,25 +22,256 @@ pub struct GpuContext {
     pub dx12_compiler: &'static str,
 }
 
-static CTX: OnceCell<GpuContext> = OnceCell::new();
+/// An owned lease on the GPU context for one device generation.
+///
+/// Cloning the lease retains the same device. Keep the lease while working with
+/// resources created on this device, and check it before reusing those resources
+/// in a later operation.
+#[derive(Clone)]
+pub struct GpuContextLease(Arc<GpuGeneration>);
 
-/// Set once the GPU context becomes unusable (device lost). Every subsequent
-/// [`try_ctx`] call fails loudly with this reason rather than handing back a
-/// dead device and letting callers hit undefined behavior.
+impl GpuContextLease {
+    /// The generation number of the device held by this lease.
+    pub fn generation(&self) -> u64 {
+        self.0.number
+    }
+
+    /// Return a `stale_device_generation` error once this device has been lost.
+    ///
+    /// After loss, acquire a new lease with [`try_ctx`] and recreate GPU
+    /// resources from their CPU inputs.
+    pub fn check_live(&self) -> RenderResult<()> {
+        self.0.check_handle()
+    }
+}
+
+impl Deref for GpuContextLease {
+    type Target = GpuContext;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.context
+    }
+}
+
+static CTX: Mutex<Option<Arc<GpuGeneration>>> = Mutex::new(None);
+// The legacy borrowed lookup can retain one device.
+static BORROWED_CTX: OnceCell<Arc<GpuGeneration>> = OnceCell::new();
+
+/// An explicit poison request has no evidence of a recoverable device loss.
 static POISONED: OnceCell<String> = OnceCell::new();
 
-/// Mark the global GPU context as poisoned. Called from the device-lost
-/// callback; idempotent (first reason wins).
+/// Mark the global GPU context as unusable for a reason supplied by the caller.
 pub fn poison_context(reason: String) {
     let _ = POISONED.set(reason);
 }
 
-/// The already-initialized GPU context, if one exists, WITHOUT forcing lazy
-/// initialization. Certificate assembly and other observers use this to read
-/// adapter/capability state only when a render has already brought the context
-/// up — they must never spin up a GPU as a side effect.
+#[derive(Clone, Debug)]
+pub(crate) struct DeviceLoss {
+    pub(crate) reason: String,
+    pub(crate) detail: String,
+}
+
+// Bindings can borrow their generation's dummy storage without pinning the device.
+#[derive(Debug)]
+pub(crate) struct GpuHandleGeneration {
+    number: u64,
+    loss: Arc<OnceCell<DeviceLoss>>,
+    device: std::sync::Weak<wgpu::Device>,
+    pub(crate) hybrid_dummy_storage: OnceCell<crate::core::resource_tracker::TrackedBuffer>,
+}
+
+impl GpuHandleGeneration {
+    pub(crate) fn check_handle(&self) -> RenderResult<()> {
+        check_gpu_handle(self.number, &self.loss)
+    }
+
+    pub(crate) fn device(&self) -> RenderResult<Arc<wgpu::Device>> {
+        self.check_handle()?;
+        self.device.upgrade().ok_or_else(|| {
+            RenderError::device_coded(
+                "stale_device_generation",
+                format!("GPU generation {} has been released", self.number),
+            )
+        })
+    }
+}
+
+fn check_gpu_handle(number: u64, loss: &OnceCell<DeviceLoss>) -> RenderResult<()> {
+    if loss.get().is_some() {
+        return Err(RenderError::device_coded(
+            "stale_device_generation",
+            format!("the handle belongs to lost GPU generation {number}"),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+enum RecoveryRecord {
+    Available,
+    Reserved,
+    Reported,
+}
+
+pub(crate) struct GpuGeneration {
+    context: GpuContext,
+    pub(crate) number: u64,
+    loss: Arc<OnceCell<DeviceLoss>>,
+    recovery: Option<(u64, DeviceLoss)>,
+    recovery_record: Mutex<RecoveryRecord>,
+    pub(crate) dd_capability: OnceCell<Result<crate::core::dd::DdSelftestReport, String>>,
+    pub(crate) handles: Arc<GpuHandleGeneration>,
+    #[cfg(feature = "resurgam-test-hooks")]
+    pub(crate) deterministic_canaries_passed: bool,
+}
+
+impl Deref for GpuGeneration {
+    type Target = GpuContext;
+
+    fn deref(&self) -> &GpuContext {
+        &self.context
+    }
+}
+
+impl GpuGeneration {
+    pub(crate) fn loss(&self) -> Option<&DeviceLoss> {
+        self.loss.get()
+    }
+
+    pub(crate) fn check_live(&self) -> RenderResult<()> {
+        if let Some(loss) = self.loss() {
+            return Err(RenderError::device_coded(
+                "device_lost",
+                format!(
+                    "generation {} ({}): {}",
+                    self.number, loss.reason, loss.detail
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_handle(&self) -> RenderResult<()> {
+        check_gpu_handle(self.number, &self.loss)
+    }
+
+    pub(crate) fn checked_lease(self: &Arc<Self>) -> RenderResult<Arc<Self>> {
+        self.check_handle()?;
+        Ok(self.capture_lease())
+    }
+
+    fn capture_lease(self: &Arc<Self>) -> Arc<Self> {
+        crate::core::certificate::observe_gpu_generation(self, false);
+        Arc::clone(self)
+    }
+
+    pub(crate) fn reserve_recovery(&self) -> bool {
+        if self.recovery.is_none() {
+            return false;
+        }
+        let mut record = self.recovery_record.lock().unwrap_or_else(|e| e.into_inner());
+        if *record != RecoveryRecord::Available {
+            return false;
+        }
+        *record = RecoveryRecord::Reserved;
+        true
+    }
+
+    pub(crate) fn release_recovery(&self) {
+        let mut record = self.recovery_record.lock().unwrap_or_else(|e| e.into_inner());
+        if *record == RecoveryRecord::Reserved {
+            *record = RecoveryRecord::Available;
+        }
+    }
+
+    pub(crate) fn publish_recovery(
+        &self,
+        reserved: bool,
+        observed_transition: bool,
+    ) -> Option<(u64, &DeviceLoss, String)> {
+        let (previous, loss) = self.recovery.as_ref()?;
+        let mut record = self.recovery_record.lock().unwrap_or_else(|e| e.into_inner());
+        if !reserved && !observed_transition && *record != RecoveryRecord::Available {
+            return None;
+        }
+        *record = RecoveryRecord::Reported;
+        drop(record);
+        Some((*previous, loss, self.recovery_detail()))
+    }
+
+    fn recovery_detail(&self) -> String {
+        let info = self.adapter.get_info();
+        format!(
+            "{} ({:?}), vendor {}, device {}, driver {} {}, identity {:?}",
+            info.name, info.backend, info.vendor, info.device, info.driver, info.driver_info,
+            physical_adapter_identity(&self.adapter),
+        )
+    }
+
+    /// wgpu 0.19 forwards a HAL device-loss error from submit/poll as a fatal
+    /// panic without invoking its loss callback. Recognize the exact upstream
+    /// DeviceError::Lost cause, or a callback already observed on this device.
+    /// All other panics retain their original behavior.
+    pub(crate) fn run_on_live_device<T, E: From<RenderError>>(
+        &self,
+        render: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.check_live()?;
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(render)) {
+            Ok(result) => result,
+            Err(panic) => {
+                let message = panic.downcast_ref::<String>().map(String::as_str);
+                if let Some(message) = message.filter(|message| {
+                    message.starts_with("Error in Queue::submit:")
+                        || message.starts_with("Error in Device::poll:")
+                }) {
+                    if is_driver_device_loss(message)
+                    {
+                        record_loss(&self.loss, self.number, "Unknown", message);
+                    }
+                    self.check_live()?;
+                }
+                std::panic::resume_unwind(panic);
+            }
+        };
+        self.check_live()?;
+        result
+    }
+}
+
+fn lock_generation() -> MutexGuard<'static, Option<Arc<GpuGeneration>>> {
+    CTX.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+pub(crate) fn current_generation() -> Option<Arc<GpuGeneration>> {
+    lock_generation().clone()
+}
+
+fn record_loss(slot: &OnceCell<DeviceLoss>, generation: u64, reason: &str, detail: &str) {
+    slot.get_or_init(|| {
+        let loss = DeviceLoss {
+            reason: reason.to_owned(),
+            detail: detail.to_owned(),
+        };
+        crate::core::degradation::record_process_degradation(
+            "device_lost",
+            &generation.to_string(),
+            &format!("{reason}: {detail}"),
+        );
+        loss
+    });
+}
+
+fn is_driver_device_loss(message: &str) -> bool {
+    message.lines().any(|line| line.trim() == "Parent device is lost")
+}
+
+/// Peek at the live context through the borrowed API without initializing a
+/// device. The borrowed context is unavailable after its loss.
 pub fn ctx_if_initialized() -> Option<&'static GpuContext> {
-    CTX.get()
+    let current = current_generation()?;
+    let borrowed = BORROWED_CTX.get_or_init(|| Arc::clone(&current));
+    (borrowed.number == current.number && borrowed.loss().is_none()).then_some(&borrowed.context)
 }
 
 /// Block until every submission on `device` has actually completed.
@@ -87,15 +319,13 @@ fn device_is_gl(device: &wgpu::Device) -> bool {
 /// forcing initialization), so callers can decide whether a backend pin can
 /// still be honored via `WGPU_BACKENDS`.
 pub fn active_backend() -> Option<String> {
-    CTX.get()
-        .map(|c| format!("{:?}", c.adapter.get_info().backend).to_lowercase())
+    current_generation().map(|c| format!("{:?}", c.adapter.get_info().backend).to_lowercase())
 }
 
 /// Adapter that owns the initialized global render context, if any.
 #[cfg(feature = "extension-module")]
 pub(crate) fn active_adapter_info() -> Option<(wgpu::AdapterInfo, bool)> {
-    CTX.get()
-        .map(|c| (c.adapter.get_info(), c.software_fallback))
+    current_generation().map(|c| (c.adapter.get_info(), c.software_fallback))
 }
 
 /// TERRA-DETERMINATA: deterministic rendering mode.
@@ -290,38 +520,224 @@ fn backend_env_description() -> String {
     }
 }
 
-/// Fallible GPU context acquisition.
+/// Lease the current GPU context, initializing or replacing the device as needed.
 ///
 /// Tries a hardware adapter first; when none is available it retries with
 /// `force_fallback_adapter: true` so headless hosts can run on a software
-/// rasterizer (WARP on Windows, Mesa lavapipe on Linux). Only when even the
-/// software fallback is unavailable does this return `RenderError::Device`
-/// with remediation guidance — it never panics. Python-reachable entry points
-/// must use this (`?` converts to a catchable `RuntimeError`), not `ctx()`.
-pub fn try_ctx() -> RenderResult<&'static GpuContext> {
+/// rasterizer (WARP on Windows, Mesa lavapipe on Linux). Returns an error
+/// when there is no usable device. Following a device loss, the first successful
+/// acquisition creates a replacement and later acquisitions share it.
+pub fn try_ctx() -> RenderResult<GpuContextLease> {
+    try_ctx_generation().map(GpuContextLease)
+}
+
+/// Lease the live device for an operation that can rebuild its GPU resources.
+/// Only this holder recreates devices. Loss callbacks use their own cell and
+/// never lock the holder, including when a canary polls the new device.
+pub(crate) fn try_ctx_generation() -> RenderResult<Arc<GpuGeneration>> {
     if let Some(reason) = POISONED.get() {
         return Err(RenderError::device(format!(
             "GPU context poisoned: {reason}"
         )));
     }
-    CTX.get_or_try_init(|| {
-        let backends = backends_from_env()?;
-        let mut instance_desc = wgpu::InstanceDescriptor {
-            backends,
-            flags: instance_flags(backends),
-            ..Default::default()
-        };
-        let dx12_compiler = if deterministic_mode() {
-            "fxc"
-        } else {
-            "wgpu-default"
-        };
-        if deterministic_mode() {
-            // Pin HLSL codegen: FXC regardless of installed DXC DLLs (see
-            // deterministic_mode docs for the full fast-math policy).
-            instance_desc.dx12_shader_compiler = wgpu::Dx12Compiler::Fxc;
+    let mut current = lock_generation();
+    if let Some(live) = current.as_ref().filter(|ctx| ctx.loss().is_none()) {
+        return Ok(live.capture_lease());
+    }
+
+    let next = build_generation(current.as_deref())?;
+    next.check_live()?;
+    let next = Arc::new(next);
+    *current = Some(Arc::clone(&next));
+    if next.recovery.is_some() {
+        crate::core::degradation::record_process_degradation(
+            "device_recovered",
+            &next.number.to_string(),
+            &next.recovery_detail(),
+        );
+    }
+    Ok(next.capture_lease())
+}
+
+// wgpu 0.19 reports model IDs, which can match across two distinct cards.
+// Use the Vulkan 1.1 device ID query through wgpu's existing HAL. The small
+// pNext record mirrors VkPhysicalDeviceIDProperties from the Vulkan ABI.
+#[cfg(any(
+    windows,
+    all(unix, not(target_vendor = "apple"), not(target_os = "emscripten"))
+))]
+pub(crate) fn vulkan_device_identity(adapter: &wgpu::Adapter) -> Option<([u8; 16], [u8; 16])> {
+    #[repr(C)]
+    struct DeviceIdProperties {
+        s_type: i32,
+        p_next: *mut std::ffi::c_void,
+        device_uuid: [u8; 16],
+        driver_uuid: [u8; 16],
+        device_luid: [u8; 8],
+        device_node_mask: u32,
+        device_luid_valid: u32,
+    }
+
+    fn default_properties<Device, Properties: Default>(
+        _: unsafe extern "system" fn(Device, *mut Properties),
+    ) -> Properties {
+        Properties::default()
+    }
+
+    // SAFETY: the HAL borrow remains live inside the callback. The query
+    // writes only the Vulkan properties struct and its aligned pNext record.
+    // Neither their pointers nor any HAL handles are retained or destroyed.
+    unsafe {
+        adapter.as_hal::<wgpu::hal::api::Vulkan, _, _>(|raw| {
+            let raw = raw?;
+            let instance = raw.shared_instance();
+            const VK_API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
+            if instance.instance_api_version() < VK_API_VERSION_1_1 {
+                return None;
+            }
+            let query = instance
+                .raw_instance()
+                .fp_v1_1()
+                .get_physical_device_properties2;
+            let mut id = DeviceIdProperties {
+                s_type: 1_000_071_004, // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES
+                p_next: std::ptr::null_mut(),
+                device_uuid: [0; 16],
+                driver_uuid: [0; 16],
+                device_luid: [0; 8],
+                device_node_mask: 0,
+                device_luid_valid: 0,
+            };
+            let mut properties = default_properties(query);
+            properties.p_next = std::ptr::from_mut(&mut id).cast();
+            query(raw.raw_physical_device(), &mut properties);
+            (id.device_uuid != [0; 16] && id.driver_uuid != [0; 16])
+                .then_some((id.device_uuid, id.driver_uuid))
+        })
+    }
+}
+
+#[cfg(not(any(
+    windows,
+    all(unix, not(target_vendor = "apple"), not(target_os = "emscripten"))
+)))]
+pub(crate) fn vulkan_device_identity(_adapter: &wgpu::Adapter) -> Option<([u8; 16], [u8; 16])> {
+    None
+}
+
+fn create_instance(backends: wgpu::Backends, dx12_compiler: &str) -> Arc<wgpu::Instance> {
+    let mut desc = wgpu::InstanceDescriptor {
+        backends,
+        flags: instance_flags(backends),
+        ..Default::default()
+    };
+    if dx12_compiler == "fxc" {
+        desc.dx12_shader_compiler = wgpu::Dx12Compiler::Fxc;
+    }
+    Arc::new(wgpu::Instance::new(desc))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhysicalAdapterIdentity {
+    Vulkan([u8; 16], [u8; 16]),
+    #[cfg(windows)]
+    Dx12(u32, i32),
+}
+
+fn physical_adapter_identity(adapter: &wgpu::Adapter) -> Option<PhysicalAdapterIdentity> {
+    match adapter.get_info().backend {
+        wgpu::Backend::Vulkan => {
+            let (device, driver) = vulkan_device_identity(adapter)?;
+            Some(PhysicalAdapterIdentity::Vulkan(device, driver))
         }
-        let instance = Arc::new(wgpu::Instance::new(instance_desc));
+        #[cfg(windows)]
+        wgpu::Backend::Dx12 => {
+            // SAFETY: Use the DXGI adapter only within the HAL's borrowed callback.
+            // GetDesc2 initializes the descriptor on success and leaves the adapter owned by wgpu.
+            unsafe {
+                adapter.as_hal::<wgpu::hal::api::Dx12, _, _>(|adapter| {
+                    let raw = adapter?.raw_adapter().as_adapter2()?;
+                    let mut desc = std::mem::zeroed();
+                    if raw.GetDesc2(&mut desc) < 0 {
+                        return None;
+                    }
+                    let luid = desc.AdapterLuid;
+                    Some(PhysicalAdapterIdentity::Dx12(luid.LowPart, luid.HighPart))
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn reopen_adapter(previous: &GpuGeneration) -> RenderResult<(Arc<wgpu::Instance>, Arc<wgpu::Adapter>)> {
+    let info = previous.adapter.get_info();
+    let rejected = || {
+        RenderError::device_coded(
+            "device_recovery_adapter_changed",
+            format!(
+                "unable to verify the original {} ({:?}) adapter and driver for generation {}",
+                info.name, info.backend, previous.number
+            ),
+        )
+    };
+    // wgpu 0.19 exposes the device ID as the queue ID even though the two
+    // registries recycle IDs independently. A fresh instance keeps them aligned.
+    let identity = physical_adapter_identity(&previous.adapter).ok_or_else(rejected)?;
+    let backends = wgpu::Backends::from(info.backend);
+    let instance = create_instance(backends, previous.dx12_compiler);
+    let mut matches = instance
+        .enumerate_adapters(backends)
+        .into_iter()
+        .filter(|adapter| physical_adapter_identity(adapter) == Some(identity));
+    let adapter = matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .ok_or_else(rejected)?;
+    Ok((instance, Arc::new(adapter)))
+}
+
+pub(crate) fn allow_recovery_adapter_change() -> bool {
+    std::env::var("FORGE3D_ALLOW_RECOVERY_ADAPTER_CHANGE").as_deref() == Ok("1")
+}
+
+fn build_generation(previous: Option<&GpuGeneration>) -> RenderResult<GpuGeneration> {
+    let generation = previous.map_or(1, |ctx| ctx.number + 1);
+    let recovery = previous.and_then(|ctx| ctx.loss().cloned().map(|loss| (ctx.number, loss)));
+    let allow_adapter_change = allow_recovery_adapter_change();
+    let reopened = if let Some(previous) = previous {
+        let requested = requested_backend_from_env()?;
+        let active = previous.adapter.get_info().backend;
+        if let Some((requested, _, _)) = requested.filter(|request| request.2 != active) {
+            if !allow_adapter_change {
+                return Err(RenderError::device_coded(
+                    "device_recovery_adapter_changed",
+                    format!(
+                        "lost generation {} used {active:?}; requested {requested}",
+                        previous.number
+                    ),
+                ));
+            }
+            None
+        } else {
+            match reopen_adapter(previous) {
+                Ok((instance, adapter)) => Some((
+                    instance, adapter, previous.software_fallback, previous.dx12_compiler,
+                )),
+                Err(_) if allow_adapter_change => None,
+                Err(error) => return Err(error),
+            }
+        }
+    } else {
+        None
+    };
+    let (instance, adapter, mut software_fallback, dx12_compiler) = if let Some(reopened) = reopened {
+        reopened
+    } else {
+        let backends = backends_from_env()?;
+        // Pin HLSL codegen in deterministic mode (see deterministic_mode).
+        let dx12_compiler = if deterministic_mode() { "fxc" } else { "wgpu-default" };
+        let instance = create_instance(backends, dx12_compiler);
         let hardware = if deterministic_mode() {
             // Deterministic selection: enumerate every adapter the pinned
             // backend exposes and pick by a fixed order rather than the
@@ -367,7 +783,7 @@ pub fn try_ctx() -> RenderResult<&'static GpuContext> {
                 force_fallback_adapter: false,
             }))
         };
-        let (adapter, mut software_fallback) = match hardware {
+        let (adapter, software_fallback) = match hardware {
             Some(adapter) => (adapter, false),
             None => {
                 let fallback =
@@ -393,13 +809,21 @@ pub fn try_ctx() -> RenderResult<&'static GpuContext> {
             }
         };
 
-        let adapter_info = adapter.get_info();
-        if adapter_info.device_type == wgpu::DeviceType::Cpu {
-            software_fallback = true;
-        }
-        if software_fallback {
-            log::warn!(
-                "forge3d: no hardware GPU adapter found; using software fallback adapter \
+        (
+            instance,
+            Arc::new(adapter),
+            software_fallback,
+            dx12_compiler,
+        )
+    };
+
+    let adapter_info = adapter.get_info();
+    if adapter_info.device_type == wgpu::DeviceType::Cpu {
+        software_fallback = true;
+    }
+    if software_fallback {
+        log::warn!(
+            "forge3d: no hardware GPU adapter found; using software fallback adapter \
                  '{}' ({:?} backend). Rendering will be slow.",
                 adapter_info.name,
                 adapter_info.backend
@@ -444,9 +868,9 @@ pub fn try_ctx() -> RenderResult<&'static GpuContext> {
                     "FORGE3D_DETERMINISTIC: acquired adapter backend {actual:?} does not match \
                      the requested backend '{raw}'. The backend must be locked before any queue \
                      submission; refusing to continue nondeterministically."
-                )));
-            }
+            )));
         }
+    }
 
         // Respect the adapter's native limits instead of clamping to downlevel defaults
         // (which cap 2D textures at 2048 and break high-res renders).
@@ -512,27 +936,60 @@ pub fn try_ctx() -> RenderResult<&'static GpuContext> {
             }
         };
 
-        // Surface GPU errors that escape error scopes as recorded degradations
-        // instead of wgpu's default (which logs then panics on the poll thread).
-        device.on_uncaptured_error(Box::new(|e| {
-            crate::core::degradation::record_degradation(
-                "uncaptured_gpu_error",
-                "wgpu",
-                &format!("{e}"),
-            );
-            log::error!("wgpu uncaptured error: {e}");
-        }));
-        // On device loss, poison the context so later try_ctx() calls fail
-        // loudly rather than returning a dead device.
-        device.set_device_lost_callback(|reason, msg| {
-            crate::core::degradation::record_degradation(
-                "device_lost",
-                &format!("{reason:?}"),
-                &msg,
-            );
-            poison_context(format!("device lost ({reason:?}): {msg}"));
-        });
+    let loss = Arc::new(OnceCell::new());
+    let error_loss = Arc::clone(&loss);
+    // Surface errors that escape scopes without wgpu's default panic handler.
+    device.on_uncaptured_error(Box::new(move |error| {
+        let detail = error.to_string();
+        if is_driver_device_loss(&detail) {
+            record_loss(&error_loss, generation, "Unknown", &detail);
+        } else {
+            crate::core::degradation::record_degradation("uncaptured_gpu_error", "wgpu", &detail);
+        }
+        log::error!("wgpu uncaptured error: {detail}");
+    }));
+    let callback_loss = Arc::clone(&loss);
+    device.set_device_lost_callback(move |reason, msg| {
+        // wgpu-core 0.19 can report ordinary Device::drop as Unknown.
+        if matches!(reason, wgpu::DeviceLostReason::Unknown) && msg == "Device dropped." {
+            return;
+        }
+        if matches!(
+            reason,
+            wgpu::DeviceLostReason::Unknown | wgpu::DeviceLostReason::Destroyed
+        ) {
+            record_loss(&callback_loss, generation, &format!("{reason:?}"), &msg);
+        }
+    });
 
+    let check_determinism = deterministic_mode() && !deterministic_allow_software();
+    let device = Arc::new(device);
+    let handles = Arc::new(GpuHandleGeneration {
+        number: generation,
+        loss: Arc::clone(&loss),
+        device: Arc::downgrade(&device),
+        hybrid_dummy_storage: OnceCell::new(),
+    });
+    let context = GpuGeneration {
+        context: GpuContext {
+            instance,
+            device,
+            queue: Arc::new(queue),
+            adapter,
+            software_fallback,
+            capabilities,
+            dx12_compiler,
+        },
+        number: generation,
+        loss,
+        recovery,
+        recovery_record: Mutex::new(RecoveryRecord::Available),
+        dd_capability: OnceCell::new(),
+        handles,
+        #[cfg(feature = "resurgam-test-hooks")]
+        deterministic_canaries_passed: check_determinism,
+    };
+    context.run_on_live_device(|| {
         // TERRA-DETERMINATA canary gate: under deterministic mode the
         // compute and raster probes must reproduce their committed goldens on
         // THIS adapter before the context serves any work. A mismatch means
@@ -540,64 +997,54 @@ pub fn try_ctx() -> RenderResult<&'static GpuContext> {
         // refuse rather than render divergently. Adapters explicitly opted in
         // via FORGE3D_DETERMINISTIC_ALLOW_SOFTWARE are their own
         // non-comparable leg and skip the golden check.
-        if deterministic_mode() && !deterministic_allow_software() {
-            let probe_sha256 = crate::core::det_probe::run_det_probe_on(&device, &queue)
+        if check_determinism {
+            let probe_sha256 = crate::core::det_probe::run_det_probe_on(&context.device, &context.queue)
                 .map_err(|err| {
                     RenderError::device(format!(
                         "FORGE3D_DETERMINISTIC arithmetic canary failed on '{}' \
-                         ({:?} backend): {err}",
-                        adapter_info.name, adapter_info.backend,
-                    ))
-                })?
-                .1;
-            if probe_sha256 != crate::core::det_probe::EXPECTED_DET_PROBE_SHA256 {
-                return Err(RenderError::device(format!(
-                    "FORGE3D_DETERMINISTIC arithmetic canary mismatch on '{}' \
-                     ({:?} backend): probe_sha256 {probe_sha256} does not equal the \
-                     committed golden {}. This backend/driver computes different \
-                     bits than the pinned reference; refusing to run \
-                     nondeterministically.",
-                    adapter_info.name,
-                    adapter_info.backend,
-                    crate::core::det_probe::EXPECTED_DET_PROBE_SHA256,
-                )));
-            }
+                             ({:?} backend): {err}",
+                            adapter_info.name, adapter_info.backend,
+                        ))
+                    })?
+                    .1;
+                if probe_sha256 != crate::core::det_probe::EXPECTED_DET_PROBE_SHA256 {
+                    return Err(RenderError::device(format!(
+                        "FORGE3D_DETERMINISTIC arithmetic canary mismatch on '{}' \
+                         ({:?} backend): probe_sha256 {probe_sha256} does not equal the \
+                         committed golden {}. This backend/driver computes different \
+                         bits than the pinned reference; refusing to run \
+                         nondeterministically.",
+                        adapter_info.name,
+                        adapter_info.backend,
+                        crate::core::det_probe::EXPECTED_DET_PROBE_SHA256,
+                    )));
+                }
 
-            let raster_sha256 = crate::core::det_probe::run_det_raster_on(&device, &queue)
-                .map_err(|err| {
-                    RenderError::device(format!(
-                        "FORGE3D_DETERMINISTIC raster canary failed on '{}' \
-                         ({:?} backend): {err}",
-                        adapter_info.name, adapter_info.backend,
-                    ))
-                })?
-                .1;
-            if raster_sha256 != crate::core::det_probe::EXPECTED_DET_RASTER_SHA256 {
-                return Err(RenderError::device(format!(
-                    "FORGE3D_DETERMINISTIC raster canary mismatch on '{}' \
-                     ({:?} backend): raster_sha256 {raster_sha256} does not equal the \
-                     committed golden {}. This backend/driver rasterizes different \
-                     bits than the pinned reference; refusing to run \
-                     nondeterministically.",
+                let raster_sha256 = crate::core::det_probe::run_det_raster_on(&context.device, &context.queue)
+                    .map_err(|err| {
+                        RenderError::device(format!(
+                            "FORGE3D_DETERMINISTIC raster canary failed on '{}' \
+                             ({:?} backend): {err}",
+                            adapter_info.name, adapter_info.backend,
+                        ))
+                    })?
+                    .1;
+                if raster_sha256 != crate::core::det_probe::EXPECTED_DET_RASTER_SHA256 {
+                    return Err(RenderError::device(format!(
+                        "FORGE3D_DETERMINISTIC raster canary mismatch on '{}' \
+                         ({:?} backend): raster_sha256 {raster_sha256} does not equal the \
+                         committed golden {}. This backend/driver rasterizes different \
+                         bits than the pinned reference; refusing to run \
+                         nondeterministically.",
                     adapter_info.name,
                     adapter_info.backend,
                     crate::core::det_probe::EXPECTED_DET_RASTER_SHA256,
                 )));
             }
         }
-
-        let context = GpuContext {
-            instance,
-            device: Arc::new(device),
-            queue: Arc::new(queue),
-            adapter: Arc::new(adapter),
-            software_fallback,
-            capabilities,
-            dx12_compiler,
-        };
-        crate::core::dd::initialize_for_context(&context)?;
-        Ok(context)
-    })
+        crate::core::dd::initialize_for_context(&context)
+    })?;
+    Ok(context)
 }
 
 /// Align to WebGPU's required bytes-per-row for copies.

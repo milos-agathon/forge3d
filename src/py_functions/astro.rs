@@ -331,7 +331,7 @@ pub(crate) fn _astro_night_golden_frame(
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let observation = astro::observation::set_observation(utc, observer)
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    let ctx = crate::core::gpu::try_ctx()?;
+    let ctx = crate::core::gpu::try_ctx_generation()?;
     let texture = astro::night_gpu::render_test_frame(
         ctx.device.clone(),
         ctx.queue.clone(),
@@ -350,8 +350,11 @@ pub(crate) fn _astro_night_golden_frame(
             width,
             height,
             wgpu::TextureFormat::Rgba8Unorm,
-        ),
+        )
+        .with_gpu_generation(Some(ctx.clone())),
     )?;
+    ctx.check_live()?;
+    crate::core::certificate::observe_gpu_generation(&ctx, false);
     capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(frame)

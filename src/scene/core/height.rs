@@ -7,7 +7,7 @@ impl Scene {
             pyo3::exceptions::PyRuntimeError::new_err("height must be C-contiguous float32[H,W]")
         })?;
 
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         // Hardware filtering over these channels gives the numerator and
         // missing weight independently, including for legacy contour overlays.
         let packed = data.iter().any(|v| !v.is_finite()).then(|| data.iter()

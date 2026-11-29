@@ -352,6 +352,12 @@ pub(crate) fn native_degradations(py: Python<'_>) -> PyResult<PyObject> {
 
 #[cfg(feature = "extension-module")]
 #[pyfunction]
+pub(crate) fn _gpu_error_epoch() -> u64 {
+    crate::core::degradation::gpu_error_epoch()
+}
+
+#[cfg(feature = "extension-module")]
+#[pyfunction]
 pub(crate) fn terrain_culling_stats(py: Python<'_>) -> PyResult<PyObject> {
     let stats = crate::terrain::culling::two_phase::latest_stats();
     let dict = pyo3::types::PyDict::new_bound(py);
@@ -497,7 +503,9 @@ pub(crate) fn _record_terrain_poster_certificate_inputs(
     );
     if let Some((manifest, rgba, [r, g, b], runtime)) = _provenance {
         use crate::core::certificate::record_input;
-        let info = crate::core::gpu::try_ctx()?.adapter.get_info();
+        let context = crate::core::gpu::current_generation()
+            .ok_or_else(|| PyRuntimeError::new_err("poster provenance requires a GPU context"))?;
+        let info = context.adapter.get_info();
         record_input("albedo", format!("{r},{g},{b}"));
         record_input("continua_manifest_sha256", manifest);
         record_input("continua_rgba_sha256", rgba);
@@ -572,7 +580,7 @@ pub(crate) fn sign_render_certificate_digest(
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn capabilities(py: Python<'_>) -> PyResult<PyObject> {
-    let ctx = crate::core::gpu::try_ctx()?;
+    let ctx = crate::core::gpu::try_ctx_generation()?;
     let limits = ctx.device.limits();
 
     let d = PyDict::new_bound(py);
@@ -621,9 +629,16 @@ pub(crate) fn shader_report(py: Python<'_>, mode: Option<String>) -> PyResult<Py
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn determinism_probe(py: Python<'_>) -> PyResult<PyObject> {
-    let (bytes, sha256_hex) = crate::core::det_probe::run_det_probe().map_err(|e| e.to_py_err())?;
-    let (raster_bytes, raster_sha256_hex) =
-        crate::core::det_probe::run_det_raster().map_err(|e| e.to_py_err())?;
+    use crate::core::det_probe::{run_det_probe_on, run_det_raster_on};
+
+    let ctx = crate::core::gpu::try_ctx_generation()?;
+    let ((bytes, sha256_hex), (raster_bytes, raster_sha256_hex)) =
+        ctx.run_on_live_device(|| -> crate::core::error::RenderResult<_> {
+            Ok((
+                run_det_probe_on(&ctx.device, &ctx.queue)?,
+                run_det_raster_on(&ctx.device, &ctx.queue)?,
+            ))
+        })?;
     let d = PyDict::new_bound(py);
     d.set_item("status", "ok")?;
     d.set_item("probe_sha256", sha256_hex)?;
@@ -657,15 +672,14 @@ pub(crate) fn determinism_probe(py: Python<'_>) -> PyResult<PyObject> {
             )
         ),
     )?;
-    if let Some((info, software_fallback)) = crate::core::gpu::active_adapter_info() {
-        d.set_item("adapter_name", info.name)?;
-        d.set_item("adapter_vendor", info.vendor)?;
-        d.set_item("adapter_device", info.device)?;
-        d.set_item("adapter_device_type", format!("{:?}", info.device_type))?;
-        d.set_item("adapter_backend", format!("{:?}", info.backend))?;
-        d.set_item("adapter_driver", info.driver)?;
-        d.set_item("adapter_driver_info", info.driver_info)?;
-        d.set_item("software_fallback", software_fallback)?;
-    }
+    let info = ctx.adapter.get_info();
+    d.set_item("adapter_name", info.name)?;
+    d.set_item("adapter_vendor", info.vendor)?;
+    d.set_item("adapter_device", info.device)?;
+    d.set_item("adapter_device_type", format!("{:?}", info.device_type))?;
+    d.set_item("adapter_backend", format!("{:?}", info.backend))?;
+    d.set_item("adapter_driver", info.driver)?;
+    d.set_item("adapter_driver_info", info.driver_info)?;
+    d.set_item("software_fallback", ctx.software_fallback)?;
     Ok(d.into_py(py))
 }

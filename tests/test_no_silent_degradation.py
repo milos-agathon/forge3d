@@ -223,10 +223,15 @@ def test_c_every_feature_referenced_and_ci_list_curated():
     assert any(
         set(raw.split(",")) == DEDICATED_ACCEPTANCE_FEATURES for raw in lists
     ), "ci.yml lacks a dedicated atmosphere-bake acceptance check"
+    assert re.search(r"(?m)^ +cargo check --locked --features resurgam-test-hooks$", ci_yml)
+    assert "resurgam-test-hooks" not in _feature_closure(maturin | {"default"}), (
+        "production wheels must exclude forced device loss"
+    )
     covered = (
         _feature_closure(PORTABLE_CI_CARGO_FEATURES)
         | DEDICATED_SYSTEM_FEATURES
         | DEDICATED_ACCEPTANCE_FEATURES
+        | {"resurgam-test-hooks"}
         | maturin
     )
     assert covered == declared, f"declared features not compiled by any CI lane: {sorted(declared - covered)}"

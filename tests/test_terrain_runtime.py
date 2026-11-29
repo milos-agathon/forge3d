@@ -36,7 +36,7 @@ def test_hosted_windows_gpu_override_is_explicit(monkeypatch) -> None:
 
 
 def test_mapscene_allows_the_explicit_hosted_windows_gpu_override(monkeypatch) -> None:
-    map_scene._terrain_renderer_runtime_available.cache_clear()
+    map_scene._TERRAIN_PROBE_SUCCEEDED.clear()
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("FORGE3D_ALLOW_HOSTED_WINDOWS_TERRAIN", "1")
     monkeypatch.setattr(map_scene.platform, "system", lambda: "Windows")
@@ -57,7 +57,33 @@ def test_mapscene_allows_the_explicit_hosted_windows_gpu_override(monkeypatch) -
     try:
         assert map_scene._terrain_renderer_runtime_available() is True
     finally:
-        map_scene._terrain_renderer_runtime_available.cache_clear()
+        map_scene._TERRAIN_PROBE_SUCCEEDED.clear()
+
+
+def test_mapscene_retries_an_unavailable_terrain_device(monkeypatch) -> None:
+    map_scene._TERRAIN_PROBE_SUCCEEDED.clear()
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    fake_forge3d = types.SimpleNamespace(
+        Session=object, TerrainRenderer=object, MaterialSet=object,
+        IBL=object, TerrainRenderParams=object, has_gpu=lambda: True,
+    )
+    monkeypatch.setitem(sys.modules, "forge3d", fake_forge3d)
+    attempts = []
+
+    def probe(command, **kwargs):
+        attempts.append(command)
+        if len(attempts) == 1:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(map_scene.subprocess, "run", probe)
+    try:
+        assert not map_scene._terrain_renderer_runtime_available()
+        assert map_scene._terrain_renderer_runtime_available()
+        assert map_scene._terrain_renderer_runtime_available()
+        assert len(attempts) == 2
+    finally:
+        map_scene._TERRAIN_PROBE_SUCCEEDED.clear()
 
 
 def test_terrain_rendering_available_short_circuits_on_hosted_macos_ci(monkeypatch) -> None:

@@ -5,6 +5,7 @@ use super::super::*;
 pub struct Frame {
     readback_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
     interactive_exports: Option<Box<(Option<crate::HdrFrame>, Option<crate::AovFrame>)>>,
+    gpu_generation: Option<Arc<crate::core::gpu::GpuGeneration>>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     texture: Arc<crate::core::resource_tracker::TrackedTexture>,
@@ -23,6 +24,7 @@ impl Frame {
         format: wgpu::TextureFormat,
     ) -> Self {
         Self {
+            gpu_generation: None,
             readback_counter: None,
             interactive_exports: None,
             device,
@@ -32,6 +34,21 @@ impl Frame {
             height,
             format,
         }
+    }
+
+    pub(crate) fn with_gpu_generation(
+        mut self,
+        generation: Option<Arc<crate::core::gpu::GpuGeneration>>,
+    ) -> Self {
+        self.gpu_generation = generation;
+        self
+    }
+
+    pub(crate) fn check_gpu_generation(&self) -> crate::core::error::RenderResult<()> {
+        if let Some(generation) = &self.gpu_generation {
+            generation.check_handle()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn with_readback_counter(
@@ -54,6 +71,7 @@ impl Frame {
     }
 
     pub(crate) fn read_tight_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        self.check_gpu_generation()?;
         let result = read_texture_tight(
             &self.device,
             &self.queue,
@@ -91,6 +109,7 @@ impl Frame {
 
     #[cfg(feature = "images")]
     pub(crate) fn read_rgba_f32(&self) -> anyhow::Result<Vec<f32>> {
+        self.check_gpu_generation()?;
         match self.format {
             wgpu::TextureFormat::Rgba8Unorm
             | wgpu::TextureFormat::Rgba8UnormSrgb
@@ -162,6 +181,7 @@ impl Frame {
     }
 
     fn save(&self, path: &str) -> PyResult<()> {
+        self.check_gpu_generation()?;
         let path_obj = Path::new(path);
         match self.format {
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
@@ -249,6 +269,7 @@ impl Frame {
     }
 
     fn to_numpy<'py>(&self, py: Python<'py>) -> PyResult<&'py PyArray3<u8>> {
+        self.check_gpu_generation()?;
         let data = match self.format {
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => self
                 .read_tight_bytes()

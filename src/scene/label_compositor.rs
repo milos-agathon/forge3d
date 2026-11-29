@@ -9,6 +9,7 @@ mod render;
 
 #[pyclass(module = "forge3d._forge3d", name = "_LabelCompositor")]
 pub(crate) struct LabelCompositor {
+    gpu_generation: std::sync::Arc<crate::core::gpu::GpuGeneration>,
     width: u32,
     height: u32,
     linear_light: bool,
@@ -33,7 +34,7 @@ impl LabelCompositor {
         }
         let allocation_owner = AllocationOwner::new();
         let _allocation_scope = allocation_owner.activate();
-        let g = crate::core::gpu::try_ctx()?;
+        let g = crate::core::gpu::try_ctx_generation()?;
         let format = if linear_light {
             wgpu::TextureFormat::Rgba16Float
         } else {
@@ -77,7 +78,9 @@ impl LabelCompositor {
         text.set_alpha(1.0);
         text.set_enabled(false);
         text.upload_uniforms(&g.queue);
+        g.check_handle()?;
         Ok(Self {
+            gpu_generation: g,
             width,
             height,
             linear_light,

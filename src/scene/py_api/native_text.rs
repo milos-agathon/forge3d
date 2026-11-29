@@ -11,7 +11,7 @@ impl Scene {
         self.text_overlay_enabled = true;
         if let Some(ref mut tr) = self.text_overlay_renderer {
             tr.set_enabled(true);
-            let g = crate::core::gpu::try_ctx()?;
+            let g = self.gpu_generation.checked_lease()?;
             tr.upload_uniforms(&g.queue);
         }
         Ok(())
@@ -22,7 +22,7 @@ impl Scene {
         self.text_overlay_enabled = false;
         if let Some(ref mut tr) = self.text_overlay_renderer {
             tr.set_enabled(false);
-            let g = crate::core::gpu::try_ctx()?;
+            let g = self.gpu_generation.checked_lease()?;
             tr.upload_uniforms(&g.queue);
         }
         Ok(())
@@ -33,7 +33,7 @@ impl Scene {
         self.text_overlay_alpha = alpha.clamp(0.0, 1.0);
         if let Some(ref mut tr) = self.text_overlay_renderer {
             tr.set_alpha(self.text_overlay_alpha);
-            let g = crate::core::gpu::try_ctx()?;
+            let g = self.gpu_generation.checked_lease()?;
             tr.upload_uniforms(&g.queue);
         }
         Ok(())
@@ -166,7 +166,9 @@ impl Scene {
         smoothing: Option<f32>,
         px_range: f32,
     ) -> PyResult<()> {
+        let gpu = self.gpu_generation.checked_lease()?;
         super::super::text_upload::upload_atlas(
+            &gpu,
             &self.allocation_owner,
             self.text_overlay_renderer.as_mut(),
             atlas,

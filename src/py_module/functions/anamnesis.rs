@@ -484,7 +484,7 @@ pub(crate) fn anamnesis_restore_rgba8(
             "ANAMNESIS RGBA8 restore requires width*height*4 tightly packed bytes",
         ));
     }
-    let ctx = crate::core::gpu::try_ctx()?;
+    let ctx = crate::core::gpu::try_ctx_generation()?;
     let texture = crate::core::resource_tracker::tracked_create_texture(
         ctx.device.as_ref(),
         &wgpu::TextureDescriptor {
@@ -676,8 +676,8 @@ fn _anamnesis_entry_signatures(
 /// The caller's sequence timer includes submission and joining this work.
 #[pyfunction]
 fn _anamnesis_prepare_context(py: Python<'_>) -> PyResult<()> {
-    py.allow_threads(|| crate::core::gpu::try_ctx().map(|_| ()))
-        .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))
+    py.allow_threads(|| crate::core::gpu::try_ctx_generation().map(|_| ()))?;
+    Ok(())
 }
 
 #[pyclass(module = "forge3d._forge3d", name = "_AnamnesisPackedSnapshot")]
