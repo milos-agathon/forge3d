@@ -219,10 +219,10 @@ class _NativeSymbolMissing(AttributeError):
 
 
 def __getattr__(name: str):
-    if name == "anamnesis":
+    if name in {"anamnesis", "film_audit"}:
         import importlib
 
-        module = importlib.import_module(".anamnesis", __name__)
+        module = importlib.import_module(f".{name}", __name__)
         globals()[name] = module
         return module
     if name in _NATIVE_ONLY_EXPORTS:
@@ -723,6 +723,7 @@ from .map_scene import (
     VectorOverlay,
 )
 from . import recipe_manifest
+from . import dem_audit
 from .preparation import (
     PreparationError, PreparationGrid, PreparationSource, PreparationRecipe,
     PreparedLayer, PreparedScene, prepare_scene,
@@ -757,6 +758,7 @@ from .precision import dd_harness, dd_jitter_demo, dd_selftest
 # Public API
 # -----------------------------------------------------------------------------
 __all__ = [
+    "dem_audit",
     "cinema", "Subject", "FramingSpec", "Shot", "ShotPlan", "CinemaInfeasible", "CinemaNativeUnavailable", "plan_shots",
     "GeospatialMaterialRecipe", "MaterialLayer", "MaterialEvaluation", "MaterialRasterStyle",
     "MaterialGrid", "MaterialTexture", "MaterialMask", "TerrainMaterialLayer",
@@ -969,6 +971,7 @@ __all__ = [
     "terrain_scatter",
     "animation",
     "anamnesis",
+    "film_audit",
     "camera_rigs",
     "datasets",
     "widgets",

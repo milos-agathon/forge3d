@@ -2134,6 +2134,7 @@ def test_render_geotiff_terrain_reaches_native_offscreen_adapter(tmp_path, monke
 
     class FakeDem:
         data = np.arange(4, dtype=np.float32).reshape(2, 2)
+        nodata_value = None
 
     import forge3d.io as io
 
