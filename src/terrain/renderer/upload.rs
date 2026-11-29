@@ -74,7 +74,7 @@ impl TerrainScene {
         let colormap_strength = params.colormap_strength().clamp(0.0, 1.0);
         let gamma = params.gamma().max(0.1);
         let ao_weight = params.ao_weight.clamp(0.0, 1.0);
-        let ao_fallback_enabled = if self.coarse_ao_view.is_some() {
+        let ao_fallback_enabled = if self.coarse_ao_view().is_some() {
             1.0
         } else {
             0.0

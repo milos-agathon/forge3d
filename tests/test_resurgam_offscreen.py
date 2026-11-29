@@ -487,3 +487,27 @@ def test_backend_transition_requires_explicit_opt_in():
     )
     assert process.returncode == 0, process.stdout + process.stderr
     print(process.stdout)
+
+
+def test_coarse_ao_rebuilt_on_replacement_device(tmp_path):
+    from forge3d.terrain_params import HeightAoSettings
+
+    hdr_path = tmp_path / "coarse-ao.hdr"
+    _write_test_hdr(hdr_path)
+    renderer = f3d.TerrainRenderer(_session())
+    config = make_terrain_params_config(
+        size_px=(96, 64), render_scale=1.0, terrain_span=2.8, msaa_samples=1,
+        z_scale=1.0, exposure=1.0, domain=(0.0, 1.0), camera_mode="mesh:zup",
+        cam_radius=5.0, cam_theta_deg=63.0, clip=(0.1, 100.0),
+        height_ao=HeightAoSettings(enabled=False), debug_mode=28,
+    )
+    heights = np.ascontiguousarray(1.0 - np.roll(_build_heightmap(64), 17, axis=1))
+    args = (f3d.MaterialSet.terrain_default(), f3d.IBL.from_hdr(str(hdr_path)),
+            f3d.TerrainRenderParams(config), heights)
+    before = renderer.render_terrain_pbr_pom(*args).to_numpy()
+    _lose_device()
+    _assert_stale({"renderer with resident AO": lambda: renderer.render_terrain_pbr_pom(*args)})
+    replacement = f3d.TerrainRenderer(_session())
+    after = replacement.render_terrain_pbr_pom(*args).to_numpy()
+    assert f3d.diagnostics.render_certificate(sign=False)["allocations"]["by_label"]["terrain.coarse_ao"] == heights.nbytes
+    np.testing.assert_array_equal(before, after)

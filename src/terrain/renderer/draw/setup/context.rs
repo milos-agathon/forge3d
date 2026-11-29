@@ -208,8 +208,7 @@ impl TerrainScene {
         } else {
             // Release a previous render's AO rather than retaining stale samples.
             // The existing white fallback remains bound when coarse AO is unused.
-            self.coarse_ao_view = None;
-            self.coarse_ao_texture = None;
+            self.coarse_ao = None;
         }
 
         let mut water_mask_max = 0.0;
