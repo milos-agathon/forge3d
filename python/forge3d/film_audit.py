@@ -962,6 +962,7 @@ def _json_bytes(report: dict[str, Any]) -> bytes:
 def _write_output(
     target: Path,
     sources: list[_Source],
+    manifest_path: Path | None,
     grid: _Grid,
     found: list[tuple[int, dict[str, Any]]],
     held: set[int],
@@ -972,6 +973,8 @@ def _write_output(
     snapshot = hashlib.sha256(_json_bytes(report)).hexdigest()
     target.mkdir(parents=True, exist_ok=True)
     input_paths = {source.path.resolve() for source in sources}
+    if manifest_path is not None:
+        input_paths.add(manifest_path)
     positions = {source.index: j for j, source in enumerate(sources)}
     with TemporaryDirectory(dir=target, prefix=".film-audit-") as temp:
         stage = Path(temp)
@@ -1162,7 +1165,7 @@ def audit(
         ],
     }
     if target is not None:
-        _write_output(target, sources, grid, found, held, report)
+        _write_output(target, sources, manifest_path, grid, found, held, report)
     return report
 
 

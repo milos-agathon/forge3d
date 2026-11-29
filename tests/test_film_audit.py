@@ -229,6 +229,32 @@ def test_report_cannot_replace_input_manifest(tmp_path):
     assert manifest.read_bytes() == original
 
 
+def test_evidence_cannot_replace_input_manifest(tmp_path):
+    source = tmp_path / "src"
+    source.mkdir()
+    records = []
+    for i, frame in enumerate(list(frames("static", "bright_flash"))[9:12]):
+        name = f"frame_{i}.png"
+        save_png(source / name, frame)
+        records.append(
+            {"frame_index": i, "image": name, "width": SIZE[0], "height": SIZE[1]}
+        )
+    original = json.dumps(
+        {"schema": "forge3d.chronos.flythrough/1", "frames": records}
+    ).encode()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes(original)
+    target = tmp_path / "audit"
+    result = audit(manifest, frames_dir=source, out_dir=target)
+    (finding,) = result["findings"]
+    collision = target / finding["evidence"]["contact_sheet"]
+    collision.write_bytes(original)
+
+    with pytest.raises(ValueError, match="evidence destination overlaps the source"):
+        audit(collision, frames_dir=source, out_dir=target)
+    assert collision.read_bytes() == original
+
+
 def test_cli_status_and_byte_repeatable_evidence(tmp_path):
     source = tmp_path / "src"
     write(source, "orbit", "pop")
