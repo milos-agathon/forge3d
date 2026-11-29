@@ -5309,14 +5309,8 @@ mod tests {
 
     #[test]
     fn viewer_pbr_uses_rgb_same_medium_direct_light_and_keeps_media_hdr_linear() {
-        let source = concat!(
-            include_str!("../../shaders/includes/determinism.wgsl"),
-            "\n",
-            include_str!("../../shaders/includes/shadow_moments.wgsl"),
-            "\n",
-            include_str!("../../viewer/terrain/shader_pbr/terrain_pbr.wgsl")
-        );
-        naga::front::wgsl::parse_str(source).expect("viewer PBR WGSL must validate");
+        naga::front::wgsl::parse_str(crate::viewer::TERRAIN_PBR_SHADER)
+            .expect("viewer PBR WGSL must validate");
     }
 
 
