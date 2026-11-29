@@ -1046,7 +1046,7 @@ fn load_streamed_categorical_id(cell_position: vec2<f32>, footprint: f32) -> u32
     let border = terrain_vt_uniforms.config0.z;
     let atlas_size = f32(terrain_vt_uniforms.config0.w);
     let layer = terrain_vt_page_table_layer(0u, 0u);
-    let desired_mip = min(u32(floor(log2(max(1.0, footprint)))), levels - 1u);
+    let desired_mip = min(u32(floor(det_log2(max(1.0, footprint)))), levels - 1u);
     let desired_page = (cell >> vec2<u32>(desired_mip)) / vec2<u32>(tile_size);
     if (terrain_vt_uniforms.config2.w != 0u) {
         terrain_vt_write_feedback(0u, 0u, desired_mip, desired_page.x, desired_page.y);
@@ -1058,7 +1058,7 @@ fn load_streamed_categorical_id(cell_position: vec2<f32>, footprint: f32) -> u32
         if (entry.z > 0.5) {
             // Page table entries store the slot origin in atlas UV. Recover
             // the integer texel origin before loading the original class ID.
-            let slot_origin = vec2<u32>(floor(entry.xy * atlas_size + vec2<f32>(0.5)));
+            let slot_origin = vec2<u32>(floor(det_barrier2(entry.xy * atlas_size) + vec2<f32>(0.5)));
             let inner = mip_cell % vec2<u32>(tile_size);
             return textureLoad(categorical_id_tex, vec2<i32>(slot_origin + inner + vec2<u32>(border)), 0).r;
         }
@@ -4506,11 +4506,11 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
         let dims = u_overlay.categorical_dimensions.xy;
         let position = raster_texture_uv(uv, dims) * vec2<f32>(dims);
         // Take the footprint before any fragment is discarded.
-        let footprint = max(length(dpdxCoarse(position)), length(dpdyCoarse(position)));
+        let footprint = max(det_length2(dpdxCoarse(position)), det_length2(dpdyCoarse(position)));
         if (u_overlay.params7.w > 1.5) {
             class_index = load_streamed_categorical_id(position, footprint);
         } else {
-            let level = u32(min(floor(log2(max(1.0, footprint))), f32(textureNumLevels(categorical_id_tex) - 1u)));
+            let level = u32(min(floor(det_log2(max(1.0, footprint))), f32(textureNumLevels(categorical_id_tex) - 1u)));
             class_index = load_categorical_id(position, level);
         }
     }
