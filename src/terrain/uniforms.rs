@@ -18,10 +18,12 @@ const _: () = assert!(::std::mem::align_of::<TerrainUniforms>() == 16);
 impl TerrainUniforms {
     /// Leave the transfer to the sRGB attachment for a TerrainSpike PNG.
     pub(super) fn with_linear_output(mut self) -> Self {
-        // Match OUTPUT_LINEAR in terrain_minimal.wgsl. The low four bits
-        // retain the skirt edge mask.
-        const OUTPUT_LINEAR: u32 = 1 << 4;
-        self._pad_tail[3] = ((self._pad_tail[3] as u32) | OUTPUT_LINEAR) as f32;
+        // TerrainSpike packs a four-bit skirt mask into an exact float.
+        // Adding 16 sets the next bit, matching terrain_minimal.wgsl.
+        const OUTPUT_LINEAR: f32 = 16.0;
+        if self._pad_tail[3] < OUTPUT_LINEAR {
+            self._pad_tail[3] += OUTPUT_LINEAR;
+        }
         self
     }
 
