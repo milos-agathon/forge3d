@@ -11,7 +11,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from _terrain_runtime import HARDWARE_DEVICE_TYPES, SOFTWARE_ADAPTER_TOKENS
+from _terrain_runtime import (
+    HARDWARE_DEVICE_TYPES,
+    SOFTWARE_ADAPTER_TOKENS,
+    terrain_rendering_available,
+)
 from forge3d.terrain_params import ShadowSettings
 from forge3d.config import ShadowParams, _SHADOW_TECHNIQUES, validate_shadow_technique, load_renderer_config
 
@@ -62,6 +66,73 @@ def test_stylized_direct_diffuse_reads_raw_csm_visibility():
 
     assert "let shadow_clamped = max(det_mix(SHADOW_MIN, 1.0, shadow_visibility), 0.30);" in pbr
     assert "let shadow_clamped = max(shadow_factor, 0.30);" not in pbr
+
+
+@pytest.mark.skipif(
+    not terrain_rendering_available(),
+    reason="no terrain-safe GPU for the engine's render path",
+)
+def test_mapscene_shadows_darken_terrain_behind_a_cliff(tmp_path):
+    """The production MapScene path must actually cast a terrain shadow.
+
+    A step DEM puts an 800 m cliff beside flat ground. With CSM enabled the
+    flat low side must darken substantially while the high side stays put; a
+    shader that silently loses the shadow slab produces identical frames.
+    """
+    import forge3d as f3d
+
+    dem = np.zeros((128, 128), dtype=np.float32)
+    dem[:, 64:] = 800.0
+    source = tmp_path / "step.npy"
+    np.save(source, dem)
+
+    def render(enabled: bool) -> np.ndarray:
+        scene = f3d.MapScene(
+            terrain=f3d.TerrainSource(
+                path=source,
+                crs="EPSG:32632",
+                metadata={"bounds": [0.0, 0.0, 2000.0, 2000.0]},
+            ),
+            lighting=f3d.LightingPreset(
+                settings={
+                    "renderer_config": {
+                        "shadows": {
+                            "enabled": enabled,
+                            "technique": "hard",
+                            "map_size": 1024,
+                            "cascades": 3,
+                        }
+                    },
+                    "sun": {
+                        "azimuth_deg": 135.0,
+                        "elevation_deg": 30.0,
+                        "intensity": 5.0,
+                    },
+                    "exaggeration": 1.0,
+                }
+            ),
+            output=f3d.OutputSpec(256, 256),
+        )
+        assert not scene.compile_plan().validation_report.render_blocked()
+        path = tmp_path / f"shadow-{enabled}.png"
+        scene.render(str(path))
+        return f3d.png_to_numpy(str(path))[..., :3].astype(np.float64)
+
+    without = render(False)
+    with_shadow = render(True)
+    low_off = float(without[:, :128].mean())
+    low_on = float(with_shadow[:, :128].mean())
+    high_off = float(without[:, 128:].mean())
+    high_on = float(with_shadow[:, 128:].mean())
+
+    assert low_on < low_off * 0.90, (
+        f"the cliff must shadow the low ground: {low_off:.2f} -> {low_on:.2f}"
+    )
+    assert abs(high_on - high_off) <= high_off * 0.02 + 1.0, (
+        f"the unshadowed high ground must stay put: {high_off:.2f} -> {high_on:.2f}"
+    )
+    changed = np.abs(without - with_shadow).sum(axis=2) > 8
+    assert changed.mean() > 0.20, f"shadows changed only {changed.mean():.1%} of the frame"
 
 
 def test_viewer_csm_allocation_and_rebuild_are_technique_aware():
