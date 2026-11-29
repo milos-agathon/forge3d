@@ -1,8 +1,12 @@
 from pathlib import Path
 import hashlib
 import json
-import tomllib
 import ast
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 uses pytest's TOML dependency.
+    import tomli as tomllib
 
 import forge3d
 

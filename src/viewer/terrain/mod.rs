@@ -14,6 +14,8 @@ mod scene;
 mod shader;
 pub(crate) use shader::TERRAIN_SHADER;
 mod shader_pbr;
+#[cfg(test)]
+pub(crate) use shader_pbr::TERRAIN_PBR_SHADER;
 pub mod vector_overlay;
 mod volume_density;
 mod volumetrics;
