@@ -185,6 +185,10 @@ jobs:
         if: inputs.test_mode == 'full'
         run: python -m pip install scipy
 
+      - name: Install vector-overlay test dependency
+        if: inputs.test_mode == 'full'
+        run: python -m pip install shapely
+
       - name: Install Windows timezone data
         if: inputs.test_mode == 'full' && runner.os == 'Windows'
         shell: python
@@ -237,9 +241,12 @@ jobs:
         id: physical-test-routing
         if: inputs.test_mode == 'full' && !inputs.physical_windows_gpu
         shell: python
+        env:
+          PYTHONPATH: ${{ github.workspace }}
         run: |
           import os
           from pathlib import Path
+          from scripts.ci_required_nvidia_python import REQUIRED_CASES
 
           cinema = "tests/test_cinema_solver.py"
           mapscene = (
@@ -249,8 +256,9 @@ jobs:
               "tests/test_mapscene_render_png.py",
               "tests/test_mapscene_screen_space_settings.py",
           )
+          nvidia = tuple(REQUIRED_CASES) if os.environ["RUNNER_OS"] in ("Linux", "macOS") else ()
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-              args = " ".join(f"--deselect={path}" for path in (cinema, *mapscene))
+              args = " ".join(f"--deselect={path}" for path in (cinema, *mapscene, *nvidia))
               print(f"args={args}", file=output)
 
           reasons = (
@@ -259,6 +267,10 @@ jobs:
           )
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
               for reason in reasons:
+                  print("::notice::" + reason)
+                  print(reason, file=summary)
+              if nvidia:
+                  reason = f"{sum(REQUIRED_CASES.values())} physical Python cases run in the required NVIDIA Vulkan job with unchanged assertions and zero skips."
                   print("::notice::" + reason)
                   print(reason, file=summary)
 
