@@ -4382,24 +4382,17 @@ def _native_building_mesh_batches_for_layers(
     material_point_to_scene: Any = None,
     wall_height_scale: float | None = None,
 ) -> list[dict[str, Any]] | None:
-    # Prefer the terrain's own bounds: normalizing a city footprint by its
-    # own bbox stretches it over an entire country DEM (measured: 0 changed
-    # pixels). The layer bbox remains the fallback for synthetic scenes.
-    bounds = (
+    # CRS-tagged footprints use the terrain frame. Unreferenced inline
+    # geometry keeps its established layer-relative size and placement.
+    anchored_bounds = (
         tuple(float(value) for value in terrain_bounds)
         if terrain_bounds is not None and len(terrain_bounds) == 4
-        else _building_scene_bounds(layers)
+        else None
     )
-    if bounds is None:
-        return None
-    # Height is given in metres; `metric_span` is the terrain's measured long
-    # side in metres. Bounds may be degrees, so they cannot set the height
-    # scale — only the placement. Without a measured span, fall back to the
-    # old city-scale rule rather than inventing one.
-    units_per_extent = (
-        1.7 / float(metric_span)
-        if metric_span is not None and float(metric_span) > 0.0
-        else 1.0 / 45.0
+    layers_with_crs = [(layer, _building_layer_crs(layer)) for layer in layers]
+    fallback_bounds = _building_scene_bounds(
+        layers if anchored_bounds is None else
+        [layer for layer, crs in layers_with_crs if crs is None]
     )
     try:
         import numpy as np
@@ -4409,7 +4402,18 @@ def _native_building_mesh_batches_for_layers(
 
     batches: list[dict[str, Any]] = []
     feature_counter = 0
-    for layer in layers:
+    for layer, source_crs in layers_with_crs:
+        anchored = source_crs is not None or point_to_scene is not None
+        bounds = anchored_bounds if anchored and anchored_bounds is not None else fallback_bounds
+        if bounds is None:
+            continue
+        layer_span = metric_span if anchored else None
+        units_per_extent = (
+            1.7 / layer_span if layer_span is not None and layer_span > 0.0 else 1.0 / 45.0
+        )
+        frame = (terrain_transform, terrain_shape, terrain_registration)
+        if not anchored:
+            frame = (None, None, None)
         for feature in _render_building_features(layer):
             feature_counter += 1
             geometry = feature.get("geometry") if isinstance(feature.get("geometry"), Mapping) else {}
@@ -4432,11 +4436,10 @@ def _native_building_mesh_batches_for_layers(
                 height_metres * wall_height_scale
                 if wall_height_scale is not None
                 else max(1e-5, scaled_height)
-                if metric_span is not None
+                if layer_span is not None
                 else max(0.08, min(1.4, scaled_height))
             )
             roof_type = _render_building_roof_type(properties)
-            source_crs = _building_layer_crs(layer)
             feature_id = str(
                 feature.get("id")
                 or properties.get("id")
@@ -4456,7 +4459,7 @@ def _native_building_mesh_batches_for_layers(
                              isinstance(properties.get("forge3d:material"), Mapping) else point_to_scene)
                 footprint = [
                     (projector(point) if projector is not None else
-                     _building_point_to_scene(point, bounds, terrain_transform, terrain_shape, terrain_registration))
+                     _building_point_to_scene(point, bounds, *frame))
                     for point in in_terrain_crs
                 ]
                 if len(footprint) >= 2 and footprint[0] == footprint[-1]:
@@ -4477,7 +4480,7 @@ def _native_building_mesh_batches_for_layers(
                 all_indices.extend((np.asarray(mesh.indices, dtype=np.uint32).reshape(-1, 3) + offset).astype(int).tolist())
                 _append_roof_geometry(
                     all_positions, all_normals, all_indices, footprint, wall_height, roof_type,
-                    metric_scaled=metric_span is not None,
+                    metric_scaled=layer_span is not None,
                 )
             if all_positions and all_indices:
                 batches.append(
