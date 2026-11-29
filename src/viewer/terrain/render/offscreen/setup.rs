@@ -82,10 +82,11 @@ impl ViewerTerrainScene {
         frame: crate::viewer::viewer_types::FrameCamera,
     ) -> anyhow::Result<SnapshotRenderState> {
         let needs_canonical_media = self.canonical_media.is_some();
-        let needs_pbr = self.pbr_config.enabled || needs_canonical_media;
+        let needs_categorical = self.categorical_overlay_visible();
+        let needs_pbr = self.pbr_config.enabled || needs_canonical_media || needs_categorical;
         if needs_pbr && self.pbr_pipeline.is_none() {
             if let Err(e) = self.init_pbr_pipeline(target_format) {
-                if needs_canonical_media {
+                if needs_canonical_media || needs_categorical {
                     return Err(e);
                 }
                 eprintln!("[snapshot] Failed to initialize PBR pipeline: {}", e);
@@ -316,6 +317,10 @@ impl ViewerTerrainScene {
                 ],
                 render_origin_xz: [render_origin_span[0], render_origin_span[1]],
                 render_span_xz: [render_origin_span[2], render_origin_span[3]],
+                categorical_extent: [0.0; 4],
+                categorical_dimensions: [0; 2],
+                categorical_opacity: 0.0,
+                categorical_enabled: 0.0,
             };
             eprintln!(
                 "[DEBUG render_to_texture] overlay_params: enabled={}, opacity={}, blend={}, solid={}",
@@ -325,7 +330,7 @@ impl ViewerTerrainScene {
                 pbr_uniforms.overlay_params[3]
             );
             if let Err(e) = self.prepare_pbr_bind_group_internal(&pbr_uniforms) {
-                if self.canonical_media.is_some() {
+                if needs_canonical_media || needs_categorical {
                     return Err(e);
                 }
                 eprintln!("[terrain] PBR bind group preparation failed: {e}");

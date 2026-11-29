@@ -1090,6 +1090,11 @@ class ViewerHandle:
         ``preserve_colors`` switches raster overlays into a viewer mode that
         composites their source colors after terrain lighting so categorical
         palettes survive unchanged.
+
+        Load an area-majority categorical layer by passing a
+        ``.categoria.json`` file with ``source`` (an integer TIFF path) and
+        ``style`` (``CategoricalRasterStyle.to_dict()`` with area-majority
+        sampling). Set ``preserve_colors=True`` for an unlit palette.
         """
         cmd: Dict[str, Any] = {
             "cmd": "load_overlay",
@@ -1356,6 +1361,9 @@ class ViewerHandle:
 
         The orthographic viewport spans the outer terrain samples. The viewer
         derives the output affine from the same loaded raster that it renders.
+        For a visible area-majority categorical overlay, the viewer also
+        writes ``<stem>_aov-class_id.tif`` with the source ID in band 1 and
+        validity (0 or 1) in band 2.
 
         Outside CENSOR's render-certificate scope because this runs in the
         interactive viewer subprocess.

@@ -507,6 +507,7 @@ impl TerrainScene {
             render_targets.internal_height,
             1,
             super::aov::AOV_ALL_BITS,
+            None,
             false,
         )?;
         let beauty_accumulation = crate::terrain::AccumulationBuffer::new(
@@ -565,6 +566,7 @@ impl TerrainScene {
             // average ids, which is meaningless.
             false,
             is_clipmap_camera_mode(&offline_params.camera_mode),
+            false,
         )?;
         let hdr_background_blit_pipeline = Self::create_depth_blit_pipeline(
             self.device.as_ref(),
@@ -778,6 +780,7 @@ impl TerrainScene {
                 &state.materials.shading_buffer,
                 state.materials.colormap_view(),
                 state.materials.colormap_sampler(),
+                state.materials.categorical_view(),
                 &state.materials.overlay_buffer,
                 state.materials.detail_normal_view.as_ref(),
                 &height_curve_view,
@@ -813,6 +816,7 @@ impl TerrainScene {
                 &state.materials.shading_buffer,
                 state.materials.colormap_view(),
                 state.materials.colormap_sampler(),
+                state.materials.categorical_view(),
                 &state.materials.overlay_buffer,
                 state.materials.detail_normal_view.as_ref(),
                 &height_curve_view,

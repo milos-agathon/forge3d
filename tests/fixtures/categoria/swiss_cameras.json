@@ -1,0 +1,24 @@
+{
+  "raster": "assets/tif/switzerland_land_cover.tif",
+  "source_window": [10240, 4928, 768, 768],
+  "size": 192,
+  "camera_mode": "mesh:zup",
+  "tracks": {
+    "oblique": {
+      "frames": 12,
+      "target_step_metres": 1,
+      "camera": {"distance": 1030, "azimuth_deg": -90, "elevation_deg": 54}
+    },
+    "near_nadir": {
+      "frames": 12,
+      "target_step_metres": 2,
+      "camera": {"distance": 1690, "azimuth_deg": -90, "elevation_deg": 1}
+    },
+    "alias_control": {
+      "frames": 12,
+      "target_step_metres": 2,
+      "camera": {"distance": 1690, "azimuth_deg": -90, "elevation_deg": 1}
+    }
+  },
+  "far_camera": {"distance": 1690, "azimuth_deg": -90, "elevation_deg": 1}
+}

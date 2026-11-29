@@ -11,11 +11,12 @@ impl ViewerTerrainScene {
         self.ensure_depth(width, height)?;
 
         let needs_canonical_media = self.canonical_media.is_some();
-        let needs_pbr = self.pbr_config.enabled || needs_canonical_media;
+        let needs_categorical = self.categorical_overlay_visible();
+        let needs_pbr = self.pbr_config.enabled || needs_canonical_media || needs_categorical;
         let scene_format = self.scene_color_format();
         if needs_pbr && self.pbr_pipeline.is_none() {
             if let Err(e) = self.init_pbr_pipeline(scene_format) {
-                if needs_canonical_media {
+                if needs_canonical_media || needs_categorical {
                     return Err(e);
                 }
                 eprintln!("[render] Failed to initialize PBR pipeline: {}", e);

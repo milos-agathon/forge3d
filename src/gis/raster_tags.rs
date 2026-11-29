@@ -36,8 +36,12 @@ pub(crate) fn dtype_per_band<R: std::io::Read + std::io::Seek>(
     for index in 0..band_count as usize {
         let bit_depth = bits.get(index).copied().unwrap_or_else(|| bits[0]);
         let sample_format = sample_formats.get(index).copied().unwrap_or(1);
-        let dtype = dtype_from_tags(bit_depth, sample_format)?;
-        dtypes.push(dtype.name().to_string());
+        let dtype = if (bit_depth, sample_format) == (64, 2) {
+            "int64"
+        } else {
+            dtype_from_tags(bit_depth, sample_format)?.name()
+        };
+        dtypes.push(dtype.to_string());
     }
     Ok(dtypes)
 }
@@ -80,6 +84,22 @@ pub(crate) fn nodata_per_band<R: std::io::Read + std::io::Seek>(
         }
         None => Ok(vec![None; band_count as usize]),
     }
+}
+
+pub(crate) fn signed64_nodata<R: std::io::Read + std::io::Seek>(
+    decoder: &mut Decoder<R>,
+) -> GisResult<Option<i64>> {
+    let Some(value) = decoder.find_tag(Tag::GdalNodata)? else {
+        return Ok(None);
+    };
+    let raw = value.into_string().map_err(|err| GisError::InvalidRaster(err.to_string()))?;
+    let marker = raw.trim_matches('\0').trim();
+    if marker.is_empty() {
+        return Ok(None);
+    }
+    marker.parse().map(Some).map_err(|_| {
+        GisError::InvalidRaster(format!("invalid signed 64-bit GDAL_NODATA marker {marker:?}"))
+    })
 }
 
 fn parse_forge3d_nodata(raw: &str, band_count: u16) -> GisResult<Option<Vec<Option<f64>>>> {

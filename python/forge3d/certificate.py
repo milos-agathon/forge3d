@@ -360,6 +360,8 @@ def emit_render_certificate(
 
 def _emit_current_render_certificate(
     certificate: "bool | str | os.PathLike[str] | None",
+    *,
+    categorical_sampling: Mapping[str, Any] | None = None,
 ) -> "str | None":
     """Export the completed render that owns this ``certificate=`` argument."""
     if not certificate:
@@ -370,8 +372,10 @@ def _emit_current_render_certificate(
     report = get_native_symbol("_calling_thread_execution_report")
     if report is None:
         raise RuntimeError("Render certificates require a matching compiled Forge3D extension.")
-    cert = _diagnostics._certificate_from_report(report())
-    return _write_requested_certificate(certificate, cert)
+    cert = _diagnostics._certificate_from_report(report(), sign=False)
+    if categorical_sampling is not None:
+        cert["categorical_sampling"] = dict(categorical_sampling)
+    return _write_requested_certificate(certificate, sign_certificate(cert))
 
 
 def _write_requested_certificate(

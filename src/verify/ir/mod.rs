@@ -249,13 +249,29 @@ fn seed_value(
     if let Some(input) = contract.input(name) {
         match input {
             InputContract::Texture { range, dimensions } => {
-                let sample_scalar = Value::Float(Interval::new(range.min, range.max));
                 let sample = match module.types[ty].inner {
+                    naga::TypeInner::Image {
+                        class: naga::ImageClass::Sampled { kind: naga::ScalarKind::Uint, .. },
+                        ..
+                    } => Value::Int {
+                        lo: range.min as u32 as i64,
+                        hi: range.max as u32 as i64,
+                    }
+                    .splat(naga::VectorSize::Quad),
+                    naga::TypeInner::Image {
+                        class: naga::ImageClass::Sampled { kind: naga::ScalarKind::Sint, .. },
+                        ..
+                    } => Value::Int {
+                        lo: range.min as i32 as i64,
+                        hi: range.max as i32 as i64,
+                    }
+                    .splat(naga::VectorSize::Quad),
                     naga::TypeInner::Image {
                         class: naga::ImageClass::Depth { .. },
                         ..
-                    } => sample_scalar,
-                    _ => sample_scalar.splat(naga::VectorSize::Quad),
+                    } => Value::Float(Interval::new(range.min, range.max)),
+                    _ => Value::Float(Interval::new(range.min, range.max))
+                        .splat(naga::VectorSize::Quad),
                 };
                 return Value::Image {
                     name: name.to_string(),

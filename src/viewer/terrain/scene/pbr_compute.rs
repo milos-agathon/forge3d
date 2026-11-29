@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use crate::core::resource_tracker::{tracked_create_buffer, tracked_create_texture};
 
 impl ViewerTerrainScene {
@@ -21,7 +22,9 @@ impl ViewerTerrainScene {
                             ty: wgpu::BindingType::Buffer {
                                 ty: wgpu::BufferBindingType::Uniform,
                                 has_dynamic_offset: false,
-                                min_binding_size: wgpu::BufferSize::new(256),
+                                min_binding_size: wgpu::BufferSize::new(
+                                    std::mem::size_of::<crate::viewer::terrain::render::TerrainPbrUniforms>() as u64,
+                                ),
                             },
                             count: None,
                         },
@@ -190,9 +193,54 @@ impl ViewerTerrainScene {
                             },
                             count: None,
                         },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 18,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Uint,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 19,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
                     ],
                 });
 
+        let pbr_pipeline = self.create_pbr_pipeline(&pbr_bind_group_layout, target_format, false);
+        self.pbr_pipeline = Some(pbr_pipeline);
+        self.pbr_bind_group_layout = Some(pbr_bind_group_layout);
+        println!("[terrain] PBR pipeline initialized");
+        Ok(())
+    }
+
+    pub(in crate::viewer::terrain) fn prepare_class_id_pipeline(
+        &mut self,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<()> {
+        let layout = self.pbr_bind_group_layout.as_ref().context("categorical export requires the terrain PBR layout")?;
+        if self.class_id_pipeline.as_ref().is_none_or(|(format, _)| *format != target_format) {
+            let pipeline = self.create_pbr_pipeline(layout, target_format, true);
+            self.class_id_pipeline = Some((target_format, pipeline));
+        }
+        Ok(())
+    }
+
+    fn create_pbr_pipeline(
+        &self,
+        pbr_bind_group_layout: &wgpu::BindGroupLayout,
+        target_format: wgpu::TextureFormat,
+        class_output: bool,
+    ) -> wgpu::RenderPipeline {
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             &self.device,
             "terrain_viewer_pbr.shader",
@@ -203,11 +251,22 @@ impl ViewerTerrainScene {
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("terrain_viewer_pbr.pipeline_layout"),
-                bind_group_layouts: &[&pbr_bind_group_layout],
+                bind_group_layouts: &[pbr_bind_group_layout],
                 push_constant_ranges: &[],
             });
 
-        let pbr_pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
+        let color_target = |format| Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        });
+        let targets = [color_target(target_format), color_target(wgpu::TextureFormat::R32Uint)];
+        let (entry_point, targets) = if class_output {
+            ("fs_with_class_id", targets.as_slice())
+        } else {
+            ("fs_main", &targets[..1])
+        };
+        crate::core::shader_registry::create_render_pipeline_scoped(
             &self.device,
             &wgpu::RenderPipelineDescriptor {
                 label: Some("terrain_viewer_pbr.pipeline"),
@@ -234,12 +293,8 @@ impl ViewerTerrainScene {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    entry_point,
+                    targets,
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -260,12 +315,7 @@ impl ViewerTerrainScene {
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
             },
-        );
-
-        self.pbr_pipeline = Some(pbr_pipeline);
-        self.pbr_bind_group_layout = Some(pbr_bind_group_layout);
-        println!("[terrain] PBR pipeline initialized");
-        Ok(())
+        )
     }
 
     /// Initialize compute pipelines for heightfield AO and sun visibility

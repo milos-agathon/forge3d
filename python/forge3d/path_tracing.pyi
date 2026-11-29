@@ -12,6 +12,7 @@ from os import PathLike
 from . import AtmosphereLutHandle
 from .atmosphere import AtmosphereSettings
 from .preparation import PreparationGrid
+from .raster_style import CategoricalRasterStyle
 import numpy as np
 
 class ExperimentalSyntheticOutput(RuntimeError): ...
@@ -100,6 +101,8 @@ def hybrid_render_terrain_reference(
     albedo: Tuple[float, float, float] = ...,
     albedo_map: np.ndarray | None = ...,
     albedo_sampling: str | None = ...,
+    categorical_albedo: tuple[np.ndarray, CategoricalRasterStyle] | None = ...,
+    categorical_unlit: bool = ...,
     camera_model: str | None = ...,
     sensor_rect: Tuple[float, float, float, float] | None = ...,
     full_width: int | None = ...,
