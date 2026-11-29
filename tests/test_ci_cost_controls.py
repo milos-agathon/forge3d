@@ -867,22 +867,23 @@ def test_approved_physical_python_routing_has_a_required_nvidia_destination(
     from scripts.ci_required_nvidia_python import REQUIRED_CASES
 
     workflow = _workflow_data("test-python-wheel.yml")
+    steps = workflow["jobs"]["test"]["steps"]
     route = next(
-        step for step in workflow["jobs"]["test"]["steps"]
-        if step.get("id") == "physical-test-routing"
+        step for step in steps if step.get("id") == "approved-nvidia-routing"
     )
-    assert route["if"] == "inputs.test_mode == 'full' && !inputs.physical_windows_gpu"
+    assert route["if"] == (
+        "inputs.test_mode == 'full' && !inputs.physical_windows_gpu && "
+        "(runner.os == 'Linux' || runner.os == 'macOS')"
+    )
     output = tmp_path / "output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
-    for runner in ("Linux", "macOS", "Windows"):
-        monkeypatch.setenv("RUNNER_OS", runner)
-        output.write_text("", encoding="utf-8")
-        exec(compile(route["run"], "physical-test-routing", "exec"), {})
-        options = output.read_text(encoding="utf-8").removeprefix("args=").split()
-        selected = {selector for selector in REQUIRED_CASES if f"--deselect={selector}" in options}
-        assert selected == (set(REQUIRED_CASES) if runner != "Windows" else set())
+    exec(compile(route["run"], "approved-nvidia-routing", "exec"), {})
+    options = output.read_text(encoding="utf-8").removeprefix("args=").split()
+    assert options == [f"--deselect={selector}" for selector in REQUIRED_CASES]
     assert sum(REQUIRED_CASES.values()) == 90
+    full = next(step for step in steps if step.get("name") == "Run full default Python lane")
+    assert full["run"].count("${{ steps.approved-nvidia-routing.outputs.args }}") == 1
 
     jobs = _workflow_data("ci.yml")["jobs"]
     physical = jobs["test-golden-images-nvidia"]
