@@ -44,7 +44,7 @@ permissions:
 
 jobs:
   test:
-    name: Python ${{ inputs.test_mode }} (${{ inputs.physical_windows_gpu && 'Windows NVIDIA Vulkan' || inputs.runner }}, ${{ matrix.python-version }})
+    name: Python ${{ inputs.test_mode }} (${{ inputs.physical_windows_gpu && 'Windows NVIDIA Vulkan' || inputs.runner }}, ${{ matrix.python-version }})${{ matrix.shard != 'all' && format(' {0}', matrix.shard) || '' }}
     runs-on: ${{ inputs.physical_windows_gpu && fromJSON('["self-hosted", "Windows", "X64", "forge3d-gpu", "gpu-nvidia"]') || inputs.runner }}
     # Physical full runs include the 600-frame TESSELLA test (34m23s measured).
     # Reuse TESSELLA's 90-minute physical allowance; hosted runs use the owner-approved 45-minute allowance.
@@ -56,6 +56,12 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ${{ fromJSON(inputs.python_versions) }}
+        # The 45-minute hosted runs reached 14% on Linux and 56% on macOS.
+        shard: >-
+          ${{ fromJSON(inputs.test_mode == 'full' && !inputs.physical_windows_gpu &&
+            ((startsWith(inputs.runner, 'ubuntu-') && '["1-of-8","2-of-8","3-of-8","4-of-8","5-of-8","6-of-8","7-of-8","8-of-8"]') ||
+             (startsWith(inputs.runner, 'macos-') && '["1-of-2","2-of-2"]')) ||
+            '["all"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -260,8 +266,12 @@ jobs:
         if: inputs.test_mode == 'full'
         env:
           FORGE3D_NO_BOOTSTRAP: '1'
-        run: |
-          python scripts/ci_pytest_lane.py --profile full -v --tb=short --durations=30 -rs --junitxml=python-full-junit.xml ${{ steps.physical-test-routing.outputs.args }} ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}
+        run: >-
+          python scripts/ci_pytest_lane.py --profile full -v --tb=short
+          --durations=30 -rs --junitxml=python-full-junit.xml
+          ${{ steps.physical-test-routing.outputs.args }}
+          ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}
+          ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0}', matrix.shard) || '' }}
 
       - name: Record full Python timings and explicit skips
         if: always() && inputs.test_mode == 'full'
@@ -271,7 +281,28 @@ jobs:
         if: always() && inputs.test_mode == 'full'
         uses: actions/upload-artifact@v4
         with:
-          name: python-full-${{ runner.os }}-${{ matrix.python-version }}
-          path: python-full-junit.xml
+          name: python-full-${{ runner.os }}-${{ matrix.python-version }}${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}
+          path: |
+            python-full-junit.xml
+            python-full-shard.json
           if-no-files-found: warn
           retention-days: 1
+
+  verify-hosted-full-shards:
+    name: Verify complete hosted Python coverage
+    if: inputs.test_mode == 'full' && !inputs.physical_windows_gpu && (startsWith(inputs.runner, 'ubuntu-') || startsWith(inputs.runner, 'macos-'))
+    needs: [test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-full-${{ startsWith(inputs.runner, 'ubuntu-') && 'Linux' || 'macOS' }}-*-*-of-*
+          path: python-full-shards
+      - name: Verify every selected node ID ran in exactly one shard
+        env:
+          PYTHON_VERSIONS: ${{ inputs.python_versions }}
+        run: python scripts/ci_pytest_shards.py python-full-shards "$PYTHON_VERSIONS"

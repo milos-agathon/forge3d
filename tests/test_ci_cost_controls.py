@@ -861,6 +861,105 @@ def test_full_windows_python_requires_physical_adapter_without_reducing_coverage
     assert "--ignore" not in full["run"] and " -k " not in full["run"]
 
 
+def test_hosted_full_python_requires_every_shard_and_keeps_the_time_limit() -> None:
+    import json
+
+    jobs = _workflow_data("test-python-wheel.yml")["jobs"]
+    run = jobs["test"]
+    assert run["timeout-minutes"] == "${{ inputs.physical_windows_gpu && 90 || 45 }}"
+    assert run["strategy"]["fail-fast"] == "false"
+    shard_matrix = run["strategy"]["matrix"]["shard"]
+    assert "inputs.test_mode == 'full' && !inputs.physical_windows_gpu" in shard_matrix
+    for image in ("ubuntu-", "macos-"):
+        assert f"startsWith(inputs.runner, '{image}')" in shard_matrix
+    linux, macos, unsharded = [
+        json.loads(value) for value in re.findall(r"'(\[[^']*\])'", shard_matrix)
+    ]
+    assert linux == [f"{index}-of-8" for index in range(1, 9)]
+    assert macos == ["1-of-2", "2-of-2"]
+    assert unsharded == ["all"]
+
+    full = next(step for step in run["steps"] if step.get("name") == "Run full default Python lane")
+    assert "matrix.shard != 'all' && format('-p scripts.ci_pytest_shards" in full["run"]
+    verify = jobs["verify-hosted-full-shards"]
+    assert verify["if"] == (
+        "inputs.test_mode == 'full' && !inputs.physical_windows_gpu && "
+        "(startsWith(inputs.runner, 'ubuntu-') || startsWith(inputs.runner, 'macos-'))"
+    )
+    assert verify["needs"] == ["test"]
+    assert "continue-on-error" not in verify
+    download = next(step for step in verify["steps"] if step.get("uses", "").startswith("actions/download-artifact"))
+    assert download["with"]["path"] == "python-full-shards"
+    assert "python-full-" in download["with"]["pattern"]
+
+    release_jobs = _workflow_data("ci.yml")["jobs"]
+    summary = release_jobs["full-acceptance-summary"]
+    for name in ("test-python-full-linux", "test-python-full-macos"):
+        assert name in summary["needs"]
+        assert ".github/workflows/test-python-wheel.yml" in release_jobs[name]["uses"]
+
+
+def test_hosted_python_shard_receipts_prove_coverage_after_filters(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    import sys
+
+    import pytest
+
+    from scripts.ci_pytest_shards import JUNIT, RECEIPT, verify_coverage
+
+    config = tmp_path / "pytest.ini"
+    config.write_text("[pytest]\nmarkers = excluded: sample filtered test\n", encoding="utf-8")
+    sample = tmp_path / "test_sample.py"
+    sample.write_text(
+        "import pytest\n"
+        "def test_a(): pass\n"
+        "@pytest.mark.skip(reason='example skip')\n"
+        "def test_b(): pass\n"
+        "def test_c(): pass\n"
+        "@pytest.mark.excluded\n"
+        "def test_marked(): assert False\n"
+        "def test_deselected(): assert False\n",
+        encoding="utf-8",
+    )
+
+    reports = tmp_path / "reports"
+    env = {
+        **os.environ,
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+    }
+    for index in (1, 2):
+        checkout = reports / str(index)
+        checkout.mkdir(parents=True)
+        run = subprocess.run(
+            [
+                sys.executable, "-m", "pytest",
+                "-c", str(config), "--rootdir", str(tmp_path), str(sample),
+                "-m", "not excluded", "--deselect=test_sample.py::test_deselected",
+                "-p", "scripts.ci_pytest_shards", f"--forge3d-hosted-shard={index}-of-2",
+                f"--junitxml={JUNIT}", "-q",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert run.returncode == 0, run.stdout + run.stderr
+
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    verify_coverage(reports, [version])
+    paths = sorted(reports.rglob(RECEIPT))
+    recorded = sorted(
+        node for path in paths for node in json.loads(path.read_text(encoding="utf-8"))["selected"]
+    )
+    assert recorded == [f"test_sample.py::test_{letter}" for letter in ("a", "b", "c")]
+
+    paths[0].rename(paths[0].with_suffix(".missing"))
+    with pytest.raises(ValueError, match="missing or duplicate shards"):
+        verify_coverage(reports, [version])
+
+
 def test_optional_metal_absence_is_outside_full_verdict() -> None:
     jobs = _workflow_data("ci.yml")["jobs"]
     assert "test-substratia-gpu" not in jobs["full-acceptance-summary"]["needs"]
