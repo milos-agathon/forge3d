@@ -308,7 +308,9 @@ impl ViewerTerrainScene {
                         0.0
                     },
                     self.pbr_config.overlay.global_opacity,
-                    0.0,
+                    self.overlay_stack
+                        .as_ref()
+                        .map_or(0.0, |stack| stack.shader_blend_mode()),
                     if self.pbr_config.overlay.solid {
                         1.0
                     } else {

@@ -1,10 +1,12 @@
 use super::*;
-use crate::core::text_overlay::{TextInstance, TextOverlayRenderer};
+use crate::core::color_composite::decode_straight_srgb;
+use crate::core::text_overlay::{text_overlay_shader_label, TextInstance, TextOverlayRenderer};
 use numpy::PyUntypedArrayMethods;
 
 pub(super) struct LabelBatch {
     renderer: TextOverlayRenderer,
     alpha: f64,
+    pub(super) linear_light: bool,
 }
 
 pub(super) fn prepare_labels(
@@ -19,6 +21,7 @@ pub(super) fn prepare_labels(
     };
     for item in payload.iter()? {
         let item = item?;
+        let linear_light = super::overlays::linear_light_flag(&item)?;
         let alpha = item.get_item("alpha")?.extract::<f64>()?;
         if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
             return Err(anyhow!("label run alpha must be finite and in [0,1]"));
@@ -82,17 +85,26 @@ pub(super) fn prepare_labels(
             },
         );
         let view = texture.create_view(&Default::default());
+        let format = if linear_light {
+            super::cartography::SOURCE_FORMAT
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         let mut renderer =
-            TextOverlayRenderer::new(&scene.device, wgpu::TextureFormat::Rgba8Unorm)?;
+            TextOverlayRenderer::new_with_color_mode(&scene.device, format, linear_light)?;
         renderer.set_atlas(texture, view);
         renderer.recreate_bind_group(&scene.device, None)?;
         let declared_channels = item.get_item("channels")?.extract::<u32>()?;
         if declared_channels == 4 && channels != 4 {
-            return Err(anyhow!("channels=4 requires RGBA MSDF data with the scalar SDF in alpha"));
+            return Err(anyhow!(
+                "channels=4 requires RGBA MSDF data with the scalar SDF in alpha"
+            ));
         }
         let optional = |key| match item.get_item(key) {
             Ok(value) => Ok(Some(value)),
-            Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(item.py()) => Ok(None),
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(item.py()) => {
+                Ok(None)
+            }
             Err(error) => Err(error),
         };
         let px_range = optional("px_range")?
@@ -138,8 +150,16 @@ pub(super) fn prepare_labels(
             } else {
                 ([rect[0], rect[1]], [rect[0] + rect[2], rect[1] + rect[3]])
             };
-            let color = [rect[8], rect[9], rect[10], rect[11]].map(|value| value.clamp(0.0, 1.0));
-            let halo = [rect[12], rect[13], rect[14], rect[15]].map(|value| value.clamp(0.0, 1.0));
+            let paint = |rgba: [f32; 4]| {
+                let rgba = rgba.map(|value| value.clamp(0.0, 1.0));
+                if linear_light {
+                    decode_straight_srgb(rgba)
+                } else {
+                    rgba
+                }
+            };
+            let color = paint([rect[8], rect[9], rect[10], rect[11]]);
+            let halo = paint([rect[12], rect[13], rect[14], rect[15]]);
             let mut instance =
                 TextInstance::new(min, max, [rect[4], rect[5]], [rect[6], rect[7]], color)
                     .with_halo(halo, rect[16]);
@@ -148,7 +168,11 @@ pub(super) fn prepare_labels(
         }
         renderer.upload_instances(&scene.device, &scene.queue, &instances)?;
         renderer.upload_uniforms(&scene.queue);
-        batches.push(LabelBatch { renderer, alpha });
+        batches.push(LabelBatch {
+            renderer,
+            alpha,
+            linear_light,
+        });
     }
     Ok(batches)
 }
@@ -156,20 +180,33 @@ pub(super) fn prepare_labels(
 pub(super) fn render_labels(
     scene: &TerrainScene,
     encoder: &mut wgpu::CommandEncoder,
-    mut output: Arc<TrackedTexture>,
+    cartography: &mut super::cartography::Cartography,
     batches: &[LabelBatch],
-) -> Result<Arc<TrackedTexture>> {
+) -> Result<()> {
     for batch in batches {
         if batch.alpha == 0.0 {
             continue;
         }
+        if batch.linear_light {
+            cartography.layer(scene, encoder, batch.alpha as f32, |encoder, view| {
+                draw(
+                    batch,
+                    encoder,
+                    view,
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                )
+            })?;
+            continue;
+        }
+        cartography.publish(scene, encoder)?;
+        let output = &cartography.output;
         let (width, height) = (output.width(), output.height());
         let target = if batch.alpha == 1.0 {
             output.clone()
         } else {
             let opaque = ldr_texture(scene, width, height, "concordia.labels.opaque")?;
             encoder.copy_texture_to_texture(
-                copy(&output),
+                copy(output),
                 copy(&opaque),
                 wgpu::Extent3d {
                     width,
@@ -180,30 +217,42 @@ pub(super) fn render_labels(
             opaque
         };
         let view = target.create_view(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("concordia.labels.draw"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            crate::core::shader_registry::record_shader_use("text_overlay_shader");
-            batch.renderer.render(&mut pass);
-        }
-        batch.renderer.encode_union(encoder, &view)?;
+        draw(batch, encoder, &view, wgpu::LoadOp::Load)?;
         if batch.alpha < 1.0 {
-            output = fade(scene, encoder, &output, &target, batch.alpha)?;
+            cartography.output = fade_legacy(scene, encoder, output, &target, batch.alpha)?;
         }
     }
-    Ok(output)
+    Ok(())
+}
+
+fn draw(
+    batch: &LabelBatch,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> Result<()> {
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("concordia.labels.draw"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        crate::core::shader_registry::record_shader_use(text_overlay_shader_label(
+            batch.linear_light,
+        ));
+        batch.renderer.render(&mut pass);
+    }
+    batch.renderer.encode_union(encoder, view)?;
+    Ok(())
 }
 
 fn copy(texture: &wgpu::Texture) -> wgpu::ImageCopyTexture<'_> {
@@ -244,7 +293,7 @@ pub(super) fn ldr_texture(
     )?))
 }
 
-fn fade(
+fn fade_legacy(
     scene: &TerrainScene,
     encoder: &mut wgpu::CommandEncoder,
     base: &TrackedTexture,

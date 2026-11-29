@@ -65,6 +65,7 @@ pub struct OverlayRenderer {
     // M5: Depth sampler for terrain occlusion
     pub depth_sampler: Sampler,
     pub(crate) shared_surface_kind: Option<Arc<TextureView>>,
+    pub(crate) linear_light: bool,
 
     // formats
     pub overlay_format: TextureFormat,
@@ -76,14 +77,23 @@ impl OverlayRenderer {
         color_format: TextureFormat,
         height_filterable: bool,
     ) -> RenderResult<Self> {
-        Self::new_internal(device, color_format, height_filterable, false)
+        Self::new_internal(device, color_format, height_filterable, false, false)
     }
 
     pub(crate) fn new_shared_depth(
         device: &Device,
         color_format: TextureFormat,
+        linear_light: bool,
     ) -> RenderResult<Self> {
-        Self::new_internal(device, color_format, false, true)
+        Self::new_internal(device, color_format, false, true, linear_light)
+    }
+
+    pub(crate) fn new_linear(
+        device: &Device,
+        color_format: TextureFormat,
+        height_filterable: bool,
+    ) -> RenderResult<Self> {
+        Self::new_internal(device, color_format, height_filterable, false, true)
     }
 
     fn new_internal(
@@ -91,6 +101,7 @@ impl OverlayRenderer {
         color_format: TextureFormat,
         height_filterable: bool,
         shared_depth: bool,
+        linear_light: bool,
     ) -> RenderResult<Self> {
         let uniforms = OverlayUniforms::default();
         let uniform_buffer = tracked_create_buffer(
@@ -346,14 +357,16 @@ impl OverlayRenderer {
             ],
         });
 
-        let source = if shared_depth {
-            shared_depth_source()?
-        } else {
-            include_str!("../shaders/overlays.wgsl").to_owned()
-        };
+        let source = overlay_shader_source(shared_depth, linear_light)?;
         let module = crate::core::shader_registry::create_labeled_shader_module(
             device,
-            if shared_depth {
+            if linear_light {
+                if shared_depth {
+                    "concordia.overlays.linear.shader"
+                } else {
+                    "overlays_linear_shader"
+                }
+            } else if shared_depth {
                 "concordia.overlays.shader"
             } else {
                 "overlays_shader"
@@ -385,10 +398,18 @@ impl OverlayRenderer {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(FragmentState {
                     module: &module,
-                    entry_point: "fs_overlay",
+                    entry_point: if linear_light {
+                        "fs_overlay_linear"
+                    } else {
+                        "fs_overlay"
+                    },
                     targets: &[Some(ColorTargetState {
                         format: color_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        blend: Some(if linear_light {
+                            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+                        } else {
+                            wgpu::BlendState::ALPHA_BLENDING
+                        }),
                         write_mask: ColorWrites::ALL,
                     })],
                 }),
@@ -408,6 +429,7 @@ impl OverlayRenderer {
             height_sampler,
             depth_sampler,
             shared_surface_kind,
+            linear_light,
             // Contract: the bound overlay texture's storage encoding must match
             // the render target's (unorm target -> unorm texture, srgb target
             // -> srgb texture) so sampled colors pass through overlays.wgsl
@@ -630,6 +652,21 @@ impl OverlayRenderer {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+pub(crate) fn overlay_shader_source(shared_depth: bool, linear_light: bool) -> RenderResult<String> {
+    let mut source = if shared_depth {
+        shared_depth_source()?
+    } else {
+        include_str!("../shaders/overlays.wgsl").to_owned()
+    };
+    if linear_light {
+        source.push('\n');
+        source.push_str(crate::shader_sources::RGBA_COMPOSITE);
+        source.push('\n');
+        source.push_str(include_str!("../shaders/overlays_linear.wgsl"));
+    }
+    Ok(source)
 }
 
 /// Adapt only missing composition bindings; the authoritative coverage/blend

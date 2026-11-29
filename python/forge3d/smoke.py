@@ -1,4 +1,9 @@
-"""Physical smoke volumes, simulation stepping, and volume import helpers."""
+"""Physical smoke volumes, simulation stepping, and volume import helpers.
+
+Smoke RGBA renders store tone-mapped linear RGB and straight opacity in
+uint8. For ordered map composition, declare these as
+`RenderPassInput(rgba, color_space="linear", alpha_mode="straight")`.
+"""
 
 from __future__ import annotations
 

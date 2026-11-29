@@ -204,8 +204,13 @@ def test_categoria_geotiff_alignment_renders_majority_source_class(tmp_path, fix
 
 
 @pytest.mark.gpu_lane
+@pytest.mark.parametrize(
+    "compositing_mode,opacity", [("legacy", 1.0), ("linear_light", 1.0), ("linear_light", 0.8)]
+)
 @pytest.mark.parametrize("case", ["uint8", "int64", "int64-nodata"])
-def test_categoria_viewer_geotiff_preserves_exact_class_ids(tmp_path, case):
+def test_categoria_viewer_geotiff_preserves_exact_class_ids(
+    tmp_path, monkeypatch, case, compositing_mode, opacity
+):
     from forge3d.alignment import _require_rasterio
     from forge3d.viewer import open_viewer_async
 
@@ -242,10 +247,27 @@ def test_categoria_viewer_geotiff_preserves_exact_class_ids(tmp_path, case):
     spec = tmp_path / "cover.categoria.json"
     spec.write_text(json.dumps({"source": source.name, "style": style.to_dict()}), encoding="utf-8")
     snapshot = tmp_path / "view.tif"
+    monkeypatch.setenv("FORGE3D_VIEWER_COMPOSITING_MODE", compositing_mode)
     with open_viewer_async(width=128, height=96, terrain_path=dem) as viewer:
-        viewer.load_overlay("Exact class IDs", spec, preserve_colors=True)
+        viewer.load_overlay("Exact class IDs", spec, opacity=opacity, preserve_colors=True)
         viewer.snapshot_geotiff(snapshot, 16, 16)
         stats = viewer.get_stats()
+    single_colour = {}
+    if opacity < 1:
+        for class_id, colour in palette.items():
+            control_spec = tmp_path / f"control-{class_id}.categoria.json"
+            control_style = f3d.CategoricalRasterStyle(
+                dict.fromkeys(palette, colour), display_sampling="area_majority"
+            )
+            control_spec.write_text(json.dumps({
+                "source": source.name, "style": control_style.to_dict(),
+            }), encoding="utf-8")
+            control = tmp_path / f"control-{class_id}.tif"
+            with open_viewer_async(width=128, height=96, terrain_path=dem) as viewer:
+                viewer.load_overlay("Exact class IDs", control_spec, opacity=opacity, preserve_colors=True)
+                viewer.snapshot_geotiff(control, 16, 16)
+            with rasterio.open(control) as image:
+                single_colour[class_id] = np.moveaxis(image.read(), 0, -1)
     companion = tmp_path / "view_aov-class_id.tif"
     with rasterio.open(snapshot) as colour, rasterio.open(companion) as classes:
         assert colour.crs == classes.crs and colour.transform == classes.transform
@@ -260,8 +282,18 @@ def test_categoria_viewer_geotiff_preserves_exact_class_ids(tmp_path, case):
         np.testing.assert_array_equal(ids[expected_valid], cells[xy][expected_valid])
         rgba = np.moveaxis(colour.read(), 0, -1)
         counts = _palette_counts(rgba, ids, expected_valid, palette)
-        assert counts["matched"] == expected_valid.sum() and counts["mismatched"] == 0
-        assert counts["palette_without_id"] == 0
+        if opacity == 1:
+            assert counts["matched"] == expected_valid.sum() and counts["mismatched"] == 0
+            assert counts["palette_without_id"] == 0
+        else:
+            # The flat terrain and validity are identical in the controls.
+            # Each pixel must match the control with its selected class colour.
+            for class_id, colour in palette.items():
+                selected = expected_valid & (ids == class_id)
+                if selected.any():
+                    np.testing.assert_array_equal(rgba[selected], single_colour[class_id][selected])
+                    assert np.any(rgba[selected] != colour)
+            counts = {"valid": int(expected_valid.sum()), "palette_controls_matched": True}
     (tmp_path / "render-evidence.json").write_text(json.dumps({
         "adapter": stats["adapter_name"], "backend": stats["adapter_backend"],
         "driver": stats["adapter_driver_info"], "dtype": dtype, **counts,

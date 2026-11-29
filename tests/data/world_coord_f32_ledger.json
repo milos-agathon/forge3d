@@ -8199,5 +8199,343 @@
         ]
       }
     }
+  },
+  "alpha": {
+    "base_count": 1961,
+    "base_digest": "e0339f8170f466946f13a959f184a90323e8ef8ee2502835746a5df9bb5bb021",
+    "result_count": 1966,
+    "result_digest": "1493e21ffa9b60a1a07d95b4911944b930215c67cda7a07c0faa4d3cb77e5c29",
+    "files": {
+      "src/core/text_overlay.rs": {
+        "base": [
+          [
+            "src/core/text_overlay.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "let mut shader_scale = required_scale as f32"
+          ],
+          [
+            "src/core/text_overlay.rs",
+            "set_resolution",
+            "as_f32",
+            1,
+            "self.uniforms.resolution = [w as f32, h as f32]"
+          ],
+          [
+            "src/core/text_overlay.rs",
+            "set_resolution",
+            "as_f32",
+            2,
+            "self.uniforms.resolution = [w as f32, h as f32]"
+          ]
+        ],
+        "result": [
+          [
+            "src/core/text_overlay.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "let mut shader_scale = required_scale as f32"
+          ]
+        ]
+      },
+      "src/py_functions/vector/render.rs": {
+        "base": [
+          [
+            "src/py_functions/vector/render.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "[width as f32, height as f32]"
+          ],
+          [
+            "src/py_functions/vector/render.rs",
+            "<module>",
+            "as_f32",
+            2,
+            "[width as f32, height as f32]"
+          ],
+          [
+            "src/py_functions/vector/render.rs",
+            "prepare_oit_scene",
+            "as_f32",
+            1,
+            "let pixel_scale = width.max(height) as f32 * 0.5"
+          ]
+        ],
+        "result": [
+          [
+            "src/py_functions/vector/render.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "[width as f32, height as f32]"
+          ],
+          [
+            "src/py_functions/vector/render.rs",
+            "<module>",
+            "as_f32",
+            2,
+            "[width as f32, height as f32]"
+          ]
+        ]
+      },
+      "src/viewer/terrain/overlay/sampling.rs": {
+        "base": [
+          [
+            "src/viewer/terrain/overlay/sampling.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "let fx = (u * width as f32 - 0.5).clamp(0.0, width.saturating_sub(1) as f32)"
+          ],
+          [
+            "src/viewer/terrain/overlay/sampling.rs",
+            "<module>",
+            "as_f32",
+            2,
+            "let fx = (u * width as f32 - 0.5).clamp(0.0, width.saturating_sub(1) as f32)"
+          ],
+          [
+            "src/viewer/terrain/overlay/sampling.rs",
+            "<module>",
+            "as_f32",
+            3,
+            "let fy = (v * height as f32 - 0.5).clamp(0.0, height.saturating_sub(1) as f32)"
+          ],
+          [
+            "src/viewer/terrain/overlay/sampling.rs",
+            "<module>",
+            "as_f32",
+            4,
+            "let fy = (v * height as f32 - 0.5).clamp(0.0, height.saturating_sub(1) as f32)"
+          ],
+          [
+            "src/viewer/terrain/overlay/sampling.rs",
+            "<module>",
+            "as_f32",
+            5,
+            "rgba[idx + ch] as f32 / 255.0"
+          ]
+        ],
+        "result": [
+          [
+            "src/viewer/terrain/overlay/sampling.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "rgba.get(idx + ch).copied().unwrap_or(0) as f32 / 255.0"
+          ],
+          [
+            "src/viewer/terrain/overlay/sampling.rs",
+            "<module>",
+            "as_f32",
+            2,
+            "let fx = (u * width as f32 - 0.5).clamp(0.0, width.saturating_sub(1) as f32)"
+          ],
+          [
+            "src/viewer/terrain/overlay/sampling.rs",
+            "<module>",
+            "as_f32",
+            3,
+            "let fx = (u * width as f32 - 0.5).clamp(0.0, width.saturating_sub(1) as f32)"
+          ],
+          [
+            "src/viewer/terrain/overlay/sampling.rs",
+            "<module>",
+            "as_f32",
+            4,
+            "let fy = (v * height as f32 - 0.5).clamp(0.0, height.saturating_sub(1) as f32)"
+          ],
+          [
+            "src/viewer/terrain/overlay/sampling.rs",
+            "<module>",
+            "as_f32",
+            5,
+            "let fy = (v * height as f32 - 0.5).clamp(0.0, height.saturating_sub(1) as f32)"
+          ]
+        ]
+      },
+      "src/viewer/terrain/overlay/stack/composite.rs": {
+        "base": [
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers",
+            "as_f32",
+            1,
+            "let u = (x as f32 + 0.5) / target_width as f32"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers",
+            "as_f32",
+            2,
+            "let u = (x as f32 + 0.5) / target_width as f32"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers",
+            "as_f32",
+            3,
+            "let v = (y as f32 + 0.5) / target_height as f32"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers",
+            "as_f32",
+            4,
+            "let v = (y as f32 + 0.5) / target_height as f32"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers",
+            "as_f32",
+            5,
+            "let dst = [ composite_rgba[dst_idx] as f32 / 255.0, composite_rgba[dst_idx + 1] as f32 / 255.0, composite_rgba[dst_idx + 2] as f32 / 255.0, composite_rgba[dst_idx + 3] as f32 / 255.0, ]"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers",
+            "as_f32",
+            6,
+            "let dst = [ composite_rgba[dst_idx] as f32 / 255.0, composite_rgba[dst_idx + 1] as f32 / 255.0, composite_rgba[dst_idx + 2] as f32 / 255.0, composite_rgba[dst_idx + 3] as f32 / 255.0, ]"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers",
+            "as_f32",
+            7,
+            "let dst = [ composite_rgba[dst_idx] as f32 / 255.0, composite_rgba[dst_idx + 1] as f32 / 255.0, composite_rgba[dst_idx + 2] as f32 / 255.0, composite_rgba[dst_idx + 3] as f32 / 255.0, ]"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers",
+            "as_f32",
+            8,
+            "let dst = [ composite_rgba[dst_idx] as f32 / 255.0, composite_rgba[dst_idx + 1] as f32 / 255.0, composite_rgba[dst_idx + 2] as f32 / 255.0, composite_rgba[dst_idx + 3] as f32 / 255.0, ]"
+          ]
+        ],
+        "result": [
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers_legacy",
+            "as_f32",
+            1,
+            "let u = (x as f32 + 0.5) / target_width as f32"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers_legacy",
+            "as_f32",
+            2,
+            "let u = (x as f32 + 0.5) / target_width as f32"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers_legacy",
+            "as_f32",
+            3,
+            "let v = (y as f32 + 0.5) / target_height as f32"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers_legacy",
+            "as_f32",
+            4,
+            "let v = (y as f32 + 0.5) / target_height as f32"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers_legacy",
+            "as_f32",
+            5,
+            "let dst = [ composite_rgba[dst_idx] as f32 / 255.0, composite_rgba[dst_idx + 1] as f32 / 255.0, composite_rgba[dst_idx + 2] as f32 / 255.0, composite_rgba[dst_idx + 3] as f32 / 255.0, ]"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers_legacy",
+            "as_f32",
+            6,
+            "let dst = [ composite_rgba[dst_idx] as f32 / 255.0, composite_rgba[dst_idx + 1] as f32 / 255.0, composite_rgba[dst_idx + 2] as f32 / 255.0, composite_rgba[dst_idx + 3] as f32 / 255.0, ]"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers_legacy",
+            "as_f32",
+            7,
+            "let dst = [ composite_rgba[dst_idx] as f32 / 255.0, composite_rgba[dst_idx + 1] as f32 / 255.0, composite_rgba[dst_idx + 2] as f32 / 255.0, composite_rgba[dst_idx + 3] as f32 / 255.0, ]"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "composite_layers_legacy",
+            "as_f32",
+            8,
+            "let dst = [ composite_rgba[dst_idx] as f32 / 255.0, composite_rgba[dst_idx + 1] as f32 / 255.0, composite_rgba[dst_idx + 2] as f32 / 255.0, composite_rgba[dst_idx + 3] as f32 / 255.0, ]"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "<module>",
+            "as_f32",
+            1,
+            "let u = (x as f32 + 0.5) / width as f32"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "<module>",
+            "as_f32",
+            2,
+            "let u = (x as f32 + 0.5) / width as f32"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "<module>",
+            "as_f32",
+            3,
+            "let v = (y as f32 + 0.5) / height as f32"
+          ],
+          [
+            "src/viewer/terrain/overlay/stack/composite.rs",
+            "<module>",
+            "as_f32",
+            4,
+            "let v = (y as f32 + 0.5) / height as f32"
+          ]
+        ]
+      },
+      "src/viewer/terrain/overlay/tests.rs": {
+        "base": [],
+        "result": [
+          [
+            "src/viewer/terrain/overlay/tests.rs",
+            "premultiplied_drape_source_over_is_associative_before_half_float_upload",
+            "as_f32",
+            1,
+            "} sample_bilinear_premultiplied( &bytes, dimensions.0, dimensions.1, (x as f32 + 0.5) / dimensions.0 as f32, (y as f32 + 0.5) / dimensions.1 as f32, 1.0, )"
+          ],
+          [
+            "src/viewer/terrain/overlay/tests.rs",
+            "premultiplied_drape_source_over_is_associative_before_half_float_upload",
+            "as_f32",
+            2,
+            "} sample_bilinear_premultiplied( &bytes, dimensions.0, dimensions.1, (x as f32 + 0.5) / dimensions.0 as f32, (y as f32 + 0.5) / dimensions.1 as f32, 1.0, )"
+          ],
+          [
+            "src/viewer/terrain/overlay/tests.rs",
+            "premultiplied_drape_source_over_is_associative_before_half_float_upload",
+            "as_f32",
+            3,
+            "} sample_bilinear_premultiplied( &bytes, dimensions.0, dimensions.1, (x as f32 + 0.5) / dimensions.0 as f32, (y as f32 + 0.5) / dimensions.1 as f32, 1.0, )"
+          ],
+          [
+            "src/viewer/terrain/overlay/tests.rs",
+            "premultiplied_drape_source_over_is_associative_before_half_float_upload",
+            "as_f32",
+            4,
+            "} sample_bilinear_premultiplied( &bytes, dimensions.0, dimensions.1, (x as f32 + 0.5) / dimensions.0 as f32, (y as f32 + 0.5) / dimensions.1 as f32, 1.0, )"
+          ]
+        ]
+      }
+    }
   }
 }

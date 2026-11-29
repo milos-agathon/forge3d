@@ -16,6 +16,7 @@ pub(super) enum ComposePass {
 }
 
 mod cartographic_depth;
+mod cartography;
 mod execution;
 mod fog;
 mod labels;
@@ -61,7 +62,7 @@ pub(super) struct ConcordiaFrame {
     geometry_hdr: Option<Arc<TrackedTexture>>,
     point_layers: Vec<points::PointLayer>,
     label_batches: Vec<labels::LabelBatch>,
-    vector_batches: Vec<crate::core::overlays::OverlayRenderer>,
+    vector_batches: Vec<overlays::OverlayBatch>,
     cartography_depth: Option<cartographic_depth::CartographyDepth>,
     _surface_kind: TrackedTexture,
     pub(super) surface_kind_view: wgpu::TextureView,

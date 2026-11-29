@@ -4,7 +4,7 @@ This module provides the MapPlate class for composing terrain renders
 with titles, legends, scale bars, and inset maps into a single image.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -12,6 +12,10 @@ import numpy as np
 
 from ._license import _check_pro_access
 from ._png import save_png
+from ._rgba_composite import (
+    CompositingMode, RgbaLayer, over, resize, to_linear_premultiplied, to_srgb8,
+    validate_compositing_mode,
+)
 
 PositionAnchor = Literal[
     "top", "bottom", "left", "right",
@@ -50,6 +54,10 @@ class MapPlateConfig:
     margin: tuple[int, int, int, int] = (60, 200, 80, 40)  # top, right, bottom, left
     background: tuple[int, int, int, int] = (255, 255, 255, 255)
     dpi: int = 150
+    compositing_mode: CompositingMode = field(default="legacy", kw_only=True)
+
+    def __post_init__(self) -> None:
+        validate_compositing_mode(self.compositing_mode)
 
 
 @dataclass
@@ -142,6 +150,7 @@ class MapPlate:
         self._scale_bar: ScaleBarElement | None = None
         self._north_arrow: NorthArrowElement | None = None
         self._insets: list[InsetElement] = []
+        self.last_render_metadata: dict[str, str] | None = None
 
     def set_map_region(self, image: np.ndarray, bbox: BBox) -> None:
         """Set the main map image and its geographic bounds."""
@@ -201,7 +210,19 @@ class MapPlate:
             y1=cfg.height - bottom,
         )
 
-    def _blit(self, canvas: np.ndarray, image: np.ndarray, x: int, y: int) -> None:
+    @staticmethod
+    def _working_layer(image: np.ndarray) -> RgbaLayer:
+        if image.shape[-1] == 3:
+            alpha = np.full((*image.shape[:2], 1), 255, dtype=np.uint8)
+            image = np.concatenate((image, alpha), axis=-1)
+        return to_linear_premultiplied(RgbaLayer(image, "srgb", "straight"))
+
+    def _resize_layer(self, image: np.ndarray, size: tuple[int, int]) -> np.ndarray | RgbaLayer:
+        if self.config.compositing_mode == "legacy":
+            return _resize_nearest(image, size)
+        return resize(self._working_layer(image), (max(1, int(size[0])), max(1, int(size[1]))))
+
+    def _blit(self, canvas: np.ndarray | RgbaLayer, image: np.ndarray | RgbaLayer, x: int, y: int) -> None:
         """Alpha-composite image onto canvas at (x, y)."""
         h, w = image.shape[:2]
         ch, cw = canvas.shape[:2]
@@ -211,7 +232,16 @@ class MapPlate:
             return
         sx0, sy0 = x0 - x, y0 - y
         sx1, sy1 = sx0 + (x1 - x0), sy0 + (y1 - y0)
-        src = image[sy0:sy1, sx0:sx1]
+        if isinstance(canvas, RgbaLayer):
+            layer = image if isinstance(image, RgbaLayer) else self._working_layer(image)
+            src_layer = layer.region(slice(sy0, sy1), slice(sx0, sx1))
+            dst_layer = canvas.region(slice(y0, y1), slice(x0, x1))
+            dst_layer.data[...] = over(src_layer, dst_layer).data
+            return
+        self._blit_legacy(canvas, image[sy0:sy1, sx0:sx1], x0, y0, x1, y1)
+
+    @staticmethod
+    def _blit_legacy(canvas: np.ndarray, src: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> None:
         dst = canvas[y0:y1, x0:x1]
         if src.shape[2] == 4:
             alpha = src[..., 3:4].astype(np.float32) / 255.0
@@ -223,7 +253,7 @@ class MapPlate:
         else:
             dst[..., :3] = src[..., :3]
 
-    def _render_title(self) -> np.ndarray | None:
+    def _render_title(self) -> np.ndarray | RgbaLayer | None:
         """Render title text through the packaged native shaping pipeline."""
         if self._title is None:
             return None
@@ -244,8 +274,9 @@ class MapPlate:
             int(round(padding - x0)),
             int(round(padding - float(font_size) - y0)),
         )
+        layer = self._working_layer(image) if self.config.compositing_mode == "linear_light" else image
         _draw_text(
-            image,
+            layer,
             self._title.text,
             anchor,
             color=self._title.color,
@@ -253,7 +284,7 @@ class MapPlate:
             halo_width_px=0.0,
             font_size=float(font_size),
         )
-        return image
+        return layer
 
     def _position_element(
         self,
@@ -294,15 +325,18 @@ class MapPlate:
         no GPU render executes here, so there is no ``certificate=`` contract.
         """
         cfg = self.config
+        validate_compositing_mode(cfg.compositing_mode)
         canvas = np.zeros((cfg.height, cfg.width, 4), dtype=np.uint8)
         canvas[..., :] = cfg.background
+        if cfg.compositing_mode == "linear_light":
+            canvas = self._working_layer(canvas)
         map_region = self._get_map_region()
         if self._map_image is not None:
             mh, mw = self._map_image.shape[:2]
             rw, rh = map_region.width, map_region.height
             scale = min(rw / mw, rh / mh)
             new_w, new_h = max(1, int(mw * scale)), max(1, int(mh * scale))
-            resized = _resize_nearest(self._map_image, (new_w, new_h))
+            resized = self._resize_layer(self._map_image, (new_w, new_h))
             x = map_region.x0 + (rw - new_w) // 2
             y = map_region.y0 + (rh - new_h) // 2
             self._blit(canvas, resized, x, y)
@@ -345,7 +379,7 @@ class MapPlate:
         for inset in self._insets:
             inset_img = inset.image
             if inset.size is not None:
-                inset_img = _resize_nearest(inset_img, inset.size)
+                inset_img = self._resize_layer(inset_img, inset.size)
             ih, iw = inset_img.shape[:2]
             ix, iy = self._position_element(
                 (iw, ih), inset.position, map_region, margin=15
@@ -353,10 +387,16 @@ class MapPlate:
             if inset.border_width > 0:
                 bw = inset.border_width
                 bc = inset.border_color
-                canvas[iy - bw:iy + ih + bw, ix - bw:ix + iw + bw, :3] = bc[:3]
-                canvas[iy - bw:iy + ih + bw, ix - bw:ix + iw + bw, 3] = bc[3]
+                if isinstance(canvas, RgbaLayer):
+                    from ._map_scene_render import _blend_rect
+
+                    _blend_rect(canvas, ix - bw, iy - bw, ix + iw + bw, iy + ih + bw, bc)
+                else:
+                    canvas[iy - bw:iy + ih + bw, ix - bw:ix + iw + bw, :3] = bc[:3]
+                    canvas[iy - bw:iy + ih + bw, ix - bw:ix + iw + bw, 3] = bc[3]
             self._blit(canvas, inset_img, ix, iy)
-        return canvas
+        self.last_render_metadata = {"compositing_mode": cfg.compositing_mode}
+        return to_srgb8(canvas).data if isinstance(canvas, RgbaLayer) else canvas
 
     def export_png(self, path: Path | str) -> None:
         """Compose and export a PNG.

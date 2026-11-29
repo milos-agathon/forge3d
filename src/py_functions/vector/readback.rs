@@ -37,7 +37,13 @@ pub(super) fn read_rgba_texture_to_vec(
     read_label: &'static str,
     cancel_message: &'static str,
 ) -> PyResult<Vec<u8>> {
-    let bytes_per_row = (width * 4 + 255) / 256 * 256;
+    let pixel_bytes = if texture.format() == wgpu::TextureFormat::Rgba16Float {
+        8
+    } else {
+        4
+    };
+    let tight_row = width * pixel_bytes;
+    let bytes_per_row = (tight_row + 255) / 256 * 256;
     let size = (bytes_per_row * height) as u64;
     let buffer = crate::core::resource_tracker::tracked_create_buffer(
         device,
@@ -78,10 +84,10 @@ pub(super) fn read_rgba_texture_to_vec(
     let slice = buffer.slice(..);
     wait_for_buffer_map(device, &slice, cancel_message)?;
     let data = slice.get_mapped_range();
-    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let mut rgba = vec![0u8; (height * tight_row) as usize];
     for row in 0..height as usize {
-        let src = &data[(row as u32 * bytes_per_row) as usize..][..(width * 4) as usize];
-        let dst = &mut rgba[row * width as usize * 4..][..width as usize * 4];
+        let src = &data[row * bytes_per_row as usize..][..tight_row as usize];
+        let dst = &mut rgba[row * tight_row as usize..][..tight_row as usize];
         dst.copy_from_slice(src);
     }
     drop(data);
@@ -110,9 +116,18 @@ pub(super) fn read_rgba_texture_to_py(
         read_label,
         cancel_message,
     )?;
-    let array =
-        PyArray1::<u8>::from_vec_bound(py, rgba).reshape([height as usize, width as usize, 4])?;
-    Ok(array.into_py(py))
+    let shape = [height as usize, width as usize, 4];
+    if texture.format() == wgpu::TextureFormat::Rgba16Float {
+        let linear: Vec<f32> = rgba
+            .chunks_exact(2)
+            .map(|pair| half::f16::from_le_bytes([pair[0], pair[1]]).to_f32())
+            .collect();
+        let array = PyArray1::<f32>::from_vec_bound(py, linear).reshape(shape)?;
+        Ok(array.into_py(py))
+    } else {
+        let array = PyArray1::<u8>::from_vec_bound(py, rgba).reshape(shape)?;
+        Ok(array.into_py(py))
+    }
 }
 
 pub(super) fn read_u32_texture_to_py(

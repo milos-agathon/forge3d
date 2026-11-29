@@ -711,6 +711,9 @@ class _SceneExecution:
                     "VF_SPEC_AA_ENABLED", "VF_SPECAA_SIGMA_SCALE", "VF_FORCE_LUT_UNORM",
                 )},
             }
+            if ms._uses_linear_compositing(recipe):
+                # Discard opt-in frames with byte-rounded landmark and furniture uploads.
+                self.base_states[frame]["compositing_revision"] = 5
             if terrain_layers:
                 from ._map_scene_rasters import raster_content_hashes
                 self.base_states[frame]["raster_content"] = raster_content_hashes(self._base_recipe(frame))

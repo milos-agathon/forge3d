@@ -286,7 +286,9 @@ def project_vector_recipe(recipe, *, projector=None):
                 raise ValueError('world stroke width must be finite and positive')
             projector = projector or TerrainProjector(recipe, layer_id=layer.layer_id, crs=layer.crs)
             clone = copy.copy(layer)
-            clone.features = copy.deepcopy(layer.features)
+            # Projection rewrites geometry in place. A recipe may reuse one
+            # authored geometry in multiple features with different styles.
+            clone.features = tuple(copy.deepcopy(feature) for feature in layer.features)
             for feature in clone.features or ():
                 if not isinstance(feature, Mapping) or not isinstance(feature.get('geometry'), Mapping):
                     raise ValueError('world vectors require GeoJSON feature geometries')
@@ -529,16 +531,35 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
     from . import map_scene as ms
     from ._map_scene_render import _ring_contains
     from ._native import get_native_module
+    from ._rgba_composite import RgbaLayer, to_linear_premultiplied, to_srgb8
     layers = [layer for layer in projected_recipe.layers if isinstance(layer, ms.VectorOverlay)]
     if not layers:
         return base, False
     three_dimensional = ms._is_3d_camera_mode(ms._mapscene_effective_camera_mode(recipe))
     registered_screen = ms._registered_screen_grid(recipe) is not None
     height, width = base.shape[:2]
+    linear_light = ms._uses_linear_compositing(recipe)
+    original = base
+
+    def finish(image):
+        return to_srgb8(image).data if linear_light else image
+
+    def write_swatch(rows, cols, rgba):
+        if linear_light:
+            swatch = to_linear_premultiplied(RgbaLayer(np.asarray(rgba, dtype=np.uint8), "srgb", "straight"))
+            base.data[rows, cols] = swatch.data
+        else:
+            base[rows, cols] = rgba
+        if paint_mask is not None:
+            paint_mask[rows, cols] = True
+
     # Depth and UV remain covered by the ledger for the compositor's lifetime.
     reservation = get_native_module()._reserve_label_depth_host_allocation(
-        width * height * (4 + 8), 'mapscene.vector_visibility')
+        width * height * (4 + 8 + (2 * 4 * np.dtype(np.float64).itemsize if linear_light else 0)),
+        'mapscene.vector_visibility')
     try:
+        if linear_light:
+            base = to_linear_premultiplied(RgbaLayer(base, "srgb", "straight"))
         registered_projector = registered_depth = registered_uv = None
         composited = False
         for layer in layers:
@@ -577,20 +598,30 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
                         for ring in rings[1:]:
                             inside &= ~_ring_contains(ring, uv[:, 0], uv[:, 1])
                         visible |= inside
-                    base[yy[visible], xx[visible]] = feature['properties']['forge3d:material']['rgba']
-                    if paint_mask is not None:
-                        paint_mask[yy[visible], xx[visible]] = True
+                    write_swatch(yy[visible], xx[visible], feature['properties']['forge3d:material']['rgba'])
                     composited = True
                     continue
                 one_layer = copy.copy(layer)
                 one_layer.features = (feature,)
                 one_recipe = copy.copy(projected_recipe)
                 one_recipe.layers = (one_layer,)
-                painted, drawn = ms._composite_native_vector_layers(np.zeros_like(base) if exact else base, one_recipe)
+                if exact and linear_light:
+                    # Exact paint owns a binary coverage threshold and a
+                    # declared display swatch. It does not blend colors.
+                    painted, drawn = ms._composite_native_vector_layers(
+                        np.zeros_like(original), one_recipe, linear_light=False,
+                    )
+                else:
+                    painted, drawn = ms._composite_native_vector_layers(np.zeros_like(base) if exact else base, one_recipe)
                 if not drawn:
-                    return base, False
+                    return (finish(base) if composited else original), False
                 composited = True
-                yy, xx = np.nonzero(painted[..., 3] >= 128 if exact else np.any(painted != base, axis=2))
+                if exact:
+                    yy, xx = np.nonzero(painted[..., 3] >= 128)
+                else:
+                    base_pixels = base.data if linear_light else base
+                    paint_pixels = painted.data if linear_light else painted
+                    yy, xx = np.nonzero(np.any(paint_pixels != base_pixels, axis=2))
                 if not len(xx):
                     continue
                 visible = np.zeros(len(xx), dtype=bool)
@@ -640,12 +671,10 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
                 if exact and not three_dimensional:
                     visible &= terrain[yy, xx]
                 if exact:
-                    base[yy[visible], xx[visible]] = feature['properties']['forge3d:material']['rgba']
-                    if paint_mask is not None:
-                        paint_mask[yy[visible], xx[visible]] = True
+                    write_swatch(yy[visible], xx[visible], feature['properties']['forge3d:material']['rgba'])
                 else:
-                    painted[yy[~visible], xx[~visible]] = base[yy[~visible], xx[~visible]]
+                    paint_pixels[yy[~visible], xx[~visible]] = base_pixels[yy[~visible], xx[~visible]]
                     base = painted
-        return base, composited
+        return (finish(base) if composited else original), composited
     finally:
         reservation.close()
