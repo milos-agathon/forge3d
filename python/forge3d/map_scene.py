@@ -4331,7 +4331,13 @@ def _uses_layout_bounds(recipe: "SceneRecipe") -> bool:
             "terrain_span", "transform", "geotransform", "resolution", "pixel_size",
             "spacing", "resolution_x", "resolution_y",
         ))
-        and all(isinstance(layer, (RasterOverlay, VectorOverlay, MapFurnitureLayer)) for layer in recipe.layers)
+        # A georeferenced footprint uses the DEM's bounds to place its mesh.
+        # Adding labels or independently composited layers to an inline layout
+        # must preserve the terrain camera, as must layer-relative buildings.
+        and not any(
+            isinstance(layer, BuildingLayer) and _building_layer_crs(layer) is not None
+            for layer in recipe.layers
+        )
     )
 
 

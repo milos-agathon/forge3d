@@ -181,6 +181,20 @@ def test_renderer_and_buildings_share_the_measured_span(tmp_path):
     assert far > float(scene.recipe.camera.distance), "the camera must be inside the far clip"
 
 
+def test_bounds_only_camera_uses_metric_span_for_georeferenced_footprints(tmp_path):
+    scene = _country_scene([])
+    terrain = scene.recipe.terrain
+    terrain.metadata = {k: v for k, v in terrain.metadata.items() if k != "terrain_span"}
+    sample_span, _ = map_scene._terrain_render_span_and_clip(scene.recipe)
+    scene.recipe.layers = [f3d.LabelLayer(layer_id="labels")]
+    assert map_scene._terrain_render_span_and_clip(scene.recipe)[0] == sample_span
+
+    scene.recipe.layers.append(_building_layer(tmp_path))
+    metric_span = map_scene._terrain_frame(terrain)[2]
+    assert metric_span > sample_span
+    assert map_scene._terrain_render_span_and_clip(scene.recipe)[0] == metric_span
+
+
 def test_sub_metre_span_is_clamped_once_for_renderer_buildings_and_presets(tmp_path):
     terrain = f3d.TerrainSource(
         data=np.zeros((2, 2), np.float32), crs="EPSG:32632",

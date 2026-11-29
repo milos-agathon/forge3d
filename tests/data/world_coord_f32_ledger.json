@@ -7470,6 +7470,16 @@
       ]
     }
   },
+  "resurgam": {
+    "base_revision": "d1f64791fe48941884edf52344e3b83bcdd52097",
+    "review": "Five existing AETHER sample and pixel conversions moved into the generation-checked dispatch method. Rust lifetime syntax hid 22 unchanged sensor-rectangle conversions from the historical lexer. All 84 Rust renderer and 14 Python binding sites match the parent under the lifetime-aware scanner.",
+    "lifetime_aware_files": [
+      "src/path_tracing/hybrid_compute/render_terrain.rs",
+      "src/py_functions/path_tracing/terrain_reference.rs"
+    ],
+    "result_count": 1961,
+    "result_digest": "603a36337ca1250a12278e4d0d7aaa53784ca7a7a5f5d6b5236897eedca99279"
+  },
   "vacuum": {
     "review": "APPROVED by Milos in the PR #330 follow-up to fix the failing conversion inventory checks.",
     "base_commit": "cf678e48a332e982c96db11ba747d7c913746c63",
