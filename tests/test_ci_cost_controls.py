@@ -977,6 +977,7 @@ def test_hosted_python_shard_receipts_prove_coverage_after_filters(tmp_path: Pat
     import json
     import subprocess
     import sys
+    from xml.etree import ElementTree
 
     import pytest
 
@@ -990,10 +991,16 @@ def test_hosted_python_shard_receipts_prove_coverage_after_filters(tmp_path: Pat
         "def test_a(): pass\n"
         "@pytest.mark.skip(reason='example skip')\n"
         "def test_b(): pass\n"
-        "def test_c(): pass\n"
+        "@pytest.mark.parametrize('value', ['a::b'])\n"
+        "def test_c(value): pass\n"
         "@pytest.mark.excluded\n"
         "def test_marked(): assert False\n"
         "def test_deselected(): assert False\n",
+        encoding="utf-8",
+    )
+    skipped = tmp_path / "test_module_skip.py"
+    skipped.write_text(
+        "import pytest\npytest.skip('example collection skip', allow_module_level=True)\n",
         encoding="utf-8",
     )
 
@@ -1009,7 +1016,7 @@ def test_hosted_python_shard_receipts_prove_coverage_after_filters(tmp_path: Pat
         run = subprocess.run(
             [
                 sys.executable, "-m", "pytest",
-                "-c", str(config), "--rootdir", str(tmp_path), str(sample),
+                "-c", str(config), "--rootdir", str(tmp_path), str(sample), str(skipped),
                 "-m", "not excluded", "--deselect=test_sample.py::test_deselected",
                 "-p", "scripts.ci_pytest_shards", f"--forge3d-hosted-shard={index}-of-2",
                 f"--junitxml={JUNIT}", "-q",
@@ -1030,7 +1037,23 @@ def test_hosted_python_shard_receipts_prove_coverage_after_filters(tmp_path: Pat
     recorded = sorted(
         node for path in paths for node in json.loads(path.read_text(encoding="utf-8"))["selected"]
     )
-    assert recorded == [f"test_sample.py::test_{letter}" for letter in ("a", "b", "c")]
+    assert recorded == [
+        "test_sample.py::test_a",
+        "test_sample.py::test_b",
+        "test_sample.py::test_c[a::b]",
+    ]
+
+    report = reports / "1" / JUNIT
+    original = report.read_bytes()
+    xml = ElementTree.parse(report)
+    case = next(
+        case for case in xml.iter("testcase") if case.get("name") == "test_c[a::b]"
+    )
+    case.set("name", "test_replaced")
+    xml.write(report)
+    with pytest.raises(ValueError, match="JUnit outcomes do not match the selected nodes"):
+        verify_coverage(reports, [version])
+    report.write_bytes(original)
 
     paths[0].rename(paths[0].with_suffix(".missing"))
     with pytest.raises(ValueError, match="missing or duplicate shards"):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -16,6 +17,24 @@ JUNIT = "python-full-junit.xml"
 def _digest(node_ids: list[str]) -> str:
     encoded = json.dumps(sorted(node_ids), separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _junit_address(node_id: str) -> tuple[str, str]:
+    address, bracket, parameters = node_id.partition("[")
+    path, *names = address.split("::")
+    module = path.removesuffix(".py").replace("/", ".")
+    return ".".join([module, *names[:-1]]), names[-1] + bracket + parameters
+
+
+def _is_collection_skip(case: ElementTree.Element) -> bool:
+    # Pytest also writes one record for each module skipped before collecting
+    # any items from it. The records stay in the published JUnit report.
+    return (
+        case.get("classname") == ""
+        and len(case) == 1
+        and case[0].tag == "skipped"
+        and case[0].get("message") == "collection skipped"
+    )
 
 
 def pytest_addoption(parser):
@@ -70,9 +89,14 @@ def verify_coverage(directory: Path, versions: list[str]) -> None:
         if not path.parent.name.endswith("-collection"):
             raise ValueError(f"Unexpected collection artifact name: {path.parent.name}")
         junit = path.parent.with_name(path.parent.name.removesuffix("-collection")) / JUNIT
-        outcomes = ElementTree.parse(junit).findall(".//testcase")
-        if not receipt["selected"] or len(outcomes) != len(receipt["selected"]):
-            raise ValueError(f"{path.parent.name} has a missing or incomplete JUnit report")
+        outcomes = Counter(
+            (case.get("classname"), case.get("name"))
+            for case in ElementTree.parse(junit).iter("testcase")
+            if not _is_collection_skip(case)
+        )
+        expected = Counter(_junit_address(node) for node in receipt["selected"])
+        if not expected or outcomes != expected:
+            raise ValueError(f"{path.parent.name} JUnit outcomes do not match the selected nodes")
         by_version.setdefault(receipt["python"], []).append(receipt)
 
     if not versions or set(by_version) != set(versions):
