@@ -22,7 +22,9 @@ struct Uniforms {
     render_origin_xz: vec2<f32>, // append-only ABI offset 240
     render_span_xz: vec2<f32>,   // append-only ABI offset 248
     categorical_extent: vec4<f32>,
-    categorical: vec4<f32>, // width, height, opacity, enabled
+    categorical_dimensions: vec2<u32>,
+    categorical_opacity: f32,
+    categorical_enabled: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -718,19 +720,19 @@ struct TerrainFragment {
 fn terrain_fragment(in: VertexOutput) -> TerrainFragment {
     var class_index = 0u;
     var class_color = vec4<f32>(0.0);
-    if u.overlay_params.x > 0.5 && u.categorical.w > 0.5 {
+    if u.overlay_params.x > 0.5 && u.categorical_enabled > 0.5 {
         let extent = u.categorical_extent;
-        let dims = u.categorical.xy;
+        let dims = vec2<f32>(u.categorical_dimensions);
         let cell_position = (in.uv - extent.xy) * dims / (extent.zw - extent.xy);
         let footprint = max(length(dpdxCoarse(cell_position)), length(dpdyCoarse(cell_position)));
         if all(cell_position >= vec2<f32>(0.0)) && all(cell_position <= dims) {
             let mip = u32(min(floor(log2(max(1.0, footprint))), f32(textureNumLevels(categorical_ids) - 1u)));
-            let cell = min(vec2<u32>(cell_position), vec2<u32>(dims) - vec2<u32>(1u));
+            let cell = min(vec2<u32>(cell_position), u.categorical_dimensions - vec2<u32>(1u));
             class_index = textureLoad(categorical_ids, vec2<i32>(cell >> vec2<u32>(mip)), i32(mip)).r;
             let palette_width = textureDimensions(categorical_palette).x;
             let palette_cell = vec2<i32>(i32(class_index % palette_width), i32(class_index / palette_width));
             class_color = textureLoad(categorical_palette, palette_cell, 0);
-            class_color.a *= u.categorical.z;
+            class_color.a *= u.categorical_opacity;
         }
     }
     if (textureLoad(heightmap,viewer_height_node(in.uv),0).g > 0.5) { discard; }
@@ -853,7 +855,7 @@ fn terrain_fragment(in: VertexOutput) -> TerrainFragment {
 
     // Sample overlay texture for solid check and blending
     var overlay = textureSample(overlay_tex, overlay_sampler, in.uv);
-    if u.categorical.w > 0.5 {
+    if u.categorical_enabled > 0.5 {
         overlay = class_color;
     }
     let overlay_alpha = overlay.a * overlay_opacity;

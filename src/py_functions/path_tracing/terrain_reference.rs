@@ -10,8 +10,8 @@ use super::super::super::*;
 use pyo3::types::PyMapping;
 
 #[cfg(feature = "extension-module")]
-type CategoricalTerrainInput<'py> = (
-    numpy::PyReadonlyArray2<'py, u32>, Vec<[u8; 4]>, Vec<i64>, Vec<i64>, Option<f64>, bool,
+type CategoricalTerrainInput = (
+    Py<numpy::PyArray2<u32>>, Vec<[u8; 4]>, Vec<i64>, Vec<i64>, Option<f64>, bool,
 );
 
 #[cfg(feature = "extension-module")]
@@ -329,14 +329,14 @@ pub(crate) fn hybrid_render_terrain_reference(
     sdf_scene: Option<PyRef<'_, crate::sdf::py::PySdfScene>>,
     _on_progress: Option<Bound<PyAny>>,
     _checkpoint: Option<(std::path::PathBuf, Option<u32>, bool)>,
-    _categorical_albedo: Option<CategoricalTerrainInput<'_>>,
+    _categorical_albedo: Option<CategoricalTerrainInput>,
 ) -> PyResult<Py<PyAny>> {
     let _ = cache;
     use crate::path_tracing::hybrid_compute::{
         AlbedoSampling, CameraModel, FrameProgress, HybridPathTracer, TerrainCheckpointOptions,
         TerrainCategoricalAlbedo, TerrainReferenceDesc,
     };
-    use numpy::PyArray1;
+    use numpy::{PyArray1, PyArrayMethods};
 
     let sun_color = match sun_color.as_ref() {
         None => [1.0, 0.97, 0.92],
@@ -381,7 +381,8 @@ pub(crate) fn hybrid_render_terrain_reference(
                 .map_err(|_| PyValueError::new_err(format!("priority class {id} has no palette entry")))?;
             u32::try_from(position + 1).map_err(|_| PyValueError::new_err("categorical palette is too large"))
         }).collect::<PyResult<Vec<_>>>()?;
-        let inputs = TerrainCategoricalAlbedo { indices: indices.as_array().to_owned(), palette, priorities, minimum, unlit };
+        let indices = indices.bind(py).readonly().as_array().to_owned();
+        let inputs = TerrainCategoricalAlbedo { indices, palette, priorities, minimum, unlit };
         Ok((inputs, source_ids, order))
     }).transpose()?;
 

@@ -314,13 +314,10 @@ fn aov_color_attachment(target: &AovAttachmentTarget) -> wgpu::RenderPassColorAt
     }
 }
 
-pub(super) fn aov_shader_label(categorical_history: bool) -> &'static str {
-    if categorical_history {
-        "terrain_pbr_pom.aov.categorical_history.shader"
-    } else {
-        "terrain_pbr_pom.aov.shader"
-    }
-}
+pub(super) const AOV_SHADER_LABELS: [&str; 2] = [
+    "terrain_pbr_pom.aov.shader",
+    "terrain_pbr_pom.aov.categorical_history.shader",
+];
 
 impl TerrainScene {
     /// Snapshot the actual raster depth, without quantizing through RGBA16F.
@@ -689,7 +686,9 @@ impl TerrainScene {
                 occlusion_query_set: None,
             });
 
-            crate::core::shader_registry::record_shader_use(aov_shader_label(history_view.is_some()));
+            crate::core::shader_registry::record_shader_use(
+                AOV_SHADER_LABELS[usize::from(history_view.is_some())],
+            );
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind_group, &[]);
             pass.set_bind_group(1, light_bind_group, &[]);

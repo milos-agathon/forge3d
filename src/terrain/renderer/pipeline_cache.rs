@@ -801,7 +801,7 @@ impl TerrainScene {
         };
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
-            super::aov::aov_shader_label(categorical_history),
+            super::aov::AOV_SHADER_LABELS[usize::from(categorical_history)],
             &shader_source,
         );
 

@@ -631,9 +631,6 @@ impl TerrainMaterialVT {
             self.last_stats
         };
         let mut out = HashMap::new();
-        if self.categorical_atlas_view().is_some() {
-            out.insert("categorical_atlas".to_string(), 1.0);
-        }
         out.insert("resident_pages".to_string(), stats.resident_pages as f32);
         out.insert("total_pages".to_string(), stats.total_pages as f32);
         out.insert(
@@ -748,6 +745,9 @@ impl TerrainMaterialVT {
             "resident_bytes_total".to_string(),
             resident_bytes_total as f32,
         );
+        if self.categorical_atlas_view().is_some() {
+            out.insert("categorical_atlas".to_string(), 1.0);
+        }
         publish_stats(&out);
         out
     }

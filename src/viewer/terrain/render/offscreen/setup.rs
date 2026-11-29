@@ -318,7 +318,9 @@ impl ViewerTerrainScene {
                 render_origin_xz: [render_origin_span[0], render_origin_span[1]],
                 render_span_xz: [render_origin_span[2], render_origin_span[3]],
                 categorical_extent: [0.0; 4],
-                categorical: [0.0; 4],
+                categorical_dimensions: [0; 2],
+                categorical_opacity: 0.0,
+                categorical_enabled: 0.0,
             };
             eprintln!(
                 "[DEBUG render_to_texture] overlay_params: enabled={}, opacity={}, blend={}, solid={}",

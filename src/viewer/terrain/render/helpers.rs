@@ -493,7 +493,9 @@ impl ViewerTerrainScene {
         let mut uniforms = *uniforms;
         if let Some(bindings) = categorical.as_ref() {
             uniforms.categorical_extent = bindings.extent;
-            uniforms.categorical = [bindings.dimensions[0] as f32, bindings.dimensions[1] as f32, bindings.opacity, 1.0];
+            uniforms.categorical_dimensions = bindings.dimensions;
+            uniforms.categorical_opacity = bindings.opacity;
+            uniforms.categorical_enabled = 1.0;
         }
         if let Some(ref buf) = self.pbr_uniform_buffer {
             self.queue.write_buffer(buf, 0, bytemuck::bytes_of(&uniforms));
