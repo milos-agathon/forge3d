@@ -41,27 +41,28 @@
       "mesh_instanced.shadow_fallback_csm": 864,
       "mesh_instanced.shadow_fallback_maps": 4,
       "mesh_instanced.shadow_fallback_moments": 8,
-      "mesh_instanced_draw_uniforms": 122880,
-      "mesh_instanced_shadow_draw_uniforms": 122880,
+      "mesh_instanced_draw_uniforms": 131072,
+      "mesh_instanced_shadow_draw_uniforms": 131072,
       "mesh_instanced_terrain_fallback": 4,
       "mesh_instanced_terrain_uniforms": 32,
-      "mesh_instanced_uniforms": 240,
+      "mesh_instanced_uniforms": 256,
       "nephele.media.light_transmittance.fallback": 8,
       "nephele.media.tonemap.identity_lut": 32,
       "orbis.globe.background.uniform": 208,
       "orbis.globe.earth-texture": 4,
-      "src/terrain/renderer/constructor.rs:669": 4,
-      "src/terrain/renderer/constructor.rs:670": 1024,
-      "src/terrain/renderer/constructor.rs:671": 1,
-      "src/terrain/renderer/constructor.rs:672": 4,
-      "src/terrain/renderer/constructor.rs:673": 1048576,
-      "src/terrain/renderer/constructor.rs:674": 1048576,
-      "src/terrain/renderer/constructor.rs:679": 4,
-      "src/terrain/renderer/constructor.rs:684": 16,
-      "src/terrain/renderer/constructor.rs:685": 8,
+      "src/terrain/renderer/constructor.rs:673": 4,
+      "src/terrain/renderer/constructor.rs:674": 1024,
+      "src/terrain/renderer/constructor.rs:675": 1,
+      "src/terrain/renderer/constructor.rs:676": 4,
+      "src/terrain/renderer/constructor.rs:677": 1048576,
+      "src/terrain/renderer/constructor.rs:678": 1048576,
+      "src/terrain/renderer/constructor.rs:683": 4,
+      "src/terrain/renderer/constructor.rs:688": 16,
+      "src/terrain/renderer/constructor.rs:689": 8,
       "sun_vis.uniform_buffer": 64,
       "terrain.aether.scattering.fallback": 8,
       "terrain.ao_debug_fallback": 4,
+      "terrain.categorical.ids": 4,
       "terrain.clipmap.draw_instances": 400,
       "terrain.clipmap.fallback_instance": 80,
       "terrain.clipmap.index_buffer": 434112,
@@ -85,7 +86,7 @@
       "terrain.noop_shadow.csm_uniforms": 864,
       "terrain.noop_shadow.maps": 4,
       "terrain.noop_shadow.moments": 8,
-      "terrain.overlay_buffer": 128,
+      "terrain.overlay_buffer": 144,
       "terrain.probes.grid_uniform_buffer": 48,
       "terrain.probes.ssbo": 144,
       "terrain.reflection_probes.fallback_texture": 48,
@@ -114,7 +115,7 @@
       "vt_page_table_fallback": 64,
       "vt_uniforms": 160
     },
-    "peak_device_local_bytes": 474214962,
+    "peak_device_local_bytes": 474231366,
     "peak_host_visible_bytes": 42600
   },
   "capabilities": {
@@ -153,22 +154,22 @@
   },
   "degradations": [],
   "engine": {
-    "git_sha": "569c5a85d9cd",
-    "version": "1.52.0",
+    "git_sha": "fd2a491eb330",
+    "version": "1.53.0",
     "wgsl_module_hashes": {
       "clipmap_lod_select": "505ea2052ccc317f1133370fe8562730e4bb1f9f65ed71a26175b9d526939229",
       "ibl.precompute.shader.brdf": "1ae542caaac04a941c211ec924c0072a3110cbff03aff23e140ea9305ba8dc75",
       "ibl.precompute.shader.equirect": "c77440fdaca6bb421e6775d86cb0be2f7cb3638e103de07121027e338c2a9772",
       "ibl.precompute.shader.prefilter": "7e705dff6742aa1a9ad760a42561d01d66899e27408043c0e62f8c907f9d1694",
-      "terrain.shadow_depth.shader": "a64a0899cf40592f95068b62ffbd40212d8f8440d11ef6a3aa1c8682ea943eed",
-      "terrain_pbr_pom.clipmap.shader": "c34d14e791dc0cc2b8431e33613f53462e2fdd77ebd7d3e3f67e63728620f3f2",
+      "terrain.shadow_depth.shader": "6648029f1bdab2554965f3c063ec4095aa61465db07159ddf62a5686c02b83e7",
+      "terrain_pbr_pom.clipmap.shader": "4435e8b0733b27b9d540ea9a4ca84054f781b168feee989a7bf7b5b6a6573e3d",
       "terrain_visbuffer_resolve": "7a7acf957a3e10465cff1ad4f296a6c9c41e89275e5d2d1755f4c3b1055f2e89"
     }
   },
   "passes": [
     {
       "draw_calls": 0,
-      "gpu_ms": 5.814271926879883,
+      "gpu_ms": 16.083967208862305,
       "label": "terrain.shadow"
     },
     {
@@ -178,7 +179,7 @@
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.002047999994829297,
+      "gpu_ms": 0.0030720001086592674,
       "label": "terrain.height_ao"
     },
     {
@@ -193,7 +194,7 @@
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 2.8866560459136963,
+      "gpu_ms": 6.874112129211426,
       "label": "terrain.main"
     },
     {
@@ -211,7 +212,7 @@
   "signature": {
     "alg": "ed25519",
     "pubkey": "293714d07f70116c88cea0db72023726047d3de56cb4f3f6964305937952f46e",
-    "sig": "6a248f98909815a9bb0412b0ce46df13069a4120a64036a3d44f4fbf479f76221159fd76e0360a5069bd9e3b58799c1d88c50e01323a6efcccd3f935258c180e",
+    "sig": "ac319f548bec620518809240b8c462e5b1b54494fa35d63b2e515c95add5cf865155a394f23f7f179ec89d244672570eeeb6edf2863c1ff4e7adbb7e94243f05",
     "signed_fields": [
       "adapter",
       "allocations",

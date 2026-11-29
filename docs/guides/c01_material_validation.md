@@ -32,8 +32,9 @@ The 1.53.0 rehearsal used the integrated native shaders and the camera fix
 from #342 on an NVIDIA GeForce RTX 3070 with Vulkan and driver 610.60. All 23
 canonical recipe pixel comparisons passed. All 23 old certificates then
 failed the fresh shader-identity comparison across 12 distinct module labels.
-The refresh uses the protected production signing workflow and preserves
-the existing pixel tolerances. [Camera fix](https://github.com/milos-agathon/forge3d/pull/342) · [Certificate workflow](../../.github/workflows/certificate-refresh.yml)
+The protected production signing run refreshed all 23 certificates from
+versioned main `fd2a491eb33020b6b8baea930efff93b08987d15`. All 23 signatures verified against the pinned public key. The same recipe catalog then passed
+all 23 pixel and signed shader-identity checks with zero skips. [Camera fix](https://github.com/milos-agathon/forge3d/pull/342) · [Production signing run](https://github.com/milos-agathon/forge3d/actions/runs/46253798648)
 
 The sections below retain historical runtimes, revisions and acceptance
 records.
