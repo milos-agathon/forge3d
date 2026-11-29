@@ -338,14 +338,25 @@ def test_terrain_uniform_wgsl_layouts_and_minimum_bindings_are_exact():
     for name, size, origin, span in (
         ("TerrainUniforms", 160, 144, 152),
         ("ShadowPassUniforms", 128, 112, 120),
-        ("TerrainPbrUniforms", 256, 240, 248),
+        ("TerrainPbrUniforms", 288, 240, 248),
     ):
-        assert f"size_of::<{name}>()];" in rust
-        assert f"offset_of!({name}, render_origin_xz)];" in rust
-        assert f"offset_of!({name}, render_span_xz)];" in rust
-        assert f"const _: [(); {size}]" in rust
-        assert f"const _: [(); {origin}]" in rust
-        assert f"const _: [(); {span}]" in rust
+        assert f"const _: [(); {size}] = [(); std::mem::size_of::<{name}>()];" in rust
+        for field, offset in (("render_origin_xz", origin), ("render_span_xz", span)):
+            assert (
+                f"const _: [(); {offset}] = [(); std::mem::offset_of!({name}, {field})];"
+                in rust
+            )
+
+    for field, offset in (
+        ("categorical_extent", 256),
+        ("categorical_dimensions", 272),
+        ("categorical_opacity", 280),
+        ("categorical_enabled", 284),
+    ):
+        assert (
+            f"const _: [(); {offset}] = [(); std::mem::offset_of!(TerrainPbrUniforms, {field})];"
+            in rust
+        )
 
     def fields(text: str, struct_name: str) -> list[tuple[str, str]]:
         body = re.search(rf"struct\s+{struct_name}\s*\{{(.*?)\}}", text, re.S)
@@ -356,16 +367,25 @@ def test_terrain_uniform_wgsl_layouts_and_minimum_bindings_are_exact():
         ("render_origin_xz", "vec2<f32>"),
         ("render_span_xz", "vec2<f32>"),
     ]
-    assert fields(pbr, "Uniforms")[-2:] == [
+    assert fields(pbr, "Uniforms")[-6:] == [
         ("render_origin_xz", "vec2<f32>"),
         ("render_span_xz", "vec2<f32>"),
+        ("categorical_extent", "vec4<f32>"),
+        ("categorical_dimensions", "vec2<u32>"),
+        ("categorical_opacity", "f32"),
+        ("categorical_enabled", "f32"),
     ]
     assert fields(shadow, "ShadowPassUniforms")[-2:] == [
         ("render_origin_xz", "vec2<f32>"),
         ("render_span_xz", "vec2<f32>"),
     ]
     assert "min_binding_size: wgpu::BufferSize::new(160)" in core
-    assert "min_binding_size: wgpu::BufferSize::new(256)" in pbr_layout
+    assert re.search(
+        r"min_binding_size: wgpu::BufferSize::new\(\s*"
+        r"std::mem::size_of::<crate::viewer::terrain::render::TerrainPbrUniforms>"
+        r"\(\) as u64,\s*\)",
+        pbr_layout,
+    )
     assert "min_binding_size: wgpu::BufferSize::new(128)" in shadow_layout
     assert "min_binding_size: wgpu::BufferSize::new(128)" in viewer_shadow_layout
 
