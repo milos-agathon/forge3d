@@ -20,6 +20,7 @@ impl TerrainScene {
         shading_buffer: &wgpu::Buffer,
         colormap_view: &wgpu::TextureView,
         colormap_sampler: &wgpu::Sampler,
+        categorical_view: Option<&wgpu::TextureView>,
         overlay_buffer: &wgpu::Buffer,
         detail_normal_view: Option<&wgpu::TextureView>,
         height_curve_view: &wgpu::TextureView,
@@ -172,6 +173,12 @@ impl TerrainScene {
                     binding: 22,
                     resource: wgpu::BindingResource::TextureView(height_coverage),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 23,
+                    resource: wgpu::BindingResource::TextureView(
+                        categorical_view.unwrap_or(&self.categorical_fallback_view),
+                    ),
+                },
             ],
         });
         drop(sun_vis_sample_guard);
@@ -196,6 +203,7 @@ impl TerrainScene {
         shading_buffer: &wgpu::Buffer,
         colormap_view: &wgpu::TextureView,
         colormap_sampler: &wgpu::Sampler,
+        categorical_view: Option<&wgpu::TextureView>,
         overlay_buffer: &wgpu::Buffer,
         detail_normal_view: Option<&wgpu::TextureView>,
         height_curve_view: &wgpu::TextureView,
@@ -210,6 +218,10 @@ impl TerrainScene {
         eye_y: f32,
         material_vt_ready: bool,
     ) -> Result<TerrainPassBindGroups> {
+        let vt_for_main = material_vt_ready
+            .then(|| self.material_vt.lock().map_err(|_| anyhow!("material_vt mutex poisoned")))
+            .transpose()?;
+        let categorical_atlas = vt_for_main.as_ref().and_then(|vt| vt.categorical_atlas_view());
         let main = self.create_terrain_main_bind_group(
             "terrain_pbr_pom.bind_group",
             uniform_buffer,
@@ -220,6 +232,7 @@ impl TerrainScene {
             shading_buffer,
             colormap_view,
             colormap_sampler,
+            categorical_atlas.or(categorical_view),
             overlay_buffer,
             detail_normal_view,
             height_curve_view,
@@ -227,6 +240,7 @@ impl TerrainScene {
             height_ao_computed,
             sun_vis_computed,
         )?;
+        drop(vt_for_main);
 
         let fog_base_height = if decoded.fog.base_height <= 0.0 {
             height_min * height_exag
@@ -482,10 +496,10 @@ impl TerrainScene {
                 } else {
                     0.0
                 },
-                if materials.albedo_path.is_some() {
-                    1.0
-                } else {
-                    0.0
+                match (materials.albedo_path.is_some(), materials.albedo_linear_light) {
+                    (true, true) => 2.0,   // Linear premultiplied drape
+                    (true, false) => 1.0,  // Legacy straight drape
+                    (false, _) => 0.0,
                 },
             ],
         };
@@ -601,8 +615,13 @@ impl TerrainScene {
                 .lock()
                 .map_err(|_| anyhow!("material_vt mutex poisoned"))?;
             if let Some(bindings) = material_vt.binding_resources() {
+                let atlas_views = if bindings.atlas_views.is_empty() {
+                    &self.vt_atlas_fallback_views
+                } else {
+                    bindings.atlas_views
+                };
                 build_material_layer_bind_group(
-                    bindings.atlas_views,
+                    atlas_views,
                     bindings.page_table_view,
                     bindings
                         .feedback_buffer

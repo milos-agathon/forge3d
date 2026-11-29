@@ -29,6 +29,7 @@ mod render_terrain;
 mod sdf_scene;
 mod setup;
 mod terrain_albedo;
+mod terrain_categorical;
 mod terrain_checkpoint;
 pub mod terrain_heightfield;
 
@@ -40,6 +41,8 @@ pub use render_fused::{
     FusedTerrainDesc,
 };
 pub use render_terrain::{CameraModel, TerrainReferenceDesc, TerrainReferenceOutput};
+#[cfg(feature = "extension-module")]
+pub(crate) use terrain_categorical::TerrainCategoricalAlbedo;
 pub(crate) use terrain_checkpoint::{
     checkpoint_runtime, checkpoint_runtime_on, FrameProgress, TerrainCheckpointOptions,
 };

@@ -35,6 +35,7 @@ from ._terrain_checkpoint import (
 
 if TYPE_CHECKING:
     from .preparation import PreparationGrid
+    from .raster_style import CategoricalRasterStyle
 
 
 class ExperimentalSyntheticOutput(RuntimeError):
@@ -912,6 +913,8 @@ def hybrid_render_terrain_reference(
     albedo: "tuple[float, float, float]" = (0.6, 0.6, 0.6),
     albedo_map: "np.ndarray | None" = None,
     albedo_sampling: str | None = None,
+    categorical_albedo: "tuple[np.ndarray, CategoricalRasterStyle] | None" = None,
+    categorical_unlit: bool = False,
     camera_model: str | None = None,
     sensor_rect: "tuple[float, float, float, float] | None" = None,
     full_width: int | None = None,
@@ -971,6 +974,11 @@ def hybrid_render_terrain_reference(
     ``albedo_sampling`` is ``"nearest"`` (categorical palettes: no bleeding
     across class boundaries) or ``"bilinear"``; left as ``None`` it defaults to
     nearest for RGBA maps and bilinear for RGB maps.
+
+    ``categorical_albedo`` takes a DEM-aligned class grid and an area-majority
+    :class:`CategoricalRasterStyle`. The integer pyramid is sampled from the
+    primary ray footprint and returned as ``class_id`` and ``class_valid``.
+    ``categorical_unlit=True`` displays the sampled opaque palette directly.
 
     ``camera_model`` (or ``camera["model"]``) is ``"pinhole"`` (default),
     ``"orthographic"`` (``camera["half_height"]`` sets the view) or
@@ -1185,6 +1193,25 @@ def hybrid_render_terrain_reference(
         if mi.ndim != 2 or mi.shape[1] != 3:
             raise ValueError(f"mesh_indices must be (M, 3), got {mi.shape}")
     internal = {}
+    if categorical_albedo is not None:
+        from .raster_style import CategoricalRasterStyle
+
+        classes, style = categorical_albedo
+        if not isinstance(style, CategoricalRasterStyle) or style.display_sampling != "area_majority":
+            raise ValueError("categorical_albedo requires an area-majority CategoricalRasterStyle")
+        if albedo_map is not None or albedo_sampling is not None or on_progress is not None or path is not None:
+            raise ValueError("categorical_albedo cannot be combined with RGBA albedo, progress or checkpoints")
+        if categorical_unlit and atmosphere is not None:
+            raise ValueError("categorical_unlit cannot be combined with an atmosphere")
+        indices = style._display_indices(classes)
+        if indices.shape != dem.shape:
+            raise ValueError(f"categorical_albedo must match the DEM shape {dem.shape}")
+        internal["_categorical_albedo"] = (
+            indices, [(0, 0, 0, 0), *style.palette.values()], list(style.palette),
+            list(style.priority_classes), style.priority_min_coverage, bool(categorical_unlit),
+        )
+    elif categorical_unlit:
+        raise ValueError("categorical_unlit requires categorical_albedo")
     if on_progress is not None:
         progress = Progress(on_progress, path if resume else None)
 

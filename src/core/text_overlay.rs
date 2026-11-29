@@ -164,8 +164,48 @@ pub struct TextOverlayRenderer {
     pub atlas_sampler: Sampler,
 }
 
+pub(crate) fn text_overlay_shader_label(linear_light: bool) -> &'static str {
+    if linear_light {
+        "text_overlay_linear_shader"
+    } else {
+        "text_overlay_shader"
+    }
+}
+
+fn linear_text_overlay_source() -> RenderResult<String> {
+    let mut source = include_str!("../shaders/text_overlay.wgsl").replace("\r\n", "\n");
+    let compose = "let composed = rgba_over(vec4<f32>(in.color.rgb * fill_a, fill_a), vec4<f32>(in.halo_color.rgb * halo_a, halo_a));\n  let local_a = composed.a;";
+    for (before, after) in [
+        ("  let halo_under_fill = halo_alpha * (1.0 - fill_alpha);\n", ""),
+        ("let halo_a = clamp(halo_under_fill * in.halo_color.a, 0.0, 1.0);",
+         "let halo_a = clamp(halo_alpha * in.halo_color.a, 0.0, 1.0);"),
+        ("let local_a = clamp(fill_a + halo_a * (1.0 - fill_a), 0.0, 1.0);", compose),
+        ("let local_a = fill_a + halo_a * (1.0 - fill_a);", compose),
+        ("  let fill_weight = fill_a / max(fill_a + halo_a, 1e-6);\n  let rgb = mix(in.halo_color.rgb, in.color.rgb, fill_weight);",
+         "  let rgb = rgba_straight_rgb(composed);"),
+        ("let rgb = (in.color.rgb * fill_a + in.halo_color.rgb * halo_a * (1.0 - fill_a)) / local_a;",
+         "let rgb = rgba_straight_rgb(composed);"),
+    ] {
+        if source.matches(before).count() != 1 {
+            return Err(RenderError::Render(format!("text source-over contract missing: {before}")));
+        }
+        source = source.replacen(before, after, 1);
+    }
+    source.push('\n');
+    source.push_str(crate::shader_sources::RGBA_COMPOSITE);
+    Ok(source)
+}
+
 impl TextOverlayRenderer {
     pub fn new(device: &Device, color_format: TextureFormat) -> RenderResult<Self> {
+        Self::new_with_color_mode(device, color_format, false)
+    }
+
+    pub(crate) fn new_with_color_mode(
+        device: &Device,
+        color_format: TextureFormat,
+        linear_light: bool,
+    ) -> RenderResult<Self> {
         let uniforms = TextOverlayUniforms::default();
         let uniform_buffer = tracked_create_buffer(
             device,
@@ -258,10 +298,17 @@ impl TextOverlayRenderer {
             ],
         });
 
+        let linear_source;
+        let source = if linear_light {
+            linear_source = linear_text_overlay_source()?;
+            linear_source.as_str()
+        } else {
+            include_str!("../shaders/text_overlay.wgsl")
+        };
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
-            "text_overlay_shader",
-            include_str!("../shaders/text_overlay.wgsl"),
+            text_overlay_shader_label(linear_light),
+            source,
         );
 
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -698,7 +745,9 @@ impl TextOverlayRenderer {
             return Ok(());
         }
         let (Some(targets), Some(instances)) = (&self.union_targets, &self.instance_buf) else {
-            return Err(RenderError::upload("text union resources have not been prepared"));
+            return Err(RenderError::upload(
+                "text union resources have not been prepared",
+            ));
         };
         for group in &self.union_groups {
             let attachment = |view| {

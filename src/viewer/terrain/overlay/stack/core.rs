@@ -1,4 +1,5 @@
-use super::OverlayStack;
+use super::{CategoricalLayer, CategoricalOverlayBindings, OverlayStack};
+use crate::viewer::terrain::overlay::categorical::CategoricalOverlaySpec;
 use crate::gis::raster_write::{CrsSpec, RasterData};
 use crate::gis::types::{PixelRegistration, RasterInfo};
 use crate::viewer::terrain::overlay::{BlendMode, OverlayData, OverlayLayer, OverlayLayerGpu};
@@ -22,11 +23,16 @@ impl OverlayStack {
             device,
             queue,
             layers: Vec::new(),
+            categorical: None,
+            categorical_fallback_view: None,
+            _categorical_fallback_texture: None,
             registered_grids: Default::default(),
             next_id: 0,
             composite_texture: None,
             composite_view: None,
             composite_dimensions: (0, 0),
+            linear_light: std::env::var("FORGE3D_VIEWER_COMPOSITING_MODE")
+                .is_ok_and(|mode| mode == "linear_light"),
             dirty: true,
             sampler,
         }
@@ -42,6 +48,9 @@ impl OverlayStack {
         blend_mode: BlendMode,
         z_order: i32,
     ) -> Result<u32, String> {
+        if self.categorical.is_some() {
+            return Err("the viewer cannot stack image overlays with a categorical overlay".into());
+        }
         let config = Self::load_image_config(name, path, extent, opacity, blend_mode, z_order)?;
         Ok(self.add_layer_config(config))
     }
@@ -78,6 +87,40 @@ impl OverlayStack {
         })
     }
 
+    pub(in crate::viewer::terrain) fn add_categorical_image(
+        &mut self,
+        path: &std::path::Path,
+        terrain_grid: Option<&RasterInfo>,
+        extent: Option<[f32; 4]>,
+        opacity: f32,
+        blend_mode: BlendMode,
+        z_order: i32,
+    ) -> anyhow::Result<Option<u32>> {
+        use anyhow::ensure;
+
+        if !CategoricalOverlaySpec::recognizes(path) {
+            return Ok(None);
+        }
+        ensure!(self.categorical.is_none(), "the viewer supports one categorical overlay");
+        ensure!(self.layers.is_empty(), "the viewer cannot stack image overlays with a categorical overlay");
+        ensure!(matches!(blend_mode, BlendMode::Normal), "categorical overlays use normal blending");
+        ensure!((0.0..=1.0).contains(&opacity), "categorical overlay opacity must be in [0, 1]");
+        let (spec, source) = CategoricalOverlaySpec::read(path)?;
+        let grid = Self::geotiff_grid(&source, terrain_grid, extent)?;
+        let data = spec.upload(&self.device, &self.queue, &source, extent.unwrap_or([0.0, 0.0, 1.0, 1.0]))?;
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.set_registered_grid(id, grid);
+        self.categorical = Some(CategoricalLayer {
+            id,
+            data: std::sync::Arc::new(data),
+            opacity,
+            visible: true,
+            z_order,
+        });
+        Ok(Some(id))
+    }
+
     fn add_layer_config(&mut self, config: OverlayLayer) -> u32 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -103,8 +146,9 @@ impl OverlayStack {
         &self,
         removed_ids: &[u32],
         additions: Vec<OverlayLayer>,
-    ) -> (Self, Vec<u32>) {
+    ) -> anyhow::Result<(Self, Vec<u32>)> {
         let mut candidate = Self::new(self.device.clone(), self.queue.clone());
+        candidate.linear_light = self.linear_light;
         candidate.next_id = self.next_id;
         candidate.layers = self
             .layers
@@ -121,15 +165,24 @@ impl OverlayStack {
             .filter(|(id, _)| !removed_ids.contains(id))
             .map(|(&id, info)| (id, info.clone()))
             .collect();
+        candidate.categorical = self.categorical.as_ref()
+            .filter(|layer| !removed_ids.contains(&layer.id)).cloned();
+        anyhow::ensure!(candidate.categorical.is_none() || additions.is_empty(),
+            "the viewer cannot stack image overlays with a categorical overlay");
         let ids = additions
             .into_iter()
             .map(|config| candidate.add_layer_config(config))
             .collect();
-        (candidate, ids)
+        Ok((candidate, ids))
     }
 
     /// Remove an overlay by ID. Returns true if found and removed.
     pub fn remove(&mut self, id: u32) -> bool {
+        if self.categorical.as_ref().is_some_and(|layer| layer.id == id) {
+            self.categorical = None;
+            self.registered_grids.remove(&id);
+            return true;
+        }
         if let Some(pos) = self.layers.iter().position(|l| l.id == id) {
             let removed = self.layers.remove(pos);
             self.registered_grids.remove(&id);
@@ -181,6 +234,10 @@ impl OverlayStack {
 
     /// Set overlay visibility
     pub fn set_visible(&mut self, id: u32, visible: bool) {
+        if let Some(layer) = self.categorical.as_mut().filter(|layer| layer.id == id) {
+            layer.visible = visible;
+            return;
+        }
         if let Some(layer) = self.layers.iter_mut().find(|l| l.id == id) {
             if layer.config.visible != visible {
                 layer.config.visible = visible;
@@ -191,6 +248,10 @@ impl OverlayStack {
 
     /// Set overlay opacity (0.0 - 1.0)
     pub fn set_opacity(&mut self, id: u32, opacity: f32) {
+        if let Some(layer) = self.categorical.as_mut().filter(|layer| layer.id == id) {
+            layer.opacity = opacity.clamp(0.0, 1.0);
+            return;
+        }
         if let Some(layer) = self.layers.iter_mut().find(|l| l.id == id) {
             let clamped = opacity.clamp(0.0, 1.0);
             if (layer.config.opacity - clamped).abs() > 0.001 {
@@ -202,16 +263,51 @@ impl OverlayStack {
 
     /// Get list of all layer IDs in z-order
     pub fn list_ids(&self) -> Vec<u32> {
-        let mut sorted: Vec<_> = self.layers.iter().collect();
-        sorted.sort_by_key(|l| l.config.z_order);
-        sorted.iter().map(|l| l.id).collect()
+        let mut sorted: Vec<_> = self.layers.iter().map(|layer| (layer.config.z_order, layer.id)).collect();
+        if let Some(layer) = self.categorical.as_ref() {
+            sorted.push((layer.z_order, layer.id));
+        }
+        sorted.sort_unstable();
+        sorted.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Check if any visible layers exist
     pub fn has_visible_layers(&self) -> bool {
-        self.layers
+        self.active_categorical().is_some() || self.layers
             .iter()
             .any(|l| l.config.visible && l.config.opacity > 0.001)
+    }
+
+    fn active_categorical(&self) -> Option<&CategoricalLayer> {
+        self.categorical.as_ref().filter(|layer| layer.visible && layer.opacity > 0.001)
+    }
+
+    pub(in crate::viewer::terrain) fn categorical_source_ids(&self) -> Option<&[i64]> {
+        Some(&self.active_categorical()?.data.source_ids)
+    }
+
+    pub(in crate::viewer::terrain) fn categorical_bindings(&self) -> Option<CategoricalOverlayBindings<'_>> {
+        let layer = self.active_categorical()?;
+        Some(CategoricalOverlayBindings {
+            ids: layer.data.ids.view().expect("viewer overlays use resident categorical IDs"),
+            palette: &layer.data.palette.view,
+            dimensions: layer.data.ids.dimensions,
+            extent: layer.data.extent,
+            opacity: layer.opacity,
+        })
+    }
+
+    pub(in crate::viewer::terrain) fn ensure_categorical_fallback(&mut self) -> anyhow::Result<()> {
+        if self.categorical_fallback_view.is_none() {
+            let texture = crate::terrain::categorical_raster::create_id_texture(&self.device, 1, 1, 1)?;
+            self.categorical_fallback_view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            self._categorical_fallback_texture = Some(texture);
+        }
+        Ok(())
+    }
+
+    pub(in crate::viewer::terrain) fn categorical_fallback(&self) -> &wgpu::TextureView {
+        self.categorical_fallback_view.as_ref().expect("categorical fallback was prepared")
     }
 
     /// Check if composite needs rebuild
@@ -223,6 +319,16 @@ impl OverlayStack {
     /// Returns None if no layers or composite not built yet
     pub fn composite_view(&self) -> Option<&wgpu::TextureView> {
         self.composite_view.as_ref()
+    }
+
+    pub(crate) fn shader_blend_mode(&self) -> f32 {
+        // Codes 0..2 are the original overlay operations. Codes 3..5 carry
+        // the same operation plus the linear-premultiplied texture contract.
+        if self.linear_light {
+            3.0
+        } else {
+            0.0
+        }
     }
 
     /// Get the overlay sampler

@@ -852,25 +852,50 @@ impl TerrainScene {
         output_mask: u8,
         include_source_id: bool,
         clipmap_geometry: bool,
+        categorical_history: bool,
     ) -> Result<wgpu::RenderPipeline> {
-        let shader_source = Self::preprocess_terrain_shader(device, true);
+        let mut shader_source = Self::preprocess_terrain_shader(device, true);
+        let history_layout = if categorical_history {
+            anyhow::ensure!(
+                device.limits().max_bind_groups >= 8,
+                "categorical history requires terrain bind group 7"
+            );
+            shader_source = crate::shader_sources::with_terrain_categorical_history(shader_source)?;
+            Some(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("terrain.categorical_history"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            }))
+        } else {
+            None
+        };
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
-            "terrain_pbr_pom.aov.shader",
+            super::aov::AOV_SHADER_LABELS[usize::from(categorical_history)],
             &shader_source,
         );
 
+        let mut bind_group_layouts = vec![
+            bind_group_layout,
+            light_buffer_layout,
+            ibl_bind_group_layout,
+            shadow_bind_group_layout,
+            fog_bind_group_layout,
+            water_reflection_bind_group_layout,
+            material_layer_bind_group_layout,
+        ];
+        bind_group_layouts.extend(history_layout.as_ref());
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("terrain_pbr_pom.aov.pipeline_layout"),
-            bind_group_layouts: &[
-                bind_group_layout,
-                light_buffer_layout,
-                ibl_bind_group_layout,
-                shadow_bind_group_layout,
-                fog_bind_group_layout,
-                water_reflection_bind_group_layout,
-                material_layer_bind_group_layout,
-            ],
+            bind_group_layouts: &bind_group_layouts,
             push_constant_ranges: &[],
         });
 

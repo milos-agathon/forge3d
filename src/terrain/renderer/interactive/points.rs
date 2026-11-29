@@ -103,6 +103,7 @@ pub(super) fn prepare(
         });
         for item in payload.iter()? {
             let item = item?;
+            let linear_light = super::overlays::linear_light_flag(&item)?;
             let array_object = item.get_item("points")?;
             let array = array_object.extract::<numpy::PyReadonlyArray2<f32>>()?;
             if array.shape()[1] != 8 {
@@ -119,10 +120,16 @@ pub(super) fn prepare(
                 {
                     return Err(anyhow!("transparent points require finite positions, positive size and normalized color/depth"));
                 }
+                let color = [row[3], row[4], row[5], row[6]];
+                let color = if linear_light {
+                    crate::core::color_composite::decode_straight_srgb(color)
+                } else {
+                    color
+                };
                 instances.push(crate::vector::data::PointInstance {
                     position: [row[0], row[1]],
                     size: row[2],
-                    color: [row[3], row[4], row[5], row[6]],
+                    color,
                     rotation: 0.0,
                     uv_offset: [0.0, 0.0],
                     _pad: row[7],
@@ -191,11 +198,13 @@ pub(super) fn prepare(
             } else {
                 None
             };
-            let mut overlay = crate::core::overlays::OverlayRenderer::new(
-                device,
-                wgpu::TextureFormat::Rgba8Unorm,
-                false,
-            )?;
+            let format = if linear_light {
+                super::cartography::SOURCE_FORMAT
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            };
+            let mut overlay = crate::core::overlays::OverlayRenderer::new(device, format, false)?;
+            overlay.linear_light = linear_light;
             let view = edl.as_ref().map(|value| &value.3).unwrap_or(&color_view);
             overlay.recreate_bind_group(device, Some(view), None, None, None)?;
             overlay.set_enabled(true);
@@ -221,12 +230,13 @@ pub(super) fn prepare(
 }
 
 pub(super) fn encode(
+    scene: &TerrainScene,
     encoder: &mut wgpu::CommandEncoder,
-    output: &wgpu::TextureView,
+    cartography: &mut super::cartography::Cartography,
     layers: &[PointLayer],
-) {
+) -> Result<()> {
     #[cfg(not(feature = "weighted-oit"))]
-    let _ = (encoder, output, layers);
+    let _ = (scene, encoder, cartography, layers);
     #[cfg(feature = "weighted-oit")]
     for layer in layers {
         {
@@ -267,12 +277,25 @@ pub(super) fn encode(
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }
-        let mut pass = color_pass(encoder, output, "concordia.points.blend", false);
-        crate::core::shader_registry::record_shader_use("overlays_shader");
-        pass.set_pipeline(&layer.overlay.pipeline);
-        pass.set_bind_group(0, &layer.overlay.bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        let blend = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear| {
+            let mut pass = color_pass(encoder, view, "concordia.points.blend", clear);
+            crate::core::shader_registry::record_shader_use("overlays_shader");
+            pass.set_pipeline(&layer.overlay.pipeline);
+            pass.set_bind_group(0, &layer.overlay.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            Ok(())
+        };
+        if layer.overlay.linear_light {
+            cartography.layer(scene, encoder, 1.0, |encoder, view| {
+                blend(encoder, view, true)
+            })?;
+        } else {
+            cartography.publish(scene, encoder)?;
+            let view = cartography.output.create_view(&Default::default());
+            blend(encoder, &view, false)?;
+        }
     }
+    Ok(())
 }
 
 #[cfg(feature = "weighted-oit")]

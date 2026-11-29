@@ -14,6 +14,11 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
+from ._rgba_composite import (
+    CompositingMode, RgbaLayer, convert_rgb as _convert, legacy_ordered_pass,
+    over_with_blend, to_linear_premultiplied, to_straight_srgb, validate_compositing_mode,
+)
+
 def _name(value: Any) -> str:
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise ValueError("pass and input names must be nonempty strings without surrounding whitespace")
@@ -199,23 +204,33 @@ def decode_passes(payload: Mapping[str, Any], snapshots: Mapping[str, RenderPass
     return tuple(RenderPassSpec.from_dict(spec) for spec in payload.get("passes", ())), inputs
 
 
-def _convert(rgb: Any, source: str, target: str) -> Any:
-    import numpy as np
-
-    if source == target:
-        return rgb
-    if target == "linear":
-        return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
-    return np.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * np.maximum(rgb, 0) ** (1 / 2.4) - 0.055)
-
-
 def execute_passes(compiled_json: str, shape: tuple[int, int],
-                   snapshots: Mapping[str, RenderPassInput] | None = None) -> Any:
+                   snapshots: Mapping[str, RenderPassInput] | None = None, *,
+                   compositing_mode: CompositingMode = "legacy") -> Any:
     """Replay a compiled specification; return straight-alpha sRGB floats."""
     import numpy as np
 
     passes, inputs = decode_passes(json.loads(compiled_json), snapshots)
     compile_passes(passes, inputs, shape, include_data=False)
+    validate_compositing_mode(compositing_mode)
+    if compositing_mode == "linear_light":
+        transparent = RgbaLayer(np.zeros((*shape, 4)), "linear", "premultiplied")
+        layers = {
+            name: to_linear_premultiplied(RgbaLayer(image.data, image.color_space, image.alpha_mode))
+            for name, image in inputs.items()
+        }
+        for spec in passes:
+            bottom = layers[spec.inputs[0]] if len(spec.inputs) == 2 else transparent
+            top = to_linear_premultiplied(layers[spec.inputs[-1]], coverage=spec.parameters["opacity"])
+            layers[spec.name] = over_with_blend(top, bottom, spec.operation, spec.color_space)
+        return to_straight_srgb(layers[passes[-1].name]).data
+
+    return _execute_legacy(passes, inputs, shape)
+
+
+def _execute_legacy(passes, inputs, shape):
+    import numpy as np
+
     images = {}
     for name, image in inputs.items():
         rgba = image.data.copy()
@@ -227,21 +242,9 @@ def execute_passes(compiled_json: str, shape: tuple[int, int],
     for spec in passes:
         bottom = images[spec.inputs[0]] if len(spec.inputs) == 2 else np.zeros((*shape, 4))
         top = images[spec.inputs[-1]]
-        cb = _convert(bottom[..., :3], "linear", spec.color_space)
-        cs = _convert(top[..., :3], "linear", spec.color_space)
-        ab = bottom[..., 3:4]
-        a = top[..., 3:4] * spec.parameters["opacity"]
-        if spec.operation == "multiply":
-            blended = cb * cs
-        elif spec.operation == "screen":
-            blended = cb + cs - cb * cs
-        else:
-            blended = cs
-        alpha = a + ab * (1 - a)
-        # Porter-Duff source-over with blending only in the overlap region.
-        premultiplied = a * (1 - ab) * cs + a * ab * blended + (1 - a) * ab * cb
-        rgb = np.divide(premultiplied, alpha, out=np.zeros_like(premultiplied), where=alpha > 0)
-        images[spec.name] = np.concatenate((_convert(rgb, spec.color_space, "linear"), alpha), axis=2)
+        images[spec.name] = legacy_ordered_pass(
+            top, bottom, spec.operation, spec.color_space, spec.parameters["opacity"],
+        )
     result = images[passes[-1].name].copy()
     result[..., :3] = _convert(result[..., :3], "linear", "srgb")
     return np.clip(result, 0, 1)

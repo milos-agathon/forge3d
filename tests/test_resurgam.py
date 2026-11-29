@@ -131,6 +131,33 @@ def test_fresh_scene_and_four_tile_poster_recover_in_process(tmp_path, monkeypat
     _assert_identical(uninterrupted["rgba"], recovered["rgba"], "poster", tmp_path)
 
 
+def test_categorical_reference_recovers_ids_validity_and_colour():
+    class_id = 2**53 + 1
+    colour = (35, 189, 63, 255)
+    classes = np.full((16, 16), class_id, dtype=np.int64)
+    style = f3d.CategoricalRasterStyle({class_id: colour}, display_sampling="area_majority")
+    camera = {"origin": (0, 20, 0), "look_at": (0, 0, 0), "up": (0, 0, -1), "half_height": 4}
+
+    def render():
+        return f3d.hybrid_render_terrain_reference(
+            np.zeros(classes.shape, dtype=np.float32), 4, 4, camera,
+            camera_model="orthographic", min_frames=2, max_frames=2, spp=1,
+            categorical_albedo=(classes, style), categorical_unlit=True,
+        )
+
+    before = render()
+    assert before["class_valid"].all()
+    np.testing.assert_array_equal(before["class_id"], class_id)
+    np.testing.assert_array_equal(before["rgba"], np.broadcast_to(colour, (4, 4, 4)))
+    event = f3d._forge3d._test_destroy_terrain_device()
+    after = render()
+    for key in ("rgba", "class_id", "class_valid"):
+        np.testing.assert_array_equal(after[key], before[key])
+    report = _report()
+    assert json.loads(report["inputs"]["categorical_sampling"])["source_ids"] == [class_id]
+    _assert_recovery(report, event)
+
+
 def test_failed_tile_attempt_keeps_last_verified_frame_and_omits_passes(tmp_path):
     mesh = {
         "mesh_vertices": np.array([(-2, -1, -2), (2, -1, -2), (0, -1, 2)], dtype=np.float32),

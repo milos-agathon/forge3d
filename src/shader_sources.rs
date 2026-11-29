@@ -1,5 +1,21 @@
 //! Renderer-owned WGSL assembly shared with the static verifier.
 
+use crate::core::error::RenderError;
+
+pub(crate) const RGBA_COMPOSITE: &str = concat!(
+    include_str!("shaders/includes/rgba_source_over.wgsl"),
+    "\n",
+    include_str!("shaders/includes/rgba_composite.wgsl"),
+);
+
+pub(crate) const CONCORDIA_LABEL_FADE_LINEAR: &str = concat!(
+    include_str!("shaders/includes/rgba_source_over.wgsl"),
+    "\n",
+    include_str!("shaders/includes/rgba_composite.wgsl"),
+    "\n",
+    include_str!("shaders/concordia_label_fade_linear.wgsl"),
+);
+
 fn strip_includes(source: &str) -> String {
     source
         .lines()
@@ -76,6 +92,83 @@ pub(crate) fn hybrid_kernel() -> String {
         strip_includes(include_str!("shaders/hybrid_kernel.wgsl")),
     ]
     .join("\n")
+}
+
+/// Specialize only the terrain reference entry. All other entries, including
+/// ordinary terrain, the inverse shader and splat fusion, keep their original source.
+pub(crate) fn hybrid_categorical_terrain(mut source: String, unlit: bool) -> Result<String, RenderError> {
+    fn replace(source: &mut String, anchor: &str, replacement: &str) -> Result<(), RenderError> {
+        if source.matches(anchor).count() != 1 {
+            return Err(RenderError::Render(
+                "categorical terrain shader anchor changed".into(),
+            ));
+        }
+        *source = source.replacen(anchor, replacement, 1);
+        Ok(())
+    }
+
+    replace(
+        &mut source,
+        "    // --- ReSTIR history M-clamp",
+        r#"
+    let class_camera = generate_camera_ray(gid.xy, vec2<f32>(0.0));
+    let class_ray = Ray(class_camera.origin, 1e-3, class_camera.direction, 1e30);
+    let class_hit = intersect_hybrid(class_ray);
+    let class_sample = terrain_class_for_hit(gid.xy, class_hit);
+
+    // --- ReSTIR history M-clamp"#,
+    )?;
+    replace(
+        &mut source,
+        "        // Jittered beauty ray (pinhole, orthographic or off-axis sensor).",
+        r#"
+        if (TERRAIN_CLASS_UNLIT && class_sample.id != 0u) {
+            frame_radiance += class_sample.linear_rgb;
+            continue;
+        }
+        // Jittered beauty ray (pinhole, orthographic or off-axis sensor)."#,
+    )?;
+    replace(&mut source, "        let albedo = get_surface_properties(hit);\n\n        // --- Sun candidate generation.", r#"
+        var albedo = get_surface_properties(hit);
+        if (hit.hit_type == 3u && class_sample.id != 0u) {
+            albedo = class_sample.linear_rgb;
+        }
+
+        // --- Sun candidate generation."#)?;
+    replace(
+        &mut source,
+        "    let ldr = reinhard_tonemap(mean_rgb, uniforms.cam_exposure);",
+        r#"
+    var ldr = reinhard_tonemap(mean_rgb, uniforms.cam_exposure);
+    if (TERRAIN_CLASS_UNLIT && class_sample.id != 0u) {
+        ldr = terrain_class_display(class_sample.linear_rgb);
+    }"#,
+    )?;
+    replace(
+        &mut source,
+        r#"        let center_camera = generate_camera_ray(gid.xy, vec2<f32>(0.0));
+        let cray = Ray(center_camera.origin, 1e-3, center_camera.direction, 1e30);
+        let chit = intersect_hybrid(cray);
+        let is_hit = chit.hit != 0u;
+        let calbedo = get_surface_properties(chit);
+        let coord = vec2<i32>(i32(gid.x), i32(gid.y));"#,
+        r#"        let chit = class_hit;
+        let is_hit = chit.hit != 0u;
+        let calbedo = select(get_surface_properties(chit), class_sample.linear_rgb, class_sample.id != 0u);
+        let coord = vec2<i32>(gid.xy);
+        textureStore(terrain_class_output, coord, vec4<u32>(class_sample.id, 0u, 0u, 0u));"#,
+    )?;
+    source.push_str(if unlit {
+        "\nconst TERRAIN_CLASS_UNLIT: bool = true;\n"
+    } else {
+        "\nconst TERRAIN_CLASS_UNLIT: bool = false;\n"
+    });
+    source.push_str(include_str!("shaders/includes/determinism.wgsl"));
+    source.push('\n');
+    source.push_str(include_str!(
+        "shaders/hybrid_terrain_categorical.wgsl"
+    ));
+    Ok(source)
 }
 
 /// Replace exactly one occurrence of `from`; a missing or duplicated anchor is
@@ -497,6 +590,11 @@ pub(crate) fn prometheus_aerial() -> String {
 pub(crate) fn terrain_parts() -> &'static [SourcePart] {
     &[
         SourcePart {
+            path: "src/shaders/includes/rgba_source_over.wgsl",
+            text: include_str!("shaders/includes/rgba_source_over.wgsl"),
+            strip: false,
+        },
+        SourcePart {
             path: "src/shaders/includes/determinism.wgsl",
             text: include_str!("shaders/includes/determinism.wgsl"),
             strip: false,
@@ -653,6 +751,38 @@ pub(crate) fn concordia_height_ao() -> anyhow::Result<String> {
 
 pub(crate) fn terrain() -> String {
     assemble_parts(terrain_parts())
+}
+
+pub(crate) fn with_terrain_categorical_history(mut source: String) -> anyhow::Result<String> {
+    let history = include_str!("shaders/terrain_categorical_history.wgsl");
+    let replacements = [
+        (
+            "var class_index = 0u;",
+            "var class_index = 0u;\n    var categorical_base_valid = false;",
+        ),
+        (
+            "class_index = load_categorical_id(position, level);",
+            "let cell = min(vec2<u32>(max(position, vec2<f32>(0.0))), dims - vec2<u32>(1u));\n            \
+             categorical_base_valid = load_categorical_candidate(cell, 0u) != 0u;\n            \
+             class_index = select_categorical_history(cell, level, load_categorical_candidate(cell, level), \
+             categorical_base_valid, vec2<u32>(input.clip_position.xy));",
+        ),
+        (
+            "out.source_id = select(terrain_vt_albedo_source_id, class_index, is_categorical);",
+            "let history_flag = select(0u, CATEGORICAL_HISTORY_VALID, categorical_base_valid);\n    \
+             out.source_id = select(terrain_vt_albedo_source_id, class_index | history_flag, is_categorical);",
+        ),
+    ];
+    for (anchor, replacement) in replacements {
+        anyhow::ensure!(
+            source.matches(anchor).count() == 1,
+            "categorical history shader assembly requires exactly one anchor: {anchor}"
+        );
+        source = source.replacen(anchor, replacement, 1);
+    }
+    source.push('\n');
+    source.push_str(history);
+    Ok(source)
 }
 
 #[cfg(feature = "enable-globe")]

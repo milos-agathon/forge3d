@@ -233,7 +233,9 @@ impl ViewerTerrainScene {
                         0.0
                     },
                     self.pbr_config.overlay.global_opacity,
-                    0.0,
+                    self.overlay_stack
+                        .as_ref()
+                        .map_or(0.0, |stack| stack.shader_blend_mode()),
                     if self.pbr_config.overlay.solid {
                         1.0
                     } else {
@@ -242,9 +244,13 @@ impl ViewerTerrainScene {
                 ],
                 render_origin_xz: [render_origin_span[0], render_origin_span[1]],
                 render_span_xz: [render_origin_span[2], render_origin_span[3]],
+                categorical_extent: [0.0; 4],
+                categorical_dimensions: [0; 2],
+                categorical_opacity: 0.0,
+                categorical_enabled: 0.0,
             };
             if let Err(e) = self.prepare_pbr_bind_group_internal(&pbr_uniforms) {
-                if self.canonical_media.is_some() {
+                if self.canonical_media.is_some() || self.categorical_overlay_visible() {
                     return Err(e);
                 }
                 eprintln!("[terrain] PBR bind group preparation failed: {e}");

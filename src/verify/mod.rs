@@ -40,7 +40,83 @@ const fn determinism_target(entry: &'static str) -> Target {
     }
 }
 
+const fn rgba_composite_target(entry: &'static str) -> Target {
+    Target {
+        module: "rgba_composite",
+        path: "src/shaders/includes/rgba_composite.wgsl",
+        entry,
+        contract: "shaders/contracts/rgba_composite.toml",
+        kind: "lemma",
+    }
+}
+
 const PROVEN_TARGETS: &[Target] = &[
+    Target {
+        module: "terrain_categorical_history",
+        path: "src/shaders/terrain_categorical_history.wgsl",
+        entry: "load_previous_categorical_id",
+        contract: "shaders/contracts/terrain_categorical_history.toml",
+        kind: "lemma",
+    },
+    Target {
+        module: "terrain_categorical_history",
+        path: "src/shaders/terrain_categorical_history.wgsl",
+        entry: "load_categorical_candidate",
+        contract: "shaders/contracts/terrain_categorical_history.toml",
+        kind: "lemma",
+    },
+    Target {
+        module: "terrain_categorical_history",
+        path: "src/shaders/terrain_categorical_history.wgsl",
+        entry: "select_categorical_history",
+        contract: "shaders/contracts/terrain_categorical_history.toml",
+        kind: "lemma",
+    },
+    Target {
+        module: "hybrid_terrain_categorical",
+        path: "src/shaders/hybrid_terrain_categorical.wgsl",
+        entry: "terrain_class_sample",
+        contract: "shaders/contracts/hybrid_terrain_categorical.toml",
+        kind: "lemma",
+    },
+    Target {
+        module: "hybrid_terrain_categorical",
+        path: "src/shaders/hybrid_terrain_categorical.wgsl",
+        entry: "terrain_class_display",
+        contract: "shaders/contracts/hybrid_terrain_categorical.toml",
+        kind: "lemma",
+    },
+    Target {
+        module: "rgba_source_over",
+        path: "src/shaders/includes/rgba_source_over.wgsl",
+        entry: "rgba_over",
+        contract: "shaders/contracts/rgba_source_over.toml",
+        kind: "lemma",
+    },
+    rgba_composite_target("rgba_over_opaque"),
+    rgba_composite_target("rgba_fade_composited"),
+    rgba_composite_target("rgba_encode_srgb"),
+    Target {
+        module: "overlays_linear",
+        path: "src/shaders/overlays_linear.wgsl",
+        entry: "fs_overlay_linear",
+        contract: "shaders/contracts/overlays_linear.toml",
+        kind: "entry",
+    },
+    Target {
+        module: "concordia_label_fade_linear",
+        path: "src/shaders/concordia_label_fade_linear.wgsl",
+        entry: "main",
+        contract: "shaders/contracts/concordia_label_fade_linear.toml",
+        kind: "entry",
+    },
+    Target {
+        module: "concordia_label_fade_linear",
+        path: "src/shaders/concordia_label_fade_linear.wgsl",
+        entry: "publish",
+        contract: "shaders/contracts/concordia_label_fade_linear.toml",
+        kind: "entry",
+    },
     Target {
         module: "concordia_height_ao",
         path: "src/shaders/concordia_height_ao.wgsl",
@@ -258,6 +334,13 @@ const PROVEN_TARGETS: &[Target] = &[
         module: "terrain_drape",
         path: "src/shaders/terrain_pbr_pom.wgsl",
         entry: "sample_drape",
+        contract: "shaders/contracts/terrain_pbr_pom.toml",
+        kind: "lemma",
+    },
+    Target {
+        module: "terrain_drape",
+        path: "src/shaders/terrain_pbr_pom.wgsl",
+        entry: "composite_drape",
         contract: "shaders/contracts/terrain_pbr_pom.toml",
         kind: "lemma",
     },
@@ -502,6 +585,11 @@ fn verify_source(
 
 fn load_target_source(target: Target) -> anyhow::Result<String> {
     match target.module {
+        "rgba_composite" | "rgba_source_over" => Ok(crate::shader_sources::RGBA_COMPOSITE.to_owned()),
+        "overlays_linear" => Ok(crate::core::overlays::overlay_shader_source(false, true)?),
+        "concordia_label_fade_linear" => {
+            Ok(crate::shader_sources::CONCORDIA_LABEL_FADE_LINEAR.to_owned())
+        }
         "concordia_height_ao" => crate::shader_sources::concordia_height_ao(),
         "masked_height" => Ok(format!("{}\n{}", include_str!("../shaders/includes/determinism.wgsl"),
             include_str!("../shaders/includes/masked_height.wgsl"))),
@@ -510,6 +598,13 @@ fn load_target_source(target: Target) -> anyhow::Result<String> {
             Ok(crate::shader_sources::terrain())
         }
         "hybrid_terrain_traversal" | "terrain_masked_patch" => Ok(crate::shader_sources::hybrid_kernel()),
+        "hybrid_terrain_categorical" => Ok(crate::shader_sources::hybrid_categorical_terrain(
+            crate::shader_sources::hybrid_kernel(),
+            true,
+        )?),
+        "terrain_categorical_history" => {
+            crate::shader_sources::with_terrain_categorical_history(crate::shader_sources::terrain())
+        }
         "tonemap_common" => Ok(format!(
             "{}\n{}",
             include_str!("../shaders/includes/determinism.wgsl"),
@@ -552,6 +647,9 @@ fn embedded_contract(path: &str) -> Option<&'static str> {
         "shaders/contracts/hybrid_terrain_traversal.toml" => {
             include_str!("../../shaders/contracts/hybrid_terrain_traversal.toml")
         }
+        "shaders/contracts/hybrid_terrain_categorical.toml" => {
+            include_str!("../../shaders/contracts/hybrid_terrain_categorical.toml")
+        }
         "shaders/contracts/concordia_height_ao.toml" => {
             include_str!("../../shaders/contracts/concordia_height_ao.toml")
         }
@@ -559,6 +657,18 @@ fn embedded_contract(path: &str) -> Option<&'static str> {
         "shaders/contracts/viewer_masked_grid.toml" => include_str!("../../shaders/contracts/viewer_masked_grid.toml"),
         "shaders/contracts/line_aa.toml" => include_str!("../../shaders/contracts/line_aa.toml"),
         "shaders/contracts/overlays.toml" => include_str!("../../shaders/contracts/overlays.toml"),
+        "shaders/contracts/overlays_linear.toml" => {
+            include_str!("../../shaders/contracts/overlays_linear.toml")
+        }
+        "shaders/contracts/rgba_composite.toml" => {
+            include_str!("../../shaders/contracts/rgba_composite.toml")
+        }
+        "shaders/contracts/rgba_source_over.toml" => {
+            include_str!("../../shaders/contracts/rgba_source_over.toml")
+        }
+        "shaders/contracts/concordia_label_fade_linear.toml" => {
+            include_str!("../../shaders/contracts/concordia_label_fade_linear.toml")
+        }
         "shaders/contracts/polygon_fill.toml" => {
             include_str!("../../shaders/contracts/polygon_fill.toml")
         }
@@ -568,6 +678,9 @@ fn embedded_contract(path: &str) -> Option<&'static str> {
         }
         "shaders/contracts/terrain_pbr_pom.toml" => {
             include_str!("../../shaders/contracts/terrain_pbr_pom.toml")
+        }
+        "shaders/contracts/terrain_categorical_history.toml" => {
+            include_str!("../../shaders/contracts/terrain_categorical_history.toml")
         }
         "shaders/contracts/tonemap_common.toml" => {
             include_str!("../../shaders/contracts/tonemap_common.toml")
@@ -1235,13 +1348,13 @@ mod tests {
         assert_eq!(verify_target(target, None).unwrap().proof_status, "proven");
         let source = crate::shader_sources::terrain();
         let safe = concat!(
-            "let drape = sample_drape(",
+            "final_albedo = composite_drape(final_albedo, ",
             "raster_texture_uv(drape_uv, textureDimensions(material_drape_tex)));",
         );
         assert_eq!(source.matches(safe).count(), 1);
         let source = source.replace(
             safe,
-            "let drape = vec4<f32>(1.0 / (input.tex_coord.x - input.tex_coord.x));",
+            "final_albedo = vec3<f32>(1.0 / (input.tex_coord.x - input.tex_coord.x));",
         );
         let mutant = verify_source(
             target.module,
@@ -1255,6 +1368,70 @@ mod tests {
             .alarms
             .iter()
             .any(|alarm| alarm.kind == "possible_nan_or_inf"));
+    }
+
+    #[test]
+    fn categorical_history_texture_bounds_are_required() {
+        let target = PROVEN_TARGETS
+            .iter()
+            .find(|target| target.entry == "select_categorical_history")
+            .copied()
+            .unwrap();
+        let source = load_target_source(target).unwrap();
+        assert_eq!(verify_target(target, None).unwrap().proof_status, "proven");
+        for (guarded, unguarded) in [
+            (
+                "textureLoad(categorical_history_tex, coord, 0)",
+                "textureLoad(categorical_history_tex, pixel, 0)",
+            ),
+            (
+                "textureLoad(categorical_id_tex, coord, level)",
+                "textureLoad(categorical_id_tex, cell, level)",
+            ),
+        ] {
+            assert_eq!(source.matches(guarded).count(), 1);
+            let mutant = verify_source(
+                target.module,
+                target.path,
+                target.entry,
+                &source.replace(guarded, unguarded),
+                target.contract,
+            );
+            assert_eq!(mutant.proof_status, "unproven");
+            assert!(mutant.alarms.iter().any(|alarm| alarm.kind == "possible_oob"));
+        }
+    }
+
+    #[test]
+    fn traced_categorical_texture_bounds_are_required() {
+        let target = PROVEN_TARGETS
+            .iter()
+            .find(|target| target.entry == "terrain_class_sample")
+            .copied()
+            .unwrap();
+        let source = load_target_source(target).unwrap();
+        assert_eq!(verify_target(target, None).unwrap().proof_status, "proven");
+        for (guarded, unguarded) in [
+            (
+                "textureLoad(terrain_class_tex, coord, level)",
+                "textureLoad(terrain_class_tex, cell, level)",
+            ),
+            (
+                "textureLoad(terrain_class_palette, swatch, 0)",
+                "textureLoad(terrain_class_palette, vec2<u32>(id % palette_width, row), 0)",
+            ),
+        ] {
+            assert_eq!(source.matches(guarded).count(), 1);
+            let mutant = verify_source(
+                target.module,
+                target.path,
+                target.entry,
+                &source.replace(guarded, unguarded),
+                target.contract,
+            );
+            assert_eq!(mutant.proof_status, "unproven");
+            assert!(mutant.alarms.iter().any(|alarm| alarm.kind == "possible_oob"));
+        }
     }
 
     #[test]

@@ -13,6 +13,60 @@ from forge3d.scale_bar import ScaleBar, ScaleBarConfig
 pytestmark = pytest.mark.usefixtures("pro_license")
 
 
+def test_linear_light_plate_keeps_resized_white_edges():
+    from PIL import Image
+
+    axis = np.arange(13) - 6
+    coverage = np.clip(4.25 - np.sqrt(axis[:, None] ** 2 + axis ** 2), 0, 1)
+    disc = np.full((13, 13, 4), 255, dtype=np.uint8)
+    disc[..., 3] = np.rint(coverage * 255).astype(np.uint8)
+    disc[disc[..., 3] == 0, :3] = (41, 11, 200)
+    bbox = BBox(0, 0, 1, 1)
+
+    def plate(image, size, background, mode="linear_light"):
+        output = MapPlate(MapPlateConfig(size, size, (0, 0, 0, 0), background, compositing_mode=mode))
+        output.set_map_region(image, bbox)
+        result = output.compose()
+        assert output.last_render_metadata == {"compositing_mode": mode}
+        return result
+
+    for size in (13, 9):
+        transparent = plate(disc, size, (0, 0, 0, 0))
+        assert (transparent[..., 3] > 0).any()
+        assert np.all(transparent[transparent[..., 3] > 0, :3] == 255)
+        assert np.all(plate(transparent, size, (255, 255, 255, 255)) == 255)
+        black = plate(disc, size, (0, 0, 0, 255))
+        assert np.all(np.diff(black[size // 2, size // 2:, 0].astype(int)) <= 0)
+        # Filter just the independent scalar alpha oracle and encode the
+        # expected linear coverage of white. No plate RGB enters the oracle.
+        alpha = disc[..., 3].astype(np.float32) / 255
+        alpha = np.asarray(Image.fromarray(alpha).resize((size, size), Image.Resampling.BILINEAR), dtype=np.float64)
+        encoded = np.where(alpha <= 0.0031308, 12.92 * alpha, 1.055 * alpha ** (1 / 2.4) - 0.055)
+        assert np.all(black[..., :3] == np.rint(encoded * 255)[..., None])
+    legacy = plate(disc, 13, (0, 0, 0, 0), mode="legacy")
+    assert (plate(legacy, 13, (255, 255, 255, 255), mode="legacy")[..., :3] < 255).any()
+
+    half_white = np.array([[[255, 255, 255, 128]]], dtype=np.uint8)
+    assert tuple(plate(half_white, 1, (0, 0, 0, 255))[0, 0]) == (188, 188, 188, 255)
+    assert tuple(plate(half_white, 1, (0, 0, 0, 128))[0, 0]) == (213, 213, 213, 192)
+
+
+def test_plate_blits_are_associative_before_output():
+    from forge3d._rgba_composite import RgbaLayer, to_linear_premultiplied
+
+    plate = MapPlate(MapPlateConfig(compositing_mode="linear_light"))
+    rng = np.random.default_rng(65)
+    a, b, c = [to_linear_premultiplied(RgbaLayer(
+        rng.integers(0, 256, (31, 23, 4), dtype=np.uint8), "srgb", "straight")) for _ in range(3)]
+    left = RgbaLayer(c.data.copy(), "linear", "premultiplied")
+    plate._blit(left, b, 0, 0)
+    plate._blit(left, a, 0, 0)
+    plate._blit(b, a, 0, 0)
+    plate._blit(c, b, 0, 0)
+    bound = 15 * np.finfo(np.float64).eps / 2
+    assert np.max(np.abs(left.data - c.data)) <= bound
+
+
 class TestBBox:
     def test_bbox_properties(self):
         bbox = BBox(west=-122.0, south=46.0, east=-121.0, north=47.0)

@@ -84,6 +84,7 @@ pub(super) struct VTSource {
     pub source_id: u32,
     /// VERITAS: SHA256 of `data`, computed once at ingest.
     pub content_hash: [u8; 32],
+    categorical_levels: Option<u32>,
 }
 
 #[cfg(feature = "extension-module")]
@@ -290,6 +291,7 @@ struct TerrainMaterialVTRuntime {
     page_table_height: u32,
     atlas_textures: Vec<TrackedTexture>,
     atlas_views: Vec<wgpu::TextureView>,
+    categorical_atlas: Option<(TrackedTexture, wgpu::TextureView)>,
     bindless_bc: bool,
     #[cfg(feature = "enable-staging-rings")]
     staging_ring: StagingRing,
@@ -470,6 +472,7 @@ impl TerrainMaterialVT {
                 fallback_color,
                 source_id,
                 content_hash,
+                categorical_levels: None,
             },
         );
         self.source_generation = self.source_generation.wrapping_add(1);
@@ -514,6 +517,7 @@ impl TerrainMaterialVT {
                         STORE_MATERIAL_INDEX,
                     ),
                     content_hash: store.content_hash(),
+                    categorical_levels: None,
                 },
             );
         }
@@ -531,6 +535,56 @@ impl TerrainMaterialVT {
         self.bound_store_path = None;
         self.test_residency_schedule = None;
         let _ = self.get_stats();
+    }
+
+    fn sync_categorical_overlay(
+        &mut self,
+        source: Option<Arc<crate::terrain::vt::MemoryPageStore>>,
+        vt: &crate::terrain::render_params::TerrainVTSettingsNative,
+        packed_store: bool,
+    ) -> Result<(), String> {
+        let key = (0, "albedo".to_string());
+        let existing = self.sources.get(&key);
+        let Some(store) = source else {
+            if existing.is_some_and(|source| source.categorical_levels.is_some()) {
+                self.sources.remove(&key);
+                self.source_generation = self.source_generation.wrapping_add(1);
+                self.runtime = None;
+            }
+            return Ok(());
+        };
+        let layers = Self::active_layers(vt)?;
+        if packed_store || layers.len() != 1 || layers[0].family != "albedo" {
+            return Err("a streamed categorical overlay requires the in-memory albedo VT family".into());
+        }
+        if existing.is_some_and(|source| source.categorical_levels.is_none()) {
+            return Err("streamed categorical albedo already has a competing material VT source".into());
+        }
+        let content_hash = store.content_hash();
+        if existing.is_some_and(|source| source.content_hash == content_hash) {
+            return Ok(());
+        }
+        let virtual_size = (store.metadata().virtual_width as u32, store.metadata().virtual_height as u32);
+        let categorical_levels = Some(store.categorical_level_count());
+        self.sources.insert(key, VTSource {
+            virtual_size,
+            store,
+            fallback_color: [0.0; 4],
+            source_id: crate::core::provenance::source_id_for(TERRAIN_VT_FAMILY_ALBEDO, 0),
+            content_hash,
+            categorical_levels,
+        });
+        self.source_generation = self.source_generation.wrapping_add(1);
+        self.runtime = None;
+        Ok(())
+    }
+
+    fn has_categorical(&self) -> bool {
+        self.sources.values().any(|source| source.categorical_levels.is_some())
+    }
+
+    pub(super) fn categorical_atlas_view(&self) -> Option<&wgpu::TextureView> {
+        self.runtime.as_ref()?.categorical_atlas.as_ref().map(|(_, view)| view)
     }
 
     /// VERITAS test seam: pin the exact ordered tile residency list that
@@ -691,6 +745,9 @@ impl TerrainMaterialVT {
             "resident_bytes_total".to_string(),
             resident_bytes_total as f32,
         );
+        if self.categorical_atlas_view().is_some() {
+            out.insert("categorical_atlas".to_string(), 1.0);
+        }
         publish_stats(&out);
         out
     }
@@ -929,8 +986,9 @@ impl TerrainMaterialVT {
             // one source for every supported family at material zero.
             return Ok(());
         }
-        let effective_material_count =
-            material_count.clamp(1, super::core::MATERIAL_LAYER_CAPACITY as u32);
+        let effective_material_count = if self.has_categorical() { 1 } else {
+            material_count.clamp(1, super::core::MATERIAL_LAYER_CAPACITY as u32)
+        };
         for layer in layers {
             for material_index in 0..effective_material_count {
                 if !self
@@ -978,7 +1036,7 @@ impl TerrainMaterialVT {
 
         let mut effective_material_count =
             material_count.clamp(1, super::core::MATERIAL_LAYER_CAPACITY as u32);
-        if params.vt_store_path.is_some() {
+        if params.vt_store_path.is_some() || self.has_categorical() {
             // A packed store keys its pages by family only, so extra material
             // layers could never become resident and would report themselves
             // as fallback texels. Refuse to advertise capacity that does not
@@ -1161,6 +1219,38 @@ impl TerrainMaterialVT {
             }
             queue.submit(Some(vt_upload_encoder.finish()));
             crate::core::gpu::wait_for_device_idle(&device);
+        }
+        if runtime.categorical_atlas.is_some() {
+            let mip_level = runtime.max_mip_levels - 1;
+            let root = TileKey {
+                family_slot: TERRAIN_VT_FAMILY_ALBEDO,
+                material_index: 0,
+                mip_level,
+                x: 0,
+                y: 0,
+            };
+            let layer = runtime.layer_mip_index(root.family_slot, 0, mip_level);
+            if runtime.page_tables[layer][0].is_resident == 0 {
+                let upload_bytes = logical_resident_slot_bytes(runtime.slot_size);
+                let remaining = params
+                    .vt_upload_budget_bytes
+                    .saturating_sub(runtime.stats.uploaded_bytes);
+                if upload_bytes > remaining {
+                    return Err(format!(
+                        "categorical VT upload budget cannot fit its coarsest page: \
+                         {upload_bytes} bytes required, {remaining} available"
+                    ));
+                }
+                let mut upload = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("terrain.categorical_vt.root"),
+                });
+                runtime.ensure_tile_resident(&mut upload, device.as_ref(), queue.as_ref(), root)?;
+                if runtime.page_tables[layer][0].is_resident == 0 {
+                    return Err("categorical VT could not admit its coarsest page".into());
+                }
+                queue.submit(Some(upload.finish()));
+                crate::core::gpu::wait_for_device_idle(device);
+            }
         }
         if let Some(required) = chronos_required.as_ref() {
             for (index, key) in required.iter().enumerate() {
@@ -1470,12 +1560,25 @@ impl TerrainMaterialVT {
         let layer = Self::compatible_layout(layers)?;
         let family_mask = Self::family_mask(layers);
         let layer_fallbacks = Self::layer_fallbacks(layers);
-        let full_levels = TerrainMaterialVTRuntime::full_pyramid_levels(
-            layer.virtual_size.0,
-            layer.virtual_size.1,
-            layer.tile_size,
-        );
-        let max_mip_levels = vt.max_mip_levels.min(full_levels).max(1);
+        let categorical_levels = self.sources.values().find_map(|source| source.categorical_levels);
+        let max_mip_levels = if let Some(required) = categorical_levels {
+            // Class reduction continues after the grid has reached one page.
+            // Each smaller level still gets its own entry in the page-table tail.
+            if required > u32::BITS || vt.max_mip_levels < required {
+                return Err(format!(
+                    "categorical VT needs all {required} levels; max_mip_levels is {}",
+                    vt.max_mip_levels
+                ));
+            }
+            required
+        } else {
+            let full_levels = TerrainMaterialVTRuntime::full_pyramid_levels(
+                layer.virtual_size.0,
+                layer.virtual_size.1,
+                layer.tile_size,
+            );
+            vt.max_mip_levels.min(full_levels).max(1)
+        };
 
         let runtime_matches = self.runtime.as_ref().is_some_and(|runtime| {
             runtime.virtual_size == layer.virtual_size
@@ -1550,12 +1653,9 @@ impl TerrainMaterialVTRuntime {
         )? as usize;
         let pages_x0 = ceil_div(layer.virtual_size.0, layer.tile_size);
         let pages_y0 = ceil_div(layer.virtual_size.1, layer.tile_size);
-        let max_mip_levels = max_mip_levels
-            .min(Self::page_table_mip_levels(pages_x0, pages_y0))
-            .max(1);
-
-        let bindless_bc = bindless_bc_supported(device.as_ref());
-        if !bindless_bc {
+        let categorical_levels = sources.values().find_map(|source| source.categorical_levels);
+        let bindless_bc = categorical_levels.is_none() && bindless_bc_supported(device.as_ref());
+        if !bindless_bc && categorical_levels.is_none() {
             let features = device.features();
             if !features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
                 crate::core::degradation::record_degradation(
@@ -1581,7 +1681,9 @@ impl TerrainMaterialVTRuntime {
                 "BC atlas_size and tile_size + 2*tile_border must be multiples of four".to_string(),
             );
         }
-        let atlas_formats = if bindless_bc {
+        let atlas_formats = if categorical_levels.is_some() {
+            Vec::new()
+        } else if bindless_bc {
             vec![
                 wgpu::TextureFormat::Bc7RgbaUnormSrgb,
                 wgpu::TextureFormat::Bc5RgUnorm,
@@ -1620,6 +1722,14 @@ impl TerrainMaterialVTRuntime {
             atlas_textures.push(texture);
             atlas_views.push(view);
         }
+        let categorical_atlas = if categorical_levels.is_some() {
+            let texture = crate::terrain::categorical_raster::create_id_texture(device, atlas_size, atlas_size, 1)
+                .map_err(|error| error.to_string())?;
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            Some((texture, view))
+        } else {
+            None
+        };
         #[cfg(feature = "enable-staging-rings")]
         let staging_ring = {
             let max_tile_bytes =
@@ -1780,6 +1890,7 @@ impl TerrainMaterialVTRuntime {
             page_table_height,
             atlas_textures,
             atlas_views,
+            categorical_atlas,
             bindless_bc,
             #[cfg(feature = "enable-staging-rings")]
             staging_ring,
@@ -1815,7 +1926,12 @@ impl TerrainMaterialVTRuntime {
         runtime.stats.cache_budget_mb = residency_budget_mb;
         runtime.stats.source_count = runtime.sources.len() as u32;
         let atlas_texels = u64::from(atlas_size) * u64::from(atlas_size);
-        if bindless_bc {
+        if runtime.categorical_atlas.is_some() {
+            runtime.stats.atlas_uncompressed_equivalent_bytes_by_family[0] = atlas_texels * 4;
+            runtime.stats.atlas_device_local_bytes_by_family[0] = atlas_texels * 4;
+            runtime.stats.atlas_uncompressed_equivalent_bytes = atlas_texels * 4;
+            runtime.stats.atlas_device_local_bytes = atlas_texels * 4;
+        } else if bindless_bc {
             let footprints =
                 crate::terrain::vt::footprint::compressed_material_atlas_footprints(atlas_texels);
             let material_families = TERRAIN_VT_FAMILY_COUNT as usize;
@@ -1960,6 +2076,36 @@ impl TerrainMaterialVTRuntime {
         self.stats.retained_requests = self.stats.feedback_requests;
     }
 
+    fn complete_categorical_requests(&self, upload_budget: u64) -> Option<Vec<TileKey>> {
+        if self.categorical_atlas.is_none() || self.stats.total_pages > self.budget_pages {
+            return None;
+        }
+
+        let upload_slots = upload_budget / logical_resident_slot_bytes(self.slot_size);
+        let mut requests = Vec::new();
+        for mip_level in 0..self.max_mip_levels {
+            let (pages_x, pages_y) = self.pages_at_mip(mip_level);
+            for y in 0..pages_y {
+                for x in 0..pages_x {
+                    let key = TileKey {
+                        family_slot: TERRAIN_VT_FAMILY_ALBEDO,
+                        material_index: 0,
+                        x,
+                        y,
+                        mip_level,
+                    };
+                    if !self.page_is_resident(key) {
+                        if requests.len() as u64 == upload_slots {
+                            return None;
+                        }
+                        requests.push(key);
+                    }
+                }
+            }
+        }
+        Some(requests)
+    }
+
     fn collect_requests(
         &mut self,
         params: &crate::terrain::render_params::TerrainRenderParams,
@@ -1967,6 +2113,13 @@ impl TerrainMaterialVTRuntime {
         render_height: u32,
         use_feedback: bool,
     ) -> (Vec<TileKey>, HashSet<TileKey>) {
+        // A perspective draw can use several footprint levels, even on its
+        // first frame. Make the exact levels available when the entire class
+        // pyramid fits both the residency and upload budgets.
+        if let Some(requests) = self.complete_categorical_requests(params.vt_upload_budget_bytes) {
+            self.stats.upload_budget_bytes = params.vt_upload_budget_bytes;
+            return (requests, HashSet::new());
+        }
         let desired_mip = self.target_mip_level(params, render_width, render_height);
         let (uv_min, uv_max) = self.visible_uv_rect(params);
         let current_target = [params.cam_target[0], params.cam_target[1]];
@@ -2384,19 +2537,19 @@ impl TerrainMaterialVTRuntime {
         // Fatal by design: every request reaching here was resolved through
         // `store.contains`, so a failure means the store promised a page it
         // cannot produce -- corruption, not a miss.
-        let page = source.store.page(page_key)?;
-        if page.width != self.slot_size || page.height != self.slot_size {
-            return Err(format!(
-                "VT store page {:?} is {}x{}, expected {}x{}",
-                key, page.width, page.height, self.slot_size, self.slot_size
-            ));
+        if self.categorical_atlas.is_some() {
+            let page = source.store.categorical_page(page_key)?;
+            self.record_fetched_page(key, page.width, page.height, page.sha256)?;
+            return Ok(TileData {
+                id: self.encode_cache_tile(key),
+                data: page.data,
+                width: page.width,
+                height: page.height,
+                format: crate::terrain::vt::CategoricalPage::FORMAT,
+            });
         }
-        // Wrong-tile detector: record the digest of the bytes THIS tile
-        // received, so a contributing-tile record can be checked against the
-        // manifest entry for its own key.
-        self.resident_page_digests.insert(key, page.sha256);
-        self.store_fetched_keys.insert(page_key);
-        self.stats.store_pages_fetched_distinct = self.store_fetched_keys.len() as u32;
+        let page = source.store.page(page_key)?;
+        self.record_fetched_page(key, page.width, page.height, page.sha256)?;
 
         let atlas_format = if self.bindless_bc {
             match key.family_slot {
@@ -2487,6 +2640,16 @@ impl TerrainMaterialVTRuntime {
         })
     }
 
+    fn record_fetched_page(&mut self, key: TileKey, width: u32, height: u32, digest: [u8; 32]) -> Result<(), String> {
+        if width != self.slot_size || height != self.slot_size {
+            return Err(format!("VT store page {key:?} is {width}x{height}, expected {}x{}", self.slot_size, self.slot_size));
+        }
+        self.resident_page_digests.insert(key, digest);
+        self.store_fetched_keys.insert(Self::page_key(key));
+        self.stats.store_pages_fetched_distinct = self.store_fetched_keys.len() as u32;
+        Ok(())
+    }
+
     fn upload_tile_to_atlas(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2500,11 +2663,11 @@ impl TerrainMaterialVTRuntime {
             y: atlas_slot.atlas_y,
             z: 0,
         };
-        let atlas_texture = &self.atlas_textures[if self.bindless_bc {
-            key.family_slot as usize
+        let atlas_texture = if let Some((texture, _)) = self.categorical_atlas.as_ref() {
+            texture
         } else {
-            0
-        }];
+            &self.atlas_textures[if self.bindless_bc { key.family_slot as usize } else { 0 }]
+        };
         #[cfg(feature = "enable-staging-rings")]
         {
             if self.bindless_bc
@@ -2706,7 +2869,7 @@ impl TerrainMaterialVTRuntime {
     fn store_resolve(&self, store: &Arc<dyn VirtualTextureStore>, key: TileKey) -> Option<TileKey> {
         let mut candidate = key;
         loop {
-            if store.contains(Self::page_key(candidate)) {
+            if self.store_contains_page(store.as_ref(), candidate) {
                 return Some(candidate);
             }
             if candidate.mip_level + 1 >= self.max_mip_levels {
@@ -2719,6 +2882,11 @@ impl TerrainMaterialVTRuntime {
                 ..candidate
             };
         }
+    }
+
+    fn store_contains_page(&self, store: &dyn VirtualTextureStore, key: TileKey) -> bool {
+        let key = Self::page_key(key);
+        if self.categorical_atlas.is_some() { store.contains_categorical(key) } else { store.contains(key) }
     }
 
     /// Resolve `key` to the finest page the bound store actually holds, or
@@ -2773,7 +2941,7 @@ impl TerrainMaterialVTRuntime {
         loop {
             if store
                 .as_ref()
-                .is_none_or(|store| store.contains(Self::page_key(key)))
+                .is_none_or(|store| self.store_contains_page(store.as_ref(), key))
             {
                 requests
                     .entry(key)
@@ -2969,7 +3137,7 @@ impl Drop for TerrainMaterialVTRuntime {
 
 #[cfg(feature = "extension-module")]
 fn ceil_div(value: u32, divisor: u32) -> u32 {
-    (value + divisor - 1) / divisor.max(1)
+    value.div_ceil(divisor.max(1))
 }
 
 #[cfg(feature = "extension-module")]
@@ -3052,13 +3220,24 @@ impl TerrainScene {
         params: &crate::terrain::render_params::TerrainRenderParams,
         material_count: u32,
     ) -> Result<()> {
-        let material_vt = self
+        let decoded = params.decoded();
+        let categorical = pyo3::Python::with_gil(|py| {
+            let overlay = params.overlays().into_iter().next()?;
+            let lut = overlay.borrow(py).raster_lut()?;
+            lut.categorical.as_ref()?.store().cloned()
+        });
+        if categorical.is_some() && decoded.reflection.enabled {
+            return Err(anyhow!("streamed categorical VT is unavailable in terrain water reflections"));
+        }
+        let mut material_vt = self
             .material_vt
             .lock()
             .map_err(|_| anyhow!("material_vt mutex poisoned"))?;
+        material_vt.sync_categorical_overlay(categorical, &decoded.vt, params.vt_store_path.is_some())
+            .map_err(anyhow::Error::msg)?;
         material_vt
             .validate_requested_sources(
-                &params.decoded().vt,
+                &decoded.vt,
                 material_count,
                 params.vt_store_path.is_some(),
             )

@@ -726,17 +726,19 @@ fn _anamnesis_packed_snapshot(
 }
 
 #[pyfunction]
+#[pyo3(signature = (width, height, *, linear_light = false))]
 fn _anamnesis_prepare_label_scene(
     py: Python<'_>,
     width: u32,
     height: u32,
+    linear_light: bool,
 ) -> PyResult<crate::scene::label_compositor::LabelCompositor> {
     if width == 0 || height == 0 {
         return Err(PyValueError::new_err(
             "label compositor dimensions must be non-zero",
         ));
     }
-    py.allow_threads(|| crate::scene::label_compositor::LabelCompositor::new(width, height))
+    py.allow_threads(|| crate::scene::label_compositor::LabelCompositor::new(width, height, linear_light))
 }
 
 pub(super) fn register_anamnesis_py_functions(m: &Bound<'_, PyModule>) -> PyResult<()> {

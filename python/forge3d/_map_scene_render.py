@@ -9,6 +9,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from ._map_scene_common import _stable_hash
+from ._rgba_composite import RgbaLayer, over, resize, to_linear_premultiplied, to_srgb8
 from .style import evaluate_color_expr, evaluate_number_expr
 
 
@@ -124,7 +125,20 @@ def _point_to_pixel(point: Sequence[Any], width: int, height: int) -> tuple[int,
     return max(0, min(width - 1, px)), max(0, min(height - 1, py))
 
 
-def _blend_region(image: Any, mask: Any, color: tuple[int, int, int, int]) -> None:
+def _blend_region(image: Any, mask: Any, color: tuple[int, int, int, float]) -> None:
+    if isinstance(image, RgbaLayer):
+        coverage = np.clip(np.asarray(mask, dtype=np.float64), 0.0, 1.0)
+        if not np.any(coverage):
+            return
+        paint = RgbaLayer(np.asarray(color, dtype=np.float64) / 255.0, "srgb", "straight")
+        source = to_linear_premultiplied(paint, coverage=coverage)
+        image.data[...] = over(source, image).data
+        return
+    _blend_region_legacy(image, mask, color)
+
+
+def _blend_region_legacy(image: Any, mask: Any, color: tuple[int, int, int, float]) -> None:
+    """Compatibility path for straight sRGB8, including its byte truncation."""
     import numpy as np
 
     coverage = np.asarray(mask, dtype=np.float32)
@@ -153,8 +167,12 @@ def _blend_region(image: Any, mask: Any, color: tuple[int, int, int, int]) -> No
     image[..., 3] = np.clip(out_alpha * 255.0, 0.0, 255.0).astype(np.uint8)
 
 
+def _image_region(image: Any, y: slice, x: slice) -> Any:
+    return image.region(y, x) if isinstance(image, RgbaLayer) else image[y, x]
+
+
 def _blend_rect(
-    image: Any, x0: int, y0: int, x1: int, y1: int, color: tuple[int, int, int, int]
+    image: Any, x0: int, y0: int, x1: int, y1: int, color: tuple[int, int, int, float]
 ) -> None:
     """Blend a solid rectangle without allocating a full-frame mask."""
     height, width = image.shape[:2]
@@ -166,10 +184,11 @@ def _blend_rect(
         return
     import numpy as np
 
-    _blend_region(image[y0:y1, x0:x1], np.ones((y1 - y0, x1 - x0), dtype=np.float32), color)
+    _blend_region(_image_region(image, slice(y0, y1), slice(x0, x1)),
+                  np.ones((y1 - y0, x1 - x0), dtype=np.float32), color)
 
 
-def _draw_pixel_block(image: Any, x: int, y: int, color: tuple[int, int, int, int], radius: int = 1) -> None:
+def _draw_pixel_block(image: Any, x: int, y: int, color: tuple[int, int, int, float], radius: int = 1) -> None:
     import numpy as np
 
     height, width = image.shape[:2]
@@ -192,11 +211,11 @@ def _geometry_region(image: Any, bounds: tuple[float, float, float, float], clip
     top = max(0, min(height, math.floor(y0)))
     right = max(left, min(width, math.ceil(x1) + 1))
     bottom = max(top, min(height, math.ceil(y1) + 1))
-    return image[top:bottom, left:right], left, top, right, bottom
+    return _image_region(image, slice(top, bottom), slice(left, right)), left, top, right, bottom
 
 
 def _draw_disc(
-    image: Any, x: float, y: float, color: tuple[int, int, int, int], radius: float,
+    image: Any, x: float, y: float, color: tuple[int, int, int, float], radius: float,
     *, clip_to_geometry: bool = False,
 ) -> None:
     import numpy as np
@@ -214,7 +233,7 @@ def _draw_line(
     image: Any,
     start: tuple[int, int],
     end: tuple[int, int],
-    color: tuple[int, int, int, int],
+    color: tuple[int, int, int, float],
     *,
     width_px: float = 1.0,
     cap: str = "round",
@@ -359,7 +378,7 @@ def _draw_polyline_join(
     previous: tuple[int, int] | tuple[float, float],
     point: tuple[int, int] | tuple[float, float],
     next_point: tuple[int, int] | tuple[float, float],
-    color: tuple[int, int, int, int],
+    color: tuple[int, int, int, float],
     *,
     radius: float,
     join: str,
@@ -432,7 +451,7 @@ def _resolve_line_width_px(layer: Any, line_paint: Mapping[str, Any], recipe: An
 def _draw_polyline(
     image: Any,
     points: Sequence[tuple[int, int]],
-    color: tuple[int, int, int, int],
+    color: tuple[int, int, int, float],
     *,
     width_px: float = 1.0,
     cap: str = "butt",
@@ -519,7 +538,7 @@ def _ring_contains(ring: Sequence[tuple[float, float]], sample_x: Any, sample_y:
 
 
 def _draw_polygon_fill(
-    image: Any, points: Sequence[Any], color: tuple[int, int, int, int],
+    image: Any, points: Sequence[Any], color: tuple[int, int, int, float],
     *, clip_to_geometry: bool = False,
 ) -> None:
     import numpy as np
@@ -777,6 +796,13 @@ def _text_anchor_for_visual_center(
 
 
 def _composite_text_mask(image: Any, mask: Any, color: tuple[int, int, int, int]) -> None:
+    if isinstance(image, RgbaLayer):
+        _blend_region(image, mask, color)
+        return
+    _composite_text_mask_legacy(image, mask, color)
+
+
+def _composite_text_mask_legacy(image: Any, mask: Any, color: tuple[int, int, int, int]) -> None:
     import numpy as np
 
     coverage = np.asarray(mask, dtype=np.float32)[..., None]
@@ -856,7 +882,7 @@ def _draw_text(
         y1 - y0,
         origin=(baseline_x - x0, baseline_y - y0),
     )
-    target = image[y0:y1, x0:x1]
+    target = _image_region(image, slice(y0, y1), slice(x0, x1))
     if halo[3] > 0 and radius > 0:
         _composite_text_mask(target, _expanded_mask(mask, radius), halo)
     _composite_text_mask(target, mask, color)
@@ -865,8 +891,8 @@ def _draw_text(
 def _overlay_rgba(image: Any, overlay: Any, x: int, y: int) -> None:
     import numpy as np
 
-    src = np.asarray(overlay, dtype=np.uint8)
-    if src.ndim != 3 or src.shape[2] != 4:
+    src = overlay if isinstance(overlay, RgbaLayer) else np.asarray(overlay, dtype=np.uint8)
+    if len(src.shape) != 3 or src.shape[2] != 4:
         return
     height, width = image.shape[:2]
     src_h, src_w = src.shape[:2]
@@ -878,12 +904,25 @@ def _overlay_rgba(image: Any, overlay: Any, x: int, y: int) -> None:
         return
     sx0 = x0 - int(x)
     sy0 = y0 - int(y)
-    clipped = src[sy0 : sy0 + (y1 - y0), sx0 : sx0 + (x1 - x0)]
+    clipped = _image_region(src, slice(sy0, sy0 + y1 - y0), slice(sx0, sx0 + x1 - x0))
+    if isinstance(image, RgbaLayer):
+        source = clipped if isinstance(clipped, RgbaLayer) else _working_rgba(clipped)
+        destination = image.region(slice(y0, y1), slice(x0, x1))
+        destination.data[...] = over(source, destination).data
+        return
+    _overlay_rgba_legacy(image, clipped, x0, y0, x1, y1)
+
+
+def _overlay_rgba_legacy(image: Any, clipped: Any, x0: int, y0: int, x1: int, y1: int) -> None:
     alpha = clipped[..., 3:4].astype(np.float32) / 255.0
     dst = image[y0:y1, x0:x1, :3].astype(np.float32)
     blended = dst * (1.0 - alpha) + clipped[..., :3].astype(np.float32) * alpha
     image[y0:y1, x0:x1, :3] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
     image[y0:y1, x0:x1, 3] = 255
+
+
+def _working_rgba(image: Any) -> RgbaLayer:
+    return to_linear_premultiplied(RgbaLayer(image, "srgb", "straight"))
 
 
 def _config_kwargs(config_type: type, options: Mapping[str, Any]) -> dict[str, Any]:
@@ -1457,6 +1496,8 @@ def _compose_scale_bar(image: Any, recipe: Any, options: Mapping[str, Any]) -> N
     ):
         raise ValueError("A perspective scale requires a visible local-scale qualification")
     overlay, label, anchor = ScaleBar(float(meters_per_pixel), config=cfg).render_geometry()
+    if isinstance(image, RgbaLayer):
+        overlay = _working_rgba(overlay)
     if qualification:
         label = f"{label} ({qualification})"
     if qualification and _text_outline_metrics(label, cfg.font_size)[0] + anchor[0] > overlay.shape[1]:
@@ -1490,6 +1531,8 @@ def _compose_north_arrow(image: Any, recipe: Any, options: Mapping[str, Any]) ->
     )
     cfg = NorthArrowConfig(**_config_kwargs(NorthArrowConfig, scaled_options))
     overlay, label, anchor = NorthArrow(cfg).render_geometry()
+    if isinstance(image, RgbaLayer):
+        overlay = _working_rgba(overlay)
     if label is not None and anchor is not None:
         _draw_text(
             overlay,
@@ -1514,7 +1557,7 @@ def _compose_semantic_scale_locator(image: Any, locator: Mapping[str, Any]) -> N
     height, width = image.shape[:2]
     x0, y0, x1, y1 = locator["rect"]
     left, top, right, bottom = round(x0 * width), round(y0 * height), round(x1 * width), round(y1 * height)
-    panel = image[top:bottom, left:right]
+    panel = _image_region(image, slice(top, bottom), slice(left, right))
     h, w = panel.shape[:2]
     if not h or not w:
         return
@@ -1523,8 +1566,8 @@ def _compose_semantic_scale_locator(image: Any, locator: Mapping[str, Any]) -> N
     focus = (89, 219, 211, 255)
     _blend_rect(panel, 0, 0, w, h, paper)
     # Keep the map viewport fixed when the notice appears or disappears.
-    map_panel = panel[:round(h * 0.8)]
-    footer = panel[map_panel.shape[0]:]
+    map_panel = _image_region(panel, slice(None, round(h * 0.8)), slice(None))
+    footer = _image_region(panel, slice(map_panel.shape[0], None), slice(None))
     map_height = map_panel.shape[0]
     map_h = min(map_height * 0.8, w * 0.8 / locator["aspect"])
     map_w = map_h * locator["aspect"]
@@ -1541,7 +1584,7 @@ def _compose_semantic_scale_locator(image: Any, locator: Mapping[str, Any]) -> N
     _draw_disc(map_panel, *px(locator["focus"]), focus, 3.5, clip_to_geometry=True)
     _draw_text(map_panel, "N", (round(w * 0.86), round(h * 0.06)),
                color=ink, halo=paper, font_size=min(w, h) * 0.12)
-    if footer.size and (locator.get("route_in_locator_only") or locator.get("route_continues_in_locator")):
+    if footer.shape[0] and (locator.get("route_in_locator_only") or locator.get("route_continues_in_locator")):
         notice = "Route in locator" if locator.get("route_in_locator_only") else "Full route in locator"
         font_size = min(w, h) * 0.12
         text_w, _, bounds = _text_outline_metrics(notice, font_size)
@@ -1556,6 +1599,16 @@ def _compose_furniture(image: Any, recipe: Any) -> None:
     furniture = getattr(recipe, "map_furniture", None)
     if furniture is None:
         return
+    output = getattr(recipe, "output", None)
+    if getattr(output, "compositing_mode", "legacy") == "linear_light":
+        working = _working_rgba(image)
+        _compose_furniture_layers(working, recipe, furniture)
+        image[...] = to_srgb8(working).data
+    else:
+        _compose_furniture_layers(image, recipe, furniture)
+
+
+def _compose_furniture_layers(image: Any, recipe: Any, furniture: Any) -> None:
     graticule = _config_mapping(getattr(furniture, "graticule", None))
     if graticule:
         _draw_graticule(image, recipe, graticule)
@@ -1608,9 +1661,14 @@ def _draw_observation_captions(
     x = (width - map_width) // 2
     from .map_scene import _resize_nearest_rgba
 
-    mapped = _resize_nearest_rgba(image, (map_height, map_width))
-    image[...] = paper
-    image[header:header + map_height, x:x + map_width] = mapped
+    if isinstance(image, RgbaLayer):
+        mapped = resize(image, (map_width, map_height))
+        image.data[...] = _working_rgba(np.asarray(paper, dtype=np.uint8)).data
+        _overlay_rgba(image, mapped, x, header)
+    else:
+        mapped = _resize_nearest_rgba(image, (map_height, map_width))
+        image[...] = paper
+        image[header:header + map_height, x:x + map_width] = mapped
     for i, (line, color) in enumerate(rows):
         _draw_text(image, line, (padding, padding + i * line_height), color=color,
                    halo=(0, 0, 0, 0), halo_width_px=0, font_size=font_size)

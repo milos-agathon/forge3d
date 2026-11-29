@@ -529,6 +529,11 @@ impl TerrainRenderParams {
         paths
     }
 
+    #[getter]
+    fn _albedo_linear_light(&self) -> bool {
+        self.decoded.materials.albedo_linear_light
+    }
+
     pub fn screen_space_settings(&self, py: Python<'_>) -> PyResult<PyObject> {
         let settings = &self.decoded.screen_space;
         let dict = pyo3::types::PyDict::new_bound(py);

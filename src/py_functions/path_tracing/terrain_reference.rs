@@ -10,6 +10,11 @@ use super::super::super::*;
 use pyo3::types::PyMapping;
 
 #[cfg(feature = "extension-module")]
+type CategoricalTerrainInput = (
+    Py<numpy::PyArray2<u32>>, Vec<[u8; 4]>, Vec<i64>, Vec<i64>, Option<f64>, bool,
+);
+
+#[cfg(feature = "extension-module")]
 fn extract_sun_color(obj: &Bound<'_, PyAny>) -> PyResult<[f32; 3]> {
     let reject =
         || PyValueError::new_err("sun_color must be exactly three finite, non-negative numbers");
@@ -304,7 +309,7 @@ pub(crate) fn _test_destroy_terrain_device(py: Python<'_>) -> PyResult<Py<PyAny>
     temperature_c = 15.0,
     atmosphere = None,
     sdf_scene = None,
-    *, _on_progress = None, _checkpoint = None,
+    *, _on_progress = None, _checkpoint = None, _categorical_albedo = None,
 ))]
 pub(crate) fn hybrid_render_terrain_reference(
     py: Python<'_>,
@@ -350,13 +355,14 @@ pub(crate) fn hybrid_render_terrain_reference(
     sdf_scene: Option<PyRef<'_, crate::sdf::py::PySdfScene>>,
     _on_progress: Option<Bound<PyAny>>,
     _checkpoint: Option<(std::path::PathBuf, Option<u32>, bool)>,
+    _categorical_albedo: Option<CategoricalTerrainInput>,
 ) -> PyResult<Py<PyAny>> {
     let _ = cache;
     use crate::path_tracing::hybrid_compute::{
         AlbedoSampling, CameraModel, FrameProgress, HybridPathTracer, TerrainCheckpointOptions,
-        TerrainReferenceDesc,
+        TerrainCategoricalAlbedo, TerrainReferenceDesc,
     };
-    use numpy::PyArray1;
+    use numpy::{PyArray1, PyArrayMethods};
 
     let sun_color = match sun_color.as_ref() {
         None => [1.0, 0.97, 0.92],
@@ -383,6 +389,26 @@ pub(crate) fn hybrid_render_terrain_reference(
     let dem = heightmap.as_array();
     let (dem_h, dem_w) = (dem.shape()[0] as u32, dem.shape()[1] as u32);
     let heights: Vec<f32> = dem.iter().copied().collect();
+    let categorical = _categorical_albedo.map(|(indices, palette, source_ids, order, minimum, unlit)| {
+        if albedo_map.is_some() || albedo_sampling.is_some() || _on_progress.is_some() || _checkpoint.is_some()
+            || (unlit && atmosphere.is_some())
+        {
+            return Err(PyValueError::new_err("categorical albedo cannot be combined with RGBA albedo, progress or checkpoints, or with an atmosphere in unlit mode"));
+        }
+        if palette.len().checked_sub(1) != Some(source_ids.len())
+            || source_ids.windows(2).any(|ids| ids[0] >= ids[1])
+        {
+            return Err(PyValueError::new_err("categorical palette requires ascending, unique source IDs"));
+        }
+        let priorities = order.iter().map(|id| {
+            let position = source_ids.binary_search(id)
+                .map_err(|_| PyValueError::new_err(format!("priority class {id} has no palette entry")))?;
+            u32::try_from(position + 1).map_err(|_| PyValueError::new_err("categorical palette is too large"))
+        }).collect::<PyResult<Vec<_>>>()?;
+        let indices = indices.bind(py).readonly().as_array().to_owned();
+        let inputs = TerrainCategoricalAlbedo { indices, palette, priorities, minimum, unlit };
+        Ok((inputs, source_ids, order))
+    }).transpose()?;
 
     let get_vec3 = |key: &str, default: [f32; 3]| -> PyResult<[f32; 3]> {
         match cam.get_item(key)? {
@@ -581,6 +607,7 @@ pub(crate) fn hybrid_render_terrain_reference(
         }
     };
 
+    let unlit = categorical.as_ref().is_some_and(|(inputs, _, _)| inputs.unlit);
     let desc = TerrainReferenceDesc {
         heights,
         dem_width: dem_w,
@@ -606,13 +633,13 @@ pub(crate) fn hybrid_render_terrain_reference(
         exposure,
         sun_azimuth_deg,
         sun_elevation_deg,
-        sun_intensity,
+        sun_intensity: if unlit { 0.0 } else { sun_intensity },
         sun_color,
         observer_geodetic_deg: [observer_latitude_deg, observer_longitude_deg],
         earth_model,
         refraction_model,
         env_map: env,
-        env_intensity,
+        env_intensity: if unlit { 0.0 } else { env_intensity },
         atmosphere,
         mesh,
         sdf_scene: sdf_scene.map(|scene| scene.0.clone()),
@@ -651,9 +678,10 @@ pub(crate) fn hybrid_render_terrain_reference(
     );
     crate::core::certificate::record_input(
         "albedo_sampling",
-        match albedo_sampling {
-            AlbedoSampling::Nearest => "nearest",
-            AlbedoSampling::Bilinear => "bilinear",
+        match (categorical.is_some(), albedo_sampling) {
+            (true, _) => "area_majority",
+            (_, AlbedoSampling::Nearest) => "nearest",
+            (_, AlbedoSampling::Bilinear) => "bilinear",
         },
     );
     crate::core::certificate::record_input(
@@ -670,7 +698,7 @@ pub(crate) fn hybrid_render_terrain_reference(
         .transpose()?;
     let mut resume_checkpoint = _checkpoint.as_ref().is_some_and(|(_, _, resume)| *resume);
     let mut interrupted = false;
-    let (out, dispatch, owner_report, context) = loop {
+    let ((out, dispatch, class_indices), owner_report, context) = loop {
         py.check_signals()?;
         let context = crate::core::gpu::try_ctx_generation()?;
         let mut callback_error = None;
@@ -678,11 +706,27 @@ pub(crate) fn hybrid_render_terrain_reference(
             let owner = crate::core::resource_tracker::AllocationOwner::new();
             let _owner_guard = owner.activate();
             let owner_capture = crate::core::resource_tracker::begin_owner_capture(owner.id());
-            let (out, dispatch) = context.run_on_live_device::<_, crate::core::error::RenderError>(|| {
+            let rendered = context.run_on_live_device::<_, crate::core::error::RenderError>(|| {
+                if let Some((inputs, source_ids, order)) = categorical.as_ref() {
+                    let rule = serde_json::json!({
+                        "policy": "area_majority", "tie_break": "lowest_source_class_id", "coverage": "valid_source_area",
+                        "priority_classes": order, "priority_min_coverage": inputs.minimum, "unlit": inputs.unlit,
+                        "source_ids": source_ids,
+                    });
+                    crate::core::certificate::record_input("categorical_sampling", rule.to_string());
+                    let mut id_bytes = Vec::with_capacity(inputs.indices.len() * size_of::<u32>());
+                    for index in inputs.indices.iter() {
+                        id_bytes.extend_from_slice(&index.to_le_bytes());
+                    }
+                    crate::core::certificate::record_input("categorical_source_sha256", crate::core::provenance::to_hex(&crate::core::provenance::sha256(&id_bytes)));
+                    crate::core::certificate::record_input("categorical_palette_sha256", crate::core::provenance::to_hex(&crate::core::provenance::sha256(bytemuck::cast_slice(&inputs.palette))));
+                    let (out, indices) = HybridPathTracer::render_terrain_reference_categorical(context.clone(), &desc, inputs)?;
+                    return Ok((out, None, Some(indices)));
+                }
                 if _on_progress.is_none() && _checkpoint.is_none() {
                     let out = HybridPathTracer::new_on(context.clone())?
                         .render_terrain_reference(&desc)?;
-                    return Ok((out, None));
+                    return Ok((out, None, None));
                 }
                 let options = if let Some((path, every, _)) = &_checkpoint {
                     Some(TerrainCheckpointOptions {
@@ -727,15 +771,15 @@ pub(crate) fn hybrid_render_terrain_reference(
                     options,
                     &mut on_frame,
                 )?;
-                Ok((out, Some(dispatch)))
+                Ok((out, Some(dispatch), None))
             })?;
-            Ok::<_, crate::core::error::RenderError>((out, dispatch, owner_capture.finish()))
+            Ok::<_, crate::core::error::RenderError>((rendered, owner_capture.finish()))
         });
         if let Some(error) = callback_error {
             return Err(error);
         }
         match attempt {
-            Ok((out, dispatch, owner_report)) => break (out, dispatch, owner_report, context),
+            Ok((rendered, owner_report)) => break (rendered, owner_report, context),
             Err(_) if context.loss().is_some() => interrupted = true,
             Err(error) => return Err(error.into()),
         }
@@ -778,6 +822,21 @@ pub(crate) fn hybrid_render_terrain_reference(
     d.set_item("depth", depth_arr)?;
     d.set_item("radiance", radiance_arr)?;
     d.set_item("luminance_variance", luminance_variance_arr)?;
+    if let Some((indices, (_, source_ids, _))) = class_indices.zip(categorical) {
+        let mut ids = Vec::with_capacity(indices.len());
+        let mut valid = Vec::with_capacity(indices.len());
+        for index in indices {
+            valid.push(index != 0);
+            let id = if index == 0 { 0 } else {
+                *source_ids.get(index as usize - 1)
+                    .ok_or_else(|| PyRuntimeError::new_err(format!("unknown traced palette index {index}")))?
+            };
+            ids.push(id);
+        }
+        let shape = [height as usize, width as usize];
+        d.set_item("class_id", PyArray1::from_vec_bound(py, ids).reshape(shape)?)?;
+        d.set_item("class_valid", PyArray1::from_vec_bound(py, valid).reshape(shape)?)?;
+    }
     d.set_item("convergence_metric", "frame_mean_estimator_variance")?;
     let traversal = PyDict::new_bound(py);
     traversal.set_item("frame_index", out.frames.saturating_sub(1))?;

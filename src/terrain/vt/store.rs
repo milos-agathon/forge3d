@@ -8,7 +8,11 @@
 
 use super::procedural::MaterializationPlan;
 use crate::core::provenance::sha256;
+use crate::core::resource_tracker::{tracked_host_allocation, ResourceHandle};
+use crate::terrain::categorical_pyramid::CategoricalPyramid;
+use ndarray::ArrayView2;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -97,6 +101,19 @@ pub struct PageBytes {
     pub height: u32,
     pub data: Vec<u8>,
     pub sha256: [u8; 32],
+}
+
+/// A page of little-endian dense class indices, including its atlas border.
+#[derive(Clone, Debug)]
+pub struct CategoricalPage {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+    pub sha256: [u8; 32],
+}
+
+impl CategoricalPage {
+    pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 }
 
 impl PageBytes {
@@ -212,6 +229,16 @@ pub trait VirtualTextureStore: Send + Sync {
     fn content_hash(&self) -> [u8; 32];
     fn page_count(&self) -> u64;
 
+    /// Return class IDs through the same store abstraction as material pages.
+    /// Packed material stores keep their existing format and need no implementation.
+    fn categorical_page(&self, key: PageKey) -> Result<CategoricalPage, String> {
+        Err(format!("VT store has no categorical page {key:?}"))
+    }
+
+    fn contains_categorical(&self, _key: PageKey) -> bool {
+        false
+    }
+
     /// True when the store can serve this page. Never synthesizes a
     /// substitute: a `false` here is what lets the renderer count an explicit
     /// miss instead of hard-failing or silently reading the wrong tile.
@@ -251,9 +278,7 @@ pub trait VirtualTextureStore: Send + Sync {
     }
 }
 
-/// RGBA8 bytes per texel for an in-RAM ingest. The renderer's material VT is
-/// RGBA8 at its Python boundary; BC encoding happens on the way to the atlas,
-/// not in the store.
+/// The in-memory colour and categorical formats both use four bytes per texel.
 const INGEST_BYTES_PER_PIXEL: usize = 4;
 
 #[derive(Debug)]
@@ -284,6 +309,8 @@ pub struct MemoryPageStore {
     mips: Arc<Vec<MemoryMip>>,
     metadata: StoreMetadata,
     content_hash: [u8; 32],
+    categorical: bool,
+    _allocation: Option<Arc<ResourceHandle>>,
 }
 
 impl MemoryPageStore {
@@ -308,9 +335,99 @@ impl MemoryPageStore {
                 rgba.len()
             ));
         }
-        Ok(Self {
-            content_hash: sha256(rgba),
-            mips: Arc::new(build_mip_chain(rgba, virtual_size, masked_color)),
+        Ok(Self::from_mips(
+            build_mip_chain(rgba, virtual_size, masked_color),
+            virtual_size,
+            family_count,
+            false,
+            sha256(rgba),
+            None,
+        ))
+    }
+
+    /// Ingest dense categorical palette indices. Index zero represents nodata.
+    /// Each priority index is considered in order against its fraction of valid coverage.
+    pub fn new_categorical(
+        classes: ArrayView2<'_, u32>,
+        palette_len: usize,
+        family_count: u32,
+        priority: Option<(&[u32], f64)>,
+    ) -> Result<Self, String> {
+        Self::categorical_from_levels(classes, None, palette_len, family_count, priority)
+    }
+
+    pub(crate) fn categorical_from_levels(
+        classes: ArrayView2<'_, u32>,
+        prepared: Option<&[ArrayView2<'_, u32>]>,
+        palette_len: usize,
+        family_count: u32,
+        priority: Option<(&[u32], f64)>,
+    ) -> Result<Self, String> {
+        let width = u32::try_from(classes.ncols()).map_err(|_| "categorical VT width exceeds u32")?;
+        let height = u32::try_from(classes.nrows()).map_err(|_| "categorical VT height exceeds u32")?;
+        let pyramid = CategoricalPyramid::new(classes, prepared, palette_len, priority)
+            .map_err(|error| error.to_string())?;
+        let pyramid_bytes: u128 = (0..pyramid.level_count())
+            .map(|level| {
+                let block = 1u128 << level;
+                u128::from(width).div_ceil(block) * u128::from(height).div_ceil(block) * 4
+            })
+            .sum();
+        let tracked_bytes = u64::try_from(pyramid_bytes)
+            .map_err(|_| "categorical VT byte footprint exceeds u64".to_string())?;
+        let allocation = tracked_host_allocation(tracked_bytes, "terrain.categorical_vt.mips")
+            .map_err(|error| error.to_string())?;
+        let mut content_hash = Sha256::new();
+        content_hash.update(b"forge3d.vt.categorical.area-majority.v1");
+        content_hash.update(width.to_le_bytes());
+        content_hash.update(height.to_le_bytes());
+        if let Some((order, fraction)) = priority {
+            content_hash.update((order.len() as u64).to_le_bytes());
+            for id in order {
+                content_hash.update(id.to_le_bytes());
+            }
+            content_hash.update(fraction.to_le_bytes());
+        } else {
+            content_hash.update(0u64.to_le_bytes());
+        }
+        let mut levels = Vec::with_capacity(pyramid.level_count() as usize);
+        for (level_width, level_height, ids) in pyramid.levels() {
+            let data: Vec<u8> = ids.into_iter().flat_map(u32::to_le_bytes).collect();
+            content_hash.update(&data);
+            levels.push(MemoryMip {
+                width: level_width as u32,
+                height: level_height as u32,
+                data,
+            });
+        }
+        Ok(Self::from_mips(
+            levels,
+            (width, height),
+            family_count,
+            true,
+            content_hash.finalize().into(),
+            Some(Arc::new(allocation)),
+        ))
+    }
+
+    #[cfg(feature = "extension-module")]
+    pub(crate) fn categorical_level_count(&self) -> u32 {
+        self.mips.len() as u32
+    }
+
+    fn from_mips(
+        levels: Vec<MemoryMip>,
+        virtual_size: (u32, u32),
+        family_count: u32,
+        categorical: bool,
+        content_hash: [u8; 32],
+        allocation: Option<Arc<ResourceHandle>>,
+    ) -> Self {
+        Self {
+            content_hash,
+            categorical,
+            _allocation: allocation,
+            mips: Arc::new(levels),
             metadata: StoreMetadata {
                 virtual_width: u64::from(virtual_size.0),
                 virtual_height: u64::from(virtual_size.1),
@@ -322,7 +439,7 @@ impl MemoryPageStore {
                 procedural: false,
                 procedural_seed: 0,
             },
-        })
+        }
     }
 
     fn level(&self, mip: u8) -> &MemoryMip {
@@ -332,42 +449,71 @@ impl MemoryPageStore {
         let index = (mip as usize).min(self.mips.len() - 1);
         &self.mips[index]
     }
-}
 
-impl VirtualTextureStore for MemoryPageStore {
-    fn page(&self, key: PageKey) -> Result<PageBytes, String> {
+    fn has_tile(&self, key: PageKey) -> bool {
+        if self.metadata.tile_size == 0 {
+            return false;
+        }
+        let (pages_x, pages_y) = self.metadata.pages_at_mip(u32::from(key.mip));
+        key.x < pages_x && key.y < pages_y
+    }
+
+    fn tile_bytes(&self, key: PageKey) -> Result<Vec<u8>, String> {
         if self.metadata.tile_size == 0 {
             return Err(
                 "in-RAM VT store has no committed tiling; rebind_tile_geometry must run first"
                     .to_string(),
             );
         }
-        if !self.contains(key) {
+        if !self.has_tile(key) {
             return Err(format!("in-RAM VT store has no page {key:?}"));
         }
         let mip = self.level(key.mip);
         let slot_size = self.metadata.slot_size() as usize;
-        let tile_size = self.metadata.tile_size as i32;
-        let tile_border = self.metadata.tile_border as i32;
+        let tile_size = i64::from(self.metadata.tile_size);
+        let tile_border = i64::from(self.metadata.tile_border);
         let mut data = vec![0u8; slot_size * slot_size * INGEST_BYTES_PER_PIXEL];
         for slot_y in 0..slot_size {
-            let src_y = (key.y as i32 * tile_size + slot_y as i32 - tile_border)
-                .clamp(0, mip.height as i32 - 1) as usize;
+            let src_y = (i64::from(key.y) * tile_size + slot_y as i64 - tile_border)
+                .clamp(0, i64::from(mip.height) - 1) as usize;
             for slot_x in 0..slot_size {
-                let src_x = (key.x as i32 * tile_size + slot_x as i32 - tile_border)
-                    .clamp(0, mip.width as i32 - 1) as usize;
+                let src_x = (i64::from(key.x) * tile_size + slot_x as i64 - tile_border)
+                    .clamp(0, i64::from(mip.width) - 1) as usize;
                 let src = (src_y * mip.width as usize + src_x) * INGEST_BYTES_PER_PIXEL;
                 let dst = (slot_y * slot_size + slot_x) * INGEST_BYTES_PER_PIXEL;
                 data[dst..dst + INGEST_BYTES_PER_PIXEL]
                     .copy_from_slice(&mip.data[src..src + INGEST_BYTES_PER_PIXEL]);
             }
         }
-        PageBytes::new(
-            PageFormat::Rgba8Srgb,
-            self.metadata.slot_size(),
-            self.metadata.slot_size(),
+        Ok(data)
+    }
+}
+
+impl VirtualTextureStore for MemoryPageStore {
+    fn page(&self, key: PageKey) -> Result<PageBytes, String> {
+        if self.categorical {
+            return Err(format!("VT store page {key:?} contains categorical class IDs"));
+        }
+        let size = self.metadata.slot_size();
+        PageBytes::new(PageFormat::Rgba8Srgb, size, size, self.tile_bytes(key)?)
+    }
+
+    fn categorical_page(&self, key: PageKey) -> Result<CategoricalPage, String> {
+        if !self.categorical {
+            return Err(format!("VT store has no categorical page {key:?}"));
+        }
+        let size = self.metadata.slot_size();
+        let data = self.tile_bytes(key)?;
+        Ok(CategoricalPage {
+            width: size,
+            height: size,
+            sha256: sha256(&data),
             data,
-        )
+        })
+    }
+
+    fn contains_categorical(&self, key: PageKey) -> bool {
+        self.categorical && self.has_tile(key)
     }
 
     fn metadata(&self) -> &StoreMetadata {
@@ -398,11 +544,7 @@ impl VirtualTextureStore for MemoryPageStore {
     /// would turn a legal request into a counted store miss and silently drop
     /// it.
     fn contains(&self, key: PageKey) -> bool {
-        if self.metadata.tile_size == 0 {
-            return false;
-        }
-        let (pages_x, pages_y) = self.metadata.pages_at_mip(u32::from(key.mip));
-        key.x < pages_x && key.y < pages_y
+        !self.categorical && self.has_tile(key)
     }
 
     fn rebind_tile_geometry(
@@ -423,6 +565,8 @@ impl VirtualTextureStore for MemoryPageStore {
             mips: Arc::clone(&self.mips),
             metadata,
             content_hash: self.content_hash,
+            categorical: self.categorical,
+            _allocation: self._allocation.clone(),
         })))
     }
 }
@@ -1646,6 +1790,51 @@ mod tests {
     }
 
     /// TESSELLA spec item 4: an ingested image is a store like any other.
+    #[test]
+    fn categorical_memory_pages_preserve_integer_mips_and_priority() {
+        use ndarray::array;
+
+        // Three child winners are 1, while 257 covers ten of the original cells.
+        let classes = array![
+            [1, 257, 1, 257],
+            [257, 1, 257, 1],
+            [1, 257, 257, 257],
+            [257, 1, 257, 257]
+        ];
+        let ordinary = MemoryPageStore::new_categorical(classes.view(), 258, 1, None).unwrap();
+        let priority =
+            MemoryPageStore::new_categorical(classes.view(), 258, 1, Some((&[1], 0.375))).unwrap();
+        assert_ne!(ordinary.content_hash(), priority.content_hash());
+        let key = |mip| PageKey {
+            family: 0,
+            mip,
+            x: 0,
+            y: 0,
+        };
+        assert!(ordinary.categorical_page(key(0)).is_err());
+        let ordinary = ordinary.rebind_tile_geometry(2, 1).unwrap().unwrap();
+        let priority = priority.rebind_tile_geometry(2, 1).unwrap().unwrap();
+        assert!(ordinary.contains_categorical(key(0)));
+        assert!(!ordinary.contains(key(0)));
+        assert!(ordinary.page(key(0)).is_err());
+        assert_eq!(CategoricalPage::FORMAT, wgpu::TextureFormat::R32Uint);
+        let decode = |page: CategoricalPage| {
+            assert_eq!((page.width, page.height), (4, 4));
+            assert_eq!(page.sha256, sha256(&page.data));
+            page.data
+                .chunks_exact(4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(decode(ordinary.categorical_page(key(1)).unwrap()), [
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 257, 257, 1, 1, 257, 257
+        ]);
+        assert_eq!(decode(ordinary.categorical_page(key(2)).unwrap()), [257; 16]);
+        assert_eq!(decode(priority.categorical_page(key(2)).unwrap()), [1; 16]);
+        assert!(MemoryPageStore::new_categorical(classes.view(), 257, 1, None).is_err());
+        assert!(MemoryPageStore::new_categorical(classes.view(), 258, 1, Some((&[0], 0.0))).is_err());
+    }
+
     #[test]
     fn memory_page_store_is_unbound_until_the_atlas_geometry_is_known() {
         let side = 8u32;

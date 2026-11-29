@@ -24,13 +24,32 @@ def source_validity(band, marker):
     return valid
 
 
-def read_band_validity(dataset, index, values=None, *, window=None):
+def _wide_integer_nodata(dataset, index):
+    from xml.etree import ElementTree
+
+    from rasterio.io import MemoryFile
+    from rasterio.shutil import copy
+
+    # Rasterio's scalar accessor returns a double. GDAL's VRT metadata copy
+    # preserves the exact Int64/UInt64 marker without reading pixel data.
+    with MemoryFile(ext=".vrt") as vrt:
+        copy(dataset, vrt.name, driver="VRT")
+        root = ElementTree.fromstring(vrt.read())
+    marker = root.findtext(f"VRTRasterBand[@band='{index}']/NoDataValue")
+    return int(marker) if marker is not None else None
+
+
+def read_band_validity(dataset, index, values=None, *, window=None, exact_integer_nodata=False):
     """Read stored samples and intersect only independent GDAL masks with the exact marker."""
     from rasterio.enums import MaskFlags
 
     if values is None:
         values = dataset.read(index, window=window)
-    valid = source_validity(values, dataset.nodatavals[index - 1])
+    if exact_integer_nodata and values.dtype.kind in "iu" and values.dtype.itemsize == 8:
+        marker = _wide_integer_nodata(dataset, index)
+    else:
+        marker = dataset.nodatavals[index - 1]
+    valid = source_validity(values, marker)
     flags = dataset.mask_flag_enums[index - 1]
     # GDAL's synthesized nodata mask can compare neighbouring Float64 values as equal.
     # Empty flags describe an explicit per-band mask.

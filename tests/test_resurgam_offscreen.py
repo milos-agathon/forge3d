@@ -192,6 +192,9 @@ def test_scene_and_compositor_after_loss(tmp_path):
     overlay = np.full((32, 32, 4), 128, dtype=np.uint8)
     compositor.set_raster_overlay(overlay, 1.0)
     expected_composite = compositor.render_rgba()
+    linear = compositor_class(32, 32, linear_light=True)
+    linear.set_raster_overlay(overlay, 1.0)
+    expected_linear = linear.render_rgba()
     effects = f3d._forge3d.ScreenSpaceGI(32, 32)
     resident = f3d._forge3d._ResidentRasterRecipe()
     values = np.zeros((2, 2), dtype=np.float32)
@@ -209,6 +212,8 @@ def test_scene_and_compositor_after_loss(tmp_path):
         "ResidentRasterRecipe.replace": lambda: resident.replace(values, values, mask, (None, None)),
         "_LabelCompositor.render_rgba": compositor.render_rgba,
         "_LabelCompositor.set_raster_overlay": lambda: compositor.set_raster_overlay(overlay),
+        "linear _LabelCompositor.render_rgba": linear.render_rgba,
+        "linear _LabelCompositor.set_raster_overlay": lambda: linear.set_raster_overlay(overlay),
     })
     assert not stale_path.exists()
     assert _session().adapter_name == session.adapter_name
@@ -223,6 +228,9 @@ def test_scene_and_compositor_after_loss(tmp_path):
     fresh_compositor = compositor_class(32, 32)
     fresh_compositor.set_raster_overlay(overlay, 1.0)
     np.testing.assert_array_equal(expected_composite, fresh_compositor.render_rgba())
+    fresh_linear = compositor_class(32, 32, linear_light=True)
+    fresh_linear.set_raster_overlay(overlay, 1.0)
+    np.testing.assert_array_equal(expected_linear, fresh_linear.render_rgba())
 
     next_certificate = tmp_path / "next-scene.json"
     fresh.render_rgba(certificate=str(next_certificate))
@@ -255,6 +263,14 @@ def test_terrain_retains_material_and_hdr_descriptions(tmp_path, monkeypatch):
     )
     raster_layer = f3d.OverlayLayer.from_raster_rgba(np.full((2, 2, 4), 128, dtype=np.uint8))
     stale_params = f3d.TerrainRenderParams(replace(config, overlays=[raster_layer]))
+    classes = np.ones((2, 2), dtype=np.uint32)
+    palette = np.array([[0, 0, 0, 0], [35, 189, 63, 255]], dtype=np.uint8)
+    category = f3d.OverlayLayer._from_categorical_ids(classes, palette, temporal=True)
+    assert category.kind == "CategoricalRaster"
+    category_params = f3d.TerrainRenderParams(replace(config, overlays=[category]))
+    _, category_aov = renderer.render_with_aov(**{**arguments, "params": category_params})
+    assert category_aov._class_indices().shape == (64, 96)
+    assert category_aov._class_history_sha256()
     png_path = tmp_path / "stale-beauty.png"
     hdr_export_path = tmp_path / "stale-hdr.exr"
     albedo_path = tmp_path / "stale-albedo.png"
@@ -272,6 +288,8 @@ def test_terrain_retains_material_and_hdr_descriptions(tmp_path, monkeypatch):
         "Frame.save": lambda: frame.save(str(png_path)),
         "AovFrame.albedo": aov.albedo,
         "AovFrame.save_albedo": lambda: aov.save_albedo(str(albedo_path)),
+        "AovFrame categorical indices": category_aov._class_indices,
+        "AovFrame categorical history": category_aov._class_history_sha256,
         "HdrFrame.to_numpy_f32": hdr.to_numpy_f32,
         "HdrFrame.save": lambda: hdr.save(str(hdr_export_path)),
         "OverlayLayer.from_colormap1d": lambda: f3d.OverlayLayer.from_colormap1d(color_map),
@@ -287,6 +305,12 @@ def test_terrain_retains_material_and_hdr_descriptions(tmp_path, monkeypatch):
         "TerrainRenderer.tonemap_offline_hdr": lambda: new_renderer.tonemap_offline_hdr(hdr),
         "TerrainRenderer with a stale raster overlay": lambda: new_renderer.render_terrain_pbr_pom(
             **{**arguments, "params": stale_params},
+        ),
+        "TerrainRenderer with a stale categorical overlay": lambda: new_renderer.render_terrain_pbr_pom(
+            **{**arguments, "params": category_params},
+        ),
+        "Categorical overlay with stale history": lambda: f3d.OverlayLayer._from_categorical_ids(
+            classes, palette, temporal=True, previous=category_aov,
         ),
         "AovFrame.save_exr with a stale beauty frame": lambda: new_aov.save_exr(
             str(mixed_exr_path), frame,

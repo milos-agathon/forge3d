@@ -59,6 +59,33 @@ pub(super) fn create_rgba_target(
     crate::core::resource_tracker::TrackedTexture,
     wgpu::TextureView,
 )> {
+    create_rgba_target_with_format(
+        device,
+        label,
+        width,
+        height,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+}
+
+pub(super) fn rgba_output_format(linear_light: bool) -> wgpu::TextureFormat {
+    if linear_light {
+        wgpu::TextureFormat::Rgba16Float
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    }
+}
+
+pub(super) fn create_rgba_target_with_format(
+    device: &wgpu::Device,
+    label: &'static str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> PyResult<(
+    crate::core::resource_tracker::TrackedTexture,
+    wgpu::TextureView,
+)> {
     let texture = crate::core::resource_tracker::tracked_create_texture(
         device,
         &wgpu::TextureDescriptor {
@@ -71,10 +98,7 @@ pub(super) fn create_rgba_target(
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            // Python vector entry points return compositor-ready RGBA bytes.
-            // Keep the attachment linear/unorm so Metal does not apply an
-            // implicit sRGB conversion or substitute an error-frame target.
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,

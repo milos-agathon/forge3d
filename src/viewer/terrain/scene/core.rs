@@ -140,6 +140,7 @@ impl ViewerTerrainScene {
             depth_view: None,
             depth_size: (0, 0),
             snapshot_depth_texture: None,
+            snapshot_class_texture: None,
             terrain: None,
             pbr_config: crate::viewer::terrain::pbr_renderer::ViewerTerrainPbrConfig::default(),
             canonical_media: None,
@@ -151,6 +152,7 @@ impl ViewerTerrainScene {
             media_light_transmittance_fallback: None,
             media_light_transmittance_fallback_view: None,
             pbr_pipeline: None,
+            class_id_pipeline: None,
             pbr_bind_group_layout: None,
             pbr_uniform_buffer: None,
             pbr_bind_group: None,
@@ -255,6 +257,7 @@ impl ViewerTerrainScene {
         self.canonical_media_render_error = None;
         if format_changes {
             self.pbr_pipeline = None;
+            self.class_id_pipeline = None;
             self.pbr_bind_group_layout = None;
             self.pbr_uniform_buffer = None;
             self.pbr_bind_group = None;

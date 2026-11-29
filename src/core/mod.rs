@@ -4,6 +4,7 @@
 
 // Foundational modules
 pub mod context;
+pub(crate) mod color_composite;
 #[allow(dead_code)] // Removed once DUPLA Tasks 2-3 wire the arithmetic into GPU paths.
 pub(crate) mod dd;
 #[cfg(test)]

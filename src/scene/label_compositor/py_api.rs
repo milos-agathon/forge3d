@@ -103,12 +103,20 @@ impl LabelCompositor {
         halo_width: f32,
         rotation: f32,
     ) -> PyResult<()> {
+        let paint = |rgba| {
+            if self.linear_light {
+                crate::core::color_composite::decode_straight_srgb(rgba)
+            } else {
+                rgba
+            }
+        };
+        let (fill, halo) = (paint([r, g, b, a]), paint([halo_r, halo_g, halo_b, halo_a]));
         self.text_instances
             .push(super::super::text_upload::glyph_instance(
                 [x, y, w, h],
                 [u0, v0, u1, v1],
-                [r, g, b, a],
-                [halo_r, halo_g, halo_b, halo_a],
+                fill,
+                halo,
                 halo_width,
                 rotation,
             )?);

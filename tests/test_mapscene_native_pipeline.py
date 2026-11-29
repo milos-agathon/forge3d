@@ -342,10 +342,56 @@ def test_post_resolve_gpu_cartography_coverage_is_byte_identical():
         }, indent=2))
 
 
-def test_public_render_exercises_mixed_native_frame(tmp_path, monkeypatch):
+def test_concordia_landmark_resizes_against_unquantized_coverage(tmp_path):
+    from copy import deepcopy
+    from PIL import Image
+    from tests.test_recipe_goldens import _textured_gltf_landmark
+
+    require_gpu()
+    model = scene(width=97, height=97, effects=("ssao",), cartography=False, height_ao=False)
+    model.recipe.output.compositing_mode = "linear_light"
+    template = _textured_gltf_landmark(tmp_path).recipe.layers[0]
+
+    def landmark(name, image):
+        path = tmp_path / f"{name}.png"
+        image.save(path)
+        layer = deepcopy(template)
+        layer.layer_id = name
+        layer.metadata.update(source_id=name, screen_rect=[0, 0, 1, 1])
+        layer.metadata["textured_materials"][0].update(albedo_texture=str(path), opacity=1.0)
+        return layer
+
+    y, x = np.indices((65, 65))
+    alpha = np.rint(255 * np.clip(4.25 - np.hypot(x - 32, y - 7), 0, 1)).astype(np.uint8)
+    rgba = np.full((65, 65, 4), 255, dtype=np.uint8)
+    rgba[..., 3] = alpha
+    rgba[alpha == 0, :3] = (51, 17, 209)
+    model.recipe.layers = (
+        landmark("black", Image.new("RGBA", (2, 2), (0, 0, 0, 255))),
+        landmark("disc", Image.fromarray(rgba)),
+    )
+    path = tmp_path / "composited.png"
+    model.render(str(path))
+    pipeline = model.last_render_metadata["native_pipeline"]
+    assert pipeline["backend"] == "native_concordia" and pipeline["vector_batches"] == 2
+    assert pipeline["image_readbacks_before_output"] == 0
+
+    coverage = np.asarray(Image.fromarray(alpha.astype(np.float32) / 255)
+                          .resize((97, 97), Image.Resampling.BILINEAR), dtype=np.float64)
+    srgb = np.where(coverage <= 0.0031308, 12.92 * coverage, 1.055 * coverage**(1 / 2.4) - 0.055)
+    expected = np.rint(srgb * 255).astype(np.uint8)
+    with Image.open(path) as rendered:
+        native = np.asarray(rendered.convert("RGBA"))
+    assert np.all(native[..., :3] == expected[..., None])
+    assert native[5, 43, 0] == 3
+
+
+@pytest.mark.parametrize("compositing_mode", ("legacy", "linear_light"))
+def test_public_render_exercises_mixed_native_frame(tmp_path, monkeypatch, compositing_mode):
     from PIL import Image
     require_gpu()
     model = scene(atmosphere=True)
+    model.recipe.output.compositing_mode = compositing_mode
     model.recipe.map_furniture = f3d.MapFurnitureLayer(
         title="CONCORDIA", north_arrow={"style": "simple", "size": 24})
     model.recipe.layers = [*model.recipe.layers, f3d.PointCloudLayer(
@@ -371,6 +417,8 @@ def test_public_render_exercises_mixed_native_frame(tmp_path, monkeypatch):
     assert labels.index("concordia.temporal") < labels.index("concordia.transparent_points")
     assert labels.index("concordia.transparent_points") < labels.index("concordia.vectors")
     assert labels.index("concordia.labels") < labels.index("concordia.furniture")
+    if compositing_mode == "linear_light":
+        assert labels.index("concordia.furniture") < labels.index("concordia.cartography.publish")
     assert pipeline["point_edl_layers"] == 1
     from forge3d import _forge3d as native
     assert pipeline["execution_report"] == json.loads(native.render_execution_report())

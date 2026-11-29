@@ -45,6 +45,10 @@ impl TerrainScene {
         let water_mask_fallback_view = base_resources.water_mask_fallback_view;
         let detail_normal_fallback_view = base_resources.detail_normal_fallback_view;
         let detail_normal_sampler = base_resources.detail_normal_sampler;
+        let categorical_fallback_texture =
+            crate::terrain::categorical_raster::create_id_texture(&device, 1, 1, 1)?;
+        let categorical_fallback_view =
+            categorical_fallback_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let heightfield_resources =
             create_heightfield_init_resources(device.as_ref(), queue.as_ref())?;
@@ -779,6 +783,8 @@ impl TerrainScene {
             coarse_ao_texture: None,
             coarse_ao_view: None,
             detail_normal_fallback_view,
+            _categorical_fallback_texture: categorical_fallback_texture,
+            categorical_fallback_view,
             detail_normal_sampler,
             height_ao_fallback_view,
             height_ao_sampler,
@@ -869,6 +875,7 @@ impl TerrainScene {
             aov_pipeline_color_format: Mutex::new(color_format),
             aov_pipeline_output_mask: Mutex::new(0),
             aov_pipeline_source_id: Mutex::new(false),
+            aov_pipeline_categorical_history: Mutex::new(false),
             aov_pipeline_clipmap: Mutex::new(false),
             #[cfg(feature = "enable-globe")]
             orbis_coverage_pipeline: Mutex::new(None),

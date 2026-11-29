@@ -100,6 +100,84 @@ impl OverlayLayer {
         Ok(Self::from_raster_lut(lut, strength, ctx))
     }
 
+    /// MapScene's categorical cells and display palette. Index 0 is nodata.
+    #[staticmethod]
+    #[pyo3(signature = (classes, palette, strength=1.0, *, mip_levels=None, streamed=false, temporal=false, previous=None))]
+    fn _from_categorical_ids(
+        classes: numpy::PyReadonlyArray2<u32>,
+        palette: numpy::PyReadonlyArray2<u8>,
+        strength: f32,
+        mip_levels: Option<Vec<numpy::PyReadonlyArray2<u32>>>,
+        streamed: bool,
+        temporal: bool,
+        previous: Option<PyRef<'_, crate::AovFrame>>,
+    ) -> PyResult<Self> {
+        use crate::core::resource_tracker::tracked_host_allocation;
+        use crate::terrain::categorical_raster::{
+            CategoricalHistory, CategoricalRaster, CATEGORICAL_HISTORY_VALID,
+        };
+        use pyo3::exceptions::PyRuntimeError;
+        use sha2::{Digest, Sha256};
+
+        if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+            return Err(PyValueError::new_err("strength must be finite and in [0, 1]"));
+        }
+        if (!temporal && previous.is_some()) || (temporal && streamed) {
+            return Err(PyValueError::new_err(
+                "categorical history requires temporal sampling of a resident raster",
+            ));
+        }
+        if let Some(frame) = &previous {
+            frame.check_gpu_generation()?;
+        }
+        let ctx = crate::core::gpu::try_ctx_generation()?;
+        let palette = palette.as_array();
+        let (entries, channels) = palette.dim();
+        let limit = ctx.device.limits().max_texture_dimension_2d as usize;
+        if channels != 4 || entries < 2 || entries > limit * limit
+            || (temporal && entries > CATEGORICAL_HISTORY_VALID as usize)
+            || palette.row(0).iter().any(|&channel| channel != 0)
+        {
+            return Err(PyValueError::new_err(
+                "categorical palette must fit a device RGBA texture and start with transparent nodata",
+            ));
+        }
+        let width = entries.min(limit);
+        let height = entries.div_ceil(width);
+        let byte_count = width * height * 4;
+        let _memory = tracked_host_allocation(byte_count as u64, "terrain.categorical.palette")
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        let mut colors = Vec::with_capacity(byte_count);
+        colors.extend(palette.iter().copied());
+        colors.resize(byte_count, 0);
+
+        let mut content_hash = Sha256::new();
+        content_hash.update(&colors);
+        let levels = mip_levels.as_ref().map(|levels| {
+            levels.iter().map(|level| level.as_array()).collect::<Vec<_>>()
+        });
+        let mut categorical = if streamed {
+            CategoricalRaster::streamed(classes.as_array(), levels.as_deref(), entries, &mut content_hash)
+        } else {
+            CategoricalRaster::upload(
+                &ctx.device, &ctx.queue, classes.as_array(), levels.as_deref(), entries, &mut content_hash,
+            )
+        }.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        let mut lut = crate::terrain::ColormapLUT::new_raster_rgba(
+            &ctx.device, &ctx.queue, width as u32, height as u32, &colors,
+        ).map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        lut.content_hash = content_hash.finalize().into();
+        if temporal {
+            categorical.history = Some(CategoricalHistory {
+                previous: previous
+                    .and_then(|frame| frame.categorical_history(&ctx.device, lut.content_hash)),
+            });
+        }
+        lut.categorical = Some(categorical);
+        ctx.check_live()?;
+        Ok(Self::from_raster_lut(lut, strength, ctx))
+    }
+
     /// Create an overlay sourced from a 1D colormap.
     #[staticmethod]
     #[pyo3(signature = (colormap, strength=1.0, offset=0.0, blend_mode="Alpha", domain=(0.0, 1.0)))]
@@ -161,11 +239,12 @@ impl OverlayLayer {
         self.domain
     }
 
-    /// Kind of overlay source (`Colormap1D` or `RasterRGBA`).
+    /// Kind of overlay source.
     #[getter]
     pub fn kind(&self) -> &'static str {
-        match self.source {
+        match &self.source {
             OverlaySource::Colormap { .. } => "Colormap1D",
+            OverlaySource::Raster { lut, .. } if lut.categorical.is_some() => "CategoricalRaster",
             OverlaySource::Raster { .. } => "RasterRGBA",
         }
     }

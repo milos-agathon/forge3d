@@ -192,7 +192,18 @@ impl RasterOverlayTarget<'_> {
             }
         }
 
-        // Create GPU texture and upload
+        // Source bytes are straight sRGB. Compatibility shaders consume the
+        // bytes as displayed. The linear compositor samples premultiplied
+        // floats so interpolation and fragment coverage share one convention.
+        let linear;
+        let (format, bytes_per_texel, bytes) = if self.renderer.as_ref().is_some_and(|renderer| renderer.linear_light) {
+            linear = rgba.chunks_exact(4).map(|p| {
+                crate::core::color_composite::LinearPremultiplied::from_srgb8(p).rgba16f_bits()
+            }).collect::<Vec<_>>();
+            (wgpu::TextureFormat::Rgba16Float, 8, bytemuck::cast_slice(&linear))
+        } else {
+            (wgpu::TextureFormat::Rgba8Unorm, 4, rgba.as_slice())
+        };
         let g = self.gpu;
         let tex = crate::core::resource_tracker::tracked_create_texture(
             &g.device,
@@ -206,21 +217,18 @@ impl RasterOverlayTarget<'_> {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                // The overlay shader passes colour through to an Rgba8Unorm
-                // target without re-encoding, so the overlay must not be
-                // sRGB-decoded on sampling either (that darkened every frame).
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
         )?;
-        let row_bytes = w * 4;
+        let row_bytes = w * bytes_per_texel;
         let padded_bpr = crate::core::gpu::align_copy_bpr(row_bytes);
         let mut padded = vec![0u8; (padded_bpr * h) as usize];
         for y in 0..h as usize {
             let s = y * row_bytes as usize;
             let d = y * padded_bpr as usize;
-            padded[d..d + row_bytes as usize].copy_from_slice(&rgba[s..s + row_bytes as usize]);
+            padded[d..d + row_bytes as usize].copy_from_slice(&bytes[s..s + row_bytes as usize]);
         }
         g.queue.write_texture(
             wgpu::ImageCopyTexture {

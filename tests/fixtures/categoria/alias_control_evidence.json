@@ -1,0 +1,78 @@
+{
+  "aa_seed": null,
+  "adapter": {
+    "backend": "Vulkan",
+    "device": 9348,
+    "device_type": "DiscreteGpu",
+    "driver": "NVIDIA",
+    "driver_info": "610.60",
+    "name": "NVIDIA GeForce RTX 3070",
+    "software_fallback": false,
+    "status": "ok",
+    "vendor": 4318
+  },
+  "baseline_revision": "6d2a6f5557e3",
+  "camera_fixture": "swiss_cameras.json",
+  "continuous_pixel_mismatches": 0,
+  "default_pixel_mismatches": 0,
+  "far_view_shares": {
+    "Crops": {
+      "area_majority": 0.4999549508964772,
+      "nearest": 0.3769708982791242,
+      "reference": 0.375
+    },
+    "Trees": {
+      "area_majority": 0.5000450491035229,
+      "nearest": 0.37300657716911434,
+      "reference": 0.375
+    },
+    "Water": {
+      "area_majority": 0.0,
+      "nearest": 0.25002252455176144,
+      "reference": 0.25
+    }
+  },
+  "far_view_valid_pixels": {
+    "area_majority": 11099,
+    "nearest": 11099
+  },
+  "forge3d_version": "1.52.0",
+  "frame_stack_sha256": {
+    "baseline_nearest": "e6e761b6be98fbd80fbe9f16d27941706c761395d3051173f638eed048492260",
+    "candidate_area_majority": "9011a6dde0001a0bb7fa26c92b770d6e030ac45de34df1f21fc7d0abee139bbd",
+    "candidate_nearest": "e6e761b6be98fbd80fbe9f16d27941706c761395d3051173f638eed048492260"
+  },
+  "palette_counts": {
+    "matched": 143814,
+    "mismatched": 0,
+    "palette_without_id": 0,
+    "valid": 143814
+  },
+  "source_class_sha256": "32431d5533e71c589bdfa8b2dc7de5f2a18857b1f1452df938a28d16c0ff038c",
+  "source_counts": {
+    "0": 221184,
+    "1": 221184,
+    "2": 147456
+  },
+  "source_window": [
+    0,
+    0,
+    768,
+    768
+  ],
+  "switch_counts": {
+    "all_pairs": 405504,
+    "joint_valid_pairs": 121299,
+    "majority_all": 949,
+    "majority_coverage": 634,
+    "majority_joint_valid": 315,
+    "nearest_all": 61259,
+    "nearest_coverage": 634,
+    "nearest_joint_valid": 60625
+  },
+  "track": "alias_control",
+  "viewport": [
+    192,
+    192
+  ]
+}

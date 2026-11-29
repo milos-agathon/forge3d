@@ -189,35 +189,6 @@ def _merge_report(
     unsupported_features.update(report.unsupported_features or {})
 
 
-def _virtual_texture_report_from_metadata(metadata: Mapping[str, Any] | None) -> ValidationReport | None:
-    data = _metadata_dict(metadata)
-    config = data.get("virtual_texture") or data.get("vt")
-    if not isinstance(config, Mapping):
-        return None
-
-    families = config.get("families") or config.get("layers") or ("albedo",)
-    normalized_families: list[str] = []
-    for item in families:
-        if isinstance(item, Mapping):
-            normalized_families.append(str(item.get("family", "albedo")))
-        else:
-            normalized_families.append(str(item))
-    if not normalized_families:
-        normalized_families = ["albedo"]
-
-    from .terrain_params import TerrainVTSettings, VTLayerFamily, validate_terrain_vt_support
-
-    settings = TerrainVTSettings(
-        enabled=bool(config.get("enabled", True)),
-        layers=[VTLayerFamily(family=family) for family in normalized_families],
-        atlas_size=int(config.get("atlas_size", 4096)),
-        residency_budget_mb=float(config.get("residency_budget_mb", 256.0)),
-        max_mip_levels=int(config.get("max_mip_levels", 8)),
-        use_feedback=bool(config.get("use_feedback", True)),
-    )
-    return validate_terrain_vt_support(settings, layer_id="terrain.vt")
-
-
 def _unsupported_feature_diagnostic(
     feature: str,
     *,

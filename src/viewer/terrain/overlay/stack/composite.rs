@@ -1,6 +1,9 @@
 use super::OverlayStack;
+use crate::core::color_composite::LinearPremultiplied;
 use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
-use crate::viewer::terrain::overlay::sampling::{blend_pixel, sample_bilinear};
+use crate::viewer::terrain::overlay::sampling::{
+    blend_pixel, sample_bilinear, sample_bilinear_premultiplied,
+};
 use crate::viewer::terrain::overlay::{OverlayData, OverlayLayerGpu};
 
 impl OverlayStack {
@@ -17,19 +20,29 @@ impl OverlayStack {
         let visible_layers = visible_layers(&self.layers);
         let visible_layer_count = visible_layers.len();
         let pixel_count = (target_width * target_height) as usize;
-        let composite_rgba = composite_layers(&visible_layers, target_width, target_height);
+        let linear_rgba;
+        let legacy_rgba;
+        let (pixels, nonzero, mode) = if self.linear_light {
+            linear_rgba = composite_layers_linear(&visible_layers, target_width, target_height);
+            let nonzero = linear_rgba.iter().filter(|pixel| pixel[3] != 0).count();
+            (bytemuck::cast_slice(&linear_rgba), nonzero, "linear_light")
+        } else {
+            legacy_rgba = composite_layers_legacy(&visible_layers, target_width, target_height);
+            let nonzero = legacy_rgba
+                .chunks_exact(4)
+                .filter(|pixel| pixel[3] > 0)
+                .count();
+            (legacy_rgba.as_slice(), nonzero, "legacy")
+        };
         drop(visible_layers);
-
         self.ensure_composite_texture(target_width, target_height)?;
         upload_texture(
             &self.queue,
             self.composite_texture.as_ref().unwrap(),
-            &composite_rgba,
+            pixels,
             target_width,
             target_height,
         );
-
-        let nonzero = composite_rgba.chunks(4).filter(|p| p[3] > 0).count();
         println!(
             "[overlay] Composite non-zero alpha pixels: {} / {}",
             nonzero, pixel_count
@@ -38,8 +51,8 @@ impl OverlayStack {
         self.dirty = false;
 
         println!(
-            "[overlay] Built composite texture {}x{} from {} visible layers",
-            target_width, target_height, visible_layer_count
+            "[overlay] Built composite texture {}x{} from {} visible layers (compositing_mode={})",
+            target_width, target_height, visible_layer_count, mode
         );
         Ok(())
     }
@@ -49,8 +62,15 @@ impl OverlayStack {
         &mut self,
     ) -> anyhow::Result<(&wgpu::TextureView, &wgpu::Sampler)> {
         if self.composite_texture.is_none() {
-            let (texture, view) = create_texture_and_view(&self.device, 1, 1, "overlay_fallback")?;
-            upload_texture(&self.queue, &texture, &[0u8, 0, 0, 0], 1, 1);
+            let (texture, view) = create_texture_and_view(
+                &self.device,
+                1,
+                1,
+                "overlay_fallback",
+                self.texture_format(),
+            )?;
+            let bytes = texture.format().block_copy_size(None).unwrap() as usize;
+            upload_texture(&self.queue, &texture, &[0; 8][..bytes], 1, 1);
 
             self.composite_texture = Some(texture);
             self.composite_view = Some(view);
@@ -73,12 +93,21 @@ impl OverlayStack {
                 target_width,
                 target_height,
                 "overlay_composite",
+                self.texture_format(),
             )?;
             self.composite_texture = Some(texture);
             self.composite_view = Some(view);
             self.composite_dimensions = (target_width, target_height);
         }
         Ok(())
+    }
+
+    fn texture_format(&self) -> wgpu::TextureFormat {
+        if self.linear_light {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        }
     }
 }
 
@@ -91,7 +120,7 @@ fn visible_layers(layers: &[OverlayLayerGpu]) -> Vec<&OverlayLayerGpu> {
     visible_layers
 }
 
-fn composite_layers(
+fn composite_layers_legacy(
     visible_layers: &[&OverlayLayerGpu],
     target_width: u32,
     target_height: u32,
@@ -145,6 +174,37 @@ fn composite_layers(
     composite_rgba
 }
 
+fn composite_layers_linear(layers: &[&OverlayLayerGpu], width: u32, height: u32) -> Vec<[u16; 4]> {
+    let layers: Vec<_> = layers
+        .iter()
+        .filter_map(|layer| {
+            let (rgba, w, h) = layer_pixels(layer)?;
+            let extent = layer.config.extent.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            Some((rgba, w, h, extent, layer.config.opacity))
+        })
+        .collect();
+    let mut composite = Vec::with_capacity(width as usize * height as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / width as f32;
+            let v = (y as f32 + 0.5) / height as f32;
+            let mut destination = LinearPremultiplied::default();
+            for &(rgba, w, h, [left, top, right, bottom], opacity) in &layers {
+                if u < left || u > right || v < top || v > bottom || left >= right || top >= bottom
+                {
+                    continue;
+                }
+                let layer_u = (u - left) / (right - left);
+                let layer_v = (v - top) / (bottom - top);
+                let source = sample_bilinear_premultiplied(rgba, w, h, layer_u, layer_v, opacity);
+                destination = source.over(destination);
+            }
+            composite.push(destination.rgba16f_bits());
+        }
+    }
+    composite
+}
+
 fn layer_pixels(layer: &OverlayLayerGpu) -> Option<(&[u8], u32, u32)> {
     match &layer.config.data {
         OverlayData::Raster {
@@ -160,6 +220,7 @@ fn create_texture_and_view(
     width: u32,
     height: u32,
     label: &str,
+    format: wgpu::TextureFormat,
 ) -> anyhow::Result<(TrackedTexture, wgpu::TextureView)> {
     let texture = tracked_create_texture(
         device,
@@ -173,7 +234,7 @@ fn create_texture_and_view(
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         },
@@ -199,7 +260,7 @@ fn upload_texture(
         rgba,
         wgpu::ImageDataLayout {
             offset: 0,
-            bytes_per_row: Some(width * 4),
+            bytes_per_row: Some(width * texture.format().block_copy_size(None).unwrap()),
             rows_per_image: Some(height),
         },
         wgpu::Extent3d {

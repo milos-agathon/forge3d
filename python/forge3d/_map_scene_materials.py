@@ -1,13 +1,19 @@
 """C01 colour authoring in the existing terrain albedo path."""
 import numpy as np
 
+from ._rgba_composite import RgbaLayer, over, to_linear_premultiplied, to_srgb8
+
 
 def physical_vector(layer):
     return (getattr(layer, "metadata", None) or {}).get("material_presentation") == "physical terrain albedo"
 
 
 def blend_surface(base, rgba, valid, opacity=1):
-    """Straight alpha source-over in linear sRGB, preserving source heights."""
+    """Compatibility source-over for the original quantized material stack."""
+    return _blend_surface_legacy(base, rgba, valid, opacity)
+
+
+def _blend_surface_legacy(base, rgba, valid, opacity):
     from .terrain_materials import _linear, _display
     from .raster_style import RasterStyleResult
     source = np.asarray(rgba, np.uint8)
@@ -25,18 +31,42 @@ def blend_surface(base, rgba, valid, opacity=1):
     return RasterStyleResult(output, alpha[..., 0] > 0, {} if base is None else base.legend, heights=heights)
 
 
+def _blend_surface_working(destination, base, rgba, valid, opacity):
+    if destination is None:
+        backdrop = np.zeros_like(rgba) if base is None else base.rgba
+        destination = to_linear_premultiplied(RgbaLayer(backdrop, "srgb", "straight"))
+    source = to_linear_premultiplied(RgbaLayer(rgba, "srgb", "straight"),
+                                     coverage=np.asarray(valid) * opacity)
+    return over(source, destination)
+
+
+def _finish_surface(working, base):
+    from .raster_style import RasterStyleResult
+
+    if working is None:
+        return base
+    return RasterStyleResult(to_srgb8(working).data, working.data[..., 3] > 0,
+                             {} if base is None else base.legend,
+                             heights=None if base is None else base.heights)
+
+
 def material_surface_stack(recipe, shape):
     from . import map_scene as ms
     from .terrain_materials import TerrainMaterialStyle
     base = (recipe.terrain.style.apply(ms._load_raw_heightmap(recipe.terrain))
             if isinstance(recipe.terrain.style, TerrainMaterialStyle) else None)
+    linear_light = ms._uses_linear_compositing(recipe)
+    working = None
     for layer in recipe.layers:
         if isinstance(layer, ms.RasterOverlay):
             result = ms._styled_raster_result(layer)
             if result.rgba.shape[:2] != tuple(shape):
                 raise ValueError("material raster must match the terrain grid")
-            base = blend_surface(base, result.rgba, result.valid_mask, layer.opacity)
-    return base
+            if linear_light:
+                working = _blend_surface_working(working, base, result.rgba, result.valid_mask, layer.opacity)
+            else:
+                base = blend_surface(base, result.rgba, result.valid_mask, layer.opacity)
+    return _finish_surface(working, base)
 
 
 def drape_physical_vectors(recipe, shape, base):
@@ -65,6 +95,8 @@ def drape_physical_vectors(recipe, shape, base):
         raise ValueError("physical vector paint requires the terrain's projected grid")
     transform = _affine_from_metadata(grid['transform'])
     cell_metres = max(abs(transform.a), abs(transform.e))
+    linear_light = ms._uses_linear_compositing(recipe)
+    working = None
     for layer in layers:
         if not _same_crs(layer.crs, grid['crs']):
             raise ValueError("physical vector paint requires the terrain CRS")
@@ -91,5 +123,8 @@ def drape_physical_vectors(recipe, shape, base):
                                  fill=0, all_touched=False, dtype='uint8').astype(bool)
             rgba = np.empty((*shape, 4), np.uint8)
             rgba[:] = color
-            base = blend_surface(base, rgba, coverage, opacity)
-    return base
+            if linear_light:
+                working = _blend_surface_working(working, base, rgba, coverage, opacity)
+            else:
+                base = blend_surface(base, rgba, coverage, opacity)
+    return _finish_surface(working, base)

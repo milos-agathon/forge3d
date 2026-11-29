@@ -1,3 +1,4 @@
+mod categorical;
 mod config;
 mod sampling;
 mod stack;

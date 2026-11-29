@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::gis::raster_write::{
-    write_raster, CrsSpec, RasterArray, RasterData, WriteRasterOptions,
+    write_raster, write_wide_class_ids, CrsSpec, RasterArray, RasterData, WriteRasterOptions,
 };
 use crate::gis::types::{AffineTransform, PixelRegistration, HEIGHT_SYSTEM_UNSPECIFIED};
 use crate::renderer::readback::read_texture_tight;
@@ -29,6 +29,17 @@ impl Viewer {
         );
         let anchor = self.current_frame_camera().anchor;
         let scene = self.terrain_viewer.as_mut().context("no terrain loaded")?;
+        let class_path = if scene.categorical_overlay_visible() {
+            let path = Path::new(path);
+            let stem = path.file_stem().context("categorical snapshot requires a filename")?;
+            let mut name = stem.to_os_string();
+            name.push("_aov-class_id.tif");
+            let companion = path.with_file_name(name);
+            ensure!(overwrite || !companion.try_exists()?, "class-ID snapshot already exists");
+            Some(companion)
+        } else {
+            None
+        };
         let terrain = scene.terrain.as_ref().context("no terrain loaded")?;
         let info = &terrain.raster_info;
         ensure!(
@@ -147,22 +158,31 @@ impl Viewer {
         let bands = (0..4)
             .flat_map(|band| rgba.chunks_exact(4).map(move |pixel| pixel[band]))
             .collect();
+        let class_ids = class_path.as_ref().map(|_| {
+            self.terrain_viewer.as_ref().context("no terrain loaded")?
+                .snapshot_class_ids()?.context("categorical snapshot lost its class output")
+        }).transpose()?;
+        let mut options = WriteRasterOptions {
+            crs: Some(crs),
+            transform: Some(transform),
+            nodata: vec![None; 4],
+            driver: "GTiff".into(),
+            overwrite,
+            creation_options: Default::default(),
+            creation_options_explicit: false,
+            like_info: None,
+            height_system: HEIGHT_SYSTEM_UNSPECIFIED.into(),
+            registration: PixelRegistration::Area,
+        };
         write_raster(
             path,
             RasterArray::new(RasterData::U8(bands), &[4, height as usize, width as usize])?,
-            WriteRasterOptions {
-                crs: Some(crs),
-                transform: Some(transform),
-                nodata: vec![None; 4],
-                driver: "GTiff".into(),
-                overwrite,
-                creation_options: Default::default(),
-                creation_options_explicit: false,
-                like_info: None,
-                height_system: HEIGHT_SYSTEM_UNSPECIFIED.into(),
-                registration: PixelRegistration::Area,
-            },
+            options.clone(),
         )?;
+        if let Some((path, ids)) = class_path.zip(class_ids) {
+            options.nodata = vec![None; 2];
+            write_class_id_raster(&path, &ids, width, height, options)?;
+        }
         Ok(())
     }
 
@@ -273,4 +293,28 @@ impl Viewer {
         .context("read SSGI hit texture")?;
         Ok((bytes, dims))
     }
+}
+
+fn write_class_id_raster(
+    path: &Path,
+    ids: &[Option<i64>],
+    width: u32,
+    height: u32,
+    options: WriteRasterOptions,
+) -> anyhow::Result<()> {
+    let data = if ids.iter().flatten().all(|&id| u32::try_from(id).is_ok()) {
+        let mut samples = ids.iter().map(|id| id.unwrap_or_default() as u32).collect::<Vec<_>>();
+        samples.extend(ids.iter().map(|id| u32::from(id.is_some())));
+        RasterData::U32(samples)
+    } else if ids.iter().flatten().all(|&id| i32::try_from(id).is_ok()) {
+        let mut samples = ids.iter().map(|id| i32::try_from(id.unwrap_or_default()))
+            .collect::<Result<Vec<_>, _>>()?;
+        samples.extend(ids.iter().map(|id| i32::from(id.is_some())));
+        RasterData::I32(samples)
+    } else {
+        write_wide_class_ids(path, ids, width, height, options)?;
+        return Ok(());
+    };
+    write_raster(path, RasterArray::new(data, &[2, height as usize, width as usize])?, options)?;
+    Ok(())
 }

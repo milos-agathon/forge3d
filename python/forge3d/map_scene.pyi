@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from .diagnostics import Diagnostic, ValidationReport
 from .graticule import GraticuleSpec
@@ -103,7 +103,9 @@ class LightingPreset:
     def to_dict(self) -> dict[str, Any]: ...
 
 class OutputSpec:
-    def __init__(self, width: int, height: int, format: str = ..., path: PathLikeStr | None = ..., samples: int = ..., denoiser: str = ..., aovs: Sequence[str] = ..., hdr: bool = ..., bit_depth: int = ..., metadata: Mapping[str, Any] | None = ...) -> None: ...
+    precise_vector_blend_mode: Literal["legacy", "linear_light"]
+    compositing_mode: Literal["legacy", "linear_light"]
+    def __init__(self, width: int, height: int, format: str = ..., path: PathLikeStr | None = ..., samples: int = ..., denoiser: str = ..., aovs: Sequence[str] = ..., hdr: bool = ..., bit_depth: int = ..., metadata: Mapping[str, Any] | None = ..., *, precise_vector_blend_mode: Literal["legacy", "linear_light"] = ..., compositing_mode: Literal["legacy", "linear_light"] = ...) -> None: ...
     def to_dict(self) -> dict[str, Any]: ...
 
 class ReproducibilityProfile:

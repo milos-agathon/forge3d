@@ -1,8 +1,10 @@
 use super::*;
+#[cfg(all(feature = "extension-module", feature = "weighted-oit"))]
+use crate::vector::api::{PointDef, PolylineDef};
 
 #[cfg(feature = "extension-module")]
 #[pyfunction]
-#[pyo3(signature = (width, height, points_xy=None, point_rgba=None, point_size=None, polylines=None, polyline_rgba=None, stroke_width=None, certificate=None, cache=None))]
+#[pyo3(signature = (width, height, points_xy=None, point_rgba=None, point_size=None, polylines=None, polyline_rgba=None, stroke_width=None, certificate=None, cache=None, *, linear_light=false))]
 pub(crate) fn vector_render_oit_py(
     py: Python<'_>,
     width: u32,
@@ -15,6 +17,7 @@ pub(crate) fn vector_render_oit_py(
     stroke_width: Option<&Bound<'_, PyAny>>,
     certificate: Option<Bound<'_, PyAny>>,
     cache: Option<Bound<'_, PyAny>>,
+    linear_light: bool,
 ) -> PyResult<Py<PyAny>> {
     let _ = cache;
     let _certificate_capture =
@@ -32,6 +35,7 @@ pub(crate) fn vector_render_oit_py(
             polyline_rgba,
             stroke_width,
             certificate,
+            linear_light,
         );
         Err(weighted_oit_not_enabled_err())
     }
@@ -43,19 +47,21 @@ pub(crate) fn vector_render_oit_py(
         let lines = extract_polylines(polylines)?;
         let line_colors = extract_rgba_list(polyline_rgba)?;
         let line_widths = extract_f32_list(stroke_width)?;
-        let point_defs = build_point_defs(&points, &point_colors, &point_sizes);
-        let poly_defs = build_poly_defs(&lines, &line_colors, &line_widths);
+        let mut point_defs = build_point_defs(&points, &point_colors, &point_sizes);
+        let mut poly_defs = build_poly_defs(&lines, &line_colors, &line_widths);
+        decode_oit_styles(&mut point_defs, &mut poly_defs, linear_light);
         let mut scene = upload_vector_scene(&point_defs, &poly_defs)?;
 
-        let oit = crate::vector::oit::WeightedOIT::new(
+        let format = rgba_output_format(linear_light);
+        let oit = crate::vector::oit::WeightedOIT::new(&scene.device, width, height, format)
+            .map_err(vector_runtime_err)?;
+        let (final_tex, final_view) = create_rgba_target_with_format(
             &scene.device,
+            "vf.Vector.RenderOIT.Final",
             width,
             height,
-            wgpu::TextureFormat::Rgba8Unorm,
-        )
-        .map_err(vector_runtime_err)?;
-        let (final_tex, final_view) =
-            create_rgba_target(&scene.device, "vf.Vector.RenderOIT.Final", width, height)?;
+            format,
+        )?;
         prepare_oit_scene(&mut scene, width, height);
         scene.flush_uploads();
         let mut timing = VectorPassTiming::new(scene.device.clone(), &scene.queue, 2)?;
@@ -131,7 +137,7 @@ pub(crate) fn vector_render_oit_py(
 
 #[cfg(feature = "extension-module")]
 #[pyfunction]
-#[pyo3(signature = (width, height, points_xy=None, point_rgba=None, point_size=None, polylines=None, polyline_rgba=None, stroke_width=None, edl_strength=1.5, edl_radius_px=1.0, certificate=None, cache=None))]
+#[pyo3(signature = (width, height, points_xy=None, point_rgba=None, point_size=None, polylines=None, polyline_rgba=None, stroke_width=None, edl_strength=1.5, edl_radius_px=1.0, certificate=None, cache=None, *, linear_light=false))]
 pub(crate) fn vector_render_oit_edl_py(
     py: Python<'_>,
     width: u32,
@@ -146,6 +152,7 @@ pub(crate) fn vector_render_oit_edl_py(
     edl_radius_px: f32,
     certificate: Option<Bound<'_, PyAny>>,
     cache: Option<Bound<'_, PyAny>>,
+    linear_light: bool,
 ) -> PyResult<Py<PyAny>> {
     let _ = cache;
     let _certificate_capture =
@@ -165,6 +172,7 @@ pub(crate) fn vector_render_oit_edl_py(
             edl_strength,
             edl_radius_px,
             certificate,
+            linear_light,
         );
         Err(weighted_oit_not_enabled_err())
     }
@@ -176,24 +184,27 @@ pub(crate) fn vector_render_oit_edl_py(
         let lines = extract_polylines(polylines)?;
         let line_colors = extract_rgba_list(polyline_rgba)?;
         let line_widths = extract_f32_list(stroke_width)?;
-        let point_defs = build_point_defs(&points, &point_colors, &point_sizes);
-        let poly_defs = build_poly_defs(&lines, &line_colors, &line_widths);
+        let mut point_defs = build_point_defs(&points, &point_colors, &point_sizes);
+        let mut poly_defs = build_poly_defs(&lines, &line_colors, &line_widths);
+        decode_oit_styles(&mut point_defs, &mut poly_defs, linear_light);
         let mut scene = upload_vector_scene(&point_defs, &poly_defs)?;
 
-        let oit = crate::vector::oit::WeightedOIT::new(
+        let format = rgba_output_format(linear_light);
+        let oit = crate::vector::oit::WeightedOIT::new(&scene.device, width, height, format)
+            .map_err(vector_runtime_err)?;
+        let (final_tex, final_view) = create_rgba_target_with_format(
             &scene.device,
+            "vf.Vector.RenderOITEDL.Final",
             width,
             height,
-            wgpu::TextureFormat::Rgba8Unorm,
-        )
-        .map_err(vector_runtime_err)?;
-        let (final_tex, final_view) =
-            create_rgba_target(&scene.device, "vf.Vector.RenderOITEDL.Final", width, height)?;
-        let (edl_tex, edl_view) = create_rgba_target(
+            format,
+        )?;
+        let (edl_tex, edl_view) = create_rgba_target_with_format(
             &scene.device,
             "vf.Vector.RenderOITEDL.Output",
             width,
             height,
+            format,
         )?;
         prepare_oit_scene(&mut scene, width, height);
         scene.flush_uploads();
@@ -307,5 +318,19 @@ pub(crate) fn vector_render_oit_edl_py(
         _certificate_capture.finish();
         crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
         Ok(result)
+    }
+}
+
+#[cfg(all(feature = "extension-module", feature = "weighted-oit"))]
+fn decode_oit_styles(points: &mut [PointDef], lines: &mut [PolylineDef], linear_light: bool) {
+    use crate::core::color_composite::decode_straight_srgb;
+
+    if linear_light {
+        for point in points {
+            point.style.fill_color = decode_straight_srgb(point.style.fill_color);
+        }
+        for line in lines {
+            line.style.stroke_color = decode_straight_srgb(line.style.stroke_color);
+        }
     }
 }

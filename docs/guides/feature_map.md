@@ -10,7 +10,7 @@ organized by workflow rather than by Rust module layout.
 | Interactive terrain viewing | `open_viewer_async`, `ViewerHandle`, `ViewerWidget` | `terrain_viewer_interactive.py`, `terrain_camera_rigs_demo.py` |
 | Terrain inputs and datasets | `mini_dem`, `fetch_dem`, `datasets`, `cog.open_cog` | `terrain_single_tile.py`, `cog_streaming_demo.py` |
 | Raster overlays | `ViewerHandle.load_overlay` | `swiss_terrain_landcover_viewer.py`, `bosnia_terrain_landcover_viewer.py`, `belgium_bivariate_climate_map.py` |
-| Population and thematic rasters | `RasterHeightSurfaceStyle`, `CategoricalRasterStyle`, `BivariateRasterStyle` through `MapScene` | [Style contracts](thematic_raster_styles.md), `mapscene_thematic_rasters.py` |
+| Population and thematic rasters | `RasterHeightSurfaceStyle`, `CategoricalRasterStyle`, `BivariateRasterStyle` through `MapScene`. Opt-in categorical area-majority sampling is available for resident and streamed `MapScene` overlays, viewer overlays, and traced terrain albedo. Ordered resident renders can enable categorical history. | [Style contracts](thematic_raster_styles.md), `mapscene_thematic_rasters.py` |
 | Statistical raster relief | `ValueFaithfulRasterBinding` links prepared counts or densities to fixed colours, coverage and a registered inset | [C02 first-delivery guide](value_faithful_raster.md), `examples/c02_amsterdam_value_faithful.py` |
 | GPU normalized-difference rasters | `RasterRecipe` and `RasterRecipeSource` classify registered raster pairs for native terrain in `MapScene` | [GPU raster recipe guide](gpu_raster_recipes.md) |
 | Vector overlays and labels | `VectorLineLayer`, `ViewerHandle.add_vector_line`, `ViewerHandle.add_vector_overlay`, `ViewerHandle.add_label`, `ViewerHandle.add_labels`, `ViewerHandle.add_line_label`, `ViewerHandle.add_callout` | `vector_line_drape.py`, `luxembourg_rail_overlay.py`, `fuji_labels_demo.py` |
@@ -31,6 +31,7 @@ organized by workflow rather than by Rust module layout.
 | Terrain material recipes | `TerrainMaterialRecipe`, `MaterialGrid`, `MaterialMask`, `MaterialTexture`, `TerrainMaterialStyle` | `terrain_material_recipe.py`; [recipe contract](terrain_material_recipes.md) |
 | Geospatial material authoring | `GeospatialMaterialRecipe`, `MaterialLayer`, `MaterialRasterStyle` | [Terrain, raster, vector and building bindings](geospatial_materials.md) |
 | Ordered map composition | `RenderPassInput`, `RenderPassSpec`, `MapScene.render_passes` | [Composition contracts](ordered_map_composition.md), [physical render example](../examples/mapscene_render_passes.py) |
+| Linear-light map composition | `OutputSpec.compositing_mode`, `MapPlateConfig.compositing_mode` | [Layer conventions and viewer opt-in](ordered_map_composition.md#linear-light-composition) |
 | Geometry, mesh, vector, SDF, path tracing | `geometry`, `mesh`, `vector`, `sdf`, `path_tracing` | API-level usage; not every module has a dedicated showcase script |
 | Device and memory diagnostics | `has_gpu`, `device_probe`, `mem` | diagnostics and tooling flows rather than gallery scripts |
 

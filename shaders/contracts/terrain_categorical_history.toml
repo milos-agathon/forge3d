@@ -1,0 +1,27 @@
+[module]
+path = "src/shaders/terrain_categorical_history.wgsl"
+owner = "terrain"
+expiry = "2027-01-17"
+
+# Textures have nonempty mip levels. The aligned cell coordinates are
+# clamped again against the actual selected texture before each load.
+[[entry]]
+name = "load_previous_categorical_id"
+proof_status = "proven"
+inputs = ["value:pixel:0:4294967295", "texture:categorical_history_tex:0:4294967295:2:categorical_history_tex.width:categorical_history_tex.height"]
+outputs = ["return:0:4294967295"]
+invariants = []
+
+[[entry]]
+name = "load_categorical_candidate"
+proof_status = "proven"
+inputs = ["value:cell:0:4294967295", "value:requested_level:0:4294967295", "texture:categorical_id_tex:0:4294967295:2:categorical_id_tex.width:categorical_id_tex.height"]
+outputs = ["return:0:4294967295"]
+invariants = []
+
+[[entry]]
+name = "select_categorical_history"
+proof_status = "proven"
+inputs = ["value:cell:0:4294967295", "value:level:0:31", "value:nominal:0:4294967295", "value:base_valid:0:1", "value:screen_pixel:0:4294967295", "texture:categorical_history_tex:0:4294967295:2:categorical_history_tex.width:categorical_history_tex.height", "texture:categorical_id_tex:0:4294967295:2:categorical_id_tex.width:categorical_id_tex.height"]
+outputs = ["return:0:4294967295"]
+invariants = []

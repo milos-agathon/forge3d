@@ -1,6 +1,8 @@
 // A2-BEGIN:terrain-module
 // T11-BEGIN:terrain-mesh-mod
 pub(crate) mod masked_height;
+mod categorical_pyramid;
+pub(crate) mod categorical_raster;
 pub mod mesh;
 pub use mesh::{make_grid, GridMesh, GridVertex, Indices};
 // T11-END:terrain-mesh-mod

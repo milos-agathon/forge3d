@@ -140,7 +140,7 @@ fn extract_optional_rgba_list(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<[f
 }
 
 #[cfg(feature = "extension-module")]
-#[pyfunction(signature = (width, height, exteriors, holes=None, fill_rgba=None, stroke_rgba=None, stroke_width=None, fill_rgba_list=None, coordinates_are_ndc=None, certificate=None, cache=None))]
+#[pyfunction(signature = (width, height, exteriors, holes=None, fill_rgba=None, stroke_rgba=None, stroke_width=None, fill_rgba_list=None, coordinates_are_ndc=None, certificate=None, cache=None, *, linear_light=false))]
 pub(crate) fn vector_render_polygons_fill_py(
     py: Python<'_>,
     width: u32,
@@ -154,6 +154,7 @@ pub(crate) fn vector_render_polygons_fill_py(
     coordinates_are_ndc: Option<bool>,
     certificate: Option<Bound<'_, PyAny>>,
     cache: Option<Bound<'_, PyAny>>,
+    linear_light: bool,
 ) -> PyResult<Py<PyAny>> {
     let _ = cache;
     let certificate_capture =
@@ -161,18 +162,24 @@ pub(crate) fn vector_render_polygons_fill_py(
     let normalize = !coordinates_are_ndc.unwrap_or(false);
     let mut polys = parse_and_normalize_polygons(exteriors, holes, normalize)?;
     let fill = fill_rgba.unwrap_or((0.2, 0.4, 0.8, 1.0));
+    let decode = |color| {
+        if linear_light {
+            crate::core::color_composite::decode_straight_srgb(color)
+        } else {
+            color
+        }
+    };
+    let fill = [fill.0, fill.1, fill.2, fill.3];
     let fill_colors = extract_optional_rgba_list(fill_rgba_list)?;
     for (index, poly) in polys.iter_mut().enumerate() {
-        poly.style.fill_color = *fill_colors
-            .get(index)
-            .unwrap_or(&[fill.0, fill.1, fill.2, fill.3]);
+        poly.style.fill_color = decode(fill_colors.get(index).copied().unwrap_or(fill));
     }
     let gpu = crate::core::gpu::try_ctx_generation()?;
     let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
 
+    let format = rgba_output_format(linear_light);
     let mut renderer =
-        crate::vector::PolygonRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm)
-            .map_err(vector_runtime_err)?;
+        crate::vector::PolygonRenderer::new(&device, format).map_err(vector_runtime_err)?;
     let mut packed = Vec::with_capacity(polys.len());
     for poly in &polys {
         packed.push(
@@ -185,8 +192,13 @@ pub(crate) fn vector_render_polygons_fill_py(
         .upload_polygons(&device, &queue, &packed)
         .map_err(vector_runtime_err)?;
 
-    let (final_tex, final_view) =
-        create_rgba_target(&device, "vf.Vector.PolygonFill.Final", width, height)?;
+    let (final_tex, final_view) = create_rgba_target_with_format(
+        &device,
+        "vf.Vector.PolygonFill.Final",
+        width,
+        height,
+        format,
+    )?;
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("vf.Vector.PolygonFill.Encoder"),
     });
@@ -225,8 +237,8 @@ pub(crate) fn vector_render_polygons_fill_py(
                 &mut pass,
                 &queue,
                 &transform,
-                [fill.0, fill.1, fill.2, fill.3],
-                [stroke.0, stroke.1, stroke.2, stroke.3],
+                decode(fill),
+                decode([stroke.0, stroke.1, stroke.2, stroke.3]),
                 stroke_width.unwrap_or(1.0),
                 total_indices,
             )

@@ -251,7 +251,6 @@ impl TerrainScene {
                 .as_ref()
                 .and_then(|frame| frame.cartography_depth.as_ref())
                 .map(|depth| &depth.surface_kind_view),
-            wgpu::TextureFormat::Rgba8Unorm,
         )?;
         let furniture = super::overlays::prepare(
             self,
@@ -263,7 +262,6 @@ impl TerrainScene {
                 .ok_or_else(|| anyhow!("CONCORDIA frame state is unavailable"))?
                 .cartographic_depth_view(),
             None,
-            wgpu::TextureFormat::Rgba8Unorm,
         )?;
         let points = super::points::prepare(
             self,
@@ -589,14 +587,15 @@ impl TerrainScene {
             params.gamma,
         )?;
         stages.end(&mut timing, &mut encoder, output_scope, 0);
+        let mut cartography = super::cartography::Cartography::new(output);
         if !points.is_empty() {
             let scope = stages.begin(&mut timing, &mut encoder, "concordia.transparent_points");
-            super::points::encode(&mut encoder, &output_view, &points);
+            super::points::encode(self, &mut encoder, &mut cartography, &points)?;
             stages.end(&mut timing, &mut encoder, scope, points.len() as u32);
         }
         if !vectors.is_empty() {
             let scope = stages.begin(&mut timing, &mut encoder, "concordia.vectors");
-            super::overlays::draw(&mut encoder, &output_view, &vectors);
+            super::overlays::composite(self, &mut encoder, &mut cartography, &vectors)?;
             stages.end(&mut timing, &mut encoder, scope, vectors.len() as u32);
         }
         let label_scope = if labels.is_empty() {
@@ -604,17 +603,19 @@ impl TerrainScene {
         } else {
             stages.begin(&mut timing, &mut encoder, "concordia.labels")
         };
-        let output = super::labels::render_labels(self, &mut encoder, output, &labels)?;
+        super::labels::render_labels(self, &mut encoder, &mut cartography, &labels)?;
         stages.end(&mut timing, &mut encoder, label_scope, labels.len() as u32);
         if !furniture.is_empty() {
             let scope = stages.begin(&mut timing, &mut encoder, "concordia.furniture");
-            super::overlays::draw(
-                &mut encoder,
-                &output.create_view(&Default::default()),
-                &furniture,
-            );
+            super::overlays::composite(self, &mut encoder, &mut cartography, &furniture)?;
             stages.end(&mut timing, &mut encoder, scope, furniture.len() as u32);
         }
+        if cartography.has_work() {
+            let scope = stages.begin(&mut timing, &mut encoder, "concordia.cartography.publish");
+            cartography.publish(self, &mut encoder)?;
+            stages.end(&mut timing, &mut encoder, scope, 0);
+        }
+        let output = cartography.output;
         self.stage_material_vt_feedback_readback(&mut encoder)?;
         self.queue.submit(Some(encoder.finish()));
         let submitted_provenance = staged_selection.map(|selection| selection.provenance);

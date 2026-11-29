@@ -705,16 +705,6 @@ fn terrain_albedo_taps_at(p: vec3<f32>) -> TerrainAlbedoTaps {
     t.weights = mapped * vec4<f32>(
         (1.0 - fx) * (1.0 - fz), fx * (1.0 - fz),
         (1.0 - fx) * fz, fx * fz);
-    if (any(mapped == vec4<f32>(0.0))) {
-        let support = dot(t.weights, vec4<f32>(1.0));
-        if (support >= 0.5) {
-            t.weights /= max(support, 0.5);
-            t.alb = a00*t.weights.x + a10*t.weights.y + a01*t.weights.z + a11*t.weights.w;
-        } else {
-            t.weights = vec4<f32>(0.0);
-            t.alb = base;
-        }
-    }
     return t;
 }
 fn terrain_albedo_at(p: vec3<f32>) -> vec3<f32> {

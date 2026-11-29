@@ -19,9 +19,11 @@ pub(super) struct OverlayUniforms {
     pub(super) params4: [f32; 4],
     pub(super) params5: [f32; 4],
     /// x=material slope bias, y=no-data threshold, z=no-data enabled,
-    /// w=terrain shading model (0 stylized, 1 Lambert physical).
+    /// w=thematic raster.
     pub(super) params6: [f32; 4],
     pub(super) params7: [f32; 4],
+    /// Original width and height of the categorical raster before GPU mip padding.
+    pub(super) categorical_dimensions: [u32; 4],
 }
 
 #[repr(C, align(16))]

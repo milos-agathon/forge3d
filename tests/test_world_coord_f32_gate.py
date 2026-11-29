@@ -597,6 +597,18 @@ def _current_production_inventory():
     return [site for site in _complete_conversion_inventory() if site not in SANCTIONED_DD_SPLITS]
 
 
+def _undo_alpha_inventory(sites):
+    transition = _ledger_data()["alpha"]
+    prior = _restore_file_inventories(sites, transition["files"], "ALPHA")
+    assert (len(sites), _inventory_digest(sites)) == (
+        transition["result_count"], transition["result_digest"],
+    ), "ALPHA inventory drift"
+    assert (len(prior), _inventory_digest(prior)) == (
+        transition["base_count"], transition["base_digest"],
+    ), "ALPHA base inventory drift"
+    return prior
+
+
 def _undo_vacuum_inventory(sites):
     transition = _ledger_data()["vacuum"]
     prior = _restore_file_inventories(sites, transition["files"], "VACUUM")
@@ -628,7 +640,7 @@ def _pre_resurgam_inventory():
 
 
 def _pre_vacuum_inventory():
-    return _undo_vacuum_inventory(_pre_resurgam_inventory())
+    return _undo_vacuum_inventory(_undo_alpha_inventory(_pre_resurgam_inventory()))
 
 
 def _undo_littera_delivery(sites):
@@ -2144,8 +2156,8 @@ def test_rust_lifetimes_do_not_hide_conversions_between_signatures():
 def test_vacuum_inventory_transition_rejects_unreviewed_sites():
     import pytest
 
-    sites = _pre_resurgam_inventory()
-    _pre_vacuum_inventory()
+    sites = _undo_alpha_inventory(_pre_resurgam_inventory())
+    _undo_vacuum_inventory(sites)
     changed = "src/terrain/masked_height.rs"
     index = next(i for i, site in enumerate(sites) if site[0] == changed)
     row = sites[index]
@@ -2159,3 +2171,23 @@ def test_vacuum_inventory_transition_rejects_unreviewed_sites():
     for probe in probes:
         with pytest.raises(AssertionError, match="VACUUM.*drift"):
             _undo_vacuum_inventory(probe)
+
+
+def test_alpha_inventory_transition_rejects_unreviewed_sites():
+    import pytest
+
+    sites = _pre_resurgam_inventory()
+    _undo_vacuum_inventory(_undo_alpha_inventory(sites))
+    changed = "src/viewer/terrain/overlay/stack/composite.rs"
+    index = next(i for i, site in enumerate(sites) if site[0] == changed)
+    row = sites[index]
+    extra = ("src/unused.rs", "unexpected", "as_f32", 1, "value as f32")
+    probes = (
+        sites[:index] + sites[index + 1:],
+        sites[:index] + [row] + sites[index:],
+        sites[:index] + [(*row[:-1], "unexpected as f32")] + sites[index + 1:],
+        sites + [extra],
+    )
+    for probe in probes:
+        with pytest.raises(AssertionError, match="ALPHA.*drift"):
+            _undo_alpha_inventory(probe)
