@@ -54,9 +54,14 @@ pub(super) fn prepare(
             .is_none()
             .then(|| rgba_object.extract::<numpy::PyReadonlyArray3<u8>>())
             .transpose()?;
+        let require_byte_rgba = || {
+            byte_rgba
+                .as_ref()
+                .ok_or_else(|| anyhow!("byte cartography input is unavailable"))
+        };
         let shape = match &float_rgba {
             Some(rgba) => rgba.shape(),
-            None => byte_rgba.as_ref().expect("byte cartography input").shape(),
+            None => require_byte_rgba()?.shape(),
         };
         let (height, width) = (shape[0] as u32, shape[1] as u32);
         if shape[2] != 4
@@ -143,9 +148,7 @@ pub(super) fn prepare(
                     })
                     .collect()
             } else {
-                byte_rgba
-                    .as_ref()
-                    .expect("byte cartography input")
+                require_byte_rgba()?
                     .as_slice()?
                     .chunks_exact(4)
                     .map(|pixel| LinearPremultiplied::from_srgb8(pixel).rgba16f_bits())
@@ -165,10 +168,7 @@ pub(super) fn prepare(
                 width,
                 height,
                 wgpu::TextureFormat::Rgba8Unorm,
-                byte_rgba
-                    .as_ref()
-                    .expect("byte cartography input")
-                    .as_slice()?,
+                require_byte_rgba()?.as_slice()?,
                 4,
             )?
         };
