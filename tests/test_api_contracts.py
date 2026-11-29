@@ -25,6 +25,11 @@ from forge3d._native import NATIVE_AVAILABLE, get_native_module
 from _toml_compat import load_toml
 
 
+def test_dem_audit_python_surface():
+    assert "dem_audit" in f3d.__all__
+    assert callable(f3d.dem_audit.audit)
+
+
 def test_c06_publication_python_surface():
     from forge3d import publication
     for name in publication.__all__:
@@ -38,6 +43,22 @@ def test_d04_python_composition_public_surface():
     for name, value in (("RenderPassInput", RenderPassInput), ("RenderPassSpec", RenderPassSpec)):
         assert name in f3d.__all__ and getattr(f3d, name) is value
     assert callable(f3d.MapScene.render_passes)
+
+
+def test_argus_python_surface():
+    from inspect import signature
+    from pathlib import Path
+
+    assert "film_audit" in f3d.__all__
+    module = f3d.film_audit
+    assert {"audit", "AuditSettings"} <= set(module.__all__)
+    parameters = signature(module.audit).parameters
+    assert tuple(parameters) == (
+        "frames", "out_dir", "frames_dir", "cuts", "holds", "settings",
+    )
+    assert isinstance(parameters["settings"].default, module.AuditSettings)
+    stub = Path(f3d.__file__).with_name("__init__.pyi").read_text(encoding="utf-8")
+    assert "from . import film_audit as film_audit" in stub
 
 
 def test_d02_native_raster_overlay_constructor_registered():

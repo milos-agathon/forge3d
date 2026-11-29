@@ -171,7 +171,7 @@ jobs:
           sudo apt-get install -y libvulkan-dev pkg-config
           python -m venv .venv
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj
+          .venv/bin/python -m pip install -U pip maturin pytest numpy pillow pyproj rasterio scipy
       - name: Check formatting and routine Rust contracts
         run: |
           cargo fmt --check
@@ -1010,7 +1010,7 @@ jobs:
       - name: Install wheel and slow-lane dependencies
         run: |
           python scripts/install_compatible_wheel.py dist
-          pip install pytest pyyaml numpy pillow pyproj rasterio
+          pip install pytest pyyaml numpy pillow pyproj rasterio scipy
 
       - uses: dtolnay/rust-toolchain@1.97.1
 
@@ -1577,7 +1577,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           $junit = Join-Path $dir "junit.xml"
           $pytestTemp = Join-Path $dir "pytest"
-          python -m pytest tests/test_mapscene_buildings.py tests/test_mapscene_furniture.py tests/test_mapscene_render_png.py tests/test_mapscene_screen_space_settings.py -v -s --tb=short --basetemp="$pytestTemp" --junitxml="$junit" *>&1 | Tee-Object (Join-Path $dir "pytest.log")
+          python -m pytest tests/test_mapscene_buildings.py tests/test_mapscene_building_anchoring.py tests/test_mapscene_furniture.py tests/test_mapscene_render_png.py tests/test_mapscene_screen_space_settings.py -v -s --tb=short --basetemp="$pytestTemp" --junitxml="$junit" *>&1 | Tee-Object (Join-Path $dir "pytest.log")
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/assert_junit_zero_skips.py "$junit"
           exit $LASTEXITCODE
