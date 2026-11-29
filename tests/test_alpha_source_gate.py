@@ -76,14 +76,31 @@ def test_source_gate_rejects_inline_over_and_max_alpha():
     assert _inline_blends("def paint(dst, src): return np.maximum(dst[..., 3], src[..., 3])", set())
 
 
-def test_modern_shader_call_sites_use_shared_rgba_contract():
-    viewer = (ROOT / "src/viewer/terrain/shader_pbr/terrain_pbr.wgsl").read_text(encoding="utf-8")
+def _assert_shared_viewer_blends(viewer):
     legacy_start = viewer.index("fn terrain_overlay_legacy(")
     fragment_start = viewer.index("@fragment", legacy_start)
     active = viewer[:legacy_start] + viewer[fragment_start:]
-    assert not re.search(r"mix\([^;]*\b(?:overlay_alpha|blend_alpha)\b", active)
+    assert not re.search(r"\bmix\([^;]*\b(?:overlay_alpha|blend_alpha|alpha)\b", active)
+    assert not re.search(r"\b1\.0\s*-\s*(?:overlay_alpha|blend_alpha|alpha)\b", active)
     assert "rgba_over(overlay * overlay_opacity" in active
     assert "rgba_over_opaque(paint, overlay_alpha, base)" in active
+    assert "rgba_over_opaque(overlay_rgb, alpha, color)" in active
+
+
+def test_viewer_source_gate_detects_inline_categorical_palette_blend():
+    import pytest
+
+    viewer = (ROOT / "src/viewer/terrain/shader_pbr/terrain_pbr.wgsl").read_text(encoding="utf-8")
+    shared = "rgba_over_opaque(overlay_rgb, alpha, color)"
+    assert viewer.count(shared) == 1
+    for inline in ("mix(color, overlay_rgb, alpha)", "overlay_rgb * alpha + color * (1.0 - alpha)"):
+        with pytest.raises(AssertionError):
+            _assert_shared_viewer_blends(viewer.replace(shared, inline))
+
+
+def test_modern_shader_call_sites_use_shared_rgba_contract():
+    viewer = (ROOT / "src/viewer/terrain/shader_pbr/terrain_pbr.wgsl").read_text(encoding="utf-8")
+    _assert_shared_viewer_blends(viewer)
 
     terrain = (ROOT / "src/shaders/terrain_pbr_pom.wgsl").read_text(encoding="utf-8")
     legacy_start = terrain.index("fn composite_drape_legacy(")
@@ -127,6 +144,7 @@ def test_modern_shader_call_sites_use_shared_rgba_contract():
 def test_golden_accounting_refuses_missing_fixtures_and_legacy_pixel_changes(tmp_path, monkeypatch):
     import importlib.util
     import json
+    import subprocess
     from types import SimpleNamespace
 
     import numpy as np
@@ -144,6 +162,16 @@ def test_golden_accounting_refuses_missing_fixtures_and_legacy_pixel_changes(tmp
         "png16": tool._mode_sites(SimpleNamespace(recipe=SimpleNamespace(layers=(), map_furniture=None)), None),
     }
     receipts = {}
+    # Make the revision graph independent of the checkout depth in CI.
+    repository = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repository)], check=True)
+    def commit(message):
+        subprocess.run(["git", "-c", "user.name=ALPHA", "-c", "user.email=alpha@example.invalid",
+                        "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-qm", message],
+                       cwd=repository, check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repository, text=True).strip()
+
+    baseline_head, candidate_head = commit("baseline"), commit("candidate")
     for index, mode in enumerate(modes):
         frames = {}
         for name, sites in fixtures.items():
@@ -156,13 +184,25 @@ def test_golden_accounting_refuses_missing_fixtures_and_legacy_pixel_changes(tmp
                 rgba = np.array([[[index * 30 if index == 2 else 0, 0, 0, 255]]], dtype=np.uint8)
                 Image.fromarray(rgba).save(path)
             frames[name] = {"seed": 65, "sites": sites, "sha256": tool._digest(path)}
-        receipt = {"mode": mode, "head": "fixture", "adapter": {"name": "fixture"}, "native_sha256": "fixture",
+        receipt = {"mode": mode, "head": baseline_head if mode == "baseline" else candidate_head,
+                   "adapter": {"name": "fixture"}, "native_sha256": "fixture",
                    "fixtures": fixtures, "frames": frames, "failures": {}, "complete": True}
         receipts[mode] = receipt
         tool._write_json(tmp_path / f"{mode}.json", receipt)
     tool.compare(tmp_path)
     result = json.loads((tmp_path / "comparison.json").read_text(encoding="utf-8"))
     assert result.keys() == fixtures.keys()
+    assert result["labels"]["baseline_revision"] == baseline_head
+    assert result["labels"]["candidate_revision"] == candidate_head
+    with pytest.raises(AssertionError, match="Unexpected baseline revision"):
+        tool.compare(tmp_path, repository, baseline_revision=candidate_head)
+    tool._write_json(tmp_path / "linear_light.json", dict(receipts["linear_light"], head=baseline_head))
+    with pytest.raises(AssertionError, match="Candidate revisions differ"):
+        tool.compare(tmp_path)
+    tool._write_json(tmp_path / "linear_light.json", dict(receipts["linear_light"], tracked_diff_sha256="changed"))
+    with pytest.raises(AssertionError, match="Candidate edits differ"):
+        tool.compare(tmp_path)
+    tool._write_json(tmp_path / "linear_light.json", receipts["linear_light"])
     assert result["labels"]["changed_pixels"] == 1
     assert result["png16"]["changed_pixels"] == result["png16"]["max_channel_delta"] == 1
     assert result["png16"]["bit_depth"] == 16
@@ -190,7 +230,7 @@ def test_golden_accounting_refuses_missing_fixtures_and_legacy_pixel_changes(tmp
         tool, "_committed_golden",
         lambda repo, name, revision: (name, (tmp_path / f"{name}-baseline.png").read_bytes()),
     )
-    tool.compare(tmp_path, ROOT)
+    tool.compare(tmp_path, repository, baseline_revision=baseline_head)
     result = json.loads((tmp_path / "comparison.json").read_text(encoding="utf-8"))
     assert result["labels"]["legacy_baseline_source"] == "committed_golden"
     assert result["labels"]["clean_render_failure"] == "fixture could not render"
@@ -198,7 +238,7 @@ def test_golden_accounting_refuses_missing_fixtures_and_legacy_pixel_changes(tmp
 
     (tmp_path / "labels-baseline.png").write_bytes((tmp_path / "labels-linear_light.png").read_bytes())
     with pytest.raises(SystemExit, match="Missing: \\['labels'\\]"):
-        tool.compare(tmp_path, ROOT)
+        tool.compare(tmp_path, repository)
 
     history = tmp_path / "historical"
     history.mkdir()
@@ -208,7 +248,7 @@ def test_golden_accounting_refuses_missing_fixtures_and_legacy_pixel_changes(tmp
     monkeypatch.setattr(tool, "_historical_receipt", lambda *_: {
         "head": "ancestor", "frames": {"labels": historical_frame},
     })
-    tool.compare(tmp_path, ROOT, historical_baseline=history)
+    tool.compare(tmp_path, repository, historical_baseline=history)
     result = json.loads((tmp_path / "comparison.json").read_text(encoding="utf-8"))
     assert result["labels"]["legacy_baseline_source"] == "historical_clean_render"
     assert result["labels"]["legacy_baseline_revision"] == "ancestor"
@@ -218,4 +258,4 @@ def test_golden_accounting_refuses_missing_fixtures_and_legacy_pixel_changes(tmp
     save_png(historical_png, replacement, compress_level=0)
     historical_frame["sha256"] = tool._digest(historical_png)
     with pytest.raises(SystemExit, match=r"Legacy mismatches: \['labels'\]"):
-        tool.compare(tmp_path, ROOT, historical_baseline=history)
+        tool.compare(tmp_path, repository, historical_baseline=history)

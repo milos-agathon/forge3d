@@ -1600,7 +1600,9 @@ def _compose_furniture(image: Any, recipe: Any) -> None:
     if furniture is None:
         return
     output = getattr(recipe, "output", None)
-    if getattr(output, "compositing_mode", "legacy") == "linear_light":
+    if isinstance(image, RgbaLayer):
+        _compose_furniture_layers(image, recipe, furniture)
+    elif getattr(output, "compositing_mode", "legacy") == "linear_light":
         working = _working_rgba(image)
         _compose_furniture_layers(working, recipe, furniture)
         image[...] = to_srgb8(working).data

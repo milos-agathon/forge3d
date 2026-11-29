@@ -77,6 +77,19 @@ def _working_data(layer: RgbaLayer) -> np.ndarray:
     return layer.data
 
 
+def display_working_layer(image: RgbaLayer | np.ndarray) -> RgbaLayer:
+    """Accept a retained display accumulator or a straight sRGB8 input."""
+    if isinstance(image, RgbaLayer):
+        _working_data(image)
+        return image
+    return to_linear_premultiplied(RgbaLayer(image, "srgb", "straight"))
+
+
+def display_result(layer: RgbaLayer, original: RgbaLayer | np.ndarray) -> RgbaLayer | np.ndarray:
+    """Keep float inputs in working space; byte callers own an encode boundary."""
+    return layer if isinstance(original, RgbaLayer) else to_srgb8(layer).data
+
+
 def over(source: RgbaLayer, destination: RgbaLayer) -> RgbaLayer:
     """Source-over of linear premultiplied samples, without quantization."""
     src = _working_data(source)
