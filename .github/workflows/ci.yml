@@ -176,6 +176,7 @@ jobs:
         run: |
           cargo fmt --check
           cargo forge3d-clippy
+          cargo check --locked --features resurgam-test-hooks
       - name: Build the development extension once
         run: maturin develop
       - name: Run focused CENSOR truth contracts
