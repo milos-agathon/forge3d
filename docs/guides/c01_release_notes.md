@@ -1,4 +1,4 @@
-# C01 release notes (unreleased)
+# C01 release notes
 
 Milos accepted these compatibility decisions on 2026-10-16.
 
@@ -20,4 +20,4 @@ MapScene keeps native MSAA at 1 and resolution scale at 1. `lighting.settings["c
 
 `output.samples` still controls offline accumulation. To choose a native MSAA setting or resolution scale, use `TerrainRenderParams` and the direct renderer. Native offline accumulation itself forces MSAA 1; requested 1/4 combinations are compatibility controls. Recipe-controlled sampling is deferred scope, requiring measured quality benefit and provenance support before introduction.
 
-The accepted building-output and frame-edge changes are settled. C01 remains partial for Milos's assessment of the prepared renders, F6 hardware-counter and exclusive-host qualification, and integration. Other adapters and backends remain unqualified. See [current validation](c01_material_validation.md) and [the changelog](../../CHANGELOG.md).
+C01 merged in PR #308, and Milos accepted the prepared renders for the owner assessment. F6 hardware-counter and exclusive-host qualification remains open. The physical render evidence covers NVIDIA Vulkan. [Owner assessment](c01_human_trial.md) · [Current validation](c01_material_validation.md) · [Changelog](../../CHANGELOG.md)

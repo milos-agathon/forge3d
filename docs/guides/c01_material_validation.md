@@ -1,9 +1,8 @@
 # C01 validation on current main
 
-The reviewed C01 integration is in [draft PR #308](https://github.com/milos-agathon/forge3d/pull/308).
-It is based on main `f80dba3d613af33290689e49b9de18b167e49988` and preserves
-the original candidate `4a251d086cf95df62274963a489c6af76fcca092` in its
-worktree. The isolated checkout retains the [validation receipts and commands](../../artifacts/c01/review/REPORT.md).
+C01 landed on main at `cf678e48a332e982c96db11ba747d7c913746c63`.
+The November 15 evidence below covers the earlier candidate
+`4a251d086cf95df62274963a489c6af76fcca092`. [PR #308](https://github.com/milos-agathon/forge3d/pull/308) · [Validation receipts and commands](../../artifacts/c01/review/REPORT.md)
 
 The November 15 validation covers mixed terrain and raster channels and
 native cloud and screen-space exports. On the original draft's RTX 3070/Vulkan
@@ -22,14 +21,19 @@ snow from the summit zone. The October 19 decision waived hands-on
 authoring and comparative effort for this step.
 [Owner assessment](c01_human_trial.md).
 
-C01 remains partial. F6 requires an exclusive-host timing run and measured
-pass-scoped hardware texture-fetch counts. The 23 signed shader-identity
-checks still fail against the existing certificates. The
-[certificate workflow](../../.github/workflows/certificate-refresh.yml)
-runs on protected `main` after an authorized integration. Completing
-that gate requires separately authorized signing, review and promotion
-of the certificates, and a passing rerun. Independent physical
-cross-backend qualification remains absent.
+F6 remains open for exclusive-host timing and measured pass-scoped hardware
+texture-fetch counts. The release owner kept this qualification open for
+1.53.0. The Windows RTX 3070 Vulkan host does not expose
+`VK_KHR_performance_query`, and a compatible counter profiler was unavailable.
+Independent physical cross-backend qualification remains absent.
+
+The 1.52.0 production certificates predate C01, VACUUM, CATEGORIA and ALPHA.
+The 1.53.0 rehearsal used the integrated native shaders and the camera fix
+from #342 on an NVIDIA GeForce RTX 3070 with Vulkan and driver 610.60. All 23
+canonical recipe pixel comparisons passed. All 23 old certificates then
+failed the fresh shader-identity comparison across 12 distinct module labels.
+The refresh uses the protected production signing workflow and preserves
+the existing pixel tolerances. [Camera fix](https://github.com/milos-agathon/forge3d/pull/342) · [Certificate workflow](../../.github/workflows/certificate-refresh.yml)
 
 The sections below retain historical runtimes, revisions and acceptance
 records.
