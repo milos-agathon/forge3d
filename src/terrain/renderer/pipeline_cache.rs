@@ -29,6 +29,8 @@ impl ForwardShader {
                 ("textureNumLevels(height_tex)", "1u"),
                 ("u_overlay.params3.w > ORBIS_GLOBE_FRAME_FLAG_OFFSET * 0.5", "false"),
                 ("u_overlay.params7.y > 0.5", "false"),
+                // FXC otherwise traces streamed feedback writes into later fragment derivatives.
+                ("u_overlay.params7.w > 1.5", "false"),
                 ("water_reflection_uniforms.optics.x > 0.5", "false"),
                 ("u32(u_overlay.params1.y + 0.5)", "0u"),
                 ("terrain_vt_uniforms.config0.x > 0u", "false"),
@@ -234,6 +236,7 @@ impl TerrainScene {
             && !is_clipmap_camera_mode(&params.camera_mode)
             && overlay.params3[3] <= super::upload::ORBIS_GLOBE_FRAME_FLAG_OFFSET * 0.5
             && overlay.params7[1] <= 0.5
+            && overlay.params7[3] <= 1.5
             && overlay.params1[1] == 0.0
             && overlay.params4[0] <= 0.5
             && !params.water_optics.physical
