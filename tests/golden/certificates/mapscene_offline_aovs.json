@@ -35,24 +35,24 @@
       "mesh_instanced.shadow_fallback_csm": 864,
       "mesh_instanced.shadow_fallback_maps": 4,
       "mesh_instanced.shadow_fallback_moments": 8,
-      "mesh_instanced_draw_uniforms": 122880,
-      "mesh_instanced_shadow_draw_uniforms": 122880,
+      "mesh_instanced_draw_uniforms": 131072,
+      "mesh_instanced_shadow_draw_uniforms": 131072,
       "mesh_instanced_terrain_fallback": 4,
       "mesh_instanced_terrain_uniforms": 32,
-      "mesh_instanced_uniforms": 240,
+      "mesh_instanced_uniforms": 256,
       "nephele.media.light_transmittance.fallback": 8,
       "nephele.media.tonemap.identity_lut": 32,
       "orbis.globe.background.uniform": 208,
       "orbis.globe.earth-texture": 4,
-      "src/terrain/renderer/constructor.rs:669": 4,
-      "src/terrain/renderer/constructor.rs:670": 1024,
-      "src/terrain/renderer/constructor.rs:671": 1,
-      "src/terrain/renderer/constructor.rs:672": 4,
-      "src/terrain/renderer/constructor.rs:673": 1048576,
-      "src/terrain/renderer/constructor.rs:674": 1048576,
-      "src/terrain/renderer/constructor.rs:679": 4,
-      "src/terrain/renderer/constructor.rs:684": 16,
-      "src/terrain/renderer/constructor.rs:685": 8,
+      "src/terrain/renderer/constructor.rs:673": 4,
+      "src/terrain/renderer/constructor.rs:674": 1024,
+      "src/terrain/renderer/constructor.rs:675": 1,
+      "src/terrain/renderer/constructor.rs:676": 4,
+      "src/terrain/renderer/constructor.rs:677": 1048576,
+      "src/terrain/renderer/constructor.rs:678": 1048576,
+      "src/terrain/renderer/constructor.rs:683": 4,
+      "src/terrain/renderer/constructor.rs:688": 16,
+      "src/terrain/renderer/constructor.rs:689": 8,
       "sun_vis.uniform_buffer": 64,
       "terrain.accumulation.texture_a": 294912,
       "terrain.accumulation.texture_b": 294912,
@@ -61,6 +61,7 @@
       "terrain.aov.albedo": 49152,
       "terrain.aov.depth": 49152,
       "terrain.aov.normal": 49152,
+      "terrain.categorical.ids": 4,
       "terrain.depth.render_target": 24576,
       "terrain.detail_normal_fallback": 4,
       "terrain.fog.uniform_buffer": 128,
@@ -92,7 +93,7 @@
       "terrain.offline.tonemap.uniforms": 32,
       "terrain.offline.tonemapped": 24576,
       "terrain.offline.uniform_buffer": 176,
-      "terrain.overlay_buffer": 128,
+      "terrain.overlay_buffer": 144,
       "terrain.probes.grid_uniform_buffer": 48,
       "terrain.probes.ssbo": 144,
       "terrain.reflection_probes.fallback_texture": 48,
@@ -117,7 +118,7 @@
       "vt_page_table_fallback": 64,
       "vt_uniforms": 160
     },
-    "peak_device_local_bytes": 505810130,
+    "peak_device_local_bytes": 505826550,
     "peak_host_visible_bytes": 49152
   },
   "capabilities": {
@@ -156,8 +157,8 @@
   },
   "degradations": [],
   "engine": {
-    "git_sha": "569c5a85d9cd",
-    "version": "1.52.0",
+    "git_sha": "fd2a491eb330",
+    "version": "1.53.0",
     "wgsl_module_hashes": {
       "ibl.precompute.shader.brdf": "1ae542caaac04a941c211ec924c0072a3110cbff03aff23e140ea9305ba8dc75",
       "ibl.precompute.shader.equirect": "c77440fdaca6bb421e6775d86cb0be2f7cb3638e103de07121027e338c2a9772",
@@ -167,14 +168,14 @@
       "terrain.offline.depth_extract.pipeline": "fec684f93ab3a539cc4cc6bf80a69e7d3c0640a1267a9c92143357965ca6af0d",
       "terrain.offline.resolve.pipeline": "d2367288470929cc76d87081dc0d30617ecafd4c7a4b094edcbc797a8ac00f62",
       "terrain.offline.tonemap.pipeline": "621a5f156ac352a671a78e65d7599e5ef974efdc8426829f8975d16af668fe7a",
-      "terrain.shadow_depth.shader": "a64a0899cf40592f95068b62ffbd40212d8f8440d11ef6a3aa1c8682ea943eed",
-      "terrain_pbr_pom.aov.shader": "941738c85ff6b20864cf35dee4389a16b49ced3ecf33e069c7d3f6febc6e5eaa"
+      "terrain.shadow_depth.shader": "6648029f1bdab2554965f3c063ec4095aa61465db07159ddf62a5686c02b83e7",
+      "terrain_pbr_pom.aov.shader": "b55cb8d2edc36c8086651187a9322ca9f1b044529785ca8b53632210adae6d7d"
     }
   },
   "passes": [
     {
       "draw_calls": 4,
-      "gpu_ms": 3.659775972366333,
+      "gpu_ms": 14.575615882873535,
       "label": "terrain.offline.accumulate_batch"
     },
     {
@@ -187,7 +188,7 @@
   "signature": {
     "alg": "ed25519",
     "pubkey": "293714d07f70116c88cea0db72023726047d3de56cb4f3f6964305937952f46e",
-    "sig": "4a20153e624c713031b526a3a8ae47be154b5fd32e2e45d110b29e72d2dbcb2f46332243b29871367debba26ac667e40d155f01d1c16fbeca88657ca3fca7e0b",
+    "sig": "129df2068682f1e23e0e842941f91587386e3c3841d45f8e041e15c83eb6a2de60b7fb1c6ff6dc66dc2dc06db7bbb89090da24ba142a9bfea375659c062d0a0d",
     "signed_fields": [
       "adapter",
       "allocations",

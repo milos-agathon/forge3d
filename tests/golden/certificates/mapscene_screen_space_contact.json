@@ -42,27 +42,27 @@
       "ibl.irradiance.cubemap": 3145728,
       "ibl.prefilter.uniforms": 48,
       "ibl.specular.cubemap": 16776192,
-      "mesh_instanced_draw_uniforms": 122880,
-      "mesh_instanced_shadow_draw_uniforms": 122880,
+      "mesh_instanced_draw_uniforms": 131072,
+      "mesh_instanced_shadow_draw_uniforms": 131072,
       "mesh_instanced_terrain_fallback": 4,
       "mesh_instanced_terrain_uniforms": 32,
-      "mesh_instanced_uniforms": 240,
+      "mesh_instanced_uniforms": 256,
       "nephele.media.light_transmittance.fallback": 8,
       "nephele.media.tonemap.identity_lut": 32,
       "orbis.globe.background.uniform": 208,
       "orbis.globe.earth-texture": 4,
       "p5.hzb.params": 4,
       "p5.hzb.pyramid": 60044,
-      "src/terrain/renderer/constructor.rs:669": 4,
-      "src/terrain/renderer/constructor.rs:670": 1024,
-      "src/terrain/renderer/constructor.rs:671": 1,
-      "src/terrain/renderer/constructor.rs:672": 4,
-      "src/terrain/renderer/constructor.rs:673": 1048576,
-      "src/terrain/renderer/constructor.rs:674": 1048576,
-      "src/terrain/renderer/constructor.rs:679": 4,
-      "src/terrain/renderer/constructor.rs:684": 16,
-      "src/terrain/renderer/constructor.rs:685": 8,
-      "src/terrain/scatter.rs:1152": 16384,
+      "src/terrain/renderer/constructor.rs:673": 4,
+      "src/terrain/renderer/constructor.rs:674": 1024,
+      "src/terrain/renderer/constructor.rs:675": 1,
+      "src/terrain/renderer/constructor.rs:676": 4,
+      "src/terrain/renderer/constructor.rs:677": 1048576,
+      "src/terrain/renderer/constructor.rs:678": 1048576,
+      "src/terrain/renderer/constructor.rs:683": 4,
+      "src/terrain/renderer/constructor.rs:688": 16,
+      "src/terrain/renderer/constructor.rs:689": 8,
+      "src/terrain/scatter.rs:1156": 16384,
       "ssao.blur.settings": 16,
       "ssao.comp.uniform": 16,
       "ssao.settings.staging": 40,
@@ -94,6 +94,7 @@
       "taa.settings": 32,
       "terrain.aether.scattering.fallback": 8,
       "terrain.ao_debug_fallback": 4,
+      "terrain.categorical.ids": 4,
       "terrain.depth.render_target": 45056,
       "terrain.fog.uniform_buffer": 128,
       "terrain.height-page-table.disabled": 96,
@@ -111,7 +112,7 @@
       "terrain.noop_shadow.maps": 4,
       "terrain.noop_shadow.moments": 8,
       "terrain.offline.tonemap.uniforms": 32,
-      "terrain.overlay_buffer": 128,
+      "terrain.overlay_buffer": 144,
       "terrain.probes.grid_uniform_buffer": 48,
       "terrain.probes.ssbo": 144,
       "terrain.reflection_probes.fallback_texture": 48,
@@ -134,7 +135,7 @@
       "vt_page_table_fallback": 64,
       "vt_uniforms": 160
     },
-    "peak_device_local_bytes": 52778146,
+    "peak_device_local_bytes": 52794566,
     "peak_host_visible_bytes": 1024
   },
   "capabilities": {
@@ -173,18 +174,18 @@
   },
   "degradations": [],
   "engine": {
-    "git_sha": "569c5a85d9cd",
-    "version": "1.52.0",
+    "git_sha": "fd2a491eb330",
+    "version": "1.53.0",
     "wgsl_module_hashes": {
       "concordia.ao_filter.shader": "b78182a96a1e3913a29f7d6af1baf83a00b1ccceee6109b6c67cfc6a3e08c8ad",
       "concordia.compose.shader": "7a4be4fae4608d5bf09c510aa59c6314536e68e88f0123a771d3ce5a8da9c462",
-      "concordia.geometry.shader": "50eaecb2e594e1df4e928d88796fe45e0d8bf08dfad979510a31b53e7945920e",
+      "concordia.geometry.shader": "11bf5bda4106474b400d39ff704288a811636599fafba1f6dda305f542411d20",
       "concordia.gtao.shader": "a17a39c8baf66585c6d892574488a81cb0bc8a100263da51fe53008713589ed0",
       "concordia.hzb.shader": "2f04dffe097070463bad16139fb185f7383135dabdb67f2aa37285be69f3e990",
-      "concordia.scatter.shader": "4cf71b6e2eb469aab514f6596f6d4c55e277e7f23ada5ac2fd5c8370b13195b1",
+      "concordia.scatter.shader": "2657a6668a0cb1a2104106f991eda8dbdd434e02b02af963952614840403f32b",
       "concordia.taa.shader": "59e5f02dc3e1d9cd81ea10076170c4cc36179e8fa22a36efaa0d81e5ed6cd925",
       "terrain.offline.tonemap.pipeline": "621a5f156ac352a671a78e65d7599e5ef974efdc8426829f8975d16af668fe7a",
-      "terrain.shadow_depth.shader": "a64a0899cf40592f95068b62ffbd40212d8f8440d11ef6a3aa1c8682ea943eed"
+      "terrain.shadow_depth.shader": "6648029f1bdab2554965f3c063ec4095aa61465db07159ddf62a5686c02b83e7"
     }
   },
   "inputs": {
@@ -197,62 +198,62 @@
   "passes": [
     {
       "draw_calls": 0,
-      "gpu_ms": 0.0030720001086592674,
+      "gpu_ms": 0.005119999870657921,
       "label": "concordia.resources"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.8806399703025818,
+      "gpu_ms": 3.432447910308838,
       "label": "concordia.shadows"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 1.6250879764556885,
+      "gpu_ms": 4.5004801750183105,
       "label": "concordia.geometry"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.002047999994829297,
+      "gpu_ms": 0.0030720001086592674,
       "label": "terrain.sky"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 1.5503360033035278,
+      "gpu_ms": 4.385791778564453,
       "label": "terrain.main"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.1669120043516159,
+      "gpu_ms": 0.3543039858341217,
       "label": "concordia.depth_pyramid"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.15667200088500977,
+      "gpu_ms": 0.3266560137271881,
       "label": "concordia.ao"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.13312000036239624,
+      "gpu_ms": 0.27852800488471985,
       "label": "p5.ssao"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.15667200088500977,
+      "gpu_ms": 0.317440003156662,
       "label": "concordia.ssgi"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.13414399325847626,
+      "gpu_ms": 0.27852800488471985,
       "label": "p5.ssgi"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.025599999353289604,
+      "gpu_ms": 0.04710400104522705,
       "label": "concordia.temporal"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.021503999829292297,
+      "gpu_ms": 0.04198399931192398,
       "label": "concordia.output_transform"
     }
   ],
@@ -260,7 +261,7 @@
   "signature": {
     "alg": "ed25519",
     "pubkey": "293714d07f70116c88cea0db72023726047d3de56cb4f3f6964305937952f46e",
-    "sig": "3355658165102e74168bef2fe1a306bfb65ed7cc39c08a24f377cc90b9f929a876205f1e7549bf5baf5c8a4a68c123c48f4bb9a7b4815eff79b0929ca55fa704",
+    "sig": "aedc8c0b69d07a83ec22bd92bbd40dbbc46b1bed93e3ea89597161e634f801a1414f417ca8f8d72f8735b1cac98f8102ff3b73dd79502103b46edace7193f104",
     "signed_fields": [
       "adapter",
       "allocations",
