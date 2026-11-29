@@ -358,21 +358,28 @@ pub(crate) fn height_ao_source() -> Result<String> {
     let tex_size = vec2<f32>(u_ao.params2.z, u_ao.params2.w);
     let pixel = vec2<i32>(uv * tex_size);
     let clamped_pixel = clamp(pixel, vec2<i32>(0), vec2<i32>(tex_size) - vec2<i32>(1));
-    let h = textureLoad(height_tex, clamped_pixel, 0).r;
+    let h = textureLoad(height_tex, clamped_pixel, 0).rg;
     // Height textures store raw elevation values. Convert them to the same
     // scene-space Y used by the terrain render path: (h - height_min) * z_scale.
-    return (h - u_ao.params1.w) * u_ao.params1.z;
+    return vec2<f32>((h.x - u_ao.params1.w) * u_ao.params1.z, h.y);
 "###,
-        r###"    // R32Float is unfilterable. Match the continuous DEM surface explicitly
-    // instead of introducing nearest-texel steps into its horizon.
+        r###"    // Match the continuous DEM surface and preserve VACUUM's valid support.
     let dims = vec2<i32>(textureDimensions(height_tex));
     let coordinate = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(dims-vec2<i32>(1));
     let base = vec2<i32>(floor(coordinate));
     let next = min(base+vec2<i32>(1), dims-vec2<i32>(1));
     let t = fract(coordinate);
-    let a = mix(textureLoad(height_tex,base,0).r,textureLoad(height_tex,vec2<i32>(next.x,base.y),0).r,t.x);
-    let b = mix(textureLoad(height_tex,vec2<i32>(base.x,next.y),0).r,textureLoad(height_tex,next,0).r,t.x);
-    return (mix(a,b,t.y)-u_ao.params1.w)*u_ao.params1.z;
+    let h00 = textureLoad(height_tex,base,0).rg;
+    let h10 = textureLoad(height_tex,vec2<i32>(next.x,base.y),0).rg;
+    let h01 = textureLoad(height_tex,vec2<i32>(base.x,next.y),0).rg;
+    let h11 = textureLoad(height_tex,next,0).rg;
+    if (any(vec4<f32>(h00.y,h10.y,h01.y,h11.y) > vec4<f32>(0.5))) {
+        let h = height_footprint(h00,h10,h01,h11,t);
+        return vec2<f32>((h.x-u_ao.params1.w)*u_ao.params1.z,select(0.0,1.0,h.y < 0.5));
+    }
+    let a = mix(h00.x,h10.x,t.x);
+    let b = mix(h01.x,h11.x,t.x);
+    return vec2<f32>((mix(a,b,t.y)-u_ao.params1.w)*u_ao.params1.z,0.0);
 "###,
     )?;
     source = replace_once(
@@ -404,7 +411,9 @@ pub(crate) fn height_ao_source() -> Result<String> {
                 break;
             }
             
-            let sample_height = sample_height(sample_uv);
+            let tap = sample_height(sample_uv);
+            if (tap.y > 0.5) { continue; }
+            let sample_height = tap.x;
             let height_diff = sample_height - center_height;
             let horizontal_dist = length((sample_uv - center_uv) * world_extent);
             
@@ -418,9 +427,13 @@ pub(crate) fn height_ao_source() -> Result<String> {
     let texel = vec2<f32>(1.0)/max(u_ao.params2.zw-vec2<f32>(1.0),vec2<f32>(1.0));
     let low_uv=max(center_uv-texel,vec2<f32>(0.0));
     let high_uv=min(center_uv+texel,vec2<f32>(1.0));
-    let dx=(sample_height(vec2<f32>(high_uv.x,center_uv.y))-sample_height(vec2<f32>(low_uv.x,center_uv.y)))
+    let low_x=sample_height(vec2<f32>(low_uv.x,center_uv.y));
+    let high_x=sample_height(vec2<f32>(high_uv.x,center_uv.y));
+    let low_y=sample_height(vec2<f32>(center_uv.x,low_uv.y));
+    let high_y=sample_height(vec2<f32>(center_uv.x,high_uv.y));
+    let dx=(select(center_height,high_x.x,high_x.y <= 0.5)-select(center_height,low_x.x,low_x.y <= 0.5))
         /((high_uv.x-low_uv.x)*world_extent.x);
-    let dy=(sample_height(vec2<f32>(center_uv.x,high_uv.y))-sample_height(vec2<f32>(center_uv.x,low_uv.y)))
+    let dy=(select(center_height,high_y.x,high_y.y <= 0.5)-select(center_height,low_y.x,low_y.y <= 0.5))
         /((high_uv.y-low_uv.y)*world_extent.y);
     let normal = normalize(vec3<f32>(-dx,-dy,1.0));
     var visibility = 0.0;
@@ -432,7 +445,9 @@ pub(crate) fn height_ao_source() -> Result<String> {
             let distance=u_ao.params0.z*f32(step)/f32(steps);
             let sample_uv=center_uv+direction*distance/world_extent;
             if (any(sample_uv<vec2<f32>(0.0)) || any(sample_uv>vec2<f32>(1.0))) { break; }
-            horizon=max(horizon,atan2(sample_height(sample_uv)-center_height,distance));
+            let tap=sample_height(sample_uv);
+            if (tap.y > 0.5) { continue; }
+            horizon=max(horizon,atan2(tap.x-center_height,distance));
 "###,
     )?;
     source = replace_once(
@@ -478,6 +493,10 @@ pub(crate) fn height_ao_source() -> Result<String> {
         r###"    let final_ao = clamp(mix(1.0, ao, strength),0.0,1.0);
 "###,
     )?;
+    source.push('\n');
+    source.push_str(include_str!("../../../shaders/includes/determinism.wgsl"));
+    source.push('\n');
+    source.push_str(include_str!("../../../shaders/includes/masked_height.wgsl"));
     Ok(source)
 }
 
