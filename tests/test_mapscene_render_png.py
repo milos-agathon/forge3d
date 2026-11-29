@@ -2029,6 +2029,7 @@ def test_render_records_offline_samples_and_writes_aovs(tmp_path, monkeypatch):
     assert render_metadata.pop("timing_source") == "python_perf_counter"
     assert render_metadata == {
         "samples_used": 3,
+        "compositing_mode": "legacy",
         "target_samples": 3,
         "denoiser_used": "atrous",
         "aov_paths": {
