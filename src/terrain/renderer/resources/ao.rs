@@ -1,5 +1,6 @@
 use super::*;
 use crate::core::resource_tracker::tracked_create_texture;
+use sha2::{Digest, Sha256};
 
 impl TerrainScene {
     pub fn light_debug_info(&self) -> PyResult<String> {
@@ -20,6 +21,17 @@ impl TerrainScene {
         height: u32,
         heightmap_data: &[f32],
     ) -> Result<()> {
+        // The optional terrain_data_revision is a probe hint. AO depends on
+        // the actual samples after nodata filtering, including in-place edits.
+        let height_digest: [u8; 32] =
+            Sha256::digest(bytemuck::cast_slice::<f32, u8>(heightmap_data)).into();
+        if self.coarse_ao.as_ref().is_some_and(|ao| {
+            ao.texture.width() == width
+                && ao.texture.height() == height
+                && ao.height_digest == height_digest
+        }) {
+            return Ok(());
+        }
         let mut ao_data = vec![1.0f32; (width * height) as usize];
         let sample_radius = 8i32;
         let height_scale = 10.0f32;
@@ -111,12 +123,15 @@ impl TerrainScene {
             width, height
         );
 
-        self.coarse_ao_texture = Some(coarse_ao_texture);
-        self.coarse_ao_view = Some(coarse_ao_view);
+        self.coarse_ao = Some(CoarseAo {
+            height_digest,
+            texture: coarse_ao_texture,
+            view: coarse_ao_view,
+        });
         Ok(())
     }
 
     pub fn coarse_ao_view(&self) -> Option<&wgpu::TextureView> {
-        self.coarse_ao_view.as_ref()
+        self.coarse_ao.as_ref().map(|ao| &ao.view)
     }
 }
