@@ -98,6 +98,7 @@ impl TerrainScene {
         effective_msaa: u32,
         needs_clipmap: bool,
         color_format: wgpu::TextureFormat,
+        engraving: bool,
     ) -> Result<()> {
         let mut pipeline_cache = self
             .pipeline
@@ -105,6 +106,7 @@ impl TerrainScene {
             .map_err(|_| anyhow!("TerrainRenderer pipeline mutex poisoned"))?;
         if pipeline_cache.sample_count != effective_msaa
             || pipeline_cache.color_format != color_format
+            || pipeline_cache.engraving != engraving
         {
             let light_buffer = self
                 .light_buffer
@@ -121,6 +123,7 @@ impl TerrainScene {
                 &self.material_layer_bind_group_layout,
                 color_format,
                 effective_msaa,
+                engraving,
             )?;
             // Invalidate so the clipmap variant is rebuilt at the new sample
             // count on next use.
@@ -128,6 +131,7 @@ impl TerrainScene {
             pipeline_cache.visibility_write_pipeline = None;
             pipeline_cache.visibility_resolve_pipeline = None;
             pipeline_cache.sample_count = effective_msaa;
+            pipeline_cache.engraving = engraving;
             pipeline_cache.color_format = color_format;
         }
         if needs_clipmap && pipeline_cache.clipmap_pipeline.is_none() {
@@ -146,6 +150,7 @@ impl TerrainScene {
                 &self.material_layer_bind_group_layout,
                 color_format,
                 effective_msaa,
+                engraving,
             )?);
         }
         #[cfg(feature = "enable-globe")]
@@ -211,7 +216,8 @@ impl TerrainScene {
                     &self.material_layer_bind_group_layout,
                     &self.visibility_resolve_bind_group_layout,
                     color_format,
-                ));
+                    engraving,
+                )?);
         }
         Ok(())
     }

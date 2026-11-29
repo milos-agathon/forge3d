@@ -115,6 +115,7 @@ def _render_scene(
     albedo_mode: str = "colormap",
     colormap_strength: float = 1.0,
     pom: PomSettings | None = None,
+    terrain_shading_model: str = "stylized",
 ) -> np.ndarray:
     pom_settings = pom or PomSettings(False, "Occlusion", 0.0, 1, 1, 0, False, False)
     params = make_terrain_params_config(
@@ -136,6 +137,7 @@ def _render_scene(
         cam_theta_deg=cam_theta_deg,
         fov_y_deg=54.0,
         camera_mode="screen",
+        terrain_shading_model=terrain_shading_model,
         overlays=[overlay],
         pom=pom_settings,
         reflection=reflection,
@@ -397,3 +399,15 @@ def test_physical_constant_albedo_preserves_linear_units_and_isolates_cache(terr
         assert np.all(np.abs(pixels - expected[model]) <= tolerance), (model, pixels.min(0), pixels.max(0))
         observations.append(albedo)
     np.testing.assert_array_equal(observations[0], observations[2])
+
+
+def test_engraving_uses_an_opt_in_terrain_pipeline(terrain_golden_env):
+    renderer, material, ibl, heightmap, overlay, _ = terrain_golden_env
+    inputs = renderer, material, ibl, heightmap, overlay
+    plain = _render_scene(*inputs)
+    engraved = _render_scene(*inputs, terrain_shading_model="engraving")
+    plain_again = _render_scene(*inputs)
+
+    assert np.any(plain[..., :3] != engraved[..., :3])
+    np.testing.assert_array_equal(plain[..., 3], engraved[..., 3])
+    np.testing.assert_array_equal(plain, plain_again)

@@ -1,0 +1,27 @@
+[module]
+path = "src/shaders/includes/terrain_engraving.wgsl"
+owner = "render-quality"
+expiry = "2027-01-17"
+
+# The nine-cell gather keeps the centre delta within 1.8 on each axis.
+# The largest mark half-length is 0.73. When detailed marks are active the
+# pixel radius is at most 0.85. Verify that the area-normalization division
+# stays finite. Without correlations, the verifier encloses the numerator
+# by 2 * (4 + 0.85) and the denominator below by 2 * 0.0001. Rounding the
+# resulting float interval up to the next integer gives 48501.
+[[entry]]
+name = "hachure_interval"
+proof_status = "proven"
+inputs = ["value:distance:-4:4", "value:half_width:0:0.73", "value:radius:0:0.85"]
+outputs = ["return:0:48501"]
+invariants = []
+
+# The native light normalization floors its denominator at 0.001. The
+# 40 m atlas grid's 186–4796 m height range and 1.45 lighting exaggeration
+# bound even one-sided gradient samples below 240 in slope magnitude.
+[[entry]]
+name = "hachure_darkness"
+proof_status = "proven"
+inputs = ["value:direct:0:1000", "value:slope:0:240"]
+outputs = ["return:0:1"]
+invariants = []

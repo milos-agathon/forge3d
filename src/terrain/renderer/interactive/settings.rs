@@ -48,6 +48,7 @@ impl ConcordiaFrame {
         params: &crate::terrain::render_params::TerrainRenderParams,
     ) -> bool {
         self.settings_key == settings_key(params)
+            && self.engraving == (params.terrain_shading_model == "engraving")
     }
 
     pub(super) fn configure_clouds(

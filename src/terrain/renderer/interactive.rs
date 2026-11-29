@@ -68,6 +68,7 @@ pub(super) struct ConcordiaFrame {
     pub(super) surface_kind_view: wgpu::TextureView,
     pub(super) effects: ScreenSpaceEffectsManager,
     pub(super) geometry_pipeline: wgpu::RenderPipeline,
+    pub(super) engraving: bool,
     pub(super) frame_layout: wgpu::BindGroupLayout,
     pub(super) frame_bind_group: wgpu::BindGroup,
     frame_uniform: TrackedBuffer,
@@ -475,6 +476,7 @@ impl ConcordiaFrame {
         );
         let white_view = white.create_view(&Default::default());
         Ok(Self {
+            engraving: params.terrain_shading_model == "engraving",
             settings_key: settings::key(params),
             height_ao_active: params.decoded().height_ao.enabled,
             height_ao_pipeline: {

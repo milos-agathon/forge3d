@@ -261,6 +261,27 @@ const PROVEN_TARGETS: &[Target] = &[
         kind: "lemma",
     },
     Target {
+        module: "terrain_engraving",
+        path: "src/shaders/includes/terrain_engraving.wgsl",
+        entry: "hachure_interval",
+        contract: "shaders/contracts/terrain_engraving.toml",
+        kind: "lemma",
+    },
+    Target {
+        module: "terrain_engraving_material",
+        path: "src/shaders/includes/terrain_engraving_material.wgsl",
+        entry: "terrain_engraving_sun_visibility",
+        contract: "shaders/contracts/terrain_engraving_material.toml",
+        kind: "lemma",
+    },
+    Target {
+        module: "terrain_engraving",
+        path: "src/shaders/includes/terrain_engraving.wgsl",
+        entry: "hachure_darkness",
+        contract: "shaders/contracts/terrain_engraving.toml",
+        kind: "lemma",
+    },
+    Target {
         module: "line_aa",
         path: "src/shaders/line_aa.wgsl",
         entry: "fs_main",
@@ -597,6 +618,12 @@ fn load_target_source(target: Target) -> anyhow::Result<String> {
         "terrain_categorical_history" => {
             crate::shader_sources::with_terrain_categorical_history(crate::shader_sources::terrain())
         }
+        "terrain_engraving" => {
+            Ok(include_str!("../shaders/includes/terrain_engraving.wgsl").to_owned())
+        }
+        "terrain_engraving_material" => {
+            crate::shader_sources::with_terrain_engraving(crate::shader_sources::terrain(), true)
+        }
         "tonemap_common" => Ok(format!(
             "{}\n{}",
             include_str!("../shaders/includes/determinism.wgsl"),
@@ -670,6 +697,12 @@ fn embedded_contract(path: &str) -> Option<&'static str> {
         }
         "shaders/contracts/terrain_categorical_history.toml" => {
             include_str!("../../shaders/contracts/terrain_categorical_history.toml")
+        }
+        "shaders/contracts/terrain_engraving.toml" => {
+            include_str!("../../shaders/contracts/terrain_engraving.toml")
+        }
+        "shaders/contracts/terrain_engraving_material.toml" => {
+            include_str!("../../shaders/contracts/terrain_engraving_material.toml")
         }
         "shaders/contracts/tonemap_common.toml" => {
             include_str!("../../shaders/contracts/tonemap_common.toml")
@@ -1532,6 +1565,27 @@ mod tests {
             .alarms
             .iter()
             .any(|alarm| alarm.kind == "possible_nan_or_inf"));
+    }
+
+    #[test]
+    fn terrain_engraving_shader_contracts_cover_registered_modules() {
+        for target in PROVEN_TARGETS
+            .iter()
+            .copied()
+            .filter(|target| target.module.starts_with("terrain_engraving"))
+        {
+            let verdict = verify_target(target, None).unwrap();
+            assert_eq!(verdict.proof_status, "proven", "{:#?}", verdict.alarms);
+        }
+        let registered = registered_wgsl_modules().unwrap();
+        let proofs = PROVEN_TARGETS.iter().map(|target| target.path.to_string()).collect();
+        let ledger = contract::parse_ledger(embedded_ledger())
+            .unwrap()
+            .into_iter()
+            .map(|row| row.path)
+            .collect();
+        let missing = validate_ledger_coverage(&registered, &proofs, &ledger).unwrap();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]

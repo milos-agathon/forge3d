@@ -236,10 +236,10 @@ pub(super) fn parse_core_params(params: &Bound<'_, PyAny>) -> PyResult<CoreTerra
     };
     if !matches!(
         terrain_shading_model.as_str(),
-        "stylized" | "lambert_physical"
+        "stylized" | "lambert_physical" | "engraving"
     ) {
         return Err(PyValueError::new_err(
-            "terrain_shading_model must be one of 'stylized' or 'lambert_physical'",
+            "terrain_shading_model must be one of 'stylized', 'lambert_physical', or 'engraving'",
         ));
     }
     let vt_store_path = match params.getattr("vt_store").ok() {

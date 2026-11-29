@@ -153,6 +153,7 @@ pub struct TerrainScene {
     /// source-id target (rebuilt when this toggles, like sample count).
     pub(super) aov_pipeline_source_id: Mutex<bool>,
     pub(super) aov_pipeline_categorical_history: Mutex<bool>,
+    pub(super) aov_pipeline_engraving: Mutex<bool>,
     /// BOP-P2-02: whether the cached AOV pipeline consumes the indexed
     /// clipmap vertex stream (rebuilt when this toggles, like sample count).
     pub(super) aov_pipeline_clipmap: Mutex<bool>,
@@ -324,6 +325,7 @@ pub(super) struct OverlayBinding {
 
 pub(super) struct PipelineCache {
     pub(super) sample_count: u32,
+    pub(super) engraving: bool,
     pub(super) color_format: wgpu::TextureFormat,
     pub(super) pipeline: wgpu::RenderPipeline,
     pub(super) clipmap_pipeline: Option<wgpu::RenderPipeline>,

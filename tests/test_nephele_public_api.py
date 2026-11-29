@@ -279,7 +279,7 @@ def test_native_terrain_params_media_roundtrip_returns_public_wrapper() -> None:
     ]
 
 
-@pytest.mark.parametrize("model", ["stylized", "lambert_physical"])
+@pytest.mark.parametrize("model", ["stylized", "lambert_physical", "engraving"])
 def test_terrain_shading_model_roundtrip_is_independent_of_media(model: str) -> None:
     for medium in (None, Medium((0.1, 0.2, 0.3), (0.4, 0.5, 0.6))):
         config = make_terrain_params_config(
@@ -386,7 +386,7 @@ def test_media_public_inventory_stubs_and_aov_methods_are_complete() -> None:
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
     }
     assert realtime_types == {
-        "terrain_shading_model": "Literal['stylized', 'lambert_physical']",
+        "terrain_shading_model": "Literal['stylized', 'lambert_physical', 'engraving']",
         "sun_transmittance_method": "str",
         "sun_transmittance_bias": "str",
         "sun_transmittance_max_segment_length": "float | None",

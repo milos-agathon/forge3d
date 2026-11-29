@@ -567,6 +567,7 @@ impl TerrainScene {
             false,
             is_clipmap_camera_mode(&offline_params.camera_mode),
             false,
+            offline_params.terrain_shading_model == "engraving",
         )?;
         let hdr_background_blit_pipeline = Self::create_depth_blit_pipeline(
             self.device.as_ref(),
@@ -1227,7 +1228,10 @@ impl TerrainScene {
             occlusion_query_set: None,
         });
 
-        crate::core::shader_registry::record_shader_use("terrain_pbr_pom.aov.shader");
+        crate::core::shader_registry::record_shader_use(&crate::shader_sources::terrain_style_label(
+            "terrain_pbr_pom.aov.shader",
+            params.terrain_shading_model == "engraving",
+        ));
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.set_bind_group(1, light_bind_group, &[]);

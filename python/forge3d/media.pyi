@@ -22,7 +22,7 @@ class ReferenceMediaDiagnostics(TypedDict):
     energy_accounting_residual: float | None
 
 class RealtimeMediaDiagnostics(ReferenceMediaDiagnostics):
-    terrain_shading_model: Literal["stylized", "lambert_physical"]
+    terrain_shading_model: Literal["stylized", "lambert_physical", "engraving"]
     sun_transmittance_method: str
     sun_transmittance_bias: str
     sun_transmittance_max_segment_length: float | None
