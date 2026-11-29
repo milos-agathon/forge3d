@@ -241,12 +241,9 @@ jobs:
         id: physical-test-routing
         if: inputs.test_mode == 'full' && !inputs.physical_windows_gpu
         shell: python
-        env:
-          PYTHONPATH: ${{ github.workspace }}
         run: |
           import os
           from pathlib import Path
-          from scripts.ci_required_nvidia_python import REQUIRED_CASES
 
           cinema = "tests/test_cinema_solver.py"
           mapscene = (
@@ -256,9 +253,8 @@ jobs:
               "tests/test_mapscene_render_png.py",
               "tests/test_mapscene_screen_space_settings.py",
           )
-          nvidia = tuple(REQUIRED_CASES) if os.environ["RUNNER_OS"] in ("Linux", "macOS") else ()
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-              args = " ".join(f"--deselect={path}" for path in (cinema, *mapscene, *nvidia))
+              args = " ".join(f"--deselect={path}" for path in (cinema, *mapscene))
               print(f"args={args}", file=output)
 
           reasons = (
@@ -269,10 +265,25 @@ jobs:
               for reason in reasons:
                   print("::notice::" + reason)
                   print(reason, file=summary)
-              if nvidia:
-                  reason = f"{sum(REQUIRED_CASES.values())} physical Python cases run in the required NVIDIA Vulkan job with unchanged assertions and zero skips."
-                  print("::notice::" + reason)
-                  print(reason, file=summary)
+
+      - name: Route approved NVIDIA-only Python cases on hosted Linux and macOS
+        id: approved-nvidia-routing
+        if: inputs.test_mode == 'full' && !inputs.physical_windows_gpu && (runner.os == 'Linux' || runner.os == 'macOS')
+        shell: python
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          import os
+          from pathlib import Path
+          from scripts.ci_required_nvidia_python import REQUIRED_CASES
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              args = " ".join(f"--deselect={path}" for path in REQUIRED_CASES)
+              print(f"args={args}", file=output)
+          reason = f"{sum(REQUIRED_CASES.values())} physical Python cases run in the required NVIDIA Vulkan job with unchanged assertions and zero skips."
+          print("::notice::" + reason)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              print(reason, file=summary)
 
       - name: Run full default Python lane
         if: inputs.test_mode == 'full'
@@ -282,6 +293,7 @@ jobs:
           python scripts/ci_pytest_lane.py --profile full -v --tb=short
           --durations=30 -rs --junitxml=python-full-junit.xml
           ${{ steps.physical-test-routing.outputs.args }}
+          ${{ steps.approved-nvidia-routing.outputs.args }}
           ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}
           ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0}', matrix.shard) || '' }}
 
