@@ -334,6 +334,8 @@ def publication_plate(frame, inset, date, legend):
 
 
 def publish(root, *, revised=False):
+    from forge3d._png import save_pillow_image
+
     started = time.perf_counter()
     directory = root / "prepared"
     declared = json.loads((directory / "sources.json").read_text())
@@ -354,7 +356,7 @@ def publish(root, *, revised=False):
         first, load(directory, date), load(directory, date + "-mask"), edges
     )
     inset = Image.fromarray(palette[ids]).resize((280, 280), Image.Resampling.NEAREST)
-    inset.save(output / "reference-inset.png")
+    save_pillow_image(inset, output / "reference-inset.png", colour="srgb")
     timings = {
         "setup_seconds": time.perf_counter() - started,
         "native_seconds": 0.0,
@@ -392,9 +394,7 @@ def publish(root, *, revised=False):
         )
         started = time.perf_counter()
         with Image.open(target) as image:
-            publication_plate(image, inset, date, recipe.legend()).save(
-                output / f"plate-{index:03d}.png"
-            )
+            save_pillow_image(publication_plate(image, inset, date, recipe.legend()), output / f"plate-{index:03d}.png", colour="srgb", sources=(target,))
         timings["layout_seconds"] += time.perf_counter() - started
     assert len({record["sha256"] for record in records}) == len(CAMERAS)
     metrics = recipe.metrics()

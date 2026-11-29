@@ -224,9 +224,9 @@ def compare(destination, repo=None, *, catalog=None, historical_baseline=None):
         assert bit_depth == frame.get("bit_depth", bit_depth), scene_id
         delta = np.abs(after.astype(np.int32) - before).astype(before.dtype)
         changed = np.any(delta > 0, axis=-1)
-        save_png(destination / f"{scene_id}-difference.png", delta[..., :3])
+        save_png(destination / f"{scene_id}-difference.png", delta[..., :3], colour="data")
         if delta[..., 3].any():
-            save_png(destination / f"{scene_id}-alpha-difference.png", delta[..., 3])
+            save_png(destination / f"{scene_id}-alpha-difference.png", delta[..., 3], colour="data")
         table[scene_id] = {
             "sites": sites,
             "bit_depth": bit_depth,

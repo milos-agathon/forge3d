@@ -161,6 +161,8 @@ def package(frames, movie, fps, size, count):
 
 
 def finish(job_path, raw, kit, chronos, out):
+    from forge3d._png import save_pillow_image
+
     verified = verify(job_path, raw)
     returned = read(raw / "result.json")
     if not verified["usable_movie_frames"] or returned["renderer"]["id"] != "unreal-mrq-external":
@@ -186,7 +188,7 @@ def finish(job_path, raw, kit, chronos, out):
         with Image.open(raw / name) as source:
             frame, record = publication.compose(i, source, recipe)
         target = frames / name
-        frame.save(target)
+        save_pillow_image(frame, target, colour="srgb", sources=(raw / name,))
         records.append({**record, "file": name, "sha256": digest(target), "mrq_input_sha256": digest(raw / name)})
     composite_seconds = perf_counter() - started
     movie = package(frames, out / "publication.mp4", job["fps"], job["size"], job["frame_count"])

@@ -243,10 +243,12 @@ def prepare_render_density(data: np.ndarray, valid_mask: np.ndarray) -> tuple[np
 
 
 def generate_contour_overlay(data: np.ndarray, clip_max: float, valid_mask: np.ndarray) -> Path:
+    from forge3d._png import save_pillow_image
+
     del clip_max
     OVERLAY_PATH.parent.mkdir(parents=True, exist_ok=True)
     render_data, render_valid = prepare_render_density(data, valid_mask)
-    Image.fromarray(contour_overlay_rgba(render_data, render_valid)).save(str(OVERLAY_PATH))
+    save_pillow_image(Image.fromarray(contour_overlay_rgba(render_data, render_valid)), str(OVERLAY_PATH), colour="srgb")
     print(f"  Overlay saved  : {OVERLAY_PATH}")
     return OVERLAY_PATH
 
@@ -311,6 +313,8 @@ def replace_render_background(render: Image.Image) -> Image.Image:
 
 
 def compose_final_plate(contour_img: np.ndarray, clip_max: float) -> None:
+    from forge3d._png import save_pillow_image
+
     del clip_max
     canvas = Image.new("RGB", (FINAL_WIDTH, FINAL_HEIGHT), PLATE_BG_RGB)
     draw = ImageDraw.Draw(canvas)
@@ -338,7 +342,7 @@ def compose_final_plate(contour_img: np.ndarray, clip_max: float) -> None:
     caption = "Data: WorldPop 2020 UN-adjusted - contour breaks adapted from contour-population-map.r"
     draw.text((margin, CAPTION_Y), caption, font=caption_font, fill=MUTED_RGB)
 
-    canvas.save(str(FINAL_PATH), "PNG")
+    save_pillow_image(canvas, str(FINAL_PATH), "PNG", colour="srgb")
     print(f"  Final plate    : {FINAL_PATH}")
 
 

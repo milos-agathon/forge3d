@@ -131,6 +131,8 @@ def ridge_vector_mesh(grid):
 @pytest.mark.offscreen
 @pytest.mark.parametrize("registration", ["area", "point"])
 def test_traced_checkerboard_coincidence(tmp_path, registration):
+    from forge3d._png import save_pillow_image
+
     from PIL import Image
     from forge3d.path_tracing import render_registered_terrain
 
@@ -146,10 +148,10 @@ def test_traced_checkerboard_coincidence(tmp_path, registration):
     with_vectors = render_registered_terrain(
         dem.data, grid, 63, 63, drape=(rgba, grid), world_mesh=ridge_vector_mesh(grid), **kwargs,
     )
-    Image.fromarray(result["rgba"]).save(tmp_path / "traced.png")
+    save_pillow_image(Image.fromarray(result["rgba"]), tmp_path / "traced.png", colour="linear")
     for name, frame in (("drape", result), ("vectors", with_vectors)):
         color = np.rint(np.clip(frame["albedo"], 0.0, 1.0) * 255).astype(np.uint8)
-        Image.fromarray(color).save(tmp_path / f"traced-{name}-albedo.png")
+        save_pillow_image(Image.fromarray(color), tmp_path / f"traced-{name}-albedo.png", colour="linear")
 
     output = result["grid"]
     assert output.registration == "area"
@@ -191,7 +193,7 @@ def test_traced_checkerboard_coincidence(tmp_path, registration):
             wrong.data, wrong_grid, 63, 63, centre=grid.xy(4, 4), **kwargs,
         )
         np.testing.assert_array_equal(misregistered["grid"].geotransform, output.geotransform)
-        Image.fromarray(misregistered["rgba"]).save(tmp_path / "traced-mislabeled.png")
+        save_pillow_image(Image.fromarray(misregistered["rgba"]), tmp_path / "traced-mislabeled.png", colour="linear")
         shift = grid.geotransform[1] * 0.5
         shifted = ridge_residual(misregistered["depth"][middle], np.asarray(centres) + shift, 32, minimum=True)
         print(f"traced mislabeled point: measured eastward shifts {[shift + r for r in shifted]} pixels")
@@ -452,10 +454,50 @@ def test_decoded_point_thematic_matches_file_and_bundle(tmp_path):
     np.testing.assert_array_equal(frames[0], frames[2])
 
 
+def test_geotiff_icc_keeps_registered_rgb_and_numeric_samples(tmp_path):
+    from io import BytesIO
+    from PIL import Image, ImageCms
+    from forge3d import gis
+    from forge3d._png import _rgb_icc_profile
+    from forge3d.export import render_to_geotiff
+    import rasterio
+
+    grid, _, _ = terrain_fixture("point")
+    values = np.full((3, grid.height, grid.width), 128, dtype=np.uint8)
+    profile = _rgb_icc_profile("srgb")
+    files = {name: tmp_path / f"{name}.tif" for name in ("rgb", "data")}
+    render_to_geotiff(
+        {"rgba": np.moveaxis(values, 0, -1), "grid": grid, "colour_encoding": "srgb"},
+        files["rgb"],
+    )
+    gis.write_raster(
+        files["data"], values, crs=grid.crs, transform=tuple(grid.transform)[:6],
+        registration=grid.registration,
+    )
+    for name, path in files.items():
+        with rasterio.open(path) as dataset:
+            assert dataset.transform == grid.transform
+            np.testing.assert_array_equal(dataset.read(), values)
+        with Image.open(path) as image:
+            if name == "rgb":
+                assert image.info["icc_profile"] == profile
+                opened = ImageCms.getOpenProfile(BytesIO(image.info["icc_profile"]))
+                assert ImageCms.getProfileDescription(opened).strip() == "sRGB"
+            else:
+                assert "icc_profile" not in image.info
+    with pytest.raises(ValueError, match="invalid RGB ICC profile"):
+        gis.write_raster(files["rgb"], values, overwrite=True, icc_profile=b"invalid")
+    with Image.open(files["rgb"]) as image:
+        assert image.info["icc_profile"] == profile
+
+
 @pytest.mark.offscreen
 @pytest.mark.parametrize("unlit", [False, True])
 def test_small_registered_geotiff_samples_destination_centres(tmp_path, unlit):
+    import json
     import forge3d as f3d
+    from PIL import Image
+    from forge3d._png import _rgb_icc_profile
     import rasterio
 
     grid, heights, rgba = terrain_fixture("area")
@@ -472,8 +514,15 @@ def test_small_registered_geotiff_samples_destination_centres(tmp_path, unlit):
             lighting=f3d.LightingPreset(settings={"unlit_albedo": unlit}),
             output=f3d.OutputSpec(size, size, format="geotiff", aovs=("albedo",)),
         )
-        scene.render(str(path))
+        certificate = path.with_suffix(".json")
+        scene.render(str(path), certificate=certificate)
         assert scene.last_render_backend == "gpu_terrain"
+        expected_encoding = "srgb" if unlit else "gamma-2.2"
+        assert scene.last_render_metadata["color_space"] == expected_encoding
+        receipt = json.loads(certificate.read_text(encoding="utf-8"))
+        assert receipt["output"] == {"format": "geotiff", "encoding": expected_encoding}
+        with Image.open(path) as image:
+            assert image.info["icc_profile"] == _rgb_icc_profile(expected_encoding)
         with rasterio.open(path) as result:
             assert result.transform * (0, 0) == grid.xy(0, 0)
             assert result.transform * (size, size) == grid.xy(8, 8)

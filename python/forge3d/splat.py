@@ -28,13 +28,14 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Final, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from ._native import get_native_module as _get_native_module
 
 __all__ = [
+    "FUSED_COLOUR_ENCODING",
     "FusedCamera",
     "FusedPointCloud",
     "FusedRenderResult",
@@ -56,6 +57,9 @@ __all__ = [
     "splat_fusion_available",
     "write_synthetic_point_field",
 ]
+
+#: The fused kernel applies Reinhard tone mapping and stores linear RGB.
+FUSED_COLOUR_ENCODING: Final[Literal["linear"]] = "linear"
 
 #: ``hit_kind`` values of :class:`FusedRenderResult`.
 HIT_MISS = 0
@@ -277,7 +281,7 @@ class FusedRenderResult:
     """Beauty, AOVs and paging/memory statistics of a fused render.
 
     Attributes:
-        rgba: (H, W, 4) uint8 tonemapped beauty.
+        rgba: (H, W, 4) uint8 tonemapped beauty in ``FUSED_COLOUR_ENCODING``.
         radiance: (H, W, 3) float32 mean linear radiance.
         albedo, normal, position, direct: (H, W, 3) float32 centre-ray AOVs
             (``direct`` is the sun radiance reaching the surface).

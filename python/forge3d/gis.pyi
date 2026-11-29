@@ -401,6 +401,7 @@ def write_raster(
     like_info: RasterInfo | None = ...,
     height_system: str | None = ...,
     registration: PixelRegistration | None = ...,
+    icc_profile: bytes | None = ...,
 ) -> RasterInfo: ...
 
 

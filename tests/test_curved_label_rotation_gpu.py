@@ -25,7 +25,7 @@ def test_horizontal_curved_label_matches_pinned_pen_origin_render(tmp_path, reco
     pixels, base, _ = render_curved_label(0)
     assert np.any(pixels != base)
     path = tmp_path / "horizontal-curved.png"
-    save_png_deterministic(path, pixels)
+    save_png_deterministic(path, pixels, colour="data")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     # Measured after glyph origins became pen origins (main 9f14e648 drew
     # each glyph half an advance late) and MSDF medians became per texel,

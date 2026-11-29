@@ -615,17 +615,13 @@ def _build_params(
     return f3d.TerrainRenderParams(config)
 
 
-def _save_image(img, path: Path) -> None:
-    try:
-        from PIL import Image  # type: ignore[import]
+def _save_image(img, path: Path, *, colour: str) -> None:
+    from .helpers.offscreen import save_png_with_exif
 
-        Image.fromarray(img, mode="RGBA").save(str(path))
-    except Exception:
-        try:
-            f3d.numpy_to_png(str(path), img)
-        except Exception:
-            np.save(str(path).replace(".png", ".npy"), img)
-            print("  Warning: Saved as .npy (no PNG writer available)")
+    try:
+        save_png_with_exif(path, img, colour=colour)
+    except ImportError:
+        f3d.numpy_to_png(str(path), img, colour=colour)
 
 
 def _apply_luminance_unsharp(frame, strength: float):
@@ -712,10 +708,9 @@ def _apply_luminance_unsharp(frame, strength: float):
             def __init__(self, data):
                 self._data = data
             def save(self, path):
-                from PIL import Image
                 if self._data.dtype != np.uint8:
                     self._data = (self._data * 255).astype(np.uint8)
-                Image.fromarray(self._data).save(path)
+                _save_image(self._data, Path(path), colour=getattr(frame, "colour_encoding", "data"))
         return _FrameWrapper(result)
 
 
@@ -903,7 +898,7 @@ def render_sunrise_to_noon_sequence(
         else:
             raise RuntimeError("native terrain renderer initialization was incomplete")
 
-        _save_image(rgba, out_path)
+        _save_image(rgba, out_path, colour=frame.colour_encoding)
         outputs.append(out_path)
 
     return outputs

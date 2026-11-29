@@ -146,6 +146,8 @@ def build_roma_height_shade_lut_srgb() -> np.ndarray:
 
 def generate_roma_overlay(data: np.ndarray, clip_max: float, valid_mask: np.ndarray) -> Path:
     """Render Roma-colored RGBA overlay from population density data."""
+    from forge3d._png import save_pillow_image
+
     roma = build_roma_lut_srgb()
 
     norm = np.clip(data / max(clip_max, 1e-6), 0.0, 1.0)
@@ -158,7 +160,7 @@ def generate_roma_overlay(data: np.ndarray, clip_max: float, valid_mask: np.ndar
     overlay[:, :, 3] = 255 * valid_mask.astype(np.uint8)
 
     OVERLAY_PATH.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(overlay).save(str(OVERLAY_PATH))
+    save_pillow_image(Image.fromarray(overlay), str(OVERLAY_PATH), colour="srgb")
     print(f"  Overlay saved  : {OVERLAY_PATH}")
     return OVERLAY_PATH
 
@@ -494,6 +496,8 @@ def content_rect_for_crop(
 
 def compose_final_plate(roma_img: np.ndarray, clip_max: float) -> None:
     """Compose post-processed render + title + legend into final 4K plate."""
+    from forge3d._png import save_pillow_image
+
     plate_w = FINAL_PLATE_W
     plate_h = FINAL_PLATE_H
     canvas = Image.new("RGB", (plate_w, plate_h), PLATE_BG_RGB)
@@ -544,7 +548,7 @@ def compose_final_plate(roma_img: np.ndarray, clip_max: float) -> None:
         fill=MUTED_TEXT_RGB,
     )
 
-    canvas.save(str(FINAL_PATH), "PNG")
+    save_pillow_image(canvas, str(FINAL_PATH), "PNG", colour="srgb")
     print(f"  Final plate    : {FINAL_PATH}")
 
 

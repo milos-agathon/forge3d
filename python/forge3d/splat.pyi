@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union, overload
+from typing import Any, Dict, Final, List, Literal, Mapping, Optional, Sequence, Tuple, Union, overload
 
 import numpy as np
+
+FUSED_COLOUR_ENCODING: Final[Literal["linear"]]
 
 HIT_MISS: int
 HIT_TERRAIN: int

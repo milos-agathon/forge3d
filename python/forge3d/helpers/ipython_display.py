@@ -9,8 +9,9 @@ from typing import Any, Mapping, Optional
 
 import numpy as np
 
-from .offscreen import render_offscreen_rgba, rgba_to_png_bytes
-def display_rgba(rgba: np.ndarray, *, title: Optional[str] = None) -> None:
+from .offscreen import _render_offscreen_rgba_with_colour, rgba_to_png_bytes
+from .._png import PngColour
+def display_rgba(rgba: np.ndarray, *, title: Optional[str] = None, colour: PngColour = "srgb") -> None:
     """Display an RGBA numpy array inside a Jupyter notebook cell.
 
     Converts to deterministic PNG bytes and uses IPython.display to embed.
@@ -19,7 +20,7 @@ def display_rgba(rgba: np.ndarray, *, title: Optional[str] = None) -> None:
 
     if not isinstance(rgba, np.ndarray) or rgba.ndim != 3 or rgba.shape[2] not in (3, 4):
         raise ValueError("rgba must be numpy array with shape (H,W,3|4)")
-    data = rgba_to_png_bytes(rgba)
+    data = rgba_to_png_bytes(rgba, colour=colour)
     img = Image(data=data)
     if title:
         display({"text/plain": title})
@@ -38,5 +39,7 @@ def display_offscreen(
     title: Optional[str] = None,
 ) -> None:
     """Render offscreen and display in a Jupyter notebook cell."""
-    rgba = render_offscreen_rgba(width, height, scene=scene, camera=camera, seed=seed, frames=frames, denoiser=denoiser)
-    display_rgba(rgba, title=title)
+    rgba, colour = _render_offscreen_rgba_with_colour(
+        width, height, scene=scene, camera=camera, seed=seed, frames=frames, denoiser=denoiser,
+    )
+    display_rgba(rgba, title=title, colour=colour)

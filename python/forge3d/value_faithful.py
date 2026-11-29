@@ -357,7 +357,7 @@ class _BoundRaster:
                     "output": {"path": str(png), "size": [cfg.width, cfg.height],
                                "pixel_sha256": hashlib.sha256(image.tobytes()).hexdigest()},
                 }
-                save_png(temp / "page.png", image)
+                save_png(temp / "page.png", image, colour="srgb")
                 (temp / "page.json").write_text(json.dumps(receipt, indent=2, allow_nan=False), encoding="utf8")
                 (temp / "page.png").replace(png)
                 (temp / "page.json").replace(png.with_suffix(".json"))

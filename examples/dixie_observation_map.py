@@ -17,7 +17,6 @@ import rasterio
 from PIL import Image
 from pyproj import Transformer
 from rasterio.transform import from_origin
-from rasterio.warp import Resampling, reproject
 
 CRS = "EPSG:32610"
 BOUNDS = (630000, 4434000, 678000, 4472400)
@@ -79,6 +78,7 @@ def clock(value):
 
 def prepare(raw, output):
     """Retain raw DN, physical units, QA exclusions and exact georeferencing."""
+    from rasterio.warp import Resampling, reproject
     left, bottom, right, top = BOUNDS
     shape = ((top - bottom) // CELL, (right - left) // CELL)
     transform = from_origin(left, top, CELL, CELL)
@@ -211,7 +211,9 @@ def write_outputs(directory, count, seconds):
     for index, path in enumerate(paths):
         with Image.open(path) as image:
             plate.paste(image, (width * (index % 2), height * (index // 2)))
-    plate.save(directory / "comparison-plate.png")
+    from forge3d.helpers.offscreen import _save_rgb_png_preserving_colour
+
+    _save_rgb_png_preserving_colour(directory / "comparison-plate.png", plate, paths, colour_if_untagged="srgb")
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                     "-framerate", f"1/{seconds}", "-i", str(directory / "frame_%08d.png"),
                     "-frames:v", str(count), "-c:v", "libx264rgb", "-crf", "0",

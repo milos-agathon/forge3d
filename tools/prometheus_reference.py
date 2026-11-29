@@ -156,7 +156,7 @@ def capture_reference(directory, resume_checkpoint=None):
         raise ValueError(f"Independent radiance reference failed: {independent}")
     raster = t.raster_metrics_in_subprocess(out, ROOT / "tmp/prometheus-slice1/raster_aligned.npz")
     t._assert_raster_parity_metrics(raster)
-    t.f3d.numpy_to_png(str(directory / names[0]), out["rgba"])
+    t.f3d.numpy_to_png(str(directory / names[0]), out["rgba"], colour="linear")
     with (directory / names[1]).open("xb") as handle:
         np.savez_compressed(handle, **{key: out[key] for key in ("albedo", "normal", "depth", "radiance", "luminance_variance")})
     scores = {

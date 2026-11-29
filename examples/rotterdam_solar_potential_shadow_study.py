@@ -2172,6 +2172,8 @@ def choose_output_path(args: argparse.Namespace) -> Path:
 
 
 def main() -> int:
+    from forge3d._png import save_pillow_image
+
     args = parse_args()
     study_date = parse_study_date(args.date)
     study_time = parse_clock_time(args.time)
@@ -2312,7 +2314,7 @@ def main() -> int:
             study_time=study_time,
             surfaces=surfaces,
         )
-        frame.save(output_path, format="PNG")
+        save_pillow_image(frame, output_path, colour="srgb", format="PNG")
         print(f"[Rotterdam] Wrote {display_path(output_path)}")
         return 0
 
@@ -2352,7 +2354,7 @@ def main() -> int:
                 study_time=frame_time,
                 surfaces=surfaces,
             )
-            frame.save(frames_dir / f"frame_{frame_index:05d}.png", format="PNG", compress_level=0)
+            save_pillow_image(frame, frames_dir / f"frame_{frame_index:05d}.png", colour="srgb", format="PNG", compress_level=0)
             if frame_index == 0 or (frame_index + 1) % max(1, fps) == 0 or frame_index + 1 == frame_count:
                 print(
                     f"[Rotterdam] frame {frame_index + 1}/{frame_count} "

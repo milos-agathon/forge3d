@@ -94,7 +94,7 @@ def test_rgba_atlas_does_not_synthesize_a_missing_scalar_plane(tmp_path):
     from forge3d.text_atlas import _load_atlas_image
 
     png = tmp_path / "rgb.png"
-    save_png(png, np.full((2, 2, 3), 255, dtype=np.uint8))
+    save_png(png, np.full((2, 2, 3), 255, dtype=np.uint8), colour="data")
     with pytest.raises(ValueError, match="8-bit RGBA PNG"):
         _load_atlas_image(png, {"width": 2, "height": 2, "channels": 4})
 

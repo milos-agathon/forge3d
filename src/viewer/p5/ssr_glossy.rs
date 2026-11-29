@@ -55,11 +55,20 @@ impl Viewer {
         }
 
         let ssr_path = out_dir.join(ssr::DEFAULT_OUTPUT_NAME);
-        image_write::write_png_rgba8_small(&ssr_path, &ssr_bytes, capture_w, capture_h)?;
+        let colour = image_write::PngColour::from_linear_render_target(self.config.format);
+        image_write::write_png_rgba8_small_encoded(
+            &ssr_path, &ssr_bytes, capture_w, capture_h, colour,
+        )?;
         println!("[P5] Wrote {}", ssr_path.display());
 
         let ref_path = out_dir.join(SSR_REF_NAME);
-        image_write::write_png_rgba8_small(&ref_path, &reference_bytes, capture_w, capture_h)?;
+        image_write::write_png_rgba8_small_encoded(
+            &ref_path,
+            &reference_bytes,
+            capture_w,
+            capture_h,
+            colour,
+        )?;
         println!("[P5] Wrote {}", ref_path.display());
 
         let (stripe_contrast, stripe_contrast_reference) = self
@@ -177,11 +186,12 @@ impl Viewer {
                         mode: 0,
                     })
                 })?;
-                image_write::write_png_rgba8_small(
+                image_write::write_png_rgba8_small_encoded(
                     &out_dir.join(label),
                     &bytes,
                     capture_w,
                     capture_h,
+                    image_write::PngColour::Data,
                 )?;
                 Ok(())
             };

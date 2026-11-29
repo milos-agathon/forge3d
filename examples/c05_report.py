@@ -18,6 +18,8 @@ from _import_shim import ensure_repo_import
 ensure_repo_import()
 from forge3d import PreparedScene,LandscapeLayout,export_landscape
 from forge3d.preparation import _sha
+from forge3d.helpers.offscreen import _save_rgb_png_preserving_colour
+from c05_render import _write_contact_sheet
 from c05_real_data import record,package_check,implementation_identity
 
 
@@ -95,7 +97,8 @@ def registration(root):
     draw.text((100,18),'Rotterdam | Independent BRT Nieuwe Maas outlines over the recorded display',fill='#192a31')
     draw.text((100,40),'RD EPSG:28992; 10 m pixels. Blue hatch = missing AHN height, not a water classification.',fill='#192a31')
     draw.text((100,1275),'E 88000 to 100000 | N 430000 to 442000 | North at top | No registration fit applied',fill='#192a31')
-    canvas.save(root/'river-registration.png')
+    _save_rgb_png_preserving_colour(root/'river-registration.png', canvas,
+                                    [root/'rotterdam/initial/display.png'], colour_if_untagged='srgb')
     result={'named_river_features':len(river),'independent_reference_features':len(reference['features']),
         'implementation':implementation_identity(),
         'cross_product_registration':{'reference':'BRT Nieuwe Maas footprints versus AHN missing-height mask',
@@ -191,15 +194,9 @@ def sequence(directory,encode,output):
                 if not np.array_equal(np.asarray(animation.convert('RGB')),np.asarray(raw.convert('RGB'))):
                     raise AssertionError('Animation encoding changed pixels')
     indices=[0,len(paths)//2,len(paths)-1]
-    sheet=Image.new('RGB',(1280,720*3),'white')
-    for n,index in enumerate(indices):
-        with Image.open(paths[index]) as image: sheet.paste(image,(0,n*720))
-    sheet.save(output/'contact-sheet.png')
+    _write_contact_sheet([paths[i] for i in indices], output/'contact-sheet.png', background='white')
     worst=int(np.argmax(differences))+1
-    pair=Image.new('RGB',(1280,1440),'white')
-    for n,index in enumerate([worst-1,worst]):
-        with Image.open(paths[index]) as image: pair.paste(image,(0,n*720))
-    pair.save(output/'largest-transition.png')
+    _write_contact_sheet(paths[worst-1:worst+1], output/'largest-transition.png', background='white')
     result={'frames':len(paths),'all_recorded_png_hashes_match':True,'lossless_animation_all_frames_exact':True,
         'encode_seconds':encode_seconds,'animation_path':str(animation_path.resolve()),
         'animation_sha256':_sha(animation_path),'recorded_animation_sha256':_sha(directory/'flyover.webp'),

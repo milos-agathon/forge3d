@@ -154,7 +154,7 @@ def reflection_measurement(fixture, kind):
     # RTX 3070 reference fixture, not a newly chosen visual tolerance.
     measured_reference = {"flat": 0.0, "tilted": 1.0, "sinusoidal": 1.0}
     assert boundary_error <= measured_reference[kind], (kind, boundary_error)
-    f3d.numpy_to_png(fixture.output / (kind + "-terrain-reflection.png"), image)
+    f3d.numpy_to_png(fixture.output / (kind + "-terrain-reflection.png"), image, colour="linear")
     return {"reflection_centroid_error_px": error, "reflection_mask_error_px": boundary_error,
             "analytic_reflection_pixels": len(expected_points), "rendered_reflection_pixels": len(observed_points)}
 
@@ -176,7 +176,7 @@ def shadow_measurement(fixture, light):
     control_delta = controls[1][y, x, :3].astype(int) - controls[0][y, x, :3].astype(int)
     assert np.any(control_delta > 0), "the same pixel must contain an unshadowed glint"
     assert np.all(delta == 0), "terrain must completely suppress the glint at the analytic point"
-    f3d.numpy_to_png(fixture.output / "terrain-shadow.png", frames[1])
+    f3d.numpy_to_png(fixture.output / "terrain-shadow.png", frames[1], colour="linear")
     return {"shadowed_glint_delta_rgb": delta.tolist(), "unshadowed_glint_delta_rgb": control_delta.tolist(), "measured_pixel": [int(x), int(y)]}
 
 
@@ -227,6 +227,8 @@ class Fixture:
 
 
 def main(output=None):
+    from forge3d._png import save_pillow_image
+
     out = Path(output) if output is not None else Path(__file__).resolve().parents[1] / "artifacts" / "water-optics"
     out.mkdir(parents=True, exist_ok=True)
     fixture = Fixture(out)
@@ -248,13 +250,13 @@ def main(output=None):
         assert np.any((np.abs(columns - expected[0]) <= 0.5) & (np.abs(rows - expected[1]) <= 0.5))
         report["measurements"][kind] = {"glint_error_px": error, "analytic_glint_px": expected.tolist(), "rendered_glint_px": [column, row]}
         report["measurements"][kind].update(reflection_measurement(fixture, kind))
-        f3d.numpy_to_png(out / (kind + ".png"), image)
+        f3d.numpy_to_png(out / (kind + ".png"), image, colour="linear")
         np.save(out / (kind + "-normal.npy"), aovs.normal())
     report["measurements"]["flat"] = reflection_measurement(fixture, "flat")
     report["measurements"]["terrain_shadow"] = shadow_measurement(fixture, light)
     color = np.array([0.24, 0.13, 0.055])
     brown, aovs = fixture.render(fixture.params(color=tuple(color)), aov=True)
-    f3d.numpy_to_png(out / "sediment.png", brown)
+    f3d.numpy_to_png(out / "sediment.png", brown, colour="linear")
     foreground = np.linalg.norm(aovs.normal(), axis=-1) > 0
     albedo = aovs.albedo()[..., :3]
     if albedo.dtype == np.uint8:
@@ -278,7 +280,7 @@ def main(output=None):
     # even when the caller's scalar is high. No land roughness floor may intervene.
     from PIL import Image
     roughness_path = out / "roughness.png"
-    Image.fromarray(np.full((GRID, GRID), 8, dtype=np.uint8)).save(roughness_path)
+    save_pillow_image(Image.fromarray(np.full((GRID, GRID), 8, dtype=np.uint8)), roughness_path, colour="data")
     scalar = fixture.render(fixture.params(roughness=8 / 255, color=(0, 0, 0), sun=0.005))
     mapped_params = fixture.params(roughness=0.8, color=(0, 0, 0), sun=0.005)
     mapped_params.materials.roughness_path = str(roughness_path)
@@ -307,7 +309,7 @@ def main(output=None):
     normal_reference = fixture.render(fixture.params("tilted", sun=0.005, color=(0, 0, 0), normals=True))
     assert np.array_equal(normal_image, normal_reference)
     report["measurements"]["normal_input"] = {"normals_only_equals_height_and_normals": True}
-    f3d.numpy_to_png(out / "normal-input.png", normal_image)
+    f3d.numpy_to_png(out / "normal-input.png", normal_image, colour="linear")
 
     def must_reject(call, error_type):
         try:

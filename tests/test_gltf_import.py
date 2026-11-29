@@ -290,7 +290,7 @@ def test_mapscene_composites_textured_gltf_landmark(tmp_path) -> None:
     texture[..., 2] = 90
     texture[..., 3] = 255
     texture_path = tmp_path / "landmark-albedo.png"
-    f3d.numpy_to_png(texture_path, texture)
+    f3d.numpy_to_png(texture_path, texture, colour="data")
     layer = f3d.MapSceneBuildingLayer(
         layer_id="textured-landmark",
         source={"path": str(gltf_path), "source_format": "gltf"},

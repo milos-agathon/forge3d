@@ -546,7 +546,7 @@ class TestVeritasProvenanceDoD:
         image_path = tmp_path / "image.png"
         smap_path = tmp_path / "source_map.npy"
         manifest_path = tmp_path / "provenance.json"
-        f3d.numpy_to_png(str(image_path), rgba)
+        f3d.numpy_to_png(str(image_path), rgba, colour="data")
         image_bytes = image_path.read_bytes()
         manifest_bytes = f3d.seal_provenance(
             source_map, tiles, TEST_PRIVATE_KEY, image_bytes

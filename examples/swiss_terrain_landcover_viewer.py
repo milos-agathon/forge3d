@@ -149,6 +149,8 @@ def crop_subject(image: Image.Image) -> Image.Image:
 
 
 def compose_snapshot(raw_path: Path, output_path: Path) -> None:
+    from forge3d._png import save_pillow_image
+
     raw_path = raw_path.resolve()
     output_path = output_path.resolve()
     if raw_path == output_path:
@@ -193,7 +195,7 @@ def compose_snapshot(raw_path: Path, output_path: Path) -> None:
     map_x = (width - subject.width) // 2
     map_y = available_top + max(0, (available_height - subject.height) // 8)
     canvas.alpha_composite(subject, dest=(map_x, map_y))
-    canvas.save(output_path)
+    save_pillow_image(canvas, output_path, colour="srgb", sources=(raw_path,))
 
 
 def build_aligned_dem(dem_path: Path) -> Path:
@@ -311,6 +313,8 @@ def build_landcover_classes(landcover_path: Path) -> Path:
 
 
 def build_overlay(landcover_path: Path, terrain_path: Path) -> Path:
+    from forge3d._png import save_pillow_image
+
     import rasterio
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -329,7 +333,7 @@ def build_overlay(landcover_path: Path, terrain_path: Path) -> Path:
         }
     result = resample_raster_to_grid(classes_path, target_grid, resampling="mode", dst_nodata=-1)
     classes = np.asarray(result["array"], dtype=np.int16)
-    Image.fromarray(classes_to_rgba(despeckle_landcover_classes(classes)), "RGBA").save(overlay_path)
+    save_pillow_image(Image.fromarray(classes_to_rgba(despeckle_landcover_classes(classes)), "RGBA"), overlay_path, colour="srgb")
     return overlay_path
 
 

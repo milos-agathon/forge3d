@@ -7,6 +7,7 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from .helpers.offscreen import rgba_to_png_bytes
+from ._png import PngColour
 
 __all__ = ["ViewerWidget", "widgets_available"]
 
@@ -56,14 +57,14 @@ def _load_height_array(src: Any) -> np.ndarray:
     return np.where(np.isfinite(data), data, np.nan)
 
 
-def _palette_rgb(name: Optional[str]) -> np.ndarray:
+def _palette_rgb(name: Optional[str]) -> tuple[np.ndarray, PngColour]:
     palette_name = str(name or "terrain")
     try:
         from .colormaps import get as get_colormap
 
         cmap = get_colormap(palette_name)
         rgb = np.asarray(cmap.rgba[:, :3], dtype=np.float32)
-        return np.clip(rgb, 0.0, 1.0) ** (1.0 / 2.2)
+        return np.clip(rgb, 0.0, 1.0) ** (1.0 / 2.2), "gamma-2.2"
     except Exception:
         stops = np.array(
             [
@@ -77,7 +78,7 @@ def _palette_rgb(name: Optional[str]) -> np.ndarray:
         )
         x = np.linspace(0.0, 1.0, stops.shape[0], dtype=np.float32)
         t = np.linspace(0.0, 1.0, 256, dtype=np.float32)
-        return np.column_stack([np.interp(t, x, stops[:, i]) for i in range(3)]).astype(np.float32)
+        return np.column_stack([np.interp(t, x, stops[:, i]) for i in range(3)]).astype(np.float32), "srgb"
 
 
 def _sample_palette(rgb_lut: np.ndarray, values: np.ndarray) -> np.ndarray:
@@ -175,7 +176,7 @@ def _render_dem_preview(
     lighting_elevation: float = 35.0,
     palette: Optional[str] = "terrain",
     **_: Any,
-) -> np.ndarray:
+) -> tuple[np.ndarray, PngColour]:
     """Render a lightweight pseudo-3D terrain preview from a height array."""
     terrain = _load_height_array(src)
     terrain = _rotate_heightmap(terrain, camera_phi)
@@ -193,7 +194,8 @@ def _render_dem_preview(
     normalized = np.clip((terrain - min_value) / span, 0.0, 1.0)
 
     shade = _hillshade(normalized, lighting_azimuth, lighting_elevation)
-    palette_rgb = _sample_palette(_palette_rgb(palette), np.where(finite, normalized, 0))
+    palette_lut, colour = _palette_rgb(palette)
+    palette_rgb = _sample_palette(palette_lut, np.where(finite, normalized, 0))
 
     canvas = np.zeros((int(height), int(width), 4), dtype=np.uint8)
     sky_top = np.array([143, 186, 233], dtype=np.float32)
@@ -242,7 +244,7 @@ def _render_dem_preview(
                 canvas[sy:hidden_y[sx], sx, :3] = (lit_rgb[sx] * 255.0).astype(np.uint8)
                 hidden_y[sx] = sy
 
-    return canvas
+    return canvas, colour
 
 
 if _widgets is None:  # pragma: no cover - only executed without ipywidgets
@@ -280,11 +282,12 @@ else:
             **render_kwargs: Any,
         ) -> None:
             self._src = src
-            self._render_fn = render_fn or _render_dem_preview
+            self._render_fn = render_fn
             self._width = int(width)
             self._height = int(height)
             self._render_kwargs = dict(render_kwargs)
             self._last_image: Optional[np.ndarray] = None
+            self._last_colour: PngColour = "srgb"
             self._last_error: Optional[Exception] = None
             self._render_inflight = False
             self._suspend_observers = False
@@ -403,9 +406,13 @@ else:
             self._render_inflight = True
             self._status.value = "<b>Render:</b> rendering"
             try:
-                image = self._render_fn(self._src, **self.get_params())
+                if self._render_fn is None:
+                    image, self._last_colour = _render_dem_preview(self._src, **self.get_params())
+                else:
+                    image = self._render_fn(self._src, **self.get_params())
+                    self._last_colour = "srgb"  # Inline callbacks supply display-space RGB.
                 self._last_image = np.asarray(image, dtype=np.uint8)
-                self._image.value = rgba_to_png_bytes(self._last_image)
+                self._image.value = rgba_to_png_bytes(self._last_image, colour=self._last_colour)
                 self._last_error = None
                 self._status.value = "<b>Render:</b> ready"
             except Exception as exc:
@@ -426,7 +433,7 @@ else:
                 self.request_render()
             if self._last_image is None:
                 raise RuntimeError("No rendered image is available")
-            return rgba_to_png_bytes(self._last_image)
+            return rgba_to_png_bytes(self._last_image, colour=self._last_colour)
 
         def _on_control_change(self, change: Any) -> None:
             del change

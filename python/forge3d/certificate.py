@@ -362,6 +362,7 @@ def _emit_current_render_certificate(
     certificate: "bool | str | os.PathLike[str] | None",
     *,
     categorical_sampling: Mapping[str, Any] | None = None,
+    output: Mapping[str, Any] | None = None,
 ) -> "str | None":
     """Export the completed render that owns this ``certificate=`` argument."""
     if not certificate:
@@ -375,6 +376,8 @@ def _emit_current_render_certificate(
     cert = _diagnostics._certificate_from_report(report(), sign=False)
     if categorical_sampling is not None:
         cert["categorical_sampling"] = dict(categorical_sampling)
+    if output is not None:
+        cert["output"] = dict(output)
     return _write_requested_certificate(certificate, sign_certificate(cert))
 
 

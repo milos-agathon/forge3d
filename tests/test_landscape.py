@@ -8,6 +8,7 @@ import numpy as np
 from PIL import Image
 import pytest
 
+from forge3d._png import read_png_colour
 from forge3d.landscape import LandscapeLayout, export_landscape, verify_landscape_import
 from forge3d.preparation import PreparationError, PreparationRecipe, PreparationSource, prepare_scene
 from test_preparation import elevation, grid, raster
@@ -40,6 +41,10 @@ def test_independent_height_decode_and_quantization(tmp_path, flat_height):
     samples = np.array(Image.open(root / "height.png"))
     assert samples.dtype == np.uint16
     assert samples.shape == (8, 8)
+    for path in root.glob("*.png"):
+        assert read_png_colour(path) is None
+        with Image.open(path) as independent:
+            assert not {"srgb", "gamma", "chromaticity", "icc_profile", "cicp"} & independent.info.keys()
     encoding = manifest["encoding"]
     reconstructed = encoding["intercept_m"] + samples.astype(np.float64) * encoding["step_m"]
     np.testing.assert_allclose(reconstructed, prepared.layers["dem"].data, rtol=0,

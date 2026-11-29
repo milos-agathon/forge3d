@@ -41,6 +41,7 @@ from _substratia_evidence import (
     image_sha256,
     load_golden,
     record_substratia_image,
+    record_substratia_reference,
     record_substratia_result,
     summarize_render_memory,
 )
@@ -343,7 +344,7 @@ def _is_meaningful_render(image: np.ndarray) -> bool:
     )
 
 
-def _render_beauty(env, params) -> np.ndarray:
+def _render_beauty(env, params) -> tuple[np.ndarray, str]:
     # The DoD needs a beauty image, not a particular one-shot graph. Use the
     # renderer's attachment-explicit path: it returns the same beauty target
     # while keeping the golden gate independent of the optional ANAMNESIS
@@ -358,7 +359,7 @@ def _render_beauty(env, params) -> np.ndarray:
         )
         image = np.asarray(frame.to_numpy())
     assert _is_meaningful_render(image), "terrain beauty render returned a magenta/empty marker"
-    return image
+    return image, frame.colour_encoding
 
 
 def _render_beauty_and_normal_aov(env, params) -> tuple[np.ndarray, np.ndarray]:
@@ -392,10 +393,10 @@ def _as_rgba8(image: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.clip(np.rint(scaled), 0, 255).astype(np.uint8))
 
 
-def _golden(path: Path, actual: np.ndarray) -> np.ndarray:
+def _golden(path: Path, actual: np.ndarray, *, colour: str) -> np.ndarray:
     if os.environ.get("FORGE3D_UPDATE_SUBSTRATIA_GOLDENS") == "1":
         path.parent.mkdir(parents=True, exist_ok=True)
-        save_png_deterministic(path, _as_rgba8(actual))
+        save_png_deterministic(path, _as_rgba8(actual), colour=colour)
     return load_golden(path)
 
 
@@ -737,7 +738,7 @@ class TestTerrainVTPbrFamilies:
             cam_radius=3.0,
         )
 
-        baseline = _render_beauty(
+        baseline, baseline_colour = _render_beauty(
             vt_render_env,
             _build_render_params(vt_settings=None, **grazing),
         )
@@ -756,7 +757,7 @@ class TestTerrainVTPbrFamilies:
                 )
             ],
         )
-        with_normal = _render_beauty(
+        with_normal, normal_colour = _render_beauty(
             vt_render_env,
             _build_render_params(vt_settings=vt_settings, **grazing),
         )
@@ -781,8 +782,8 @@ class TestTerrainVTPbrFamilies:
 
         actual_baseline = _as_rgba8(baseline)
         actual_normal = _as_rgba8(with_normal)
-        golden_baseline = _golden(BASELINE_GOLDEN, actual_baseline)
-        golden_normal = _golden(NORMAL_GOLDEN, actual_normal)
+        golden_baseline = _golden(BASELINE_GOLDEN, actual_baseline, colour=baseline_colour)
+        golden_normal = _golden(NORMAL_GOLDEN, actual_normal, colour=normal_colour)
         assert actual_baseline.shape == golden_baseline.shape
         assert actual_normal.shape == golden_normal.shape
         golden_ssim_baseline = _ssim(
@@ -802,10 +803,10 @@ class TestTerrainVTPbrFamilies:
         assert golden_error_baseline <= 0.01
         assert golden_error_normal <= 0.01
 
-        record_substratia_image("actual_baseline.png", actual_baseline)
-        record_substratia_image("actual_normal.png", actual_normal)
-        record_substratia_image("golden_baseline.png", golden_baseline)
-        record_substratia_image("golden_normal.png", golden_normal)
+        record_substratia_image("actual_baseline.png", actual_baseline, colour=baseline_colour)
+        record_substratia_image("actual_normal.png", actual_normal, colour=normal_colour)
+        record_substratia_reference("golden_baseline.png", BASELINE_GOLDEN)
+        record_substratia_reference("golden_normal.png", NORMAL_GOLDEN)
         record_substratia_result(
             "normal_lighting_ssim",
             {
@@ -1240,7 +1241,7 @@ class TestTerrainVTPbrFamilies:
         # while the roughness view isolates exactly the resident-vs-fallback
         # override this gate is about.
         roughness_view = 11
-        baseline = _render_beauty(
+        baseline, _ = _render_beauty(
             vt_render_env,
             _build_render_params(vt_settings=None, cam_radius=3.0, debug_mode=roughness_view),
         )
@@ -1279,7 +1280,7 @@ class TestTerrainVTPbrFamilies:
                 ],
             )
 
-        partial = _render_beauty(
+        partial, _ = _render_beauty(
             vt_render_env,
             _build_render_params(
                 vt_settings=settings(256, 0.25),
@@ -1289,7 +1290,7 @@ class TestTerrainVTPbrFamilies:
             ),
         )
         partial_stats = renderer.get_material_vt_stats()
-        full = _render_beauty(
+        full, _ = _render_beauty(
             vt_render_env,
             _build_render_params(
                 vt_settings=settings(2048, 64.0),

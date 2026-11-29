@@ -127,9 +127,11 @@ def renderer_assets(directory):
     return session, renderer, material, ibl, params
 
 
-def draw(assets, heights, *, normals=False):
+def draw(assets, heights, *, normals=False, png_path=None):
     _, renderer, material, ibl, params = assets
     frame, aov = renderer.render_with_aov(material, ibl, params, heights)
+    if png_path is not None:
+        frame.save(str(png_path))
     outputs = frame.to_numpy(), aov.albedo(), aov.depth()
     return outputs + (aov.normal(),) if normals else outputs
 
@@ -143,8 +145,7 @@ def test_marker_frames(tmp_path):
     expected = None
     sloped = None
     for i, marker in enumerate(MARKERS):
-        frame, albedo, depth = draw(assets, ingest(grid(marker, flat=True), marker))
-        Image.fromarray(frame).save(tmp_path / f"marker-{i}.png")
+        frame, albedo, depth = draw(assets, ingest(grid(marker, flat=True), marker), png_path=tmp_path / f"marker-{i}.png")
         valid = np.any(albedo > 0, axis=-1)
         assert 0 < valid.sum() < valid.size
         dense = np.any(complete_albedo > 0, axis=-1)

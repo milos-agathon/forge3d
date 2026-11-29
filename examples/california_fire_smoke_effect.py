@@ -790,6 +790,16 @@ def _snapshot_needs_direct_composite(path: Path) -> bool:
     return float(np.count_nonzero(ocean_like)) / float(ocean_like.size) < 0.03
 
 
+def _save_palette_image(image: Image.Image, path: Path) -> None:
+    # The base, smoke and fire palettes are authored in display sRGB.
+    if path.suffix.lower() == ".png":
+        from forge3d._png import save_png
+
+        save_png(path, np.asarray(image), colour="srgb")
+    else:
+        image.save(path)
+
+
 def _write_direct_composite_preview(
     output_path: Path,
     overlay_paths: dict[str, Path],
@@ -802,7 +812,7 @@ def _write_direct_composite_preview(
     composite = Image.fromarray(_alpha_composite_arrays(base, smoke, fire), mode="RGBA")
     if composite.size != (int(width), int(height)):
         composite = composite.resize((int(width), int(height)), Image.Resampling.LANCZOS)
-    composite.save(output_path)
+    _save_palette_image(composite, output_path)
 
 
 def write_overlay_pngs(
@@ -827,9 +837,9 @@ def write_overlay_pngs(
         "smoke": out_dir / f"smoke_{int(frame):04d}.png",
         "fire": out_dir / f"fire_{int(frame):04d}.png",
     }
-    Image.fromarray(base, mode="RGBA").save(paths["base"])
-    Image.fromarray(smoke, mode="RGBA").save(paths["smoke"])
-    Image.fromarray(fire, mode="RGBA").save(paths["fire"])
+    _save_palette_image(Image.fromarray(base, mode="RGBA"), paths["base"])
+    _save_palette_image(Image.fromarray(smoke, mode="RGBA"), paths["smoke"])
+    _save_palette_image(Image.fromarray(fire, mode="RGBA"), paths["fire"])
     return paths
 
 
@@ -844,14 +854,14 @@ def _write_sequence_pngs(
     out_dir = Path(directory)
     out_dir.mkdir(parents=True, exist_ok=True)
     base = build_base_map_rgba(size, bounds)
-    Image.fromarray(base, mode="RGBA").save(out_dir / "base.png")
+    _save_palette_image(Image.fromarray(base, mode="RGBA"), out_dir / "base.png")
     for frame, density in enumerate(_iter_smoke_densities(hotspots, frames, size, bounds, seed)):
         smoke = density_to_smoke_rgba(density, frame, seed)
         fire = fire_hotspots_rgba(hotspots, frame, size, bounds, seed)
         composite = _alpha_composite_arrays(base, smoke, fire)
-        Image.fromarray(smoke, mode="RGBA").save(out_dir / f"smoke_{frame:04d}.png")
-        Image.fromarray(fire, mode="RGBA").save(out_dir / f"fire_{frame:04d}.png")
-        Image.fromarray(composite, mode="RGBA").save(out_dir / f"composite_{frame:04d}.png")
+        _save_palette_image(Image.fromarray(smoke, mode="RGBA"), out_dir / f"smoke_{frame:04d}.png")
+        _save_palette_image(Image.fromarray(fire, mode="RGBA"), out_dir / f"fire_{frame:04d}.png")
+        _save_palette_image(Image.fromarray(composite, mode="RGBA"), out_dir / f"composite_{frame:04d}.png")
 
 
 def _write_contact_sheet(
@@ -871,7 +881,7 @@ def _write_contact_sheet(
         tile_image = Image.fromarray(smoke, mode="RGBA").resize((tile, tile), Image.Resampling.BILINEAR)
         sheet.alpha_composite(tile_image, (column * tile, 0))
     path.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(path)
+    _save_palette_image(sheet, path)
 
 
 def _ensure_repo_import() -> None:
@@ -953,7 +963,13 @@ def render_smoke_frame_with_forge3d(
     if _snapshot_needs_direct_composite(raw_snapshot_path):
         _write_direct_composite_preview(output, overlay_paths, width, height)
     else:
-        Image.open(raw_snapshot_path).save(output)
+        from forge3d.helpers.offscreen import _save_rgb_png_preserving_colour
+
+        with Image.open(raw_snapshot_path) as image:
+            if output.suffix.lower() == ".png":
+                _save_rgb_png_preserving_colour(output, image, [raw_snapshot_path], colour_if_untagged="srgb")
+            else:
+                image.save(output)
 
 
 def _render_sequence_with_forge3d(
@@ -1059,4 +1075,5 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    _ensure_repo_import()
     raise SystemExit(main())

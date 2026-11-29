@@ -142,7 +142,7 @@ def _op_numpy_to_png(width: int, height: int, *, seed: int = 0):
     tmpdir = Path(tempfile.mkdtemp(prefix="vf_bench_png_"))
     def step():
         p = tmpdir / f"img_{time.time_ns()}.png"
-        f3d.numpy_to_png(str(p), arr)
+        f3d.numpy_to_png(str(p), arr, colour="data")
         try:
             p.unlink(missing_ok=True)
         except Exception:
@@ -156,7 +156,7 @@ def _op_png_to_numpy(width: int, height: int, *, seed: int = 0):
     arr = (rng.random((height, width, 4)) * 255).astype(np.uint8)
     tmpdir = Path(tempfile.mkdtemp(prefix="vf_bench_pngin_"))
     src = tmpdir / "src.png"
-    f3d.numpy_to_png(str(src), arr)
+    f3d.numpy_to_png(str(src), arr, colour="data")
 
     def step():
         _ = f3d.png_to_numpy(str(src))

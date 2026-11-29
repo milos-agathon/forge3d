@@ -1543,6 +1543,8 @@ def compose_poster(
 
 
 def main() -> int:
+    from forge3d._png import save_pillow_image
+
     args = parse_args()
     refresh = bool(args.refresh_all)
     _, boundary_target, bbox = load_isles_boundary(
@@ -1611,7 +1613,7 @@ def main() -> int:
     )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    poster.save(args.output, format="PNG", compress_level=0)
+    save_pillow_image(poster, args.output, colour="srgb", format="PNG", compress_level=0)
     print(f"[Map] wrote {display_path(args.output)}")
     return 0
 

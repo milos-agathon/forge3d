@@ -32,6 +32,7 @@ use crate::path_tracing::restir::{
 use crate::splat::bvh::Aabb;
 use crate::splat::fusion::{FusedGpu, FusedScene, PagingPolicy, PagingStats};
 use crate::splat::num::f32_from_u32;
+use crate::util::image_write::PngColour;
 use crate::viewer::viewer_types::SkyUniforms;
 
 /// Terrain heightfield input of a fused render.
@@ -114,7 +115,7 @@ pub struct FusedRenderDesc<'a> {
 pub struct FusedRenderOutput {
     pub width: u32,
     pub height: u32,
-    /// Tonemapped beauty, RGBA8.
+    /// Tone-mapped beauty, linear RGBA8.
     pub rgba: Vec<u8>,
     /// Mean linear radiance, RGB per pixel.
     pub radiance: Vec<f32>,
@@ -168,6 +169,11 @@ pub struct FusedRenderOutput {
     pub tracker_host_visible_bytes: u64,
     pub tracker_peak_host_visible_bytes: u64,
     pub tracker_limit_bytes: u64,
+}
+
+impl FusedRenderOutput {
+    /// Reinhard tone mapping is followed by quantization with no transfer curve.
+    pub const BEAUTY_COLOUR: PngColour = PngColour::Linear;
 }
 
 const ENV_WIDTH: u32 = 256;

@@ -945,7 +945,12 @@ def test_categoria_traced_integer_albedo_matches_class_aov(tmp_path, priority, m
         rule = json.loads(payloads[-1]["inputs"]["categorical_sampling"])
         assert rule["priority_classes"] == [small_id] and rule["priority_min_coverage"] == 0.25
         assert rule["tie_break"] == "lowest_source_class_id"
-    Image.fromarray(output["rgba"], mode="RGBA").save(tmp_path / "traced.png")
+    assert output["colour_encoding"] == "srgb"
+    path = tmp_path / "traced.png"
+    f3d.numpy_to_png(path, output["rgba"], colour=output["colour_encoding"])
+    with Image.open(path) as image:
+        assert image.info["srgb"] == 1
+        np.testing.assert_array_equal(np.asarray(image), output["rgba"])
     np.savez(tmp_path / "traced_aov-class_id.npz", class_id=output["class_id"], valid=output["class_valid"])
     (tmp_path / "render-evidence.json").write_text(json.dumps({
         "adapter": adapter, "source_id": expected, "palette_counts": matches, "frames": output["frames"],

@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from shutil import copyfile
 
 import numpy as np
 import pytest
@@ -162,7 +163,7 @@ def _render_scene(
     materials: MaterialLayerSettings,
     *,
     scene: dict,
-) -> np.ndarray:
+) -> tuple[np.ndarray, str]:
     params = make_terrain_params_config(
         size_px=scene["size_px"],
         render_scale=1.0,
@@ -194,12 +195,12 @@ def _render_scene(
         heightmap=heightmap,
         target=None,
     )
-    return frame.to_numpy()
+    return frame.to_numpy(), frame.colour_encoding
 
 
-def _save_png(path: Path, image: np.ndarray) -> None:
+def _save_png(path: Path, image: np.ndarray, *, colour: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    f3d.numpy_to_png(path, image)
+    f3d.numpy_to_png(path, image, colour=colour)
 
 
 def _golden_path(scene_name: str) -> Path:
@@ -212,7 +213,9 @@ def _golden_path(scene_name: str) -> Path:
     )
 
 
-def _write_failure_artifacts(scene_name: str, actual: np.ndarray, expected: np.ndarray) -> None:
+def _write_failure_artifacts(
+    scene_name: str, actual: np.ndarray, expected: np.ndarray, golden_path: Path, *, colour: str,
+) -> None:
     if ARTIFACT_DIR is None:
         return
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
@@ -222,15 +225,15 @@ def _write_failure_artifacts(scene_name: str, actual: np.ndarray, expected: np.n
     diff_rgba = np.concatenate(
         [diff, np.full(diff.shape[:2] + (1,), 255, dtype=np.uint8)], axis=-1
     )
-    _save_png(ARTIFACT_DIR / f"{scene_name}_actual.png", actual)
-    _save_png(ARTIFACT_DIR / f"{scene_name}_expected.png", expected)
-    _save_png(ARTIFACT_DIR / f"{scene_name}_diff.png", diff_rgba)
+    _save_png(ARTIFACT_DIR / f"{scene_name}_actual.png", actual, colour=colour)
+    copyfile(golden_path, ARTIFACT_DIR / f"{scene_name}_expected.png")
+    _save_png(ARTIFACT_DIR / f"{scene_name}_diff.png", diff_rgba, colour="data")
 
 
-def _assert_matches_golden(scene_name: str, actual: np.ndarray) -> None:
+def _assert_matches_golden(scene_name: str, actual: np.ndarray, *, colour: str) -> None:
     golden_path = _golden_path(scene_name)
     if UPDATE_GOLDENS:
-        _save_png(golden_path, actual)
+        _save_png(golden_path, actual, colour=colour)
         return
 
     assert golden_path.exists(), (
@@ -247,7 +250,7 @@ def _assert_matches_golden(scene_name: str, actual: np.ndarray) -> None:
     score = ssim(actual[..., :3], expected[..., :3], data_range=255.0)
 
     if score < 0.995 or mean_abs > 2.0:
-        _write_failure_artifacts(scene_name, actual, expected)
+        _write_failure_artifacts(scene_name, actual, expected, golden_path, colour=colour)
 
     assert score >= 0.995, f"{scene_name} SSIM too low: {score:.6f}"
     assert mean_abs <= 2.0, f"{scene_name} mean absolute difference too high: {mean_abs:.4f}"
@@ -300,5 +303,5 @@ def test_tv10_goldens(tv10_golden_env, scene_name: str, scene: dict, mode: str) 
     else:
         raise AssertionError(f"unexpected mode {mode}")
 
-    actual = _render_scene(renderer, material_set, ibl, heightmap, overlay, materials, scene=scene)
-    _assert_matches_golden(scene_name, actual)
+    actual, colour = _render_scene(renderer, material_set, ibl, heightmap, overlay, materials, scene=scene)
+    _assert_matches_golden(scene_name, actual, colour=colour)

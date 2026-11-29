@@ -15,6 +15,7 @@ from typing import List, Optional, Tuple, Union
 import xml.etree.ElementTree as ET
 
 from ._license import _check_pro_access
+from ._png import PngColour, _rgb_icc_profile
 
 
 @dataclass
@@ -738,8 +739,16 @@ def validate_svg(svg_content: str) -> bool:
 
 
 # Convenience re-exports
-def render_to_geotiff(result, path, *, layer: str = "rgba", overwrite: bool = False):
-    """Write one registered render layer as a GeoTIFF on its actual output grid."""
+def render_to_geotiff(
+    result, path, *, layer: str = "rgba", overwrite: bool = False,
+    colour: PngColour | None = None,
+):
+    """Write a render layer to its registered GeoTIFF grid without colour conversion.
+
+    Beauty uses its producer's ``colour_encoding``. The colour AOVs are linear.
+    Caller-owned arrays use the numeric-raster policy until the caller supplies
+    ``colour`` for their RGB or RGBA samples.
+    """
     import numpy as np
 
     from .gis import write_raster
@@ -751,11 +760,17 @@ def render_to_geotiff(result, path, *, layer: str = "rgba", overwrite: bool = Fa
     values = np.asarray(result[layer])
     if values.shape[:2] != (grid.height, grid.width) or values.ndim not in (2, 3):
         raise ValueError("render layer dimensions differ from the output grid")
+    if colour is None:
+        if layer == "rgba":
+            colour = result.get("colour_encoding")
+        elif layer in {"albedo", "radiance", "direct", "indirect", "emission", "in_scatter"}:
+            colour = "linear"
+    profile = _rgb_icc_profile("data" if colour is None else colour)
     if values.ndim == 3:
         values = np.moveaxis(values, -1, 0)
     a, b, c, d, e, f = tuple(grid.transform)[:6]
     return write_raster(path, values, crs=grid.crs, transform=(a, b, c, d, e, f),
-                        registration=grid.registration, overwrite=overwrite)
+                        registration=grid.registration, overwrite=overwrite, icc_profile=profile)
 
 
 __all__ = [

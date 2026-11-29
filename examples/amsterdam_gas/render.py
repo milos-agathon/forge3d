@@ -122,12 +122,14 @@ def render(year: int, out: Path, *, size=(1920, 1080), theta=58.0, phi=180.0, ra
                                     settings=f3d.OfflineQualitySettings(
                                         enabled=True, adaptive=False, batch_size=4,
                                         max_samples=samples, min_samples=samples))
-        image = result.frame.to_numpy()
+        frame = result.frame
+        image = frame.to_numpy()
         np.save(out.with_suffix(".depth.npy"), result.aov_frame.depth())
     else:
-        image = renderer.render_terrain_pbr_pom(f3d.MaterialSet.terrain_default(), ibl, params, heights).to_numpy()
+        frame = renderer.render_terrain_pbr_pom(f3d.MaterialSet.terrain_default(), ibl, params, heights)
+        image = frame.to_numpy()
     out.parent.mkdir(parents=True, exist_ok=True)
-    f3d.numpy_to_png(str(out), image)
+    f3d.numpy_to_png(str(out), image, colour=frame.colour_encoding)
     return {"out": str(out), "year": year, "size": size, "theta": theta, "phi": phi, "radius": radius,
             "fov": fov, "target": target, "samples": samples, "adapter": session.adapter_name,
             "backend": session.backend, "scene": scene, "metres_per_m3": metres_per_m3, "native": f3d._forge3d.__file__}

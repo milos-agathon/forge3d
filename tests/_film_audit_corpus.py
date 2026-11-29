@@ -153,7 +153,7 @@ def write(
     directory.mkdir(parents=True, exist_ok=True)
     for i, frame in enumerate(frames(story, defect, size=size)):
         frame_number = i + 1 if defect == "drop_numbered" and i >= INJECT_AT else i
-        save_png(directory / f"frame_{frame_number}.png", frame)
+        save_png(directory / f"frame_{frame_number}.png", frame, colour="srgb")
 
 
 def benchmark(root: Path) -> None:

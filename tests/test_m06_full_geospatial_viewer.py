@@ -382,9 +382,9 @@ def _write_json(name: str, payload: dict[str, Any]) -> None:
 def _write_diff(name: str, left: np.ndarray, right: np.ndarray) -> None:
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
     difference = np.clip(np.abs(left - right) * 4.0, 0.0, 1.0)
-    Image.fromarray(np.asarray(difference * 255.0, dtype=np.uint8)).save(
-        ARTIFACT_DIR / name
-    )
+    from forge3d._png import save_pillow_image
+
+    save_pillow_image(Image.fromarray(np.asarray(difference * 255.0, dtype=np.uint8)), ARTIFACT_DIR / name, colour="data")
 
 
 def _matching_stats(

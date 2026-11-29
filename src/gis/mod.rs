@@ -94,7 +94,9 @@ use numpy::{PyArray1, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods}
 #[cfg(feature = "extension-module")]
 use pyo3::prelude::*;
 #[cfg(feature = "extension-module")]
-use pyo3::types::{PyAny, PyDict, PyDictMethods, PyFloat, PyList, PyTuple};
+use pyo3::types::{
+    PyAny, PyBytes, PyBytesMethods, PyDict, PyDictMethods, PyFloat, PyList, PyTuple,
+};
 
 #[cfg(feature = "extension-module")]
 #[pyfunction(name = "read_raster_info")]
@@ -133,7 +135,8 @@ pub fn read_raster_py(
         like_path = None,
         like_info = None,
         height_system = None,
-        registration = None
+        registration = None,
+        icc_profile = None
     )
 )]
 #[allow(clippy::too_many_arguments)]
@@ -150,6 +153,7 @@ pub fn write_raster_py(
     like_info: Option<&Bound<'_, PyAny>>,
     height_system: Option<String>,
     registration: Option<&str>,
+    icc_profile: Option<&Bound<'_, PyBytes>>,
 ) -> PyResult<RasterInfo> {
     if like_path.is_some() && like_info.is_some() {
         return Err(GisError::InvalidArgument(
@@ -196,7 +200,10 @@ pub fn write_raster_py(
 
     let registration = match registration {
         Some(value) => crate::gis::types::PixelRegistration::parse(value)?,
-        None => like_info.as_ref().map(|info| info.registration).unwrap_or_default(),
+        None => like_info
+            .as_ref()
+            .map(|info| info.registration)
+            .unwrap_or_default(),
     };
     let options = WriteRasterOptions {
         crs,
@@ -210,7 +217,13 @@ pub fn write_raster_py(
         height_system,
         registration,
     };
-    write_raster(path, raster_array, options).map_err(Into::into)
+    raster_write::write_raster_with_icc(
+        path,
+        raster_array,
+        options,
+        icc_profile.map(PyBytesMethods::as_bytes),
+    )
+    .map_err(Into::into)
 }
 
 #[cfg(feature = "extension-module")]

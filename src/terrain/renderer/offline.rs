@@ -2240,6 +2240,11 @@ impl TerrainRenderer {
             width,
             height,
             OFFLINE_LDR_FORMAT,
+            crate::util::image_write::PngColour::Srgb,
+        );
+        crate::core::certificate::record_output(
+            "rgba8",
+            crate::util::image_write::PngColour::Srgb.encoding(),
         );
         self.end_offline_accumulation()?;
         Py::new(py, frame)

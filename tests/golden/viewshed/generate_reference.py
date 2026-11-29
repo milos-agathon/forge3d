@@ -147,7 +147,7 @@ def main() -> None:
     gray = (reference > 0).astype(np.uint8) * 255
     rgba = np.dstack((gray, gray, gray, np.full_like(gray, 255)))
     output.parent.mkdir(parents=True, exist_ok=True)
-    forge3d.numpy_to_png(output, rgba)
+    forge3d.numpy_to_png(output, rgba, colour="data")
 
 
 if __name__ == "__main__":

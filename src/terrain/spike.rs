@@ -19,6 +19,8 @@ pub struct TerrainSpike {
     // device (it is NOT the global-context device).
     device: std::sync::Arc<wgpu::Device>,
     queue: std::sync::Arc<wgpu::Queue>,
+    adapter_info: wgpu::AdapterInfo,
+    capabilities: crate::core::capabilities::CapabilitySet,
 
     // T33-BEGIN:tp-and-bgs
     tp: crate::terrain::pipeline::TerrainPipeline,

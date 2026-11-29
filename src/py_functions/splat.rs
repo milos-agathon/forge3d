@@ -995,6 +995,7 @@ pub(crate) fn render_fused(
     })?;
     let dict = output_dict(py, out)?;
     // The hybrid_pt.* passes are recorded inside the fused tracer.
+    crate::core::certificate::record_output("rgba8", FusedRenderOutput::BEAUTY_COLOUR.encoding());
     certificate_capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(dict)
@@ -1388,6 +1389,7 @@ pub(crate) fn render_fused_sequence(
     for out in outputs {
         list.append(output_dict(py, out)?)?;
     }
+    crate::core::certificate::record_output("rgba8", FusedRenderOutput::BEAUTY_COLOUR.encoding());
     certificate_capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(list.into())

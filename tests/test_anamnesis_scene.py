@@ -524,7 +524,7 @@ def test_recognized_unsupported_scene_executes_fresh_instead_of_reference(tmp_pa
 
     def render(self, path, **kwargs):
         calls.append(path)
-        save_png_deterministic(path, expected)
+        save_png_deterministic(path, expected, colour="data")
 
     monkeypatch.setattr(f3d.MapScene, "render", render)
     cache = tmp_path / "unused-cache"

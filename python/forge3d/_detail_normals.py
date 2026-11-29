@@ -109,9 +109,9 @@ def detail_to_normal_map(
 
 def save_normal_map(normal_map: np.ndarray, path: Path) -> None:
     """Save normal map as PNG."""
-    from PIL import Image
+    from .helpers.offscreen import save_png_with_exif
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(normal_map, mode="RGB").save(str(path))
+    save_png_with_exif(path, normal_map, colour="data")
 
 
 def compute_file_hash(path: Path) -> str:

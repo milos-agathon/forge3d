@@ -15,11 +15,13 @@ def load_image(path: str) -> np.ndarray:
     return np.array(img, dtype=np.float32) / 255.0
 
 
-def save_image(rgb: np.ndarray, path: str):
+def save_image(rgb: np.ndarray, path: str, *, sources=()):
     """Save RGB array as image."""
+    from forge3d._png import save_pillow_image
+
     rgb_clipped = np.clip(rgb, 0, 1)
     img = Image.fromarray((rgb_clipped * 255).astype(np.uint8))
-    img.save(path)
+    save_pillow_image(img, path, colour="srgb", sources=sources)
     print(f"Saved: {path}")
 
 
@@ -160,7 +162,7 @@ def process_image(source_path: str, reference_path: str, output_path: str):
     result = adjust_saturation(result, 0.37, src_mask)
     
     # Save result
-    save_image(result, output_path)
+    save_image(result, output_path, sources=(source_path,))
     
     # Print before/after stats
     src_L = compute_luminance(source)[src_mask]
@@ -174,6 +176,9 @@ def process_image(source_path: str, reference_path: str, output_path: str):
 
 
 if __name__ == "__main__":
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
     parser = argparse.ArgumentParser(description="Match image luminance to reference")
     parser.add_argument("source", help="Source image path")
     parser.add_argument("reference", help="Reference image path")

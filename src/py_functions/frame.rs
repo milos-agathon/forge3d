@@ -29,11 +29,13 @@ pub(crate) fn render_debug_pattern_frame(
         width,
         height,
         wgpu::TextureFormat::Rgba8UnormSrgb,
+        image_write::PngColour::Srgb,
     );
 
     let frame = Py::new(py, frame)?;
     // The `debug_pattern` pass (live gpu_ms when timestamps are granted) is
     // recorded inside `util::debug_pattern::render_debug_pattern`.
+    crate::core::certificate::record_output("rgba8", image_write::PngColour::Srgb.encoding());
     certificate_capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(frame)

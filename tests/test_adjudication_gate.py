@@ -178,7 +178,7 @@ def test_deltae_identical_images_is_zero():
 
 def _save_png(path: Path, rgba: np.ndarray) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    f3d.numpy_to_png(str(path), rgba)
+    f3d.numpy_to_png(str(path), rgba, colour="data")
 
 
 def _write_failure_artifacts(name: str, actual: np.ndarray, expected: np.ndarray) -> None:

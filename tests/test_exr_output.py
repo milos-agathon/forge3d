@@ -40,7 +40,7 @@ def _parse_data_window(payload: bytes) -> tuple[int, int]:
     return width, height
 
 
-def _read_exr_header(path: Path) -> tuple[list[str], int, int]:
+def _read_exr_attributes(path: Path) -> dict[str, tuple[str, bytes]]:
     data = path.read_bytes()
     if len(data) < 8:
         raise ValueError("invalid EXR header")
@@ -49,15 +49,13 @@ def _read_exr_header(path: Path) -> tuple[list[str], int, int]:
         raise ValueError("invalid EXR magic")
 
     offset = 8
-    channels: list[str] | None = None
-    width: int | None = None
-    height: int | None = None
+    attributes = {}
 
     while True:
         name, offset = _read_cstring(data, offset)
         if name == "":
             break
-        _attr_type, offset = _read_cstring(data, offset)
+        attr_type, offset = _read_cstring(data, offset)
         if offset + 4 > len(data):
             raise ValueError("truncated EXR attribute size")
         size = struct.unpack("<I", data[offset:offset + 4])[0]
@@ -67,13 +65,15 @@ def _read_exr_header(path: Path) -> tuple[list[str], int, int]:
         payload = data[offset:offset + size]
         offset += size
 
-        if name == "channels":
-            channels = _parse_channel_list(payload)
-        elif name == "dataWindow":
-            width, height = _parse_data_window(payload)
+        attributes[name] = (attr_type, payload)
 
-    if channels is None or width is None or height is None:
-        raise ValueError("missing EXR channels or dataWindow")
+    return attributes
+
+
+def _read_exr_header(path: Path) -> tuple[list[str], int, int]:
+    attributes = _read_exr_attributes(path)
+    channels = _parse_channel_list(attributes["channels"][1])
+    width, height = _parse_data_window(attributes["dataWindow"][1])
     return channels, width, height
 
 
@@ -115,6 +115,13 @@ def test_numpy_to_exr_beauty_channels(tmp_path: Path) -> None:
     assert width == 3
     assert height == 2
     assert set(channels) == {"beauty.R", "beauty.G", "beauty.B", "beauty.A"}
+    attributes = _read_exr_attributes(path)
+    assert attributes["chromaticities"] == (
+        "chromaticities", struct.pack("<8f", 0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290),
+    )
+    assert attributes["forge3dColourChannels"] == (
+        "string", b"beauty.B=linear,beauty.G=linear,beauty.R=linear",
+    )
 
 
 @pytest.mark.parametrize(
@@ -146,6 +153,26 @@ def test_numpy_to_exr_channel_naming(
     assert width == shape[1]
     assert height == shape[0]
     assert set(channels) == expected_channels
+    attributes = _read_exr_attributes(path)
+    assert ("chromaticities" in attributes) == (prefix == "albedo")
+    assert ("forge3dColourChannels" in attributes) == (prefix == "albedo")
+
+
+def test_save_aovs_without_exr_support_keeps_visibility_as_data(tmp_path, monkeypatch):
+    from PIL import Image
+    from forge3d import path_tracing as pt
+
+    monkeypatch.setattr(pt, "get_native_symbol", lambda name: None)
+    mask = np.array([[0, 255]], dtype=np.uint8)
+    paths = pt.save_aovs(
+        {"direct": np.ones((1, 2, 3), dtype=np.float32), "visibility": mask},
+        basename="frame", output_dir=tmp_path,
+    )
+    assert set(paths) == {"visibility"}
+    assert not list(tmp_path.glob("*.exr"))
+    with Image.open(paths["visibility"]) as image:
+        assert not image.info
+        np.testing.assert_array_equal(np.asarray(image), mask)
 
 
 def test_save_aovs_exr_channels(tmp_path: Path) -> None:
@@ -157,7 +184,7 @@ def test_save_aovs_exr_channels(tmp_path: Path) -> None:
         3,
         scene=None,
         camera=None,
-        aovs=("albedo", "normal", "depth"),
+        aovs=("albedo", "normal", "depth", "direct", "indirect", "emission"),
         seed=3,
         frames=1,
         use_gpu=False,
@@ -165,16 +192,26 @@ def test_save_aovs_exr_channels(tmp_path: Path) -> None:
     )
     out_paths = pt.save_aovs(aovs, basename="frame0001", output_dir=str(tmp_path))
 
-    albedo_path = Path(out_paths["albedo"])
+    for name in ("albedo", "direct", "indirect", "emission"):
+        path = Path(out_paths[name])
+        channels, width, height = _read_exr_header(path)
+        assert (width, height) == (4, 3)
+        assert set(channels) == {f"{name}.{channel}" for channel in "RGB"}
+        attributes = _read_exr_attributes(path)
+        assert attributes["chromaticities"] == (
+            "chromaticities", struct.pack("<8f", 0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290),
+        )
+        assert attributes["forge3dColourChannels"] == (
+            "string", ",".join(f"{name}.{channel}=linear" for channel in "BGR").encode(),
+        )
+
     normal_path = Path(out_paths["normal"])
     depth_path = Path(out_paths["depth"])
 
-    for path in (albedo_path, normal_path, depth_path):
-        assert path.exists()
-
-    channels, width, height = _read_exr_header(albedo_path)
-    assert (width, height) == (4, 3)
-    assert set(channels) == {"albedo.R", "albedo.G", "albedo.B"}
+    for path in (normal_path, depth_path):
+        attributes = _read_exr_attributes(path)
+        assert "chromaticities" not in attributes
+        assert "forge3dColourChannels" not in attributes
 
     channels, width, height = _read_exr_header(normal_path)
     assert (width, height) == (4, 3)

@@ -4,6 +4,30 @@ API Reference
 This reference covers the current public Python surface exposed by the package.
 It is grouped by workflow so the module layout is easier to navigate.
 
+Image colour declarations
+-------------------------
+
+``Frame.colour_encoding`` and ``Scene.colour_encoding`` describe the RGB
+samples independently of their GPU texture format. PNG beauty and plate
+exports write the matching colour chunks. Heights, normals, masks and
+other numeric samples use the ``data`` encoding and carry no colour chunk.
+``numpy_to_png``, ``rgba_to_png_bytes``, ``save_png_deterministic``, and
+``save_png_with_exif`` require the producer's ``colour=`` when saving an
+array. Pass ``colour="data"`` for numeric samples.
+``dump_frame_sequence`` and ``FrameDumper.capture_frame`` require the producer's
+``colour=``. A sequence uses one encoding for all of its arrays.
+
+``png_to_numpy(path, return_colour=True)`` returns the pixel array and the
+PNG colour declaration without converting samples. For an untagged file,
+the declaration is ``None``. Omit the option to return only the array.
+Native EXR colour channels declare Rec.709/D65 chromaticities and their
+transfer in the header. Render certificates include the completed output
+encoding when the producer supplies it.
+GeoTIFF colour exports carry an ICC profile. ``forge3d.gis.write_raster``
+accepts an optional ``icc_profile`` for RGB or RGBA arrays.
+``TerrainSpike.render_png`` writes sRGB PNGs. The render target applies the same
+sRGB transfer to terrain, background, and overlays.
+
 Top-Level Package
 -----------------
 

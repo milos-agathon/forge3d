@@ -138,7 +138,10 @@ def _resize_nearest(image: np.ndarray, size: tuple[int, int]) -> np.ndarray:
 
 
 class MapPlate:
-    """[Pro] Compose a map plate with title, legend, scale bar, and insets."""
+    """[Pro] Compose a map plate with title, legend, scale bar, and insets.
+
+    Provide map and annotation RGB samples in sRGB. Alpha is straight.
+    """
 
     def __init__(self, config: MapPlateConfig | None = None):
         _check_pro_access("Map plate composition")
@@ -405,7 +408,7 @@ class MapPlate:
         image; it does not execute a new render.
         """
         composed = self.compose()
-        save_png(path, composed)
+        save_png(path, composed, colour="srgb")
 
     def export_jpeg(self, path: Path | str, quality: int = 90) -> None:
         """Compose and export a JPEG.
@@ -419,4 +422,6 @@ class MapPlate:
             raise MapPlateDependencyError("JPEG export requires Pillow") from error
         composed = self.compose()
         rgb = composed[..., :3]
-        Image.fromarray(rgb).save(str(path), quality=quality)
+        from ._png import save_pillow_image
+
+        save_pillow_image(Image.fromarray(rgb), path, colour="srgb", quality=quality)

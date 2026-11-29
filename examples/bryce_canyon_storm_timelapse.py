@@ -657,6 +657,21 @@ def _composite_frame(base_rgb: np.ndarray, *, terrain_mask: np.ndarray, weather:
     return np.round(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
 
 
+def _write_storm_frame(
+    raw_path: Path, out_path: Path, preview_path: Path | None, *,
+    terrain_mask: np.ndarray, weather: dict[str, np.ndarray], progress: float,
+) -> None:
+    from forge3d.helpers.offscreen import _save_rgb_png_preserving_colour
+
+    with Image.open(raw_path) as snapshot:
+        base_rgb = np.asarray(snapshot.convert("RGB"))
+    rgb = _composite_frame(base_rgb, terrain_mask=terrain_mask, weather=weather, progress=progress)
+    # Older viewer snapshots omit the sRGB surface declaration.
+    _save_rgb_png_preserving_colour(out_path, Image.fromarray(rgb), (raw_path,), colour_if_untagged="srgb")
+    if preview_path is not None:
+        shutil.copyfile(out_path, preview_path)
+
+
 def _encode_mp4(frames_dir: Path, output_path: Path, fps: int) -> bool:
     if shutil.which("ffmpeg") is None:
         return False
@@ -698,7 +713,7 @@ def render_timelapse(args: argparse.Namespace) -> tuple[Path | None, Path, Path]
         overlay_path = temp_dir / "overlay.png"
         raw_dir = temp_dir / "raw"
         raw_dir.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(_build_overlay(prepared.heightmap), mode="RGBA").save(overlay_path)
+        f3d.numpy_to_png(overlay_path, _build_overlay(prepared.heightmap), colour="srgb")
         with f3d.open_viewer_async(terrain_path=args.dem.resolve(), width=width, height=height, timeout=60.0) as viewer:
             _configure_viewer(viewer, overlay_path, scene)
             time.sleep(1.6)
@@ -718,12 +733,11 @@ def render_timelapse(args: argparse.Namespace) -> tuple[Path | None, Path, Path]
                 raw_path = raw_dir / f"raw_{index:04d}.png"
                 out_path = frames_dir / f"frame_{index:04d}.png"
                 viewer.snapshot(raw_path, width=width, height=height)
-                base_rgb = np.asarray(Image.open(raw_path).convert("RGB"), dtype=np.uint8)
                 weather = _projected_cloud_planes(weather_cache, scene=scene, progress=progress, sun_screen=sun_screen, full_size=(width, height))
-                final_rgb = _composite_frame(base_rgb, terrain_mask=terrain_mask, weather=weather, progress=progress)
-                Image.fromarray(final_rgb, mode="RGB").save(out_path)
-                if index == representative or total_frames == 1:
-                    Image.fromarray(final_rgb, mode="RGB").save(preview_path)
+                _write_storm_frame(
+                    raw_path, out_path, preview_path if index == representative else None,
+                    terrain_mask=terrain_mask, weather=weather, progress=progress,
+                )
                 print(f"\r[BryceStorm] frame {index + 1}/{total_frames}", end="", flush=True)
             print()
 

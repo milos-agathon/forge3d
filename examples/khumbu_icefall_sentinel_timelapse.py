@@ -259,10 +259,12 @@ def _label_image(image, date_text: str, *, opacity: float = 1.0):
 
 
 def _label_frame(path: Path, date_text: str, *, opacity: float = 1.0) -> None:
+    from forge3d._png import save_pillow_image
+
     from PIL import Image
 
     image = Image.open(path)
-    _label_image(image, date_text, opacity=opacity).save(path)
+    save_pillow_image(_label_image(image, date_text, opacity=opacity), path, colour="srgb", sources=(path,))
 
 
 def _lighten_map_image(image):
@@ -395,6 +397,8 @@ def build_render_scene(dem_path: Path) -> RenderScene:
 
 
 def _ground_frame(path: Path) -> None:
+    from forge3d._png import save_pillow_image
+
     from PIL import Image, ImageDraw, ImageFilter
 
     image = Image.open(path).convert("RGB")
@@ -412,7 +416,7 @@ def _ground_frame(path: Path) -> None:
     mask = np.any(np.abs(arr.astype(np.int16) - np.array(FRAME_BACKGROUND_RGB, dtype=np.int16)) > 4, axis=2)
     bg.paste(image, mask=Image.fromarray(mask.astype(np.uint8) * 255))
     bg = Image.alpha_composite(bg, base)
-    bg.convert("RGB").save(path)
+    save_pillow_image(bg.convert("RGB"), path, colour="srgb", sources=(path,))
 
 
 def _read_reprojected_asset(href: str, dem_profile: dict[str, object], *, indexes: int | list[int]) -> np.ndarray:
@@ -423,6 +427,8 @@ def _read_reprojected_asset(href: str, dem_profile: dict[str, object], *, indexe
 
 
 def prepare_overlay(scene: SceneItem, *, dem_path: Path, cache_dir: Path, force: bool = False) -> Path:
+    from forge3d._png import save_pillow_image
+
     from PIL import Image
     import rasterio
 
@@ -441,7 +447,7 @@ def prepare_overlay(scene: SceneItem, *, dem_path: Path, cache_dir: Path, force:
     else:
         visual = _read_reprojected_asset(scene.assets["visual"], profile, indexes=[1, 2, 3])
         rgb = np.moveaxis(visual, 0, -1)
-    Image.fromarray(normalize_rgb_to_rgba(rgb), mode="RGBA").save(path)
+    save_pillow_image(Image.fromarray(normalize_rgb_to_rgba(rgb), mode="RGBA"), path, colour="srgb")
     return path
 
 
@@ -501,6 +507,8 @@ def render_frames(
     frames_dir: Path,
     size: tuple[int, int],
 ) -> None:
+    from forge3d._png import save_pillow_image
+
     if not frame_plan:
         raise ValueError("frame_plan must contain at least one frame")
     from PIL import Image
@@ -521,11 +529,11 @@ def render_frames(
                 viewer.load_overlay("sentinel", overlays[item.blend_scene.item_id])
                 viewer.snapshot(peer_path, width=size[0], height=size[1])
                 blended = _blend_transition_images(Image.open(output), Image.open(peer_path), item.blend_alpha)
-                blended.save(output)
+                save_pillow_image(blended, output, colour="srgb", sources=(output, peer_path))
                 peer_path.unlink(missing_ok=True)
             _ground_frame(output)
             lifted = _lighten_map_image(Image.open(output))
-            _label_image(lifted, item.label_scene.date, opacity=item.label_opacity).save(output)
+            save_pillow_image(_label_image(lifted, item.label_scene.date, opacity=item.label_opacity), output, colour="srgb", sources=(output,))
 
 
 def encode_mp4(frames_dir: Path, output_path: Path, *, fps: int) -> None:

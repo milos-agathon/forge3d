@@ -656,11 +656,9 @@ def save_aovs(
 ) -> Dict[str, str]:
     """Save AOVs to disk.
 
-    HDR AOVs (albedo, normal, depth, direct, indirect, emission) are intended for EXR.
-    Visibility is written as PNG. If EXR support is not available, this function
-    skips HDR files and returns paths only for saved images.
-    When present, the native EXR writer is used before any optional Python fallbacks.
-
+    HDR AOVs use the native EXR writer so the header describes colour channels.
+    Visibility is written as a data PNG. If EXR support is unavailable, this
+    function skips HDR files and returns paths only for saved images.
     """
     from pathlib import Path
 
@@ -668,11 +666,7 @@ def save_aovs(
     out_dir = Path(output_dir) if output_dir is not None else Path("out")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Try to import numpy_to_png for uint8 saving.
-    try:
-        from . import numpy_to_png  # type: ignore
-    except Exception:
-        numpy_to_png = None  # type: ignore
+    from . import numpy_to_png
 
     native_exr = get_native_symbol("numpy_to_exr")
 
@@ -682,48 +676,21 @@ def save_aovs(
             # Expect (H,W) uint8
             filename = f"{basename}_aov-{k}.png"
             path = out_dir / filename
-            if numpy_to_png is None:
-                # Best-effort fallback using PIL if available
-                try:
-                    from PIL import Image  # type: ignore
-
-                    im = Image.fromarray(arr.astype(np.uint8), mode="L")
-                    im.save(str(path))
-                except Exception:
-                    # Skip if no writer available
-                    continue
-            else:
-                numpy_to_png(str(path), arr)
+            numpy_to_png(str(path), arr, colour="data")
             out_paths[k] = str(path)
-        else:
-            # HDR paths: prefer EXR, but skip if toolchain not present.
-            # We still record the intended path for clarity.
+        elif native_exr is not None:
             filename = f"{basename}_aov-{k}.exr"
             path = out_dir / filename
             data = np.ascontiguousarray(arr, dtype=np.float32)
-            if native_exr is not None:
-                try:
-                    native_exr(str(path), data, channel_prefix=k)
-                    out_paths[k] = str(path)
-                    continue
-                except Exception as exc:
-                    msg = str(exc).lower()
-                    if "images" in msg and "feature" in msg:
-                        native_exr = None
-                    else:
-                        raise
-            # Optional: attempt OpenEXR via imageio if present.
             try:
-                import imageio.v3 as iio  # type: ignore
-
-                # Some writers expect 3-channel for EXR, convert depth to 1-channel compatible
-                if data.ndim == 2:
-                    data = data[..., None]
-                iio.imwrite(str(path), data, plugin="EXR")
-                out_paths[k] = str(path)
-            except Exception:
-                # Skip silently if EXR pipeline is unavailable.
+                native_exr(str(path), data, channel_prefix=k)
+            except RuntimeError as exc:
+                msg = str(exc).lower()
+                if "images" not in msg or "feature" not in msg:
+                    raise
+                native_exr = None
                 continue
+            out_paths[k] = str(path)
 
     return out_paths
 
@@ -1007,7 +974,9 @@ def hybrid_render_terrain_reference(
     mean frame luminance (Welford M2/(N*(N-1)) over all accumulated frames,
     checked every 32 frames) drops below ``variance_threshold`` (or raises
     after ``max_frames``: no silent fake convergence). Returns a dict with
-    ``rgba`` (H,W,4) uint8, ``albedo``/``normal`` (H,W,3) float32, ``depth``
+    ``rgba`` (H,W,4) uint8 and its ``colour_encoding`` ("linear" for tone-mapped
+    lighting, "srgb" for the unlit categorical palette),
+    ``albedo``/``normal`` (H,W,3) float32, ``depth``
     (H,W) float32 world-unit ray distance (NaN on miss), ``radiance`` (H,W,3)
     float32 linear mean radiance, ``luminance_variance`` (H,W) float32,
     ``convergence_metric`` ("frame_mean_estimator_variance"), ``traversal``

@@ -426,6 +426,58 @@ def test_render_fused_env_map_is_applied(tmp_path):
     np.testing.assert_array_equal(with_env, again)
 
 
+@pytest.mark.parametrize("sequence", [False, True], ids=["single", "sequence"])
+def test_fused_linear_midgrey_matches_execution_report_and_png(tmp_path, sequence):
+    if not gpu_available():
+        pytest.skip("no usable GPU adapter for the fused render")
+
+    from PIL import Image
+
+    from forge3d._native import get_native_module
+    from forge3d._png import read_png_colour
+    from forge3d.diagnostics import render_certificate
+
+    # A constant unit-radiance sky stays at 1 after HDR normalization.
+    # With unit exposure Reinhard maps 1 to 0.5, or 128 in linear RGBA8.
+    hdr = tmp_path / "unit-radiance.hdr"
+    hdr.write_bytes(
+        b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n"
+        + bytes((128, 128, 128, 129)) * 8
+    )
+    camera = splat.FusedCamera(origin=(0, 5, 10), look_at=(0, 25, -10), fov_y_deg=12.0)
+    kwargs = dict(
+        terrain=np.zeros((4, 4), dtype=np.float32),
+        env_map=hdr,
+        samples=4,
+        width=8,
+        height=8,
+        sky_intensity=1.0,
+    )
+    if sequence:
+        view = splat.FusedView(camera=camera, seed=7, sun_intensity=0.0)
+        (rgba,) = splat.render_fused_sequence(views=[view], **kwargs)
+        expected_input = ("fused.views", "1")
+    else:
+        rgba = splat.render_fused(camera=camera, seed=7, sun_intensity=0.0, **kwargs)
+        expected_input = ("fused.seed", "7")
+
+    path = tmp_path / "fused-midgrey.png"
+    f3d.numpy_to_png(path, rgba, colour=splat.FUSED_COLOUR_ENCODING)
+    with Image.open(path) as image:
+        expected = np.broadcast_to([128, 128, 128, 255], (8, 8, 4))
+        np.testing.assert_array_equal(np.asarray(image), expected)
+        assert image.info["gamma"] == 1.0
+        assert image.info["icc_profile"]
+    metadata = read_png_colour(path)
+    assert metadata.encoding == "linear"
+    output = {"format": "rgba8", "encoding": metadata.encoding}
+    report = json.loads(get_native_module().render_execution_report())
+    receipt = render_certificate(sign=False)
+    input_name, expected_value = expected_input
+    assert report["inputs"][input_name] == expected_value
+    assert report["output"] == receipt["output"] == output
+
+
 def _write_striped_hdr(path: Path, width: int = 512, height: int = 256) -> None:
     """A Radiance HDR whose columns alternate between two radiances, one texel
     wide: nearest-texel lookup shows flat bars, interpolation shows ramps."""

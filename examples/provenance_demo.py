@@ -150,6 +150,8 @@ def compose(image: Path, source_map: np.ndarray, ok: bool, map_tampered_ok: bool
     """Display only (the signed files are untouched): white where no source painted."""
     # No-data cells render empty, so the attributed pixels are exactly the country; the
     # legend shares below are the same per-source coverage the verifier reports.
+    from forge3d._png import save_pillow_image
+
     screen_mask = source_map != 0
     rows, cols = np.nonzero(screen_mask)
     pad = SIZE // 80
@@ -182,10 +184,12 @@ def compose(image: Path, source_map: np.ndarray, ok: bool, map_tampered_ok: bool
               "red" if png_tampered_ok else "green")]
     for i, (text, fill) in enumerate(lines):
         draw.text((0, height + 4 * unit + int(2.4 * unit) * i), text, fill=fill, font=big)
-    canvas.save(out)
+    save_pillow_image(canvas, out, colour="srgb", sources=(image,))
 
 
 def main() -> int:
+    from forge3d._png import save_pillow_image
+
     if not GPU_AVAILABLE:
         print("Skipping: provenance demo requires a terrain-capable GPU adapter "
               "(no CPU fallback: a provenance seal must describe a real render).")
@@ -212,7 +216,7 @@ def main() -> int:
     print("\n== Tampering 2: editing one pixel of the published PNG ==")
     pixels = np.array(Image.open(image))
     pixels[y, x, :3] = 255 - pixels[y, x, :3]
-    Image.fromarray(pixels).save(OUT_DIR / "tampered.png")
+    save_pillow_image(Image.fromarray(pixels), OUT_DIR / "tampered.png", colour="srgb", sources=(image,))
     print(f"pixel ({x}, {y}): colour inverted")
     png_tampered_ok = verify(OUT_DIR / "tampered.png", source_map_path, manifest)
 

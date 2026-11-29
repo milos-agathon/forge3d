@@ -11,6 +11,7 @@ pub struct Frame {
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
+    colour: crate::util::image_write::PngColour,
 }
 
 impl Frame {
@@ -21,6 +22,7 @@ impl Frame {
         width: u32,
         height: u32,
         format: wgpu::TextureFormat,
+        colour: crate::util::image_write::PngColour,
     ) -> Self {
         Self {
             readback_counter: None,
@@ -31,9 +33,13 @@ impl Frame {
             width,
             height,
             format,
+            colour,
         }
     }
 
+    pub(crate) fn colour_encoding(&self) -> String {
+        self.colour.encoding()
+    }
     pub(crate) fn with_readback_counter(
         mut self,
         counter: Arc<std::sync::atomic::AtomicUsize>,
@@ -149,7 +155,10 @@ impl Frame {
     }
 
     fn _take_interactive_exports(&mut self) -> (Option<crate::HdrFrame>, Option<crate::AovFrame>) {
-        self.interactive_exports.take().map(|exports| *exports).unwrap_or_default()
+        self.interactive_exports
+            .take()
+            .map(|exports| *exports)
+            .unwrap_or_default()
     }
 
     #[getter]
@@ -159,6 +168,12 @@ impl Frame {
 
     fn format(&self) -> String {
         format!("{:?}", self.format)
+    }
+
+    /// Encoding of the RGB samples, independent of the GPU texture format.
+    #[getter(colour_encoding)]
+    fn py_colour_encoding(&self) -> String {
+        self.colour_encoding()
     }
 
     fn save(&self, path: &str) -> PyResult<()> {
@@ -179,9 +194,14 @@ impl Frame {
                 for px in data.chunks_exact_mut(4) {
                     px[3] = 255;
                 }
-                image_write::write_png_rgba8(path_obj, &data, self.width, self.height).map_err(
-                    |err| PyRuntimeError::new_err(format!("failed to write PNG: {err:#}")),
-                )?;
+                image_write::write_png_rgba8_encoded(
+                    path_obj,
+                    &data,
+                    self.width,
+                    self.height,
+                    self.colour,
+                )
+                .map_err(|err| PyRuntimeError::new_err(format!("failed to write PNG: {err:#}")))?;
                 Ok(())
             }
             wgpu::TextureFormat::Rgba16Float => {
@@ -216,17 +236,24 @@ impl Frame {
 
                     if save_png {
                         let rgba8 = deterministic_rgba8(&data);
-                        image_write::write_png_rgba8(path_obj, &rgba8, self.width, self.height)
-                            .map_err(|err| {
-                                PyRuntimeError::new_err(format!("failed to write PNG: {err:#}"))
-                            })?;
+                        image_write::write_png_rgba8_encoded(
+                            path_obj,
+                            &rgba8,
+                            self.width,
+                            self.height,
+                            self.colour,
+                        )
+                        .map_err(|err| {
+                            PyRuntimeError::new_err(format!("failed to write PNG: {err:#}"))
+                        })?;
                     } else {
-                        exr_write::write_exr_rgba_f32(
+                        exr_write::write_exr_rgba_f32_with_beauty_encoding(
                             path_obj,
                             self.width,
                             self.height,
                             &data,
                             "beauty",
+                            &self.colour.encoding(),
                         )
                         .map_err(|err| {
                             PyRuntimeError::new_err(format!("failed to write EXR: {err:#}"))

@@ -282,7 +282,7 @@ class PublicationRecipe:
                                   "pixel_sha256": hashlib.sha256(image.tobytes()).hexdigest()}}
             with tempfile.TemporaryDirectory(prefix=".missing-", dir=directory) as staging:
                 temp = Path(staging)
-                save_png(temp / "page.png", image)
+                save_png(temp / "page.png", image, colour="srgb")
                 (temp / "page.json").write_text(json.dumps(receipt, indent=2, allow_nan=False), encoding="utf8")
                 (temp / "page.png").replace(png)
                 (temp / "page.json").replace(png.with_suffix(".json"))
@@ -630,7 +630,7 @@ class PublicationRecipe:
                     receipt["limitations"] = ["Flat terrain only; square ground extent", "Fully covered perspective viewport only",
                         "No effects, offline sampling or clipmap", "Scale omitted", "No vector text or press-colour qualification"]
                 # Compose and validate everything before replacing this page.
-                save_png(temp / "page.png", image)
+                save_png(temp / "page.png", image, colour="srgb")
                 (temp / "page.json").write_text(json.dumps(receipt, indent=2, allow_nan=False), encoding="utf8")
                 (temp / "page.png").replace(png)
                 (temp / "page.json").replace(output / f"{page.page_id}.json")

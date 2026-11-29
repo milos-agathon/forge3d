@@ -49,6 +49,7 @@ struct FinishedCapture {
     granted: Vec<String>,
     limits: BTreeMap<String, u64>,
     inputs: BTreeMap<String, String>,
+    output: Option<RenderOutput>,
     passes: Vec<PassRecord>,
     /// Signed model declarations are properties, not GPU pass claims.
     models: BTreeMap<String, String>,
@@ -64,6 +65,12 @@ struct FinishedCapture {
 struct CodecSnapshot {
     eps: f32,
     pages_base_quality: u32,
+}
+
+#[derive(Serialize)]
+struct RenderOutput {
+    format: &'static str,
+    encoding: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -112,6 +119,7 @@ thread_local! {
     static CURRENT_PRECISION: RefCell<Option<PrecisionEvidence>> = const { RefCell::new(None) };
     static CURRENT_JITTER: RefCell<Option<JitterEvidence>> = const { RefCell::new(None) };
     static CURRENT_INPUTS: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
+    static CURRENT_OUTPUT: RefCell<Option<RenderOutput>> = const { RefCell::new(None) };
     static CURRENT_MODELS: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
 }
 
@@ -129,11 +137,34 @@ pub struct RenderCaptureGuard {
     root: bool,
 }
 
+struct RenderDevice<'a> {
+    adapter: &'a wgpu::AdapterInfo,
+    capabilities: &'a crate::core::capabilities::CapabilitySet,
+    device: &'a wgpu::Device,
+}
+
 impl RenderCaptureGuard {
-    pub fn finish(mut self) {
+    pub fn finish(self) {
+        self.finish_with_device(None);
+    }
+
+    pub(crate) fn finish_on_device(
+        self,
+        adapter: &wgpu::AdapterInfo,
+        capabilities: &crate::core::capabilities::CapabilitySet,
+        device: &wgpu::Device,
+    ) {
+        self.finish_with_device(Some(RenderDevice {
+            adapter,
+            capabilities,
+            device,
+        }));
+    }
+
+    fn finish_with_device(mut self, device: Option<RenderDevice<'_>>) {
         self.active = false;
         if self.root {
-            finish_render_capture();
+            finish_render_capture(device);
             CAPTURE_DEPTH.with(|depth| depth.set(0));
         } else {
             CAPTURE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
@@ -171,6 +202,7 @@ pub(crate) fn with_render_capture_suspended<T>(callback: impl FnOnce() -> T) -> 
         uses_gpu: bool,
         passes: Vec<PassRecord>,
         inputs: BTreeMap<String, String>,
+        output: Option<RenderOutput>,
         models: BTreeMap<String, String>,
         codec: Option<CodecSnapshot>,
         precision: Option<PrecisionEvidence>,
@@ -190,6 +222,7 @@ pub(crate) fn with_render_capture_suspended<T>(callback: impl FnOnce() -> T) -> 
             CAPTURE_USES_GPU.set(self.uses_gpu);
             CURRENT_PASSES.replace(std::mem::take(&mut self.passes));
             CURRENT_INPUTS.with(|slot| slot.replace(std::mem::take(&mut self.inputs)));
+            CURRENT_OUTPUT.replace(self.output.take());
             CURRENT_MODELS.with(|slot| slot.replace(std::mem::take(&mut self.models)));
             CURRENT_CODEC.with(|slot| slot.replace(self.codec.take()));
             CURRENT_PRECISION.with(|slot| slot.replace(self.precision.take()));
@@ -211,6 +244,7 @@ pub(crate) fn with_render_capture_suspended<T>(callback: impl FnOnce() -> T) -> 
         uses_gpu: CAPTURE_USES_GPU.replace(true),
         passes: CURRENT_PASSES.take(),
         inputs: CURRENT_INPUTS.with(|slot| slot.take()),
+        output: CURRENT_OUTPUT.take(),
         models: CURRENT_MODELS.with(|slot| slot.take()),
         codec: CURRENT_CODEC.with(|slot| slot.take()),
         precision: CURRENT_PRECISION.with(|slot| slot.take()),
@@ -301,6 +335,7 @@ pub fn begin_render_capture_with_resources(
     CURRENT_PRECISION.with(|slot| slot.borrow_mut().take());
     CURRENT_JITTER.with(|slot| slot.borrow_mut().take());
     CURRENT_INPUTS.with(|inputs| inputs.borrow_mut().clear());
+    CURRENT_OUTPUT.take();
     CURRENT_MODELS.with(|models| models.borrow_mut().clear());
     python_capture_records("begin_capture");
     CURRENT_PASSES.with(|passes| passes.borrow_mut().clear());
@@ -326,6 +361,13 @@ pub fn record_input(key: impl Into<String>, value: impl Into<String>) {
         CURRENT_INPUTS.with(|inputs| {
             inputs.borrow_mut().insert(key.into(), value.into());
         });
+    }
+}
+
+/// Attach the colour encoding of the producer's completed primary output.
+pub(crate) fn record_output(format: &'static str, encoding: String) {
+    if CAPTURE_DEPTH.with(|depth| depth.get() > 0) {
+        CURRENT_OUTPUT.replace(Some(RenderOutput { format, encoding }));
     }
 }
 
@@ -374,11 +416,24 @@ pub fn record_f3dz_pages(eps: f32, page_count: u32, base_quality: bool) {
 
 /// Finish the in-flight capture: snapshot the allocation ledger, degradations,
 /// shader hashes, adapter info, and negotiated capabilities into the last
-/// completed report. Adapter/capability info is read from the process GPU
-/// context when one already exists; certificate assembly never forces GPU
-/// initialization.
-fn finish_render_capture() {
+/// completed report. Use the renderer's device when supplied, or the already
+/// initialized process GPU context. Certificate assembly never initializes GPU.
+fn finish_render_capture(device: Option<RenderDevice<'_>>) {
     let uses_gpu = CAPTURE_USES_GPU.get();
+    let global = if uses_gpu && device.is_none() {
+        crate::core::gpu::ctx_if_initialized()
+    } else {
+        None
+    };
+    let global_adapter = global.map(|ctx| ctx.adapter.get_info());
+    let render_device = device.or_else(|| {
+        let (ctx, adapter) = global.zip(global_adapter.as_ref())?;
+        Some(RenderDevice {
+            adapter,
+            capabilities: &ctx.capabilities,
+            device: &ctx.device,
+        })
+    });
     let passes = CURRENT_PASSES.take();
     let models = CURRENT_MODELS.with(|models| std::mem::take(&mut *models.borrow_mut()));
     let ledger = finish_ledger_capture();
@@ -389,25 +444,23 @@ fn finish_render_capture() {
         .map(|d| (d.kind, d.name, d.consequence))
         .collect();
 
-    // Re-derive capability_absent entries from the live context so a cleared
+    // Re-derive capability_absent entries from the renderer's device so a cleared
     // degradation sink cannot certify a capability gap away: the negotiated
     // CapabilitySet is the source of truth for what this device lacks.
-    if uses_gpu {
-        if let Some(ctx) = crate::core::gpu::ctx_if_initialized() {
-            for (name, feature, consequence) in crate::core::capabilities::WANTED {
-                let absent = ctx.capabilities.wanted.contains(*feature)
-                    && !ctx.capabilities.granted.contains(*feature);
-                if absent
-                    && !degradations
-                        .iter()
-                        .any(|(k, n, _)| k == "capability_absent" && n == name)
-                {
-                    degradations.push((
-                        "capability_absent".to_string(),
-                        (*name).to_string(),
-                        (*consequence).to_string(),
-                    ));
-                }
+    if let Some(gpu) = &render_device {
+        for (name, feature, consequence) in crate::core::capabilities::WANTED {
+            let absent = gpu.capabilities.wanted.contains(*feature)
+                && !gpu.capabilities.granted.contains(*feature);
+            if absent
+                && !degradations
+                    .iter()
+                    .any(|(k, n, _)| k == "capability_absent" && n == name)
+            {
+                degradations.push((
+                    "capability_absent".to_string(),
+                    (*name).to_string(),
+                    (*consequence).to_string(),
+                ));
             }
         }
     }
@@ -433,28 +486,28 @@ fn finish_render_capture() {
             BTreeMap::new(),
         )
     } else {
-        match crate::core::gpu::ctx_if_initialized() {
-            Some(ctx) => {
-                let info = ctx.adapter.get_info();
+        match render_device {
+            Some(gpu) => {
+                let info = gpu.adapter;
                 let adapter = AdapterSnapshot {
                     vendor: info.vendor.to_string(),
                     device: info.name.clone(),
                     backend: format!("{:?}", info.backend).to_lowercase(),
                     driver_info: info.driver_info.clone(),
                 };
-                let requested = ctx
+                let requested = gpu
                     .capabilities
                     .wanted_names()
                     .iter()
                     .map(|s| s.to_string())
                     .collect();
-                let granted = ctx
+                let granted = gpu
                     .capabilities
                     .granted_names()
                     .iter()
                     .map(|s| s.to_string())
                     .collect();
-                let l = ctx.device.limits();
+                let l = gpu.device.limits();
                 let mut limits = BTreeMap::new();
                 limits.insert(
                     "max_texture_dimension_2d".to_string(),
@@ -492,6 +545,7 @@ fn finish_render_capture() {
         granted,
         limits,
         inputs: CURRENT_INPUTS.with(|inputs| std::mem::take(&mut *inputs.borrow_mut())),
+        output: CURRENT_OUTPUT.take(),
         passes,
         models,
         ledger,
@@ -517,6 +571,7 @@ pub fn abort_render_capture() {
     CURRENT_PRECISION.with(|slot| slot.borrow_mut().take());
     CURRENT_JITTER.with(|slot| slot.borrow_mut().take());
     CURRENT_INPUTS.with(|inputs| inputs.borrow_mut().clear());
+    CURRENT_OUTPUT.take();
     CURRENT_MODELS.with(|models| models.borrow_mut().clear());
 }
 
@@ -611,6 +666,8 @@ struct ReportJson<'a> {
     capabilities: CapabilitiesJson<'a>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     inputs: &'a BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<&'a RenderOutput>,
     passes: Vec<PassJson<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     models: &'a BTreeMap<String, String>,
@@ -673,6 +730,7 @@ fn serialize_capture(cap: &FinishedCapture) -> Result<String, RenderError> {
             limits: &cap.limits,
         },
         inputs: &cap.inputs,
+        output: cap.output.as_ref(),
         passes: cap
             .passes
             .iter()
@@ -879,7 +937,7 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         // No matching begin_render_capture: must not panic, and the report
         // (if any prior state exists) must still be serializable.
-        finish_render_capture();
+        finish_render_capture(None);
         let _ = execution_report_json();
     }
 

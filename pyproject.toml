@@ -162,7 +162,7 @@ exclude = ["tests*"]
 
 [tool.setuptools.package-data]
 # Include data files in Python package
-"forge3d" = ["data/*.rgba", "data/*.npy", "data/*.geojson", "data/fonts/*.png", "data/fonts/*.json", "data/fonts/*.ttf", "data/fonts/*.txt", "data/fonts/*.md", "assets/*.png"]
+"forge3d" = ["data/*.rgba", "data/*.npy", "data/*.geojson", "data/fonts/*.png", "data/fonts/*.json", "data/fonts/*.ttf", "data/fonts/*.txt", "data/fonts/*.md", "data/icc/*.icc", "assets/*.png"]
 
 [project.entry-points."forge3d.colormaps"]
 # third parties can register here; example kept for docs

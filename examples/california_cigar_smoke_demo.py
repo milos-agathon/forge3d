@@ -4493,6 +4493,8 @@ def _derive_reference_background_clean(
     frame_count: int = REFERENCE_EXACT_FRAME_COUNT,
     low_sample_count: int = 7,
 ) -> tuple[np.ndarray, np.ndarray]:
+    from forge3d._png import save_pillow_image
+
     lows: np.ndarray | None = None
     sample_count = max(3, int(low_sample_count))
     for frame_index in range(int(frame_count)):
@@ -4509,8 +4511,8 @@ def _derive_reference_background_clean(
     low_spread = np.max(lows.astype(np.int16), axis=0) - np.min(lows.astype(np.int16), axis=0)
     confidence = 1.0 - np.clip(np.mean(low_spread, axis=2).astype(np.float32) / 72.0, 0.0, 1.0)
     confidence_u8 = np.clip(np.round(confidence * 255.0), 0, 255).astype(np.uint8)
-    Image.fromarray(background, mode="RGB").save(Path(cache_dir) / "reference_background_clean.png")
-    Image.fromarray(confidence_u8, mode="L").save(Path(cache_dir) / "reference_background_confidence.png")
+    save_pillow_image(Image.fromarray(background, mode="RGB"), Path(cache_dir) / "reference_background_clean.png", colour="srgb")
+    save_pillow_image(Image.fromarray(confidence_u8, mode="L"), Path(cache_dir) / "reference_background_confidence.png", colour="data")
     return background, confidence_u8
 
 
@@ -4520,14 +4522,14 @@ def _save_reference_exact_masks(
     *,
     frame_count: int = REFERENCE_EXACT_FRAME_COUNT,
 ) -> dict[str, object]:
+    from forge3d._png import save_pillow_image
+
     masks_dir = Path(cache_dir) / "masks"
     masks_dir.mkdir(parents=True, exist_ok=True)
     ui = _reference_ui_exclusion_mask((REFERENCE_EXACT_WIDTH, REFERENCE_EXACT_HEIGHT))
     static_valid = _reference_static_background_valid_mask(background_rgb, ui)
-    Image.fromarray((ui.astype(np.uint8) * 255), mode="L").save(_reference_exact_mask_path(cache_dir, "ui_exclusion_mask"))
-    Image.fromarray((static_valid.astype(np.uint8) * 255), mode="L").save(
-        _reference_exact_mask_path(cache_dir, "static_background_valid_mask")
-    )
+    save_pillow_image(Image.fromarray((ui.astype(np.uint8) * 255), mode="L"), _reference_exact_mask_path(cache_dir, "ui_exclusion_mask"), colour="data")
+    save_pillow_image(Image.fromarray((static_valid.astype(np.uint8) * 255), mode="L"), _reference_exact_mask_path(cache_dir, "static_background_valid_mask"), colour="data")
     leakage_summary = {
         "ui_exclusion_fraction": float(np.count_nonzero(ui) / max(ui.size, 1)),
         "static_smoke_domain_fraction": float(np.count_nonzero(static_valid) / max(static_valid.size, 1)),
@@ -4537,12 +4539,8 @@ def _save_reference_exact_masks(
         frame = np.asarray(Image.open(_reference_exact_frame_path(cache_dir, frame_index)).convert("RGB"), dtype=np.uint8)
         fire = _reference_fire_mask(frame)
         domain = static_valid & (~ui) & (~fire)
-        Image.fromarray((fire.astype(np.uint8) * 255), mode="L").save(
-            _reference_exact_mask_path(cache_dir, "fire_mask", frame_index)
-        )
-        Image.fromarray((domain.astype(np.uint8) * 255), mode="L").save(
-            _reference_exact_mask_path(cache_dir, "candidate_smoke_domain", frame_index)
-        )
+        save_pillow_image(Image.fromarray((fire.astype(np.uint8) * 255), mode="L"), _reference_exact_mask_path(cache_dir, "fire_mask", frame_index), colour="data")
+        save_pillow_image(Image.fromarray((domain.astype(np.uint8) * 255), mode="L"), _reference_exact_mask_path(cache_dir, "candidate_smoke_domain", frame_index), colour="data")
     _write_json(masks_dir / "mask_policy.json", leakage_summary)
     return leakage_summary
 
@@ -4610,11 +4608,13 @@ def _reference_smoke_layer_for_frame(
 
 
 def _save_smoke_overlay_audit(frame_rgb: np.ndarray, alpha: np.ndarray, output_path: Path) -> None:
+    from forge3d._png import save_pillow_image
+
     frame = np.asarray(frame_rgb, dtype=np.float32)
     a = np.asarray(alpha, dtype=np.float32) / 255.0
     tint = np.array([120.0, 190.0, 255.0], dtype=np.float32)
     overlay = np.clip(frame * (1.0 - 0.42 * a[..., None]) + tint * (0.42 * a[..., None]), 0, 255).astype(np.uint8)
-    Image.fromarray(overlay, mode="RGB").save(output_path, quality=88)
+    save_pillow_image(Image.fromarray(overlay, mode="RGB"), output_path, colour="srgb", quality=88)
 
 
 def _premultiply_reference_smoke_rgb_alpha(rgb: np.ndarray, alpha: np.ndarray) -> np.ndarray:
@@ -4714,6 +4714,8 @@ def _extract_reference_exact_smoke_layers(
     *,
     frame_count: int = REFERENCE_EXACT_FRAME_COUNT,
 ) -> tuple[list[dict[str, float]], list[dict[str, object]]]:
+    from forge3d._png import save_pillow_image
+
     smoke_dir = Path(cache_dir) / "smoke"
     smoke_dir.mkdir(parents=True, exist_ok=True)
     ui = np.asarray(Image.open(_reference_exact_mask_path(cache_dir, "ui_exclusion_mask")).convert("L"), dtype=np.uint8) > 0
@@ -4734,10 +4736,10 @@ def _extract_reference_exact_smoke_layers(
             > 0
         )
         alpha, smoke_rgb, smoke_rgba, confidence, mae = _reference_smoke_layer_for_frame(frame, background_rgb, domain)
-        Image.fromarray(alpha, mode="L").save(_reference_exact_smoke_path(cache_dir, "smoke_alpha", frame_index))
-        Image.fromarray(smoke_rgb, mode="RGB").save(_reference_exact_smoke_path(cache_dir, "smoke_rgb", frame_index))
-        Image.fromarray(smoke_rgba, mode="RGBA").save(_reference_exact_smoke_path(cache_dir, "smoke_rgba", frame_index))
-        Image.fromarray(confidence, mode="L").save(_reference_exact_smoke_path(cache_dir, "smoke_confidence", frame_index))
+        save_pillow_image(Image.fromarray(alpha, mode="L"), _reference_exact_smoke_path(cache_dir, "smoke_alpha", frame_index), colour="data")
+        save_pillow_image(Image.fromarray(smoke_rgb, mode="RGB"), _reference_exact_smoke_path(cache_dir, "smoke_rgb", frame_index), colour="srgb")
+        save_pillow_image(Image.fromarray(smoke_rgba, mode="RGBA"), _reference_exact_smoke_path(cache_dir, "smoke_rgba", frame_index), colour="srgb")
+        save_pillow_image(Image.fromarray(confidence, mode="L"), _reference_exact_smoke_path(cache_dir, "smoke_confidence", frame_index), colour="data")
         _save_smoke_overlay_audit(frame, alpha, _reference_exact_smoke_path(cache_dir, "smoke_overlay_audit", frame_index, "jpg"))
         smoke_mask = alpha > 0
         luma = (frame.astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)) / 255.0
@@ -5077,20 +5079,24 @@ def _micro_contact_sheet(
     columns: int = 30,
     tile_size: tuple[int, int] = (64, 36),
 ) -> None:
+    from forge3d._png import save_pillow_image
+
     if not image_paths:
         return
     columns = max(1, int(columns))
     tile_w, tile_h = map(int, tile_size)
     rows = int(math.ceil(len(image_paths) / columns))
     sheet = Image.new("RGB", (columns * tile_w, rows * tile_h), (10, 12, 14))
+    sources = []
     for index, path in enumerate(image_paths):
         try:
             tile = Image.open(path).convert("RGB").resize((tile_w, tile_h), Image.Resampling.BICUBIC)
+            sources.append(path)
         except OSError:
             tile = Image.new("RGB", (tile_w, tile_h), (0, 0, 0))
         sheet.paste(tile, ((index % columns) * tile_w, (index // columns) * tile_h))
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(output_path, quality=90)
+    save_pillow_image(sheet, output_path, colour="srgb", sources=sources, quality=90)
 
 
 def _half_second_contact_sheet(
@@ -5100,6 +5106,8 @@ def _half_second_contact_sheet(
     fps: int = REFERENCE_EXACT_FPS,
     tile_size: tuple[int, int] = (240, 135),
 ) -> None:
+    from forge3d._png import save_pillow_image
+
     selected = [image_paths[idx] for idx in range(0, len(image_paths), max(1, int(round(fps * 0.5))))]
     items: list[tuple[str, Image.Image]] = []
     for path in selected:
@@ -5109,7 +5117,8 @@ def _half_second_contact_sheet(
             frame_index = 0
         image = Image.open(path).convert("RGBA").resize(tile_size, Image.Resampling.BICUBIC)
         items.append((f"{frame_index / max(fps, 1):04.1f}s", image))
-    _compose_labeled_sheet(items, columns=5).convert("RGB").save(output_path, quality=91)
+    save_pillow_image(_compose_labeled_sheet(items, columns=5).convert("RGB"), output_path,
+        colour="srgb", sources=selected, quality=91)
 
 
 def _difference_image(reference: Image.Image, generated: Image.Image, *, gain: float = 5.0) -> Image.Image:
@@ -5126,6 +5135,8 @@ def _write_difference_contact_sheets(
     *,
     frame_count: int = REFERENCE_EXACT_FRAME_COUNT,
 ) -> list[dict[str, float | str]]:
+    from forge3d._png import save_pillow_image
+
     diff_dir = Path(audit_dir) / "frame_differences"
     diff_dir.mkdir(parents=True, exist_ok=True)
     for old_path in diff_dir.glob("diff_*.jpg"):
@@ -5137,7 +5148,7 @@ def _write_difference_contact_sheets(
         gen = Image.open(generated_paths[frame_index]).convert("RGB")
         diff = _difference_image(ref, gen)
         diff_path = diff_dir / f"diff_{frame_index:04d}.jpg"
-        diff.save(diff_path, quality=86)
+        save_pillow_image(diff, diff_path, colour="srgb", quality=86)
         diff_paths.append(diff_path)
         raw_diff = np.asarray(diff, dtype=np.float32) / 5.0
         errors.append(
@@ -5200,6 +5211,8 @@ def extract_reference_exact_smoke_layers_from_generated_frames(
     frame_count: int = REFERENCE_EXACT_FRAME_COUNT,
     start_frame: int = 0,
 ) -> dict[str, object]:
+    from forge3d._png import save_pillow_image
+
     cache_dir = Path(cache_dir)
     frame_dir = Path(frame_dir)
     output_smoke_dir = Path(output_smoke_dir)
@@ -5219,10 +5232,10 @@ def extract_reference_exact_smoke_layers_from_generated_frames(
             > 0
         )
         alpha, smoke_rgb, smoke_rgba, confidence, mae = _reference_smoke_layer_for_frame(frame, background, domain)
-        Image.fromarray(alpha, mode="L").save(output_smoke_dir / f"smoke_alpha_{frame_index:04d}.png")
-        Image.fromarray(smoke_rgb, mode="RGB").save(output_smoke_dir / f"smoke_rgb_{frame_index:04d}.png")
-        Image.fromarray(smoke_rgba, mode="RGBA").save(output_smoke_dir / f"smoke_rgba_{frame_index:04d}.png")
-        Image.fromarray(confidence, mode="L").save(output_smoke_dir / f"smoke_confidence_{frame_index:04d}.png")
+        save_pillow_image(Image.fromarray(alpha, mode="L"), output_smoke_dir / f"smoke_alpha_{frame_index:04d}.png", colour="data")
+        save_pillow_image(Image.fromarray(smoke_rgb, mode="RGB"), output_smoke_dir / f"smoke_rgb_{frame_index:04d}.png", colour="srgb")
+        save_pillow_image(Image.fromarray(smoke_rgba, mode="RGBA"), output_smoke_dir / f"smoke_rgba_{frame_index:04d}.png", colour="srgb")
+        save_pillow_image(Image.fromarray(confidence, mode="L"), output_smoke_dir / f"smoke_confidence_{frame_index:04d}.png", colour="data")
         luma = (frame.astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)) / 255.0
         frame_delta = float(np.mean(np.abs(luma - previous_luma))) if previous_luma is not None else 0.0
         previous_luma = luma
@@ -5259,6 +5272,8 @@ def write_reference_exact_smoke_layers_from_playback(
     output_fps: int = REFERENCE_EXACT_FPS,
 ) -> dict[str, object]:
     """Persist the exact smoke layer actually used for playback audit scoring."""
+    from forge3d._png import save_pillow_image
+
     cache_dir = Path(cache_dir)
     output_smoke_dir = Path(output_smoke_dir)
     output_smoke_dir.mkdir(parents=True, exist_ok=True)
@@ -5275,8 +5290,8 @@ def write_reference_exact_smoke_layers_from_playback(
         )
         rgba = _load_reference_smoke_rgba_native(cache_dir, frame_index)
         alpha = rgba[..., 3]
-        Image.fromarray(rgba, mode="RGBA").save(output_smoke_dir / f"smoke_rgba_{frame_index:04d}.png")
-        Image.fromarray(alpha, mode="L").save(output_smoke_dir / f"smoke_alpha_{frame_index:04d}.png")
+        save_pillow_image(Image.fromarray(rgba, mode="RGBA"), output_smoke_dir / f"smoke_rgba_{frame_index:04d}.png", colour="srgb")
+        save_pillow_image(Image.fromarray(alpha, mode="L"), output_smoke_dir / f"smoke_alpha_{frame_index:04d}.png", colour="data")
         smoke_rgb = np.zeros(rgba.shape[:2] + (3,), dtype=np.uint8)
         nonzero = alpha > 0
         if np.any(nonzero):
@@ -5288,10 +5303,8 @@ def write_reference_exact_smoke_layers_from_playback(
                 where=alpha[..., None] > 0,
             )
             smoke_rgb = np.clip(np.round(unpremul), 0, 255).astype(np.uint8)
-        Image.fromarray(smoke_rgb, mode="RGB").save(output_smoke_dir / f"smoke_rgb_{frame_index:04d}.png")
-        Image.fromarray(np.full(alpha.shape, 255, dtype=np.uint8), mode="L").save(
-            output_smoke_dir / f"smoke_confidence_{frame_index:04d}.png"
-        )
+        save_pillow_image(Image.fromarray(smoke_rgb, mode="RGB"), output_smoke_dir / f"smoke_rgb_{frame_index:04d}.png", colour="srgb")
+        save_pillow_image(Image.fromarray(np.full(alpha.shape, 255, dtype=np.uint8), mode="L"), output_smoke_dir / f"smoke_confidence_{frame_index:04d}.png", colour="data")
         frames.append(
             {
                 "local_frame_index": int(local_index),
@@ -5346,6 +5359,8 @@ def _write_reference_exact_audit_artifacts(
     frame_count: int = REFERENCE_EXACT_FRAME_COUNT,
     start_frame: int = 0,
 ) -> dict[str, object]:
+    from forge3d._png import save_pillow_image
+
     audit_dir = Path(audit_dir)
     audit_dir.mkdir(parents=True, exist_ok=True)
     reference_paths = [_reference_exact_frame_path(cache_dir, int(start_frame) + idx) for idx in range(int(frame_count))]
@@ -5354,10 +5369,7 @@ def _write_reference_exact_audit_artifacts(
         generated_tmp = tempfile.TemporaryDirectory(prefix="reference_exact_generated_")
         generated_dir = Path(generated_tmp.name)
         for frame_index in range(int(frame_count)):
-            _reference_exact_reconstructed_frame(cache_dir, int(start_frame) + frame_index).convert("RGB").save(
-                generated_dir / f"frame_{frame_index:04d}.jpg",
-                quality=92,
-            )
+            save_pillow_image(_reference_exact_reconstructed_frame(cache_dir, int(start_frame) + frame_index).convert("RGB"), generated_dir / f"frame_{frame_index:04d}.jpg", colour="srgb", quality=92)
         generated_paths = [generated_dir / f"frame_{idx:04d}.jpg" for idx in range(int(frame_count))]
     else:
         generated_paths = [Path(generated_frame_dir) / f"frame_{idx:04d}.png" for idx in range(int(frame_count))]
@@ -5912,6 +5924,8 @@ def _save_component_audit_frame(
     wisp_state: SourceWispState | None = None,
     plume_ribbons: bool = True,
 ) -> dict[str, float]:
+    from forge3d._png import save_pillow_image
+
     audit_dir.mkdir(parents=True, exist_ok=True)
     width, height = output_size
     empty = np.zeros_like(broad_map)
@@ -5952,7 +5966,7 @@ def _save_component_audit_frame(
         "combined": combined_frame,
     }
     for name, image in outputs.items():
-        image.save(audit_dir / f"{label}_{name}.png")
+        save_pillow_image(image, audit_dir / f"{label}_{name}.png", colour="srgb")
     sheet = _compose_labeled_sheet(
         [
             ("broad smoke only", broad_only),
@@ -5962,7 +5976,7 @@ def _save_component_audit_frame(
         ],
         columns=2,
     )
-    sheet.save(audit_dir / f"{label}_ablation_sheet.png")
+    save_pillow_image(sheet, audit_dir / f"{label}_ablation_sheet.png", colour="srgb")
 
     wisp_rgba = wisp_map if wisp_map is not None else empty
     report = source_wisp_attachment_report(wisp_rgba, list(active_emitters), frame_index)
@@ -6053,6 +6067,8 @@ def _write_encoded_video_audit(
     times: tuple[float, ...] | list[float],
     ffmpeg: str,
 ) -> list[dict[str, float]]:
+    from forge3d._png import save_pillow_image
+
     audit_dir.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, float]] = []
     sheet_items: list[tuple[str, Image.Image]] = []
@@ -6070,7 +6086,7 @@ def _write_encoded_video_audit(
             reference = Image.open(reference_png).convert("RGBA")
             sheet_items.append((f"reference {time_s:.1f}s", reference))
     if sheet_items:
-        _compose_labeled_sheet(sheet_items, columns=2).save(audit_dir / "reference_generated_frame_sheet.png")
+        save_pillow_image(_compose_labeled_sheet(sheet_items, columns=2), audit_dir / "reference_generated_frame_sheet.png", colour="srgb")
     return records
 
 
@@ -6081,6 +6097,8 @@ def _write_reference_film_contact_sheet(
     ffmpeg: str,
     times: tuple[float, ...] | list[float] = REFERENCE_FILM_CONTACT_SHEET_TIMES,
 ) -> list[dict[str, float]]:
+    from forge3d._png import save_pillow_image
+
     audit_dir.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, float]] = []
     sheet_items: list[tuple[str, Image.Image]] = []
@@ -6098,7 +6116,7 @@ def _write_reference_film_contact_sheet(
             reference = Image.open(reference_png).convert("RGBA")
             sheet_items.append((f"reference {time_s:.1f}s", reference))
     if sheet_items:
-        _compose_labeled_sheet(sheet_items, columns=2).save(audit_dir / "reference_film_first_30s_contact_sheet.png")
+        save_pillow_image(_compose_labeled_sheet(sheet_items, columns=2), audit_dir / "reference_film_first_30s_contact_sheet.png", colour="srgb")
     return records
 
 
@@ -10315,6 +10333,8 @@ def _reference_exact_source_frame_index(
 
 
 def render_reference_exact_video(args: argparse.Namespace) -> None:
+    from forge3d._png import save_pillow_image
+
     width, height = map(int, args.size)
     if (width, height) != (REFERENCE_EXACT_WIDTH, REFERENCE_EXACT_HEIGHT):
         raise RuntimeError("reference-exact-smoke requires 1920x1080 output for native-frame audit parity")
@@ -10353,7 +10373,7 @@ def render_reference_exact_video(args: argparse.Namespace) -> None:
             frame = _reference_exact_reconstructed_frame(cache_dir, source_frame, (width, height))
             if frame_idx == frame_count // 2:
                 preview_frame = frame.copy()
-            frame.save(frames_dir / f"frame_{frame_idx:04d}.png")
+            save_pillow_image(frame, frames_dir / f"frame_{frame_idx:04d}.png", colour="srgb")
 
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg is None:
@@ -10457,13 +10477,15 @@ def render_reference_exact_video(args: argparse.Namespace) -> None:
                 f"reference-exact smoke audit gates failed ({gate_report.get('failed_gate_count', 0)} hard failures)"
             )
 
-    (preview_frame or Image.open(cache_dir / "reference_background_clean.png").convert("RGBA")).save(args.preview)
+    save_pillow_image(preview_frame or Image.open(cache_dir / "reference_background_clean.png").convert("RGBA"), args.preview, colour="srgb")
     print(f"Wrote {args.output}")
     print(f"Wrote {args.preview}")
     print(f"Wrote reference-exact smoke audit artifacts to {audit_dir}")
 
 
 def render_video(args: argparse.Namespace) -> None:
+    from forge3d._png import save_pillow_image
+
     if str(getattr(args, "reference_smoke_mode", "procedural")) == "exact":
         render_reference_exact_video(args)
         return
@@ -10756,7 +10778,7 @@ def render_video(args: argparse.Namespace) -> None:
                 previous_reference_film_audit_frame = reference_pre_label_frame
             if frame_idx == frames // 2:
                 preview_frame = frame.copy()
-            frame.save(frames_dir / f"frame_{frame_idx:04d}.png")
+            save_pillow_image(frame, frames_dir / f"frame_{frame_idx:04d}.png", colour="srgb")
 
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg is None:
@@ -11005,7 +11027,7 @@ def render_video(args: argparse.Namespace) -> None:
             gate_name = "reference-film" if reference_film_target else "source-wisp"
             raise RuntimeError(f"{gate_name} audit gates failed ({failed} hard failures)")
 
-    (preview_frame or terrain).save(args.preview)
+    save_pillow_image(preview_frame or terrain, args.preview, colour="srgb")
     print(f"Wrote {args.output}")
     print(f"Wrote {args.preview}")
     if audit_dir is not None:

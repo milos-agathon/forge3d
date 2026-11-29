@@ -25,6 +25,8 @@ impl Scene {
         // and freeze this render's capture (one render = one capture).
         self.record_render_timings(&mut timing);
         self.store_render_timing(timing);
+        let colour = self.scene_colour();
+        crate::core::certificate::record_output("rgba8", colour.encoding());
         self.finish_certificate_capture(certificate_capture);
 
         self.apply_runtime_postfx_cpu(&mut pixels);
@@ -375,43 +377,7 @@ impl Scene {
             }
         }
 
-        if self.overlay_renderer.is_some() || self.text_overlay_enabled {
-            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scene-rp-rgba-overlays"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-
-            if let Some(ref ov) = self.overlay_renderer {
-                crate::core::shader_registry::record_shader_use("overlays_shader");
-                ov.render(&mut rp);
-            }
-
-            if self.text_overlay_enabled {
-                if let Some(ref mut tr) = self.text_overlay_renderer {
-                    crate::core::shader_registry::record_shader_use("text_overlay_shader");
-                    let g = crate::core::gpu::try_ctx()?;
-                    tr.set_resolution(self.width, self.height);
-                    tr.set_alpha(self.text_overlay_alpha);
-                    tr.set_enabled(true);
-                    tr.set_label_starts(&self.text_label_starts);
-                    if !self.text_instances.is_empty() {
-                        let inst = self.text_instances.clone();
-                        tr.upload_instances(&g.device, &g.queue, &inst)?;
-                    }
-                    tr.upload_uniforms(&g.queue);
-                    tr.render(&mut rp);
-                }
-            }
-        }
+        self.encode_display_overlays(encoder)?;
 
         if self.text_overlay_enabled {
             if let Some(ref mut tr) = self.text_overlay_renderer {

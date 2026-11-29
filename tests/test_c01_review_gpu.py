@@ -197,7 +197,10 @@ def test_visible_ridge_classes_use_native_pixel_centre_cells(tmp_path, monkeypat
         out.mkdir(parents=True,exist_ok=True)
         marker = np.zeros((*disagreement.shape,3),np.uint8)
         marker[disagreement] = (255,255,0)
-        Image.fromarray(np.concatenate((protected[...,:3],physical[...,:3],marker),axis=1).astype(np.uint8)).save(out/'comparison.png')
+        from forge3d._png import save_pillow_image
+        comparison = np.concatenate((protected[..., :3], physical[..., :3], marker), axis=1)
+        save_pillow_image(Image.fromarray(comparison.astype(np.uint8)), out/'comparison.png',
+                          colour="srgb", sources=(tmp_path/'ridge-protected.png', tmp_path/'ridge-physical.png'))
         (out/'measurement.json').write_text(json.dumps({'compared':int(compared.sum()),
             'disagreements':int(disagreement.sum()),'agreement':1-fraction,
             'nonboundary_disagreements':int(np.count_nonzero(disagreement & ~boundary)),

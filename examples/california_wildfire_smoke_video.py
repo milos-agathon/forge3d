@@ -1061,6 +1061,8 @@ def _build_terrarium_dem(
 
 
 def _build_terrain_overlay(dem_path: Path, cache_dir: Path, *, force: bool) -> Path:
+    from forge3d._png import save_pillow_image
+
     import rasterio
 
     output = cache_dir / f"{dem_path.stem}_dark_relief_overlay.png"
@@ -1088,7 +1090,7 @@ def _build_terrain_overlay(dem_path: Path, cache_dir: Path, *, force: bool) -> P
     alpha = np.where(valid, 255, 0).astype(np.uint8)
     rgba = np.dstack([np.clip(rgb, 0, 255).astype(np.uint8), alpha])
     output.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(rgba, mode="RGBA").save(output)
+    save_pillow_image(Image.fromarray(rgba, mode="RGBA"), output, colour="srgb")
     return output
 
 
@@ -3134,6 +3136,8 @@ def encode_video(frames_dir: Path, fps: int, output: Path) -> None:
 
 
 def render_video(args: argparse.Namespace) -> None:
+    from forge3d._png import save_pillow_image
+
     width, height = args.size
     frame_count = max(1, int(args.frames))
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -3181,10 +3185,10 @@ def render_video(args: argparse.Namespace) -> None:
                 wind_speed_scale=float(args.wind_speed_scale),
             ).convert("RGB")
             frame_path = frames_dir / f"frame_{output_index:05d}.png"
-            frame.save(frame_path, optimize=False)
+            save_pillow_image(frame, frame_path, colour="srgb", optimize=False)
 
             if output_index == 0 or args.preview_only:
-                frame.save(args.preview, optimize=False)
+                save_pillow_image(frame, args.preview, colour="srgb", optimize=False)
 
             if (output_index + 1) % 30 == 0 or output_index + 1 == render_total:
                 elapsed = time.perf_counter() - start
@@ -3208,4 +3212,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+    try:
+        from forge3d._png import save_pillow_image
+    finally:
+        sys.path.pop(0)  # Let rasterio resolve to the installed geospatial package.
     main()

@@ -246,6 +246,8 @@ def package_check(prepared: PreparedScene, directory: Path) -> dict:
 
 
 def prepare(root: Path, case: str, revision: bool) -> None:
+    from forge3d._png import save_pillow_image
+
     started = time.perf_counter()
     directory = root / case / ("revision" if revision else "initial")
     directory.mkdir(parents=True, exist_ok=False)
@@ -275,7 +277,7 @@ def prepare(root: Path, case: str, revision: bool) -> None:
     texture[unknown & ((rr + cc) % 8 == 0)] = [145, 145, 138, 255]
     texture[~terrain_valid] = [72, 111, 137, 255]
     texture[(~terrain_valid) & ((rr - cc) % 8 == 0)] = [192, 212, 220, 255]
-    Image.fromarray(texture).save(directory / "display.png")
+    save_pillow_image(Image.fromarray(texture), directory / "display.png", colour="srgb")
     geotiff(directory / "display.tif", texture, np.ones(texture.shape[:2], bool), recipe.target_grid.crs, recipe.target_grid.transform)
     evidence = {"case": case, "revision": revision, "preparation_seconds": time.perf_counter() - started,
                 "implementation": implementation_identity(),

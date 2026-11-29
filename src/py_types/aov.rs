@@ -343,8 +343,13 @@ impl AovFrame {
         bytes
     }
 
-    fn write_png_bytes(&self, path: &str, data: &[u8]) -> PyResult<()> {
-        image_write::write_png_rgba8(Path::new(path), data, self.width, self.height)
+    fn write_png_bytes(
+        &self,
+        path: &str,
+        data: &[u8],
+        colour: image_write::PngColour,
+    ) -> PyResult<()> {
+        image_write::write_png_rgba8_encoded(Path::new(path), data, self.width, self.height, colour)
             .map_err(|err| PyRuntimeError::new_err(format!("failed to write PNG: {err:#}")))
     }
 
@@ -368,12 +373,13 @@ impl AovFrame {
         path: &str,
         texture: Option<&crate::core::resource_tracker::TrackedTexture>,
         name: &str,
+        colour: image_write::PngColour,
     ) -> PyResult<()> {
         let rgba = self
             .read_media_data(texture, name)
             .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
         let png = self.encode_rgb_png(rgba.chunks_exact(4).map(|px| [px[0], px[1], px[2]]));
-        self.write_png_bytes(path, &png)
+        self.write_png_bytes(path, &png, colour)
     }
 }
 
@@ -670,7 +676,7 @@ impl AovFrame {
             .read_albedo_data()
             .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
         let png = self.encode_rgb_png(rgba.chunks_exact(4).map(|px| [px[0], px[1], px[2]]));
-        self.write_png_bytes(path, &png)
+        self.write_png_bytes(path, &png, image_write::PngColour::Linear)
     }
 
     fn save_normal(&self, path: &str) -> PyResult<()> {
@@ -681,7 +687,7 @@ impl AovFrame {
             rgba.chunks_exact(4)
                 .map(|px| [px[0] * 0.5 + 0.5, px[1] * 0.5 + 0.5, px[2] * 0.5 + 0.5]),
         );
-        self.write_png_bytes(path, &png)
+        self.write_png_bytes(path, &png, image_write::PngColour::Data)
     }
 
     fn save_depth(&self, path: &str) -> PyResult<()> {
@@ -689,23 +695,43 @@ impl AovFrame {
             .read_depth_data()
             .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
         let png = self.encode_rgb_png(depth.iter().copied().map(|value| [value, value, value]));
-        self.write_png_bytes(path, &png)
+        self.write_png_bytes(path, &png, image_write::PngColour::Data)
     }
 
     fn save_transmittance(&self, path: &str) -> PyResult<()> {
-        self.save_media(path, self.transmittance_texture.as_ref(), "Transmittance")
+        self.save_media(
+            path,
+            self.transmittance_texture.as_ref(),
+            "Transmittance",
+            image_write::PngColour::Data,
+        )
     }
 
     fn save_in_scatter(&self, path: &str) -> PyResult<()> {
-        self.save_media(path, self.in_scatter_texture.as_ref(), "In-scatter")
+        self.save_media(
+            path,
+            self.in_scatter_texture.as_ref(),
+            "In-scatter",
+            image_write::PngColour::Linear,
+        )
     }
 
     fn save_cloud_shadow(&self, path: &str) -> PyResult<()> {
-        self.save_media(path, self.cloud_shadow_texture.as_ref(), "Cloud-shadow")
+        self.save_media(
+            path,
+            self.cloud_shadow_texture.as_ref(),
+            "Cloud-shadow",
+            image_write::PngColour::Data,
+        )
     }
 
     fn save_optical_depth(&self, path: &str) -> PyResult<()> {
-        self.save_media(path, self.optical_depth_texture.as_ref(), "Optical-depth")
+        self.save_media(
+            path,
+            self.optical_depth_texture.as_ref(),
+            "Optical-depth",
+            image_write::PngColour::Data,
+        )
     }
 
     fn save_all(&self, output_dir: &str, base_name: &str) -> PyResult<()> {
@@ -817,7 +843,13 @@ impl AovFrame {
         )
         .map_err(|err| PyRuntimeError::new_err(format!("EXR channel build failed: {err:#}")))?;
 
-        exr_write::write_exr_f32_channels(Path::new(path), self.width, self.height, channels)
+        exr_write::write_exr_f32_channels_with_beauty_encoding(
+            Path::new(path),
+            self.width,
+            self.height,
+            channels,
+            &beauty_frame.colour_encoding(),
+        )
             .map_err(|err| PyRuntimeError::new_err(format!("failed to write EXR: {err:#}")))?;
         Ok(())
     }

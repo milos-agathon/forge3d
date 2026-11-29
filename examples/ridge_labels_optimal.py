@@ -41,6 +41,7 @@ if PYTHON_DIR.exists():
     sys.path.insert(0, str(PYTHON_DIR))
 
 import forge3d as f3d
+from forge3d.helpers.offscreen import _save_rgb_png_preserving_colour
 
 
 LAYER_ID = "ridge.labels"
@@ -370,15 +371,16 @@ def build_scene(
 
 
 def _paint_sky(png_path: Path) -> None:
-    """Replace the renderer's flat clear colour with a sky gradient."""
+    """Paint a sky gradient in the renderer's colour encoding."""
     from PIL import Image
 
-    rgb = np.asarray(Image.open(png_path).convert("RGB")).copy()
+    with Image.open(png_path) as source:
+        rgb = np.asarray(source.convert("RGB")).copy()
     clear = np.all(rgb == rgb[0, 0], axis=-1)
     t = np.linspace(0.0, 1.0, rgb.shape[0])[:, None, None]
     sky = (np.array(SKY_TOP) * (1 - t) + np.array(SKY_HORIZON) * t).astype(np.uint8)
     rgb[clear] = np.broadcast_to(sky, rgb.shape)[clear]
-    Image.fromarray(rgb).save(png_path)
+    _save_rgb_png_preserving_colour(png_path, Image.fromarray(rgb), (png_path,), colour_if_untagged=None)
 
 
 INK, HIDDEN, MOVED, DROPPED = (245, 245, 240), (226, 62, 52), (250, 196, 64), (226, 62, 52)
@@ -466,7 +468,8 @@ def compose_comparison(
     draw = ImageDraw.Draw(canvas)
     for index, (png, plan, title, subtitle) in enumerate(panels):
         x0 = index * (WIDTH + gutter)
-        panel = _annotate_panel(Image.open(png).convert("RGB"), labels, plan, hidden)
+        with Image.open(png) as source:
+            panel = _annotate_panel(source.convert("RGB"), labels, plan, hidden)
         canvas.paste(panel, (x0, header))
         draw.text((x0 + 24, 14), title, font=title_font, fill=INK)
         draw.text((x0 + 24, 56), subtitle, font=body_font, fill=(190, 196, 190))
@@ -492,7 +495,9 @@ def compose_comparison(
     draw.line([(x, y + 8), (x + 16, y - 8)], fill=DROPPED, width=3)
     x += 26
     draw.text((x, y), "label dropped", font=body_font, fill=INK, anchor="lm")
-    canvas.save(out_path)
+    _save_rgb_png_preserving_colour(
+        out_path, canvas, (greedy_png, optimal_png), colour_if_untagged=None,
+    )
 
 
 # ---------------------------------------------------------------------------

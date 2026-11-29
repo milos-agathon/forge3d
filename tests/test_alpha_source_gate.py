@@ -151,7 +151,7 @@ def test_golden_accounting_refuses_missing_fixtures_and_legacy_pixel_changes(tmp
             if name == "png16":
                 # The low-order change would disappear in an 8-bit readback.
                 rgba = np.array([[[4097 if index == 2 else 4096, 0, 0, 65535]]], dtype=np.uint16)
-                save_png(path, rgba)
+                save_png(path, rgba, colour="data")
             else:
                 rgba = np.array([[[index * 30 if index == 2 else 0, 0, 0, 255]]], dtype=np.uint8)
                 Image.fromarray(rgba).save(path)
@@ -215,7 +215,7 @@ def test_golden_accounting_refuses_missing_fixtures_and_legacy_pixel_changes(tmp
     assert not result["labels"]["committed_golden"]["legacy_png_byte_identical"]
     with Image.open(historical_png) as image:
         replacement = np.array(image)
-    save_png(historical_png, replacement, compress_level=0)
+    save_png(historical_png, replacement, colour="srgb", compress_level=0)
     historical_frame["sha256"] = tool._digest(historical_png)
     with pytest.raises(SystemExit, match=r"Legacy mismatches: \['labels'\]"):
         tool.compare(tmp_path, ROOT, historical_baseline=history)

@@ -4,14 +4,21 @@
 # RELEVANT FILES: python/forge3d/__init__.py, python/forge3d/config.py, src/render/params.rs, examples/terrain_demo.py
 # ruff: noqa: F401
 from __future__ import annotations
-from typing import Tuple, Optional, Sequence, Any, Dict, List, Literal, Mapping, Callable, NoReturn
+from typing import Tuple, Optional, Sequence, Any, Dict, List, Literal, Mapping, Callable, NoReturn, overload
+from ._png import PngColourMetadata as _PngColourMetadata
 import os
 import numpy as np
 from os import PathLike
 from . import gis
+from ._png import PngColour as _PngColour
 from . import cinema as cinema
 from . import film_audit as film_audit
 from .cinema import Subject as Subject, FramingSpec as FramingSpec, Shot as Shot, ShotPlan as ShotPlan, CinemaInfeasible as CinemaInfeasible, CinemaNativeUnavailable as CinemaNativeUnavailable, plan as plan_shots
+from .helpers.frame_dump import FrameDumper as FrameDumper
+from .helpers.offscreen import (
+    rgba_to_png_bytes as rgba_to_png_bytes,
+    save_png_deterministic as save_png_deterministic,
+)
 
 def cinema_solve(spec_json: str, heights: list[float], width: int, height: int, terrain_width: float) -> str: ...
 def cinema_validate(spec_json: str, solution_json: str, keyframes_json: str, heights: list[float], width: int, height: int, terrain_width: float, time_offset: float) -> str: ...
@@ -287,6 +294,8 @@ class Renderer:
     def read_full_height_texture(self) -> np.ndarray: ...
 
 class Scene:
+    @property
+    def colour_encoding(self) -> str: ...
     def __init__(self, width: int, height: int, grid: int = ..., colormap: str = ...) -> None: ...
 
     # --- Core rendering ---
@@ -713,6 +722,8 @@ class Frame:
     width: int
     height: int
     format: str
+    @property
+    def colour_encoding(self) -> str: ...
     def save(self, path: PathLikeStr) -> None: ...
     def to_numpy(self) -> np.ndarray: ...
     def size(self) -> Tuple[int, int]: ...
@@ -1353,8 +1364,23 @@ class TerrainSpike:
         levels: Sequence[float],
     ) -> Dict[str, Any]: ...
 
-def png_to_numpy(path: PathLikeStr) -> np.ndarray: ...          # (H,W,4) uint8
-def numpy_to_png(path: PathLikeStr, array: np.ndarray) -> None: ...
+@overload
+def png_to_numpy(path: PathLikeStr, *, return_colour: Literal[False] = False) -> np.ndarray: ...
+@overload
+def png_to_numpy(path: PathLikeStr, *, return_colour: Literal[True]) -> tuple[np.ndarray, _PngColourMetadata | None]: ...
+@overload
+def png_to_numpy(path: PathLikeStr, *, return_colour: bool) -> np.ndarray | tuple[np.ndarray, _PngColourMetadata | None]: ...
+def numpy_to_png(
+    path: PathLikeStr, array: np.ndarray, *,
+    colour: _PngColour,
+) -> None: ...
+def dump_frame_sequence(
+    frames: list[np.ndarray],
+    output_dir: PathLikeStr = ...,
+    prefix: str = ...,
+    *,
+    colour: _PngColour,
+) -> int: ...
 
 def dem_stats(heightmap: np.ndarray) -> Tuple[float, float, float, float]: ...
 def dem_normalize(heightmap: np.ndarray, *, mode: str = ..., out_range: Tuple[float, float] = ..., eps: float = ..., return_stats: bool = ...) -> np.ndarray | Tuple[np.ndarray, Tuple[float, float, float, float]]: ...

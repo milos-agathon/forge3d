@@ -5,6 +5,7 @@ import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
+from shutil import copyfile
 from typing import Any, Iterator, Mapping
 
 import numpy as np
@@ -139,7 +140,7 @@ def record_substratia_result(name: str, values: Mapping[str, Any]) -> None:
     temporary.replace(ledger_path)
 
 
-def record_substratia_image(filename: str, image: np.ndarray) -> Path | None:
+def record_substratia_image(filename: str, image: np.ndarray, *, colour: str) -> Path | None:
     artifact_dir = _artifact_dir()
     if artifact_dir is None:
         return None
@@ -147,8 +148,14 @@ def record_substratia_image(filename: str, image: np.ndarray) -> Path | None:
     rgba = np.asarray(image)
     if rgba.dtype != np.uint8:
         rgba = np.clip(np.rint(rgba), 0, 255).astype(np.uint8)
-    save_png_deterministic(path, np.ascontiguousarray(rgba))
+    save_png_deterministic(path, np.ascontiguousarray(rgba), colour=colour)
     return path
+
+
+def record_substratia_reference(filename: str, source: Path) -> None:
+    artifact_dir = _artifact_dir()
+    if artifact_dir is not None:
+        copyfile(source, artifact_dir / filename)
 
 
 def load_golden(path: Path) -> np.ndarray:

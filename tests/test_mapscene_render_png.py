@@ -172,7 +172,7 @@ def test_save_png_deterministic_writes_bit_exact_rgba16(tmp_path):
         dtype=np.uint16,
     )
 
-    save_png_deterministic(output_path, rgba16, bit_depth=16)
+    save_png_deterministic(output_path, rgba16, bit_depth=16, colour="data")
 
     assert _png_ihdr(output_path) == (2, 2, 16, 6)
     assert np.array_equal(_png_rgba16_samples(output_path), rgba16)
@@ -225,7 +225,7 @@ def test_render_output_changes_when_source_data_changes(tmp_path):
     raster = np.zeros((32, 48, 4), dtype=np.uint8)
     raster[..., 0] = 220
     raster[..., 3] = 255
-    save_png_deterministic(second_dir / "ortho.png", raster)
+    save_png_deterministic(second_dir / "ortho.png", raster, colour="data")
 
     first_report = first_scene.render(str(first_path))
     second_report = second_scene.render(str(second_path))
@@ -248,7 +248,7 @@ def _native_asset_scene(tmp_path):
     raster[..., 1] = 196
     raster[..., 2] = 120
     raster[..., 3] = 255
-    save_png_deterministic(raster_path, raster)
+    save_png_deterministic(raster_path, raster, colour="data")
 
     return f3d.MapScene(
         terrain=f3d.TerrainSource(
@@ -2039,6 +2039,7 @@ def test_render_records_offline_samples_and_writes_aovs(tmp_path, monkeypatch):
         "hdr": True,
         "format": "png",
         "bit_depth": 8,
+        "color_space": "srgb",
         "aa_seed": 77,
         "final_p95_delta": 0.002,
         "converged_ratio": 0.75,

@@ -87,7 +87,13 @@ impl Viewer {
         }
 
         let out_path = out_dir.join(OUTPUT_NAME);
-        image_write::write_png_rgba8_small(&out_path, &composed, out_w, out_h)?;
+        image_write::write_png_rgba8_small_encoded(
+            &out_path,
+            &composed,
+            out_w,
+            out_h,
+            image_write::PngColour::from_linear_render_target(self.config.format),
+        )?;
         let streaks_off =
             ssr_analysis::count_edge_streaks(&reference_bytes, &off_bytes, capture_w, capture_h);
         let streaks_on =

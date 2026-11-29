@@ -831,6 +831,8 @@ def _builtup_rgba(
 
 
 def _build_overlay(builtup_path: Path, dem_path: Path, output: Path, *, force: bool) -> Path:
+    from forge3d._png import save_pillow_image
+
     if (
         _is_fresh(output, [builtup_path, dem_path])
         and _overlay_is_current(output)
@@ -851,10 +853,10 @@ def _build_overlay(builtup_path: Path, dem_path: Path, output: Path, *, force: b
         valid = ~np.asarray(dem.mask)
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(
+    save_pillow_image(Image.fromarray(
         _builtup_rgba(builtup, dem_data, valid, source_path=builtup_path),
         mode="RGBA",
-    ).save(output)
+    ), output, colour="srgb")
     _overlay_style_path(output).write_text(OVERLAY_STYLE_VERSION + "\n", encoding="utf-8")
     return output
 
@@ -1763,7 +1765,10 @@ def _soften_subject_edge(image: Image.Image, subject_alpha: np.ndarray) -> Image
     return Image.fromarray(arr, mode="RGBA")
 
 
-def _compose_snapshot(raw, output_path: Path) -> None:
+def _compose_snapshot(raw, output_path: Path, *, colour_source=None) -> None:
+    from forge3d._png import save_pillow_image
+
+    source = raw if colour_source is None else colour_source
     raw = raw.convert("RGBA") if isinstance(raw, Image.Image) else Image.open(raw).convert("RGBA")
     subject = _crop_subject(raw)
     canvas = Image.new("RGBA", SNAPSHOT_SIZE, (249, 253, 254, 255))
@@ -1871,7 +1876,7 @@ def _compose_snapshot(raw, output_path: Path) -> None:
     canvas = _eliminate_grey_spots(canvas, subject_mask_arr)
     canvas = _brighten_builtup_markers(canvas, subject_mask_arr)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.convert("RGB").save(output_path)
+    save_pillow_image(canvas.convert("RGB"), output_path, colour="srgb", sources=(source,))
 
 
 def _render(
@@ -1881,6 +1886,8 @@ def _render(
     *,
     force_hdri: bool = False,
 ) -> None:
+    from forge3d._png import save_pillow_image
+
     hdr = _ensure_hdri(force=force_hdri).resolve()
     with rasterio.open(dem_path) as dem_src:
         terrain_width = float(max(dem_src.width, dem_src.height))
@@ -1947,21 +1954,21 @@ def _render(
         relief_raw_image = _combine_render_passes(color_raw, relief_raw)
         blend = float(RELIEF_FINAL_BLEND)
         if blend <= 0.0:
-            _compose_snapshot(color_only, snapshot_path)
+            _compose_snapshot(color_only, snapshot_path, colour_source=color_raw)
         elif blend >= 1.0:
-            _compose_snapshot(relief_raw_image, snapshot_path)
+            _compose_snapshot(relief_raw_image, snapshot_path, colour_source=color_raw)
         else:
             color_final = Path(tmp) / "color_final.png"
             relief_final = Path(tmp) / "relief_final.png"
-            _compose_snapshot(color_only, color_final)
-            _compose_snapshot(relief_raw_image, relief_final)
+            _compose_snapshot(color_only, color_final, colour_source=color_raw)
+            _compose_snapshot(relief_raw_image, relief_final, colour_source=color_raw)
             blended = Image.blend(
                 Image.open(color_final).convert("RGB"),
                 Image.open(relief_final).convert("RGB"),
                 max(0.0, min(1.0, blend)),
             )
             snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-            blended.save(snapshot_path)
+            save_pillow_image(blended, snapshot_path, colour="srgb", sources=(color_final, relief_final))
 
 
 REQUESTED_BATCH = (

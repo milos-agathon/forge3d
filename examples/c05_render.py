@@ -10,20 +10,14 @@ import json
 from pathlib import Path
 import time
 
-import rasterio  # preload before example shim
-import numpy as np
-from PIL import Image, ImageDraw
-import psutil
+from PIL import Image
 from _import_shim import ensure_repo_import
-ensure_repo_import()
-import forge3d
-from forge3d.animation import CameraAnimation
-from forge3d.viewer import _find_viewer_binary
-from c05_real_data import record, peak_memory, implementation_identity
-from forge3d.preparation import _sha
 
 
 def camera_path(directory: Path) -> dict:
+    ensure_repo_import()
+    from forge3d.animation import CameraAnimation
+
     recipe = json.loads((directory / "recipe.json").read_text(encoding="utf-8"))
     grid = recipe["target_grid"]
     span = grid["width"] * grid["geotransform"][1]
@@ -49,7 +43,28 @@ def camera_path(directory: Path) -> dict:
             "source":"examples/camera_animation_demo.py:create_flyover_animation"}
 
 
+def _write_contact_sheet(frame_paths: list[Path], output: Path, *, background=(245, 244, 240)) -> None:
+    ensure_repo_import()
+    from forge3d.helpers.offscreen import _save_rgb_png_preserving_colour
+
+    sheet = Image.new('RGB', (1280, 720 * len(frame_paths)), background)
+    for index, path in enumerate(frame_paths):
+        with Image.open(path) as image:
+            sheet.paste(image, (0, index * 720))
+    # The viewer prefers the guaranteed sRGB surface format. Older snapshots can lack its declaration.
+    _save_rgb_png_preserving_colour(output, sheet, frame_paths, colour_if_untagged='srgb')
+
+
 def render(directory: Path, still_only: bool) -> None:
+    import rasterio  # preload before example shim
+    import psutil
+
+    ensure_repo_import()
+    import forge3d
+    from forge3d.preparation import _sha
+    from forge3d.viewer import _find_viewer_binary
+    from c05_real_data import record, peak_memory, implementation_identity
+
     started=time.perf_counter()
     output=directory/'forge3d-render'
     output.mkdir(exist_ok=True)
@@ -118,11 +133,8 @@ def render(directory: Path, still_only: bool) -> None:
     images=[Image.open(frame_dir/f"frame_{s['frame']:05d}.png").convert('RGB') for s in path['frames']]
     images[0].save(output/'flyover.webp',save_all=True,append_images=images[1:],duration=1000/path['fps'],loop=0,lossless=True)
     for image in images: image.close()
-    sheet=Image.new('RGB',(1280,720*3),(245,244,240))
     indices=[0,len(path['frames'])//2,len(path['frames'])-1]
-    for n,index in enumerate(indices):
-        with Image.open(frame_dir/f'frame_{index:05d}.png') as image: sheet.paste(image,(0,n*720))
-    sheet.save(output/'contact-sheet.png')
+    _write_contact_sheet([frame_dir/f'frame_{index:05d}.png' for index in indices], output/'contact-sheet.png')
     record(output/'evidence.json',{'tool':'Forge3D existing local viewer','binary':str(binary),'binary_sha256':_sha(binary),
         'implementation':implementation_identity(),'loaded_viewer_native_modules':loaded_modules,
         'workspace_package_version':forge3d.__version__,'loaded_viewer_distribution_versions':viewer_versions,

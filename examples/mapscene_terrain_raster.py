@@ -31,7 +31,7 @@ def _write_example_assets(output_dir: Path) -> tuple[Path, Path]:
     raster[..., 1] = (96 + yy * 2).astype(np.uint8)
     raster[..., 2] = 144
     raster[..., 3] = 255
-    save_png_deterministic(raster_path, raster)
+    save_png_deterministic(raster_path, raster, colour="srgb")
     return terrain_path, raster_path
 
 

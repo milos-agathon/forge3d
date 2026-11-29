@@ -887,7 +887,7 @@ class PreparedScene:
         overlays = []
         for index, (layer, rgba) in enumerate(images):
             path = root / f"overlay_{index}.png"
-            path.write_bytes(encode_png(rgba))
+            path.write_bytes(encode_png(rgba, colour="srgb"))
             overlays.append({"source_id": layer.source_id, "path": str(path), "extent": [0, 0, 1, 1],
                              "sha256": _sha(path), "operation": "display_only_on_target_grid"})
         result = {"schema_version": 1, "terrain_path": str(terrain_path), "terrain_sha256": _sha(terrain_path),

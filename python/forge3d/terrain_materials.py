@@ -716,7 +716,7 @@ class PreparedTerrainMaterial:
         """Save the prepared sRGB raster and its meaning/scale sidecar."""
         from .helpers.offscreen import save_png_deterministic
         path = Path(path)
-        save_png_deterministic(path, self.rgba)
+        save_png_deterministic(path, self.rgba, colour="srgb")
         sidecar = {
             "grid": self.grid.to_dict(), "recipe": self.recipe.to_dict(), "legend": self.legend,
             "display_transform": "sRGB", "presentation": self.recipe.presentation,
@@ -726,7 +726,7 @@ class PreparedTerrainMaterial:
         for name, data in (("normal", self.normals), ("roughness", self.roughness)):
             if data is not None:
                 image_path = path.with_suffix("." + name + ".png")
-                save_png_deterministic(image_path, _channel_rgba(name, data))
+                save_png_deterministic(image_path, _channel_rgba(name, data), colour="data")
                 channels[name] = {"path": image_path.name, "color_space": "linear",
                                   "interpretation": "OpenGL tangent +X east, +G north, +Z outward; native bridge flips G to south" if name == "normal" else "perceptual BRDF roughness"}
         if channels:

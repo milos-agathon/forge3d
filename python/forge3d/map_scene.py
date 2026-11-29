@@ -1037,6 +1037,11 @@ def _mapscene_denoise_enabled(output: "OutputSpec" | None) -> bool:
     return output is not None and str(output.denoiser).lower() not in {"", "none", "off"}
 
 
+def _mapscene_needs_offline(output: "OutputSpec") -> bool:
+    return (int(output.samples) > 1 or str(output.format).lower() == "exr"
+            or bool(output.hdr) or _mapscene_denoise_enabled(output))
+
+
 def _mapscene_aov_settings(
     output: "OutputSpec" | None,
     *,
@@ -2293,6 +2298,28 @@ def _mapscene_native_effects(recipe: "SceneRecipe") -> tuple[str, ...]:
     return tuple(effects)
 
 
+def _mapscene_beauty_png_colour(recipe: "SceneRecipe") -> Literal["srgb", "gamma-2.2", "data"]:
+    """Match the final Rec.709 RGB transfer of the MapScene beauty producer."""
+    output = recipe.output
+    # Unlit albedo encodes in Python. Offline and CONCORDIA beauty use the
+    # exact sRGB output transform in tonemap_terrain_offline.wgsl.
+    if (_mapscene_unlit_albedo(recipe) or _mapscene_native_effects(recipe)
+            or (output is not None and _mapscene_needs_offline(output))):
+        return "srgb"
+    try:
+        debug_mode = int(os.environ.get("VF_COLOR_DEBUG_MODE", 0))
+    except ValueError:
+        debug_mode = 0
+    if debug_mode > 0:
+        return "data"
+    # Forward terrain uses the gamma 2.2 set by make_terrain_params_config.
+    # The native overlay upload forces exact sRGB for the active AETHER sky.
+    sky = _metadata_dict(recipe.lighting.settings).get("sky")
+    if sky and sky.get("enabled") and sky.get("model") == "aether":
+        return "srgb"
+    return "gamma-2.2"
+
+
 def _mapscene_pipeline_block(effects: tuple[str, ...], reason: str) -> None:
     from ._map_scene_validation import diagnostic_block
 
@@ -2445,7 +2472,7 @@ def _render_terrain_renderer_result_impl(
         sample_count = max(1, int(output.samples))
         output_format = str(output.format).lower()
         needs_hdr = output_format == "exr" or bool(output.hdr)
-        needs_offline = sample_count > 1 or _mapscene_denoise_enabled(output) or needs_hdr
+        needs_offline = _mapscene_needs_offline(output)
         water_mask = _mapscene_water_mask(recipe, heightmap)
         building_scatter = (
             _terrain_scatter_building_batches_for_recipe(recipe, heightmap, shared_frame=bool(requested_effects))
@@ -2653,6 +2680,11 @@ def _render_terrain_renderer_result_impl(
         if unlit_albedo:
             rgba = _unlit_albedo_rgba(aov_frame, output, pixel_centres=pixel_centres)
             metadata["frame_color_source"] = "native_albedo_srgb"
+            metadata["color_space"] = "srgb"
+        else:
+            metadata["color_space"] = (
+                getattr(frame, "colour_encoding", None) or _mapscene_beauty_png_colour(recipe)
+            )
         if requested_effects:
             readback_info = json.loads(renderer.interactive_pipeline_info())
             metadata["native_pipeline"].update(readback_info)
@@ -5551,10 +5583,13 @@ def _render_native_offscreen_result(
         base = _mapscene_paint_protected_surface(base, recipe, visibility, result.metadata, protected_mask)
     # Remember declared paint before any later display compositing can cover it.
     paint_rgba = base.copy()
+    linear_light = _uses_linear_compositing(recipe)
+    composited_buildings = False
     native_buildings = result.metadata.get("building_backend") == "terrain_scatter_instanced_mesh"
     building_metadata: dict[str, Any] = {}
     if not native_buildings:
         base, native_buildings, building_metadata = _composite_native_building_layers(base, recipe)
+        composited_buildings = native_buildings
     base, textured_landmarks, textured_metadata = _composite_textured_landmark_layers(base, recipe)
     from ._map_scene_projection import composite_protected_buildings
     building_paint_mask = np.zeros_like(protected_mask)
@@ -5563,7 +5598,7 @@ def _render_native_offscreen_result(
     paint_rgba[building_paint_mask] = base[building_paint_mask]
     protected_mask |= building_paint_mask
     base, native_labels = _composite_native_label_layers(base, recipe, plans)
-    precise_vector_blend_mode = "linear_light" if _uses_linear_compositing(recipe) else "legacy"
+    precise_vector_blend_mode = "linear_light" if linear_light else "legacy"
     if vector_recipe is recipe:
         if recipe.output.precise_vector_blend_mode == "linear_light":
             precise_vector_blend_mode = "linear_light"
@@ -5594,6 +5629,19 @@ def _render_native_offscreen_result(
     # everything, matching the old compositor's final step.
     _compose_furniture(composited, recipe)
     metadata = dict(result.metadata)
+    vector_layers = [layer for layer in vector_recipe.layers if isinstance(layer, VectorOverlay)]
+    precise_vectors = any(_vector_layer_requires_precise_raster(layer) for layer in vector_layers)
+    linear_vectors = native_vectors and (
+        linear_light or (vector_recipe is recipe and precise_vectors
+                         and precise_vector_blend_mode == "linear_light")
+    )
+    # The linear-light display compositors publish straight sRGB samples.
+    converted_to_srgb = linear_vectors or (linear_light and (
+        composited_buildings or textured_landmarks or native_labels
+        or native_point_clouds or recipe.map_furniture is not None
+    ))
+    if converted_to_srgb and metadata.get("color_space") != "data":
+        metadata["color_space"] = "srgb"
     if native_buildings:
         metadata.update(building_metadata)
     if textured_landmarks:
@@ -5605,10 +5653,7 @@ def _render_native_offscreen_result(
     # Labels, ordinary vectors, point clouds and furniture can cover paint.
     # Encode a swatch only when the final RGBA still equals that saved paint.
     hdr_overlay_mask = _mapscene_exact_hdr_mask(composited, paint_rgba, protected_mask, metadata, result.hdr_frame)
-    vector_layers = [layer for layer in vector_recipe.layers if isinstance(layer, VectorOverlay)]
-    if vector_layers and any(
-        _vector_layer_requires_precise_raster(layer) for layer in vector_layers
-    ):
+    if precise_vectors:
         metadata["vector_backend"] = "python_precise_raster"
         if native_vectors:
             metadata["precise_vector_blend_mode"] = precise_vector_blend_mode
@@ -7530,14 +7575,19 @@ class MapScene:
             else:
                 # A validated cached terminal frame, a label-only update, or a
                 # conservative fresh path has already produced these PNG bytes.
+                from ._png import _decode_png_colour_chunks, _png_colour_chunks
+
+                png = sequence.frame_blobs[0]
                 target_path = Path(str(target))
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                target_path.write_bytes(sequence.frame_blobs[0])
+                target_path.write_bytes(png)
                 backend, metadata, observed_report = getattr(sequence, "_scene_render_records", {}).get(0, (None, {}, None))
                 report = observed_report or compiled.validation_report
                 self.last_validation_report = report
                 self.last_render_backend = backend or "anamnesis-cache"
                 self.last_render_metadata = metadata
+                declaration = _decode_png_colour_chunks(_png_colour_chunks(png))
+                self.last_render_metadata["color_space"] = declaration.encoding if declaration else "data"
                 self.last_render_path = str(target)
             self.last_render_metadata = dict(self.last_render_metadata or {})
             self.last_render_metadata.update({
@@ -7566,12 +7616,19 @@ class MapScene:
                 **({"categorical_history": history} if history is not None else {}),
             )
         if certificate:
-            evidence = (self.last_render_metadata or {}).get("categorical_sampling")
+            metadata = self.last_render_metadata or {}
+            encoding = metadata.get("color_space")
+            render_output = None if encoding is None else {
+                "format": metadata["format"],
+                "encoding": encoding,
+            }
             sha = _certificate._emit_current_render_certificate(
-                certificate, **({"categorical_sampling": evidence} if evidence is not None else {}),
+                certificate,
+                categorical_sampling=metadata.get("categorical_sampling"),
+                output=render_output,
             )
             if sha is not None:
-                self.last_render_metadata["certificate_payload_sha256"] = sha
+                self.last_render_metadata = dict(metadata, certificate_payload_sha256=sha)
         if cache is not None:
             self.last_render_metadata = dict(self.last_render_metadata or {})
             self.last_render_metadata.update(cache_hit=False, bypass_reason=bypass_reason)
@@ -7635,7 +7692,7 @@ class MapScene:
 
         target_path = Path(target)
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        save_png_deterministic(target_path, rgba, bit_depth=output.bit_depth)
+        save_png_deterministic(target_path, rgba, bit_depth=output.bit_depth, colour="srgb")
         self.last_render_path = str(target_path)
         self.last_render_backend = "python_ordered_rgba_composition"
         self.last_render_metadata = {
@@ -7738,11 +7795,15 @@ class MapScene:
         )
         output_format = str(output.format if output is not None else "png").lower()
         bit_depth = int(output.bit_depth if output is not None else 8)
+        png_colour = native_metadata.get("color_space") or _mapscene_beauty_png_colour(self.recipe)
         output_grid = _mapscene_output_grid(self.recipe)
         if output_format == "geotiff":
             from .export import render_to_geotiff
 
-            render_to_geotiff({"rgba": rgba, "grid": output_grid}, target_path, overwrite=True)
+            render_to_geotiff(
+                {"rgba": rgba, "grid": output_grid}, target_path, overwrite=True,
+                colour=png_colour,
+            )
             self.last_render_path = str(target_path)
         elif output_format == "exr" or bool(output.hdr if output is not None else False):
             import numpy as np
@@ -7759,14 +7820,14 @@ class MapScene:
                 else:
                     hdr_frame.save(str(hdr_path))
             else:
-                _write_exr_array(hdr_path, rgba.astype(np.float32) / 255.0, channel_prefix="beauty")
+                raise RuntimeError("MapScene EXR output requires a native scene-linear HDR frame")
             if output_format != "exr":
-                save_png_deterministic(target_path, rgba, bit_depth=bit_depth)
+                save_png_deterministic(target_path, rgba, bit_depth=bit_depth, colour=png_colour)
                 self.last_render_path = str(target_path)
             else:
                 self.last_render_path = str(hdr_path)
         else:
-            save_png_deterministic(target_path, rgba, bit_depth=bit_depth)
+            save_png_deterministic(target_path, rgba, bit_depth=bit_depth, colour=png_colour)
             self.last_render_path = str(target_path)
         self.last_render_backend = backend
         provenance_paths: dict[str, str] = {}
@@ -7818,6 +7879,10 @@ class MapScene:
             "bit_depth": bit_depth,
             "aa_seed": _mapscene_aa_seed(self.recipe),
         }
+        if output_format in {"png", "geotiff"}:
+            metadata["color_space"] = png_colour
+        elif output_format == "exr":
+            metadata["color_space"] = "linear"
         if output_grid is not None:
             metadata["georeference"] = output_grid.to_dict()
         for key in ("final_p95_delta", "converged_ratio", "adaptive"):

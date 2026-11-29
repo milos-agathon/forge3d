@@ -113,7 +113,7 @@ def test_physical_gpu_cpu_svg_pairwise_letterforms(font, text, curved, tmp_path)
                 if d["kind"] in {"uncaptured_gpu_error", "validation_error"}]
     from forge3d._png import save_png
     for name, pixels in [("gpu", gpu), ("cpu", cpu), ("svg", exported)]:
-        save_png(tmp_path / f"{name}.png", np.repeat(pixels[..., None], 3, axis=2))
+        save_png(tmp_path / f"{name}.png", np.repeat(pixels[..., None], 3, axis=2), colour="data")
     adapter = native.device_probe(None)
     assert adapter["status"] == "ok" and not adapter["software_fallback"]
     assert adapter["device_type"] in {"DiscreteGpu", "IntegratedGpu"}

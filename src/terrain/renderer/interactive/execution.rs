@@ -749,6 +749,8 @@ impl TerrainScene {
         crate::core::certificate::record_input("concordia.pipeline", self.concordia_report.clone());
         crate::core::certificate::record_model("concordia.ao","bounded height-horizon * GTAO-contact visibility product; combined GTAO excludes terrain-to-terrain samples; buildings use GTAO once");
         crate::core::certificate::record_model("concordia.readback","routine GPU frame has no intermediate image transfers; the returned Frame counts completed final beauty reads");
+        let colour = crate::util::image_write::PngColour::Srgb;
+        crate::core::certificate::record_output("rgba8", colour.encoding());
         self.finish_certificate_capture(capture);
         let readbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         self.concordia_readbacks = Some(readbacks.clone());
@@ -759,6 +761,7 @@ impl TerrainScene {
             width,
             height,
             wgpu::TextureFormat::Rgba8Unorm,
+            colour,
         )
         .with_readback_counter(readbacks)
         .with_interactive_exports(hdr, visibility))

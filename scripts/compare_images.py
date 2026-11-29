@@ -118,13 +118,15 @@ def _compute_ssim_simple(ref: np.ndarray, test: np.ndarray) -> float:
 
 def _save_diff_image(ref: np.ndarray, test: np.ndarray, path: Path) -> None:
     """Save a difference image (amplified for visibility)."""
+    from forge3d._png import save_pillow_image
+
     diff = np.abs(test - ref)
     # Amplify difference 5x for visibility, clamp to [0,1]
     diff_amplified = np.clip(diff * 5.0, 0.0, 1.0)
     # Set alpha to 1.0
     diff_amplified[..., 3] = 1.0
     diff_uint8 = (diff_amplified * 255).astype(np.uint8)
-    Image.fromarray(diff_uint8, mode="RGBA").save(str(path))
+    save_pillow_image(Image.fromarray(diff_uint8, mode="RGBA"), str(path), colour="data")
 
 
 def _md5_file(path: Path) -> str:
@@ -199,5 +201,6 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-if __name__ == "__main__":  # pragma: no cover
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))  # pragma: no cover
     raise SystemExit(main(sys.argv))

@@ -884,6 +884,34 @@ def test_scaling_no_per_spp_blowup():
     print(f"TERRAIN PT frame scaling: 16 frames {tf1:.2f}s, 128 frames {tf8:.2f}s, ratio {fratio:.1f}x (linear = 8x)")
     assert fratio < 16.0, "per-frame wall time grew superlinearly with accumulation depth"
 
+def test_linear_midgrey_png_uses_the_reference_renderer_encoding(tmp_path):
+    _require_gpu()
+    from PIL import Image
+    from forge3d import diagnostics
+
+    cam = {"origin": (0.0, 10.0, 0.0), "look_at": (0.0, 0.0, 0.0),
+           "up": (0.0, 0.0, -1.0), "fov_y": 30.0, "exposure": 1.0}
+    out = hybrid_render_terrain_reference(
+        np.zeros((4, 4), dtype=np.float32), 8, 8, cam,
+        spacing=(100.0, 100.0), albedo=(1.0, 1.0, 1.0), sun_intensity=0.0,
+        env_map=np.ones((2, 4, 3), dtype=np.float32), env_intensity=1.0,
+        spp=1, min_frames=2, max_frames=2, seed=7,
+    )
+    np.testing.assert_array_equal(out["radiance"], np.ones((8, 8, 3), dtype=np.float32))
+    # Reinhard maps unit radiance to 0.5, which rounds to 128 at eight bits.
+    np.testing.assert_array_equal(out["rgba"], np.broadcast_to((128, 128, 128, 255), (8, 8, 4)))
+    assert out["colour_encoding"] == "linear"
+    assert diagnostics.render_certificate(sign=False)["output"] == {
+        "format": "rgba8", "encoding": out["colour_encoding"],
+    }
+    png = tmp_path / "midgrey.png"
+    f3d.numpy_to_png(png, out["rgba"], colour=out["colour_encoding"])
+    with Image.open(png) as image:
+        assert image.info["gamma"] == 1.0
+        assert image.info["icc_profile"]
+        np.testing.assert_array_equal(np.asarray(image), out["rgba"])
+
+
 def test_frame_radiance_estimator_and_independent_seeds():
     _require_gpu()
     dem = np.zeros((4, 4), dtype=np.float32)
@@ -1144,7 +1172,8 @@ def test_terrain_reference_golden(reference):
     golden_path = GOLDEN_DIR / "mini_dem_reference.png"
     if UPDATE_GOLDENS:
         GOLDEN_DIR.mkdir(parents=True, exist_ok=True)
-        f3d.numpy_to_png(str(golden_path), rgba)
+        # The terrain reference quantizes the linear Reinhard result.
+        f3d.numpy_to_png(str(golden_path), rgba, colour=out["colour_encoding"])
         (GOLDEN_DIR / "scores.json").write_text(
             json.dumps(
                 {

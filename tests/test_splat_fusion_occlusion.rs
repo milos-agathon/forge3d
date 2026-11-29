@@ -52,6 +52,7 @@ use forge3d::splat::stream::{
 };
 use forge3d::splat::surfel::{oct_decode, SURFEL_SPHERE};
 use forge3d::splat::GaussianSplatCloud;
+use forge3d::util::image_write::{write_png_rgba8_encoded, PngColour};
 
 const SIZE: u32 = 256;
 const IOU_GATE: f32 = 0.9;
@@ -88,9 +89,9 @@ fn artifact_dir() -> Option<PathBuf> {
     })
 }
 
-fn save_rgba(name: &str, width: u32, height: u32, rgba: &[u8]) {
+fn save_rgba(name: &str, width: u32, height: u32, rgba: &[u8], colour: PngColour) {
     if let Some(dir) = artifact_dir() {
-        image::save_buffer(dir.join(name), rgba, width, height, image::ColorType::Rgba8).unwrap();
+        write_png_rgba8_encoded(&dir.join(name), rgba, width, height, colour).unwrap();
     }
 }
 
@@ -101,7 +102,7 @@ fn save_gray(name: &str, width: u32, height: u32, value: impl Fn(usize) -> f32) 
         let v = (value(i).clamp(0.0, 1.0) * 255.0) as u8;
         rgba.extend_from_slice(&[v, v, v, 255]);
     }
-    save_rgba(name, width, height, &rgba);
+    save_rgba(name, width, height, &rgba, PngColour::Data);
 }
 
 fn gpu_available() -> bool {
@@ -458,13 +459,25 @@ fn render_reference(
         }
         rgba.push(255);
     }
-    save_rgba("reference_radiance.png", size, size, &rgba);
+    save_rgba(
+        "reference_radiance.png",
+        size,
+        size,
+        &rgba,
+        PngColour::Gamma(2.2),
+    );
     reference
 }
 
 fn dump_fused(prefix: &str, out: &FusedRenderOutput) {
     let (w, h) = (out.width, out.height);
-    save_rgba(&format!("{prefix}_beauty.png"), w, h, &out.rgba);
+    save_rgba(
+        &format!("{prefix}_beauty.png"),
+        w,
+        h,
+        &out.rgba,
+        FusedRenderOutput::BEAUTY_COLOUR,
+    );
     for (channel, name) in ["total", "splat", "lidar", "terrain"].iter().enumerate() {
         save_gray(&format!("{prefix}_t_{name}.png"), w, h, |i| {
             out.transmittance[4 * i + channel]
@@ -1095,17 +1108,23 @@ fn fused_fixture_matches_golden_image() {
         out.rgba == again.rgba,
         "the fused render is not deterministic"
     );
-    save_rgba("golden_candidate.png", GOLDEN_SIZE, GOLDEN_SIZE, &out.rgba);
+    save_rgba(
+        "golden_candidate.png",
+        GOLDEN_SIZE,
+        GOLDEN_SIZE,
+        &out.rgba,
+        FusedRenderOutput::BEAUTY_COLOUR,
+    );
 
     let path = golden_path();
     if std::env::var_os("FORGE3D_UPDATE_SPLAT_FUSION_GOLDENS").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        image::save_buffer(
+        write_png_rgba8_encoded(
             &path,
             &out.rgba,
             GOLDEN_SIZE,
             GOLDEN_SIZE,
-            image::ColorType::Rgba8,
+            FusedRenderOutput::BEAUTY_COLOUR,
         )
         .unwrap();
         eprintln!("updated {}", path.display());

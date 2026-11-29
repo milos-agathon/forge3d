@@ -30,6 +30,8 @@ def _parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    from forge3d._png import save_pillow_image
+
     args = _parse_args()
     dem = fixture.make_dem()
     population = fixture.make_population()
@@ -47,7 +49,7 @@ def main() -> int:
         **render_args,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(np.asarray(result["rgba"], dtype=np.uint8), mode="RGBA").save(args.output)
+    save_pillow_image(Image.fromarray(np.asarray(result["rgba"], dtype=np.uint8), mode="RGBA"), args.output, colour="linear")
 
     artifact_root = Path(os.environ.get("FORGE3D_OBLIQUA_ARTIFACT_DIR", args.output.parent))
     artifact_root.mkdir(parents=True, exist_ok=True)

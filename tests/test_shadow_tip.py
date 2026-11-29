@@ -170,13 +170,13 @@ def _shadow_mask_rgba() -> np.ndarray:
 def _assert_shadow_mask_golden(actual: np.ndarray) -> float:
     golden = Path(__file__).parent / "golden" / "helios" / "shadow_mask.png"
     if os.environ.get("FORGE3D_UPDATE_HELIOS_GOLDENS") == "1":
-        forge3d.numpy_to_png(golden, actual)
+        forge3d.numpy_to_png(golden, actual, colour="data")
     expected = forge3d.png_to_numpy(golden)
     mae = float(np.mean(np.abs(actual.astype(np.int16) - expected.astype(np.int16))))
     if not np.array_equal(actual, expected):
         artifact_dir = os.environ.get("FORGE3D_HELIOS_ARTIFACT_DIR")
         if artifact_dir:
-            forge3d.numpy_to_png(Path(artifact_dir) / "shadow-mask-actual.png", actual)
+            forge3d.numpy_to_png(Path(artifact_dir) / "shadow-mask-actual.png", actual, colour="data")
     assert np.array_equal(actual, expected)
     return mae
 

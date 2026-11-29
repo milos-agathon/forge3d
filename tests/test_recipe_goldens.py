@@ -103,7 +103,7 @@ def _water_heightmap(size: int = 8) -> np.ndarray:
 
 
 def _write_rgba_png(path: Path, rgba: np.ndarray) -> Path:
-    f3d.numpy_to_png(path, np.ascontiguousarray(rgba, dtype=np.uint8))
+    f3d.numpy_to_png(path, np.ascontiguousarray(rgba, dtype=np.uint8), colour="data")
     return path
 
 
@@ -263,7 +263,7 @@ def _write_ortho_overlay(tmp_path: Path) -> Path:
     raster[..., 2] = np.linspace(200, 40, 32).astype(np.uint8)[:, None]
     raster[..., 3] = 255
     path = tmp_path / "ortho.png"
-    save_png_deterministic(path, raster)
+    save_png_deterministic(path, raster, colour="data")
     return path
 
 
@@ -1048,15 +1048,17 @@ RECIPE_GOLDENS = (
 )
 
 
-def _write_failure_artifacts(spec: RecipeGolden, actual: np.ndarray, expected: np.ndarray) -> None:
+def _write_failure_artifacts(
+    spec: RecipeGolden, actual_path: Path, actual: np.ndarray, expected: np.ndarray
+) -> None:
     if ARTIFACT_DIR is None:
         return
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
     diff = np.abs(actual[..., :3].astype(np.int16) - expected[..., :3].astype(np.int16)).astype(np.uint8)
     diff_rgba = np.concatenate([diff, np.full(diff.shape[:2] + (1,), 255, dtype=np.uint8)], axis=-1)
-    f3d.numpy_to_png(ARTIFACT_DIR / f"{spec.scene_id}_actual.png", actual)
-    f3d.numpy_to_png(ARTIFACT_DIR / f"{spec.scene_id}_expected.png", expected)
-    f3d.numpy_to_png(ARTIFACT_DIR / f"{spec.scene_id}_diff.png", diff_rgba)
+    shutil.copyfile(actual_path, ARTIFACT_DIR / f"{spec.scene_id}_actual.png")
+    shutil.copyfile(spec.golden_path, ARTIFACT_DIR / f"{spec.scene_id}_expected.png")
+    f3d.numpy_to_png(ARTIFACT_DIR / f"{spec.scene_id}_diff.png", diff_rgba, colour="data")
 
 
 def _assert_matches_golden(spec: RecipeGolden, actual_path: Path) -> None:
@@ -1075,7 +1077,7 @@ def _assert_matches_golden(spec: RecipeGolden, actual_path: Path) -> None:
     mean_abs = float(np.mean(np.abs(actual[..., :3].astype(np.float32) - expected[..., :3].astype(np.float32))))
     score = ssim(actual[..., :3], expected[..., :3], data_range=255.0)
     if score < spec.ssim_min or mean_abs > spec.mean_abs_max:
-        _write_failure_artifacts(spec, actual, expected)
+        _write_failure_artifacts(spec, actual_path, actual, expected)
     assert score >= spec.ssim_min, f"{spec.scene_id} SSIM too low: {score:.6f}"
     assert mean_abs <= spec.mean_abs_max, f"{spec.scene_id} mean absolute difference too high: {mean_abs:.4f}"
 
@@ -1307,7 +1309,7 @@ def test_recipe_golden_gate_rejects_pixel_regression(
         :3,
     ]
     actual_path = tmp_path / "corrupted_recipe_golden.png"
-    f3d.numpy_to_png(actual_path, corrupted)
+    f3d.numpy_to_png(actual_path, corrupted, colour="data")
 
     with pytest.raises(AssertionError):
         _assert_matches_golden(spec, actual_path)

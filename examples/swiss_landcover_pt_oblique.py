@@ -100,6 +100,8 @@ def _camera(dem: np.ndarray) -> dict:
 
 
 def main() -> int:
+    from forge3d._png import save_pillow_image
+
     args = _parse_args()
     _require_fixture(args.dem)
     _require_fixture(args.landcover)
@@ -135,7 +137,7 @@ def main() -> int:
             raise RuntimeError(f"tile {index} has no valid sun-facing ReSTIR reservoir")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(np.asarray(result["rgba"], dtype=np.uint8), mode="RGBA").save(args.output)
+    save_pillow_image(Image.fromarray(np.asarray(result["rgba"], dtype=np.uint8), mode="RGBA"), args.output, colour="linear")
     artifact_root = Path(os.environ.get("FORGE3D_OBLIQUA_ARTIFACT_DIR", args.output.parent))
     artifact_root.mkdir(parents=True, exist_ok=True)
     metrics_path = artifact_root / "swiss_landcover_pt_oblique_metrics.json"

@@ -308,6 +308,8 @@ def test_clipmap_two_frames_clear_shared_geometry_attachments():
 
 def test_post_resolve_gpu_cartography_coverage_is_byte_identical():
     """Compare submitted full-resolution draws, including their shared depth."""
+    from forge3d._png import save_pillow_image
+
     import hashlib
     import os
     from pathlib import Path
@@ -329,10 +331,10 @@ def test_post_resolve_gpu_cartography_coverage_is_byte_identical():
         folder.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(folder / "gpu-coverage.npz", **{
             name: with_taa[name] for name in hashes})
-        Image.fromarray(with_taa["label_coverage"]).save(folder / "label-coverage.png")
-        Image.fromarray(with_taa["vector_coverage"]).save(folder / "vector-coverage.png")
-        Image.fromarray(temporal.rgba).save(folder / "temporal.png")
-        Image.fromarray(direct.rgba).save(folder / "without-temporal.png")
+        save_pillow_image(Image.fromarray(with_taa["label_coverage"]), folder / "label-coverage.png", colour="data")
+        save_pillow_image(Image.fromarray(with_taa["vector_coverage"]), folder / "vector-coverage.png", colour="data")
+        save_pillow_image(Image.fromarray(temporal.rgba), folder / "temporal.png", colour=temporal.metadata["color_space"])
+        save_pillow_image(Image.fromarray(direct.rgba), folder / "without-temporal.png", colour=direct.metadata["color_space"])
         (folder / "coverage.json").write_text(json.dumps({
             "output_size": [256, 192], "byte_identical": True, "sha256": hashes,
             "vector_storage": "rgba8unorm", "label_storage": "rgba8unorm",
