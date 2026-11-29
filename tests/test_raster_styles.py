@@ -782,6 +782,66 @@ def test_area_majority_combines_source_areas_across_grid_free_datum_operations(p
             np.testing.assert_array_equal(observed, expected_level)
 
 
+def test_area_majority_combines_grid_shift_and_helmert_source_areas(tmp_path):
+    from os import pathsep
+    from pathlib import Path
+    from shutil import copyfile
+
+    from forge3d._categorical_coverage import categorical_crs, nonlinear_categorical_levels
+    from forge3d.alignment import _require_rasterio
+
+    rasterio = _require_rasterio()
+    from pyproj import Transformer, datadir
+    from rasterio.transform import from_origin
+
+    # Install a small, synthetic GTG only for this process. Its southern edge
+    # crosses the source grid, so PROJ switches between the shift and Helmert.
+    with rasterio.open(tmp_path / "ca_nrc_ntv2_0.tif", "w", driver="GTiff", width=13, height=6,
+                       count=2, dtype="float32", crs="EPSG:4267",
+                       transform=from_origin(-106.5, 52.5, 1, 1)) as grid:
+        grid.update_tags(AREA_OR_POINT="Point", TYPE="HORIZONTAL_OFFSET", target_crs_epsg_code="4269")
+        grid.set_band_description(1, "latitude_offset")
+        grid.set_band_description(2, "longitude_offset")
+        grid.set_band_unit(1, "arc-second")
+        grid.set_band_unit(2, "arc-second")
+        grid.update_tags(2, positive_value="east")
+        grid.write(np.full((6, 13), 1, dtype=np.float32), 1)
+        grid.write(np.full((6, 13), -2, dtype=np.float32), 2)
+
+    previous = datadir.get_data_dir()
+    database = Path(previous.split(pathsep)[0]) / "proj.db"
+    copyfile(database, tmp_path / database.name)
+    datadir.set_data_dir(pathsep.join((str(tmp_path), previous)))
+    try:
+        datum = Transformer.from_crs("EPSG:4267", "EPSG:4326", always_xy=True, allow_ballpark=False)
+        datum.transform(-100, 48, errcheck=True)
+        assert "proj=hgridshift" in datum.get_last_used_operation().definition
+        datum.transform(-100, 46, errcheck=True)
+        assert "proj=helmert" in datum.get_last_used_operation().definition
+
+        destination = "+proj=ortho +lat_0=-40 +lon_0=-100 +datum=WGS84 +units=km +type=crs"
+        to_terrain = Transformer.from_crs("EPSG:4326", destination, always_xy=True)
+        _, upper = to_terrain.transform(-100, 49.99)
+        source = from_origin(-110, 52, 20 / 12, 9 / 16)
+        target = from_origin(-120, upper + 10, 120, 15)
+        # Each output footprint has strictly positive original class-1
+        # coverage. In particular the two upper cells meet the horizon.
+        x, y = to_terrain.transform(*datum.transform(
+            [-101, -99, -101, -99], [49, 49, 46, 46], errcheck=True,
+        ), errcheck=True)
+        col, row = ~target * (np.asarray(x), np.asarray(y))
+        np.testing.assert_array_equal(np.floor(col), [0, 1, 0, 1])
+        np.testing.assert_array_equal(np.floor(row), [0, 0, 1, 1])
+        base, coarse = nonlinear_categorical_levels(
+            np.ones((16, 12), dtype=np.uint32), (2, 2), source, target,
+            categorical_crs("EPSG:4267"), categorical_crs(destination), (), None,
+        )
+        np.testing.assert_array_equal(base, [[1, 1], [1, 1]])
+        np.testing.assert_array_equal(coarse, [[1]])
+    finally:
+        datadir.set_data_dir(previous)
+
+
 @pytest.mark.parametrize(("projection", "radius_multiplier", "globe", "expected_base"), [
     pytest.param("aeqd", np.pi, "+R=6378137", [[2, 2], [2, 2]], id="equidistant"),
     pytest.param("laea", 2, "+R=6378137", [[2, 2], [1, 1]], id="equal-area"),

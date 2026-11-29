@@ -4,6 +4,7 @@ from collections import defaultdict
 from fractions import Fraction
 from itertools import pairwise, product
 from math import ceil, copysign, cos, cosh, exp, floor, fsum, lcm, pi, radians, sin, sqrt
+from pathlib import Path
 import re
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -1291,15 +1292,92 @@ def _geographic_source_region(source, transform, shape):
     return west, south, east, north
 
 
+def _local_horizontal_grid_bounds(operation, crs, region):
+    """Read the forward support of a local, geographic PROJ GeoTIFF grid."""
+    import rasterio
+    from pyproj import CRS
+    from pyproj.exceptions import CRSError
+    from rasterio.errors import RasterioIOError
+
+    grids = [grid for step in operation.operations for grid in step.grids]
+    if len(grids) != 1 or not grids[0].available:
+        return None
+    grid = grids[0]
+    path = Path(grid.full_name)
+    if path.suffix.lower() not in {".tif", ".tiff"} or not path.is_file():
+        return None
+    if operation.definition.split(" step ") != [
+        "proj=pipeline", "proj=unitconvert xy_in=deg xy_out=rad",
+        f"proj=hgridshift grids={grid.short_name}", "proj=unitconvert xy_in=rad xy_out=deg",
+    ]:
+        return None
+
+    west, south, east, north = region
+    bounds = []
+    try:
+        with rasterio.open(path) as root:
+            if root.tags().get("TYPE") != "HORIZONTAL_OFFSET":
+                return None
+            names = root.subdatasets or [path]
+        for name in names:
+            with rasterio.open(name) as image:
+                transform = image.transform
+                if (image.tags().get("AREA_OR_POINT") != "Point" or any((transform.b, transform.d))
+                        or transform.a <= 0 or transform.e >= 0 or min(image.shape) < 2):
+                    return None
+                left, top = transform * (.5, .5)
+                right, bottom = transform * (image.width - .5, image.height - .5)
+                # PROJ hgridshift expands the node extent by this tolerance.
+                # Its interpolation allows ten times the relative tolerance per axis.
+                # https://github.com/OSGeo/PROJ/blob/9.5.1/src/grids.cpp
+                tolerance = 1e-5 * sum(image.res)
+                rectangle = (left - tolerance, bottom - tolerance, right + tolerance, top + tolerance)
+                left, bottom, right, top = rectangle
+                if not (left < east and right > west and bottom < north and top > south):
+                    continue
+                if (not (-180 <= left < right <= 180 and -90 <= bottom < top <= 90)
+                        or sum(image.res) > 10 * min(image.res)
+                        or not image.crs or not crs.equals(CRS.from_wkt(image.crs.to_wkt()), ignore_axis_order=True)
+                        or image.count < 2 or any(nodata is not None for nodata in image.nodatavals[:2])):
+                    return None
+                for _, window in image.block_windows(1):
+                    if not np.isfinite(image.read((1, 2), window=window)).all():
+                        return None
+                bounds.append(rectangle)
+    except (OSError, RasterioIOError, CRSError):
+        return None
+    return bounds
+
+
+class _BoundedHorizontalGrid:
+    """Extend a continuous grid shift across the rectangle used for clipping."""
+
+    def __init__(self, operation, rectangle):
+        self.operation = operation
+        lower, upper = np.array(rectangle).reshape(2, 2)
+        self.lower = np.nextafter(lower, upper)
+        self.upper = np.nextafter(upper, lower)
+
+    def transform(self, x, y, direction="FORWARD"):
+        # Outside the region, continue the shift at the closest boundary
+        # point. The reducer clips the inverse outline to the grid region.
+        # Use the target coordinates as the initial guess for this inverse.
+        if direction == "INVERSE":
+            return x, y
+        px = np.clip(x, self.lower[0], self.upper[0])
+        py = np.clip(y, self.lower[1], self.upper[1])
+        xx, yy = self.operation.transform(px, py)
+        return x + (xx - px), y + (yy - py)
+
+
 def _source_datum_partitions(crs, geographic, region):
-    """Partition source coordinates where a grid-free PROJ operation is fixed."""
+    """Partition source coordinates where a regional datum operation is continuous."""
     from pyproj import Transformer
     from pyproj.aoi import AreaOfInterest
     from pyproj.exceptions import ProjError
     from pyproj.transformer import TransformerGroup
 
-    # PROJ uses the published angular bounds in this source coordinate
-    # frame. Grid-backed operations can also change at internal grid edges.
+    # Published angular operation bounds are in this source coordinate frame.
     for frame in (crs, geographic):
         units = {axis.direction: axis.unit_conversion_factor for axis in frame.axis_info}
         if len(frame.axis_info) != 2 or units != {"east": radians(1), "north": radians(1)}:
@@ -1316,28 +1394,75 @@ def _source_datum_partitions(crs, geographic, region):
     except ProjError:
         return ()
     grid_free_steps = {"pipeline", "unitconvert", "axisswap", "push", "pop", "cart", "helmert", "noop"}
-    west, south, east, north = region
-    x_edges, y_edges = {west, east}, {south, north}
-    for operation in candidates:
+    operation_areas = []
+    grid_areas = {}
+    for i, operation in enumerate(candidates):
         steps = {token[5:] for token in operation.definition.split() if token.startswith("proj=")}
-        if not steps or not steps <= grid_free_steps or operation.area_of_use is None:
+        if not steps or operation.area_of_use is None:
             return ()
-        left, bottom, right, top = operation.area_of_use.bounds
-        x_edges.update(x for x in (left, right) if west < x < east)
+        operation_areas.append(operation.area_of_use.bounds)
+        if not steps <= grid_free_steps:
+            grid_bounds = _local_horizontal_grid_bounds(operation, crs, region)
+            if grid_bounds is None:
+                return ()
+            grid_areas[i] = grid_bounds
+
+    west, south, east, north = region
+    areas = [area for area in operation_areas if area[0] < east and west < area[2]
+             and area[1] < north and south < area[3]]
+    for grid_bounds in grid_areas.values():
+        areas.extend(grid_bounds)
+    y_edges = {south, north}
+    for _, bottom, _, top in areas:
         y_edges.update(y for y in (bottom, top) if south < y < north)
 
-    selected = defaultdict(list)
+    # Coalesce consecutive rectangles with the same operation and subgrid
+    # membership. Each separate grid rectangle needs its own inverse outline.
+    rectangles = []
+    active = {}
     fractions = np.array([.25, .5, .75])
-    for (left, right), (bottom, top) in product(pairwise(sorted(x_edges)), pairwise(sorted(y_edges))):
-        # The bounding-box membership is constant inside each rectangle.
-        # Confirm the candidate against PROJ at interior points on both axes.
-        x, y = np.meshgrid(left + fractions * (right - left), bottom + fractions * (top - bottom))
-        expected = native.transform(x, y)
-        matches = [i for i, op in enumerate(candidates) if np.array_equal(expected, op.transform(x, y))]
-        if len(matches) != 1:
+    for bottom, top in pairwise(sorted(y_edges)):
+        x_edges = {west, east}
+        for left, lower, right, upper in areas:
+            if lower <= bottom and top <= upper:
+                x_edges.update(x for x in (left, right) if west < x < east)
+        row = []
+        for left, right in pairwise(sorted(x_edges)):
+            # Use PROJ's actual choice inside the rectangle. Its area and
+            # grid membership stay constant between these boundaries.
+            x, y = np.meshgrid(left + fractions * (right - left), bottom + fractions * (top - bottom))
+            expected = native.transform(x, y)
+            matches = [i for i, op in enumerate(candidates) if np.array_equal(expected, op.transform(x, y))]
+            if len(matches) != 1 or not np.isfinite(expected).all():
+                return ()
+            i = matches[0]
+            subgrids = tuple(j for j, (l, b, r, t) in enumerate(grid_areas.get(i, ()))
+                             if l <= left and right <= r and b <= bottom and top <= t)
+            key = i, subgrids
+            if row and row[-1][0] == key:
+                _, left, _ = row.pop()
+            row.append((key, left, right))
+
+        continued = {}
+        for key, left, right in row:
+            span = key, left, right
+            continued[span] = (active.pop(span, (bottom, bottom))[0], top)
+        rectangles.extend(((key, (left, lower, right, upper))
+                           for (key, left, right), (lower, upper) in active.items()))
+        active = continued
+    rectangles.extend(((key, (left, lower, right, upper))
+                       for (key, left, right), (lower, upper) in active.items()))
+
+    selected = defaultdict(list)
+    bounded = []
+    for (i, subgrids), rectangle in rectangles:
+        if subgrids:
+            bounded.append((_BoundedHorizontalGrid(candidates[i], rectangle), [rectangle]))
+        elif i in grid_areas:
             return ()
-        selected[matches[0]].append((left, bottom, right, top))
-    return tuple((candidates[i], rectangles) for i, rectangles in selected.items())
+        else:
+            selected[i].append(rectangle)
+    return tuple((candidates[i], cells) for i, cells in selected.items()) + tuple(bounded)
 
 
 def _invert_fixed_datum(operation, x, y):

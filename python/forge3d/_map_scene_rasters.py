@@ -24,7 +24,7 @@ def categorical_sampling_evidence(layer):
         "layer_id": str(layer.layer_id),
         "policy": "area_majority",
         "storage": categorical_storage(layer),
-        "version": 37,
+        "version": 38,
         "coverage": "valid original source cells independently at each level",
         "georeferenced_alignment": (
             "exact overlap for proven affine CRS operations; source-area quadrature for supported rotated "
@@ -34,7 +34,8 @@ def categorical_sampling_evidence(layer):
             "the EPSG:9840 orthographic horizon, spherical, polar, and supported oblate azimuthal equidistant rims, "
             "and spherical or ellipsoidal Lambert azimuthal equal-area rims, all with supported cylindrical sources, "
             "or geographic and Transverse Mercator sources with one verified regional datum operation. "
-            "Geographic source grids crossing grid-free datum operations are partitioned in source coordinates. "
+            "Geographic source grids crossing supported regional datum operations are partitioned in source "
+            "coordinates, including forward shifts on supported local horizontal GeoTIFF grids. "
             "Ellipsoidal azimuthal equidistant footprints beyond the half-meridian have no coverage. "
             "Discontinuities use GDAL area-weighted warp."
         ),
