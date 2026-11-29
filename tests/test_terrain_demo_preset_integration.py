@@ -20,6 +20,7 @@ from forge3d.terrain_demo import (
     DEFAULT_CAM_THETA,
     _apply_preset_dem_defaults,
     _apply_preset_cli_defaults,
+    _terrain_light_azimuth,
 )
 
 
@@ -102,6 +103,20 @@ def test_terrain_demo_preserves_explicit_cli_overrides() -> None:
     assert args.sun_elevation == 42.0
     assert args.ibl_intensity == 0.9
     assert args.z_scale == 3.0
+
+
+def test_named_preset_sun_bearing_reaches_terrain_in_renderer_coordinates() -> None:
+    for name, expected in (("rainier_showcase", 45.0), ("rainier_relief", 135.0)):
+        args = _demo_args(name)
+        _apply_preset_cli_defaults(args)
+        _apply_preset_cli_defaults(args)
+        assert _terrain_light_azimuth(args, args.sun_azimuth) == expected
+
+    for explicit in (set(), {"sun_azimuth"}):
+        args = _demo_args("rainier_showcase", explicit=explicit)
+        args.sun_azimuth = 135.0
+        _apply_preset_cli_defaults(args)
+        assert _terrain_light_azimuth(args, args.sun_azimuth) == 135.0
 
 
 def test_mapscene_and_terrain_demo_premium_preset_fields_match() -> None:

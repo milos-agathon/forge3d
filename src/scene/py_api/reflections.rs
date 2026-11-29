@@ -20,7 +20,7 @@ impl Scene {
             }
         };
 
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         let mut renderer =
             crate::core::reflections::PlanarReflectionRenderer::new(&g.device, quality_enum)?;
 
@@ -51,7 +51,7 @@ impl Scene {
         self.reflections_enabled = false;
         if let Some(ref mut renderer) = self.reflection_renderer {
             renderer.set_enabled(false);
-            let g = crate::core::gpu::try_ctx()?;
+            let g = self.gpu_generation.checked_lease()?;
             renderer.upload_uniforms(&g.queue);
         }
         Ok(())
@@ -78,7 +78,7 @@ impl Scene {
         let point_v = glam::Vec3::new(point.0, point.1, point.2);
         let size_v = glam::Vec3::new(size.0, size.1, size.2);
         renderer.set_reflection_plane(normal_v, point_v, size_v);
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         renderer.upload_uniforms(&g.queue);
         Ok(())
     }
@@ -96,7 +96,7 @@ impl Scene {
             ));
         };
         renderer.set_intensity(intensity);
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         renderer.upload_uniforms(&g.queue);
         Ok(())
     }
@@ -119,7 +119,7 @@ impl Scene {
             ));
         };
         renderer.set_fresnel_power(power);
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         renderer.upload_uniforms(&g.queue);
         Ok(())
     }
@@ -142,7 +142,7 @@ impl Scene {
             ));
         };
         renderer.set_distance_fade(start, end);
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         renderer.upload_uniforms(&g.queue);
         Ok(())
     }
@@ -165,7 +165,7 @@ impl Scene {
             ));
         };
         renderer.set_debug_mode(mode);
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         renderer.upload_uniforms(&g.queue);
         Ok(())
     }

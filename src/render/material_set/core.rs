@@ -2,9 +2,7 @@ use pyo3::prelude::*;
 use std::path::Path;
 
 #[cfg(feature = "extension-module")]
-use once_cell::sync::OnceCell;
-#[cfg(feature = "extension-module")]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Material set for terrain rendering
 #[pyclass(module = "forge3d._forge3d", name = "MaterialSet")]
@@ -15,9 +13,9 @@ pub struct MaterialSet {
     pub(crate) blend_sharpness: f32,
     pub(crate) _texture_paths: Vec<Option<String>>,
     #[cfg(feature = "extension-module")]
-    pub(crate) gpu_cache: OnceCell<Arc<super::GpuMaterialSet>>,
+    pub(crate) gpu_cache: Mutex<Option<Arc<super::GpuMaterialSet>>>,
     #[cfg(feature = "extension-module")]
-    pub(crate) physical_gpu_cache: OnceCell<Arc<super::GpuMaterialSet>>,
+    pub(crate) physical_gpu_cache: Mutex<Option<Arc<super::GpuMaterialSet>>>,
 }
 
 impl Clone for MaterialSet {
@@ -29,9 +27,9 @@ impl Clone for MaterialSet {
             blend_sharpness: self.blend_sharpness,
             _texture_paths: self._texture_paths.clone(),
             #[cfg(feature = "extension-module")]
-            gpu_cache: OnceCell::new(),
+            gpu_cache: Mutex::new(None),
             #[cfg(feature = "extension-module")]
-            physical_gpu_cache: OnceCell::new(),
+            physical_gpu_cache: Mutex::new(None),
         }
     }
 }
@@ -51,9 +49,9 @@ impl MaterialSet {
             blend_sharpness,
             _texture_paths: texture_paths,
             #[cfg(feature = "extension-module")]
-            gpu_cache: OnceCell::new(),
+            gpu_cache: Mutex::new(None),
             #[cfg(feature = "extension-module")]
-            physical_gpu_cache: OnceCell::new(),
+            physical_gpu_cache: Mutex::new(None),
         }
     }
 
@@ -90,7 +88,7 @@ impl MaterialSet {
     #[cfg(feature = "extension-module")]
     pub(crate) fn anamnesis_bytes(
         &self,
-        device: &wgpu::Device,
+        device: &Arc<wgpu::Device>,
         queue: &wgpu::Queue,
     ) -> std::io::Result<Vec<u8>> {
         let mut bytes = Vec::new();

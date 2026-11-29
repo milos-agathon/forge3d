@@ -13,7 +13,7 @@ pub(crate) fn render_debug_pattern_frame(
     let _ = cache;
     let certificate_capture =
         crate::core::certificate::begin_render_capture("render_debug_pattern_frame");
-    let ctx = crate::core::gpu::try_ctx()?;
+    let ctx = crate::core::gpu::try_ctx_generation()?;
     let texture = crate::util::debug_pattern::render_debug_pattern(
         ctx.device.as_ref(),
         ctx.queue.as_ref(),
@@ -29,11 +29,14 @@ pub(crate) fn render_debug_pattern_frame(
         width,
         height,
         wgpu::TextureFormat::Rgba8UnormSrgb,
-    );
+    )
+    .with_gpu_generation(Some(ctx.clone()));
 
     let frame = Py::new(py, frame)?;
     // The `debug_pattern` pass (live gpu_ms when timestamps are granted) is
     // recorded inside `util::debug_pattern::render_debug_pattern`.
+    ctx.check_live()?;
+    crate::core::certificate::observe_gpu_generation(&ctx, false);
     certificate_capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(frame)

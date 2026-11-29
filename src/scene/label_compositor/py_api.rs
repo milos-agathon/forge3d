@@ -10,7 +10,9 @@ impl LabelCompositor {
         offset_xy: Option<(i32, i32)>,
         scale: Option<f32>,
     ) -> PyResult<()> {
+        self.gpu_generation.check_handle()?;
         super::super::py_api::raster_overlay::RasterOverlayTarget {
+            gpu: &self.gpu_generation,
             allocation_owner: &self.allocation_owner,
             renderer: self.overlay_renderer.as_mut(),
             width: self.width,
@@ -30,7 +32,9 @@ impl LabelCompositor {
         smoothing: Option<f32>,
         px_range: f32,
     ) -> PyResult<()> {
+        self.gpu_generation.check_handle()?;
         super::super::text_upload::upload_atlas(
+            &self.gpu_generation,
             &self.allocation_owner,
             self.text_overlay_renderer.as_mut(),
             atlas,
@@ -56,19 +60,21 @@ impl LabelCompositor {
     }
 
     fn enable_native_text(&mut self) -> PyResult<()> {
+        self.gpu_generation.check_handle()?;
         self.text_overlay_enabled = true;
         if let Some(renderer) = &mut self.text_overlay_renderer {
             renderer.set_enabled(true);
-            renderer.upload_uniforms(&crate::core::gpu::try_ctx()?.queue);
+            renderer.upload_uniforms(&self.gpu_generation.queue);
         }
         Ok(())
     }
 
     fn disable_native_text(&mut self) -> PyResult<()> {
+        self.gpu_generation.check_handle()?;
         self.text_overlay_enabled = false;
         if let Some(renderer) = &mut self.text_overlay_renderer {
             renderer.set_enabled(false);
-            renderer.upload_uniforms(&crate::core::gpu::try_ctx()?.queue);
+            renderer.upload_uniforms(&self.gpu_generation.queue);
         }
         Ok(())
     }

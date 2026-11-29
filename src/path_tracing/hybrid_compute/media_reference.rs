@@ -1,6 +1,8 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
+use crate::core::error::RenderResult;
+use crate::core::gpu::{try_ctx_generation, GpuGeneration};
 use crate::core::gpu_timing::OneShotTiming;
 use crate::core::resource_tracker::TrackedBuffer;
 use crate::media::{
@@ -11,8 +13,7 @@ use crate::media::{
 
 use super::terrain_heightfield::{EarthCurvatureUniforms, TerrainPtScene};
 use super::{
-    tracked_create_buffer, tracked_create_buffer_init, try_ctx, HybridPathTracer,
-    TerrainReferenceDesc,
+    tracked_create_buffer, tracked_create_buffer_init, HybridPathTracer, TerrainReferenceDesc,
 };
 
 const QUERY_SHADER: &str = include_str!("../../shaders/nephele_terrain_trace_adapter.wgsl");
@@ -117,6 +118,7 @@ struct TerrainTraceReferenceScene {
 
 impl TerrainTraceReferenceScene {
     fn new(
+        gpu: &GpuGeneration,
         desc: &TerrainReferenceDesc,
         context: &TrackingContext,
         homogeneous_reach: f32,
@@ -126,7 +128,6 @@ impl TerrainTraceReferenceScene {
                 "the terrain_trace media adapter accepts terrain-only reference scenes".into(),
             ));
         }
-        let gpu = try_ctx().map_err(render_error)?;
         let device = gpu.device.clone();
         let queue = gpu.queue.clone();
         let metal_backend = gpu.adapter.get_info().backend == wgpu::Backend::Metal;
@@ -441,8 +442,79 @@ impl HybridPathTracer {
     /// Render the integrated terrain/media reference for every acceptance
     /// pixel and sample. The production `terrain_trace` adapter and canonical
     /// stochastic transport are both exercised by every beauty sample.
+    ///
+    /// This path builds its own GPU resources from the reference description
+    /// and can run on the live device after the tracer's device is lost.
     pub fn render_terrain_media_reference(
         &self,
+        terrain: &TerrainReferenceDesc,
+        context: &TrackingContext,
+        homogeneous_medium_reach: f32,
+        environment: &EnvironmentDistribution,
+        sun: DirectionalSun,
+        samples_per_pixel: u64,
+        froxel_depth_range: (f32, f32),
+        config: ReferenceTransportConfig,
+        full_viewport: [u32; 2],
+        crop_origin: [u32; 2],
+        camera_basis: [[f32; 3]; 3],
+    ) -> Result<TerrainMediaReferenceOutput, MediaError> {
+        let gpu = try_ctx_generation().map_err(render_error)?;
+        Self::render_terrain_media_reference_on(
+            &gpu,
+            terrain,
+            context,
+            homogeneous_medium_reach,
+            environment,
+            sun,
+            samples_per_pixel,
+            froxel_depth_range,
+            config,
+            full_viewport,
+            crop_origin,
+            camera_basis,
+        )
+        .map_err(render_error)?
+    }
+
+    pub(crate) fn render_terrain_media_reference_on(
+        gpu: &Arc<GpuGeneration>,
+        terrain: &TerrainReferenceDesc,
+        context: &TrackingContext,
+        homogeneous_medium_reach: f32,
+        environment: &EnvironmentDistribution,
+        sun: DirectionalSun,
+        samples_per_pixel: u64,
+        froxel_depth_range: (f32, f32),
+        config: ReferenceTransportConfig,
+        full_viewport: [u32; 2],
+        crop_origin: [u32; 2],
+        camera_basis: [[f32; 3]; 3],
+    ) -> RenderResult<Result<TerrainMediaReferenceOutput, MediaError>> {
+        let output = gpu.run_on_live_device(|| -> RenderResult<_> {
+            Ok(Self::dispatch_terrain_media_reference(
+                gpu,
+                terrain,
+                context,
+                homogeneous_medium_reach,
+                environment,
+                sun,
+                samples_per_pixel,
+                froxel_depth_range,
+                config,
+                full_viewport,
+                crop_origin,
+                camera_basis,
+            ))
+        })?;
+        if output.is_ok() {
+            crate::core::certificate::observe_gpu_generation(gpu, false);
+        }
+        Ok(output)
+    }
+
+    fn dispatch_terrain_media_reference(
+        gpu: &GpuGeneration,
         terrain: &TerrainReferenceDesc,
         context: &TrackingContext,
         homogeneous_medium_reach: f32,
@@ -469,7 +541,8 @@ impl HybridPathTracer {
                 })?,
         )
         .map_err(|_| MediaError::InvalidTransport("reference pixel count overflowed".into()))?;
-        let scene = TerrainTraceReferenceScene::new(terrain, context, homogeneous_medium_reach)?;
+        let scene =
+            TerrainTraceReferenceScene::new(gpu, terrain, context, homogeneous_medium_reach)?;
         let [forward, right, up] = camera_basis.map(glam::Vec3::from);
         if [forward, right, up]
             .iter()
@@ -596,7 +669,7 @@ impl HybridPathTracer {
             .iter()
             .map(|value| -value.max(f32::MIN_POSITIVE).ln())
             .collect();
-        let info = try_ctx().map_err(render_error)?.adapter.get_info();
+        let info = gpu.adapter.get_info();
         Ok(TerrainMediaReferenceOutput {
             beauty,
             transmittance,
@@ -974,7 +1047,9 @@ mod tests {
         let context =
             TrackingContext::new(medium.clone(), MajorantGrid::construct(&medium, 1).unwrap())
                 .unwrap();
-        let scene = TerrainTraceReferenceScene::new(&flat_terrain_desc(), &context, 2.0).unwrap();
+        let gpu = try_ctx_generation().unwrap();
+        let scene =
+            TerrainTraceReferenceScene::new(&gpu, &flat_terrain_desc(), &context, 2.0).unwrap();
         let camera_ray = Ray {
             origin: [0.0, 2.0, 0.0],
             direction: [0.0, -1.0, 0.0],
@@ -1054,7 +1129,8 @@ mod tests {
         terrain.cam_origin = [0.0, 46.98463, 17.101007];
         terrain.cam_look_at = [0.0; 3];
         terrain.cam_up = [0.0, 1.0, 0.0];
-        let scene = TerrainTraceReferenceScene::new(&terrain, &context, 120.0).unwrap();
+        let gpu = try_ctx_generation().unwrap();
+        let scene = TerrainTraceReferenceScene::new(&gpu, &terrain, &context, 120.0).unwrap();
         let origin = glam::Vec3::from(terrain.cam_origin);
         let forward = (glam::Vec3::from(terrain.cam_look_at) - origin).normalize();
         let right = forward.cross(glam::Vec3::Y).normalize();

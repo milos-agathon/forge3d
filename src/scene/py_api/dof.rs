@@ -20,7 +20,7 @@ impl Scene {
             }
         };
 
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         let renderer =
             crate::core::dof::DofRenderer::new(&g.device, self.width, self.height, quality_enum)?;
 

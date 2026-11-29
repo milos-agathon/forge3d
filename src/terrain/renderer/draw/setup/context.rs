@@ -274,9 +274,9 @@ impl TerrainScene {
         snapshots: Option<&std::collections::BTreeMap<String, Vec<u8>>>,
     ) -> Result<PreparedMaterials> {
         let gpu_materials = if params.terrain_shading_model == "lambert_physical" {
-            material_set.gpu_physical(self.device.as_ref(), self.queue.as_ref())
+            material_set.gpu_physical(&self.device, &self.queue)
         } else {
-            material_set.gpu(self.device.as_ref(), self.queue.as_ref())
+            material_set.gpu(&self.device, &self.queue)
         }
         .map_err(|err| {
             PyRuntimeError::new_err(format!("Failed to prepare material textures: {err:#}"))
@@ -311,7 +311,7 @@ impl TerrainScene {
             },
         )?;
 
-        let overlay_binding = self.extract_overlay_binding(params, offline_hdr_output);
+        let overlay_binding = self.extract_overlay_binding(params, offline_hdr_output)?;
         self.log_color_debug(params, &overlay_binding);
 
         let overlay_buffer = tracked_create_buffer_init(
@@ -499,7 +499,7 @@ impl TerrainScene {
         &self,
         env_maps: &crate::lighting::ibl_wrapper::IBL,
     ) -> Result<wgpu::BindGroup> {
-        let ibl_resources = env_maps.ensure_gpu_resources(&self.device, &self.queue)?;
+        let ibl_resources = env_maps.ensure_gpu_resources(&self.device, &self.queue, &self.adapter)?;
         let (sin_theta, cos_theta) = env_maps.rotation_rad().sin_cos();
         let ibl_uniforms = IblUniforms {
             intensity: env_maps.intensity.max(0.0),

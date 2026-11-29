@@ -307,7 +307,10 @@ fn bake_sky_environment(sun_dir: [f32; 3], turbidity: f32, ground_albedo: f32) -
             let phi = ((f32_from_u32(px) + 0.5) / f32_from_u32(ENV_WIDTH) - 0.5)
                 * std::f32::consts::TAU;
             let dir = glam::Vec3::new(sin_t * phi.cos(), cos_t, sin_t * phi.sin());
-            let mut radiance = hosek_radiance(&sky, glam::Vec3::new(dir.x, dir.y.max(0.0), dir.z).normalize());
+            let mut radiance = hosek_radiance(
+                &sky,
+                glam::Vec3::new(dir.x, dir.y.max(0.0), dir.z).normalize(),
+            );
             if dir.y < 0.0 {
                 radiance = radiance.map(|c| c * ground_albedo);
             } else {
@@ -399,9 +402,7 @@ pub fn env_from_hdr_image(
                 (sums[ti * 3 + 2] * inv).max(0.0) as f32,
             ];
             if cos_t >= 0.0 {
-                upper_lum.push(
-                    0.2126 * radiance[0] + 0.7152 * radiance[1] + 0.0722 * radiance[2],
-                );
+                upper_lum.push(0.2126 * radiance[0] + 0.7152 * radiance[1] + 0.0722 * radiance[2]);
             }
             pixels.extend_from_slice(&radiance);
         }
@@ -616,11 +617,12 @@ impl HybridPathTracer {
     /// pipelines as `new`, compiled from the specialized source and bound to
     /// the fused scene layout.
     pub fn new_fused() -> Result<Self, RenderError> {
-        let device = &try_ctx()?.device;
+        let context = try_ctx_generation()?;
         Self::new_with_source_and_scene(
             crate::shader_sources::fused_kernel()?,
-            Self::create_fused_scene_layout(device),
+            Self::create_fused_scene_layout(&context.device),
             true,
+            context,
         )
     }
 
@@ -669,8 +671,9 @@ impl HybridPathTracer {
                 ));
             }
         }
-        let device = &try_ctx()?.device;
-        let queue = &try_ctx()?.queue;
+        self.context.check_handle()?;
+        let device = &self.context.device;
+        let queue = &self.context.queue;
         let owner = AllocationOwner::new();
         let _owner_guard = owner.activate();
         let capture = crate::core::resource_tracker::begin_owner_capture(owner.id());
@@ -682,13 +685,7 @@ impl HybridPathTracer {
             Some(terrain) => terrain_tiles(terrain)?,
             None => Vec::new(),
         };
-        let mut fused = FusedGpu::new(
-            device,
-            queue,
-            first.scene,
-            &tiles,
-            Some(owner.clone()),
-        )?;
+        let mut fused = FusedGpu::new(device, queue, first.scene, &tiles, Some(owner.clone()))?;
         // --- Terrain scene: heights, min-max pyramid and colour map are
         // uploaded once for the whole sequence; each view only swaps in its
         // own sky environment. A render without terrain still needs the
@@ -775,8 +772,8 @@ impl HybridPathTracer {
         terrain_scene: &mut TerrainPtScene,
         tick: &mut u64,
     ) -> Result<FusedRenderOutput, RenderError> {
-        let device = &try_ctx()?.device;
-        let queue = &try_ctx()?.queue;
+        let device = &self.context.device;
+        let queue = &self.context.queue;
         let (width, height) = (desc.width, desc.height);
         fused.begin_view(queue);
 
@@ -790,18 +787,20 @@ impl HybridPathTracer {
             let (env, env_w, env_h): (&[f32], u32, u32) = match &desc.env_map {
                 Some(e) => (&e.pixels, e.width, e.height),
                 None => {
-                    baked = bake_sky_environment(
-                        light_dir,
-                        desc.sky_turbidity,
-                        desc.sky_ground_albedo,
-                    );
+                    baked =
+                        bake_sky_environment(light_dir, desc.sky_turbidity, desc.sky_ground_albedo);
                     (baked.as_slice(), ENV_WIDTH, ENV_HEIGHT)
                 }
             };
 
             // --- Terrain: the sequence's shared heightfield scene with this
             // view's sky environment swapped in.
-            terrain_scene.set_environment(device, queue, Some((env, env_w, env_h)), desc.sky_intensity)?;
+            terrain_scene.set_environment(
+                device,
+                queue,
+                Some((env, env_w, env_h)),
+                desc.sky_intensity,
+            )?;
         }
         let terrain_bytes = terrain_scene.byte_size();
         let terrain_minmax_f16 = desc.terrain.is_some() && terrain_scene.minmax_is_f16();
@@ -973,7 +972,7 @@ impl HybridPathTracer {
         ];
         bg1_entries.extend(
             hybrid_scene
-                .get_mesh_bind_entries()?
+                .get_mesh_bind_entries_on(&self.context)?
                 .into_iter()
                 .enumerate()
                 .map(|(i, mut entry)| {
@@ -988,9 +987,8 @@ impl HybridPathTracer {
             entries: &bg1_entries,
         });
         drop(bg1_entries);
-        let view = |texture: &wgpu::Texture| {
-            texture.create_view(&wgpu::TextureViewDescriptor::default())
-        };
+        let view =
+            |texture: &wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
         let height_view = view(&terrain_scene.pyramid.height_texture);
         let minmax_view = view(&terrain_scene.pyramid.minmax_texture);
         let env_view = view(&terrain_scene.env_texture);
@@ -1035,7 +1033,8 @@ impl HybridPathTracer {
         // bracketed on the encoder that executes them (one scope per label);
         // without timestamp queries the fallback below records the same
         // labels in the same order with 0.0.
-        let mut timing = crate::core::gpu_timing::OneShotTiming::for_current_device();
+        let mut timing =
+            crate::core::gpu_timing::OneShotTiming::for_device(device.clone(), queue.clone());
         for (index, &rect) in rects.iter().enumerate() {
             let tile_out = self.render_fused_tile(
                 &resources,
@@ -1142,8 +1141,8 @@ impl HybridPathTracer {
         rect: (u32, u32, u32, u32),
         mut timing: Option<&mut crate::core::gpu_timing::OneShotTiming>,
     ) -> Result<FusedTileOutput, RenderError> {
-        let device = &try_ctx()?.device;
-        let queue = &try_ctx()?.queue;
+        let device = &self.context.device;
+        let queue = &self.context.queue;
         let policy = desc.scene.params().policy;
         let (x, y, width, height) = rect;
         let (full_w, full_h) = (desc.width, desc.height);
@@ -1588,7 +1587,14 @@ impl HybridPathTracer {
         // Release what the readbacks do not need before any staging buffer
         // is allocated, so the tile peak is the render footprint, not the
         // render footprint plus readback staging.
-        drop((bg2, bg3, bg_gbuffer, bg_temporal, bg_spatial_scene, bg_spatial_reuse));
+        drop((
+            bg2,
+            bg3,
+            bg_gbuffer,
+            bg_temporal,
+            bg_spatial_scene,
+            bg_spatial_reuse,
+        ));
         drop(reservoir_curr);
         drop(reservoir_out);
 
@@ -1811,7 +1817,11 @@ mod tiling_tests {
 
     #[test]
     fn fused_tiles_cover_every_pixel_exactly_once() {
-        for (w, h, tile) in [(300u32, 200u32, (128u32, 96u32)), (1920, 1080, (1024, 1024)), (7, 5, (7, 5))] {
+        for (w, h, tile) in [
+            (300u32, 200u32, (128u32, 96u32)),
+            (1920, 1080, (1024, 1024)),
+            (7, 5, (7, 5)),
+        ] {
             let mut count = vec![0u8; (w * h) as usize];
             for (x, y, tw, th) in fused_tiles(w, h, tile) {
                 assert!(tw >= 1 && th >= 1 && tw <= tile.0 && th <= tile.1);

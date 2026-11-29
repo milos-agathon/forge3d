@@ -107,6 +107,7 @@ def _default_environment_identity(request):
         # The ordinary resource path retains the renderer's error handling.
         return None
     identity = (resolver, writer, factory, ms._TerrainRenderResources, *resource_methods, *constructors,
+                _gpu_error_epoch(),
                 material_identity,
                 os.environ.get("VF_FORCE_LUT_UNORM"), os.environ.get("FORGE3D_DETERMINISTIC"))
     entry = getattr(_DEFAULT_ENVIRONMENT, "entry", None)
@@ -344,11 +345,21 @@ def _plain_frame_key(recipe, render_policy, *, methods=None, dtype_names=None):
     return None if key is None else (*methods, key)
 
 
-def _reject_gpu_errors():
+def _gpu_error_epoch():
+    from ._native import get_native_symbol
+    epoch = get_native_symbol("_gpu_error_epoch")
+    return None if epoch is None else epoch()
+
+
+def _reject_gpu_errors(start_epoch=None):
     from ._native import get_native_module
+    changed = start_epoch is not None and _gpu_error_epoch() != start_epoch
+    invalid = {"uncaptured_gpu_error", "validation_error"}
+    if start_epoch is None or changed:
+        invalid.add("device_lost")
     errors = [entry for entry in get_native_module().native_degradations()
-              if entry["kind"] in {"uncaptured_gpu_error", "validation_error", "device_lost"}]
-    if errors:
+              if entry["kind"] in invalid]
+    if errors or changed:
         raise RuntimeError(f"ANAMNESIS refuses invalid native GPU output: {errors}")
 
 
@@ -368,7 +379,7 @@ _LABEL_COMPOSITOR = threading.local()
 def _label_compositor(scene_cls, width, height):
     # The active compositor owns its ordinary GPU resources. Replace it on a
     # size/class change; glyphs, atlas and the background are rebound per run.
-    identity = (scene_cls, width, height)
+    identity = (scene_cls, width, height, _gpu_error_epoch())
     entry = getattr(_LABEL_COMPOSITOR, "entry", None)
     if entry is None or entry[0] != identity:
         _LABEL_COMPOSITOR.entry = None
@@ -496,6 +507,7 @@ class _SceneExecution:
         }
 
     def __init__(self, scenes, frames, scratch, *, cache_requested=False, capture_results=False):
+        self._gpu_error_start = _gpu_error_epoch()
         from . import map_scene as ms
         from .text_atlas import default_latin_atlas_paths
         from ._map_scene_compiler import _validate_scene_recipe
@@ -750,7 +762,7 @@ class _SceneExecution:
                 "atlases": identities,
             }
         if self.cache_eligible:
-            _reject_gpu_errors()
+            _reject_gpu_errors(self._gpu_error_start)
             from ._native import get_native_module
             native = get_native_module()
             if (self.fast_uniforms and self._pending_resources
@@ -849,7 +861,7 @@ class _SceneExecution:
             self.base_states[frame]["native_resources"] = resolved[resource]
         self._pending_resources.clear()
         if self.cache_eligible:
-            _reject_gpu_errors()
+            _reject_gpu_errors(self._gpu_error_start)
         if self._semantic_passes is not None:
             instances = {}
             outputs = []
@@ -909,7 +921,7 @@ class _SceneExecution:
                     try:
                         started.result()
                         if not failed:
-                            _reject_gpu_errors()
+                            _reject_gpu_errors(self._gpu_error_start)
                     except Exception:
                         if not failed:
                             raise
@@ -935,7 +947,7 @@ class _SceneExecution:
         result = _render_native_offscreen_result(self._base_recipe(frame), compiled)
         if result is None:
             raise MapSceneNativeUnavailable(diagnostic_block(layer="terrain", reason="native terrain rendering is unavailable", required_native="TerrainRenderer"))
-        _reject_gpu_errors()
+        _reject_gpu_errors(self._gpu_error_start)
         if self.render_results is not None:
             self.render_results[frame] = result
         return np.ascontiguousarray(result.rgba, dtype=np.uint8).tobytes()
@@ -959,7 +971,7 @@ class _SceneExecution:
             )
             if not rendered:
                 raise MapSceneNativeUnavailable(diagnostic_block(layer="labels", reason="native label composition is unavailable", required_native="native text compositor"))
-            _reject_gpu_errors()
+            _reject_gpu_errors(self._gpu_error_start)
             if self.render_results is not None and frame in self.render_results:
                 self.render_results[frame] = replace(self.render_results[frame], rgba=rgba)
             return rgba.tobytes()

@@ -436,7 +436,10 @@ impl TerrainScene {
                 array_layer_count: Some(6),
             });
 
-        let pipeline = Self::create_render_pipeline(
+        // A DX12 forward variant depends on the DEM and frame settings. Select
+        // it on the first draw, as we already do for clipmap geometry.
+        let eager_forward = !super::pipeline_cache::needs_fxc_specialization(&adapter);
+        let make_forward = || Self::create_render_pipeline(
             device.as_ref(),
             &bind_group_layout,
             light_buffer_layout,
@@ -447,23 +450,14 @@ impl TerrainScene {
             &material_layer_bind_group_layout,
             color_format,
             1,
-        )?;
-        // The clipmap pipeline is created lazily on first clipmap render
-        // (ensure_pipeline_sample_count) so grid-only renderers don't pay the
-        // extra shader-module/pipeline compilation cost.
+            super::pipeline_cache::ForwardShader::General,
+        );
+        let pipeline = eager_forward.then(make_forward).transpose()?;
         let clipmap_pipeline = None;
-        let water_reflection_pipeline = Self::create_render_pipeline(
-            device.as_ref(),
-            &bind_group_layout,
-            light_buffer_layout,
-            &ibl_bind_group_layout,
-            &shadow_bind_group_layout,
-            &fog_bind_group_layout,
-            &water_reflection_bind_group_layout,
-            &material_layer_bind_group_layout,
-            color_format,
-            1,
-        )?;
+        let water_reflection_pipeline = once_cell::sync::OnceCell::new();
+        if eager_forward {
+            water_reflection_pipeline.get_or_try_init(make_forward)?;
+        }
 
         let blit_pipeline =
             Self::create_blit_pipeline(device.as_ref(), &blit_bind_group_layout, color_format, 1);
@@ -665,36 +659,78 @@ impl TerrainScene {
         tracker.track_buffer_allocation(probe_grid_uniform_alloc_bytes, false)?;
         tracker.track_buffer_allocation(probe_ssbo_alloc_bytes, false)?;
         tracker.track_buffer_allocation(reflection_probe_grid_uniform_alloc_bytes, false)?;
+        // These allocation labels were originally generated from call sites. They are
+        // part of signed certificates, so preserve them independently of source layout.
+        use crate::core::resource_tracker::register_texture_labeled;
         let tracked_scene_textures = vec![
-            crate::core::resource_tracker::register_texture(1, 1, wgpu::TextureFormat::Rgba8Unorm),
-            crate::core::resource_tracker::register_texture(256, 1, wgpu::TextureFormat::R32Float),
-            crate::core::resource_tracker::register_texture(1, 1, wgpu::TextureFormat::R8Unorm),
-            crate::core::resource_tracker::register_texture(1, 1, wgpu::TextureFormat::R32Float),
-            crate::core::resource_tracker::register_texture(512, 512, color_format),
-            crate::core::resource_tracker::register_texture(
+            register_texture_labeled(
+                "src/terrain/renderer/constructor.rs:669",
+                1,
+                1,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ),
+            register_texture_labeled(
+                "src/terrain/renderer/constructor.rs:670",
+                256,
+                1,
+                wgpu::TextureFormat::R32Float,
+            ),
+            register_texture_labeled(
+                "src/terrain/renderer/constructor.rs:671",
+                1,
+                1,
+                wgpu::TextureFormat::R8Unorm,
+            ),
+            register_texture_labeled(
+                "src/terrain/renderer/constructor.rs:672",
+                1,
+                1,
+                wgpu::TextureFormat::R32Float,
+            ),
+            register_texture_labeled(
+                "src/terrain/renderer/constructor.rs:673",
+                512,
+                512,
+                color_format,
+            ),
+            register_texture_labeled(
+                "src/terrain/renderer/constructor.rs:674",
                 512,
                 512,
                 wgpu::TextureFormat::Depth32Float,
             ),
-            crate::core::resource_tracker::register_texture(
+            register_texture_labeled(
+                "src/terrain/renderer/constructor.rs:679",
                 1,
                 1,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
             ),
-            crate::core::resource_tracker::register_texture(1, 1, wgpu::TextureFormat::Rgba32Float),
-            crate::core::resource_tracker::register_texture(1, 1, wgpu::TextureFormat::Rgba16Float),
+            register_texture_labeled(
+                "src/terrain/renderer/constructor.rs:684",
+                1,
+                1,
+                wgpu::TextureFormat::Rgba32Float,
+            ),
+            register_texture_labeled(
+                "src/terrain/renderer/constructor.rs:685",
+                1,
+                1,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
         ];
 
         let pipeline_cache = PipelineCache {
             sample_count: 1,
             color_format,
             pipeline,
+            forward_shader: super::pipeline_cache::ForwardShader::General,
             clipmap_pipeline,
             visibility_write_pipeline: None,
             visibility_resolve_pipeline: None,
         };
 
         Ok(Self {
+            gpu_generation: None,
             concordia: None,
             concordia_report: String::new(),
             concordia_geometry_signature: None,

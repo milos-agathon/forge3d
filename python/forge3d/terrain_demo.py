@@ -740,7 +740,13 @@ def _apply_preset_cli_defaults(args: Any) -> None:
     _set_arg_default(args, "cam_phi", cli_params.get("cam_phi") or camera.get("azimuth_deg"), DEFAULT_CAM_PHI)
     _set_arg_default(args, "cam_fov", cli_params.get("cam_fov") or camera.get("fov_deg"), DEFAULT_CAM_FOV)
 
-    _set_arg_default(args, "sun_azimuth", sun.get("azimuth_deg"), None)
+    if (
+        sun.get("azimuth_deg") is not None
+        and getattr(args, "sun_azimuth", None) is None
+        and not _arg_was_explicit(args, "sun_azimuth")
+    ):
+        args.sun_azimuth = sun["azimuth_deg"]
+        args._preset_compass_azimuth = args.sun_azimuth
     _set_arg_default(args, "sun_elevation", sun.get("elevation_deg"), None)
     _set_arg_default(args, "sun_intensity", sun.get("intensity"), None)
     _set_arg_default(args, "sun_color", sun.get("color"), None)
@@ -748,6 +754,19 @@ def _apply_preset_cli_defaults(args: Any) -> None:
     _set_arg_default(args, "ibl_intensity", ibl.get("intensity"), 1.0)
     _set_arg_default(args, "hdr", ibl.get("path") or ibl.get("hdr_path") or _builtin_ibl_path(ibl.get("builtin")), DEFAULT_HDR)
     _set_arg_default(args, "z_scale", preset.get("exaggeration"), 2.0)
+
+
+def _terrain_light_azimuth(args: Any, azimuth_deg: float) -> float:
+    # Named presets use compass bearings (north = 0). The terrain shader
+    # measures from +X (east) toward +Y (south). Raw CLI angles already use
+    # renderer coordinates, even when they numerically match a preset.
+    if (
+        getattr(args, "preset", None)
+        and not _arg_was_explicit(args, "sun_azimuth")
+        and getattr(args, "_preset_compass_azimuth", None) == azimuth_deg
+    ):
+        return azimuth_deg - 90.0
+    return azimuth_deg
 
 
 def _apply_preset_dem_defaults(args: Any, terrain_span: float) -> None:
@@ -1140,7 +1159,7 @@ def run(args: Any) -> int:
         colormap_strength=float(args.colormap_strength),
         ibl_enabled=ibl_enabled,
         pom_enabled=not bool(getattr(args, "pom_disabled", False)),
-        light_azimuth_deg=sun_azimuth_deg,
+        light_azimuth_deg=_terrain_light_azimuth(args, sun_azimuth_deg),
         light_elevation_deg=sun_elevation_deg,
         sun_intensity=sun_intensity,
         sun_color=sun_color,

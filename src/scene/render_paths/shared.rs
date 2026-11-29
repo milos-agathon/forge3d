@@ -28,7 +28,7 @@ impl Scene {
         copy_label: &str,
         timing: &mut Option<crate::core::gpu_timing::GpuTimingManager>,
     ) -> PyResult<Vec<u8>> {
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         let bpp = 4u32;
         let unpadded = self.width * bpp;
         let padded = crate::core::gpu::align_copy_bpr(unpadded);
@@ -77,8 +77,16 @@ impl Scene {
         }
 
         let slice = readback.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = send.send(result);
+        });
         crate::core::gpu::wait_for_device_idle(&g.device);
+        g.check_live()?;
+        receive
+            .try_recv()
+            .map_err(crate::core::error::RenderError::readback)?
+            .map_err(crate::core::error::RenderError::readback)?;
         let data = slice.get_mapped_range();
         let mut pixels = Vec::with_capacity((unpadded * self.height) as usize);
         for row in 0..self.height {

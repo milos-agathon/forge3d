@@ -2,7 +2,7 @@ use super::jitter_model::{
     build_model, jitter_evidence, reduce_measurements, DdJitterReport, DEFAULT_FRAMES,
 };
 use super::jitter_pipeline::create_pipelines;
-use super::selftest;
+use super::gpu::selftest_on;
 use crate::core::error::{RenderError, RenderResult};
 use crate::core::resource_tracker::{
     tracked_create_buffer, tracked_create_buffer_init, tracked_create_texture,
@@ -57,8 +57,8 @@ pub fn jitter_demo(frames: u32) -> RenderResult<DdJitterReport> {
             "DD jitter demo frames must be in 1..=1000",
         ));
     }
-    let capability = selftest()?;
-    let context = crate::core::gpu::try_ctx()?;
+    let context = crate::core::gpu::try_ctx_generation()?;
+    let capability = selftest_on(&context)?;
     let device = &context.device;
     let queue = &context.queue;
     let capture = crate::core::certificate::begin_render_capture("dupla.dd_jitter");
@@ -237,6 +237,8 @@ pub fn jitter_demo(frames: u32) -> RenderResult<DdJitterReport> {
         shader_hash,
         (&dd_hash_a, &dd_hash_b),
     ));
+    context.check_live()?;
+    crate::core::certificate::observe_gpu_generation(&context, false);
     capture.finish();
     let certificate_json = crate::core::certificate::execution_report_json()?;
     Ok(DdJitterReport {

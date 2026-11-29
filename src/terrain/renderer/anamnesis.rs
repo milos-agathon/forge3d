@@ -25,8 +25,8 @@ impl TerrainCacheOptions {
         state_bytes: Vec<u8>,
         height_bytes: Vec<u8>,
         shadow_bytes: Vec<u8>,
+        context: &crate::core::gpu::GpuContext,
     ) -> Result<Self> {
-        let context = gpu::try_ctx().map_err(|error| anyhow!("{error}"))?;
         let portable = std::env::var("FORGE3D_ANAMNESIS_COMPATIBILITY_PROFILE")
             .ok()
             .filter(|profile| profile == PORTABLE_PROFILE);

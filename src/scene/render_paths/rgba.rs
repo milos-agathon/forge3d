@@ -9,23 +9,26 @@ impl Scene {
             self.begin_certificate_capture("scene.render_rgba");
         let mut timing = self.take_render_timing();
 
-        let g = crate::core::gpu::try_ctx()?;
-        let mut encoder = g
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("scene-encoder-rgba"),
-            });
-        self.encode_rgba_frame(&mut encoder, &mut timing)?;
-        g.queue.submit(Some(encoder.finish()));
+        let g = self.gpu_generation.checked_lease()?;
+        let mut pixels = g.run_on_live_device(|| {
+            let mut encoder = g
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("scene-encoder-rgba"),
+                });
+            self.encode_rgba_frame(&mut encoder, &mut timing)?;
+            g.queue.submit(Some(encoder.finish()));
 
-        let mut pixels =
-            self.readback_color_pixels("scene-readback-rgba", "copy-encoder-rgba", &mut timing)?;
+            let pixels =
+                self.readback_color_pixels("scene-readback-rgba", "copy-encoder-rgba", &mut timing)?;
 
-        // Read back live GPU-pass timings, record each into the certificate,
-        // and freeze this render's capture (one render = one capture).
-        self.record_render_timings(&mut timing);
+            // Read back live GPU-pass timings, record each into the certificate,
+            // and freeze this render's capture (one render = one capture).
+            self.record_render_timings(&mut timing);
+            Ok::<_, PyErr>(pixels)
+        })?;
         self.store_render_timing(timing);
-        self.finish_certificate_capture(certificate_capture);
+        self.finish_certificate_capture(certificate_capture)?;
 
         self.apply_runtime_postfx_cpu(&mut pixels);
 
@@ -39,7 +42,7 @@ impl Scene {
         encoder: &mut wgpu::CommandEncoder,
         timing: &mut Option<crate::core::gpu_timing::GpuTimingManager>,
     ) -> PyResult<()> {
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         if self.fast_softlight_only() {
             let (target_view, resolve_target) = if self.sample_count > 1 {
                 (
@@ -241,13 +244,13 @@ impl Scene {
             }
 
             if self.terrain_enabled {
-                Self::record_terrain_shader_use();
+                Self::record_terrain_shader_use(&g.device);
                 rp.set_pipeline(&self.tp.pipeline);
                 rp.set_bind_group(0, &self.bg0_globals, &[]);
                 rp.set_bind_group(1, &self.bg1_height, &[]);
                 rp.set_bind_group(2, &self.bg2_lut, &[]);
                 rp.set_bind_group(3, &self.bg3_tile, &[]);
-                let max_groups = crate::core::gpu::try_ctx()?.device.limits().max_bind_groups;
+                let max_groups = g.device.limits().max_bind_groups;
                 if max_groups >= 6 {
                     let cloud_bg = self
                         .bg3_cloud_shadows
@@ -353,7 +356,6 @@ impl Scene {
             if self.text3d_enabled {
                 if let Some(ref mut tm) = self.text3d_renderer {
                     crate::core::shader_registry::record_shader_use("mesh_basic_shader");
-                    let g = crate::core::gpu::try_ctx()?;
                     tm.set_view_proj(self.scene.view, self.scene.proj);
                     tm.upload_uniforms(&g.queue);
                     for inst in &self.text3d_instances {
@@ -398,7 +400,6 @@ impl Scene {
             if self.text_overlay_enabled {
                 if let Some(ref mut tr) = self.text_overlay_renderer {
                     crate::core::shader_registry::record_shader_use("text_overlay_shader");
-                    let g = crate::core::gpu::try_ctx()?;
                     tr.set_resolution(self.width, self.height);
                     tr.set_alpha(self.text_overlay_alpha);
                     tr.set_enabled(true);

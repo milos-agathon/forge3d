@@ -477,7 +477,7 @@ impl ConcordiaFrame {
             settings_key: settings::key(params),
             height_ao_active: params.decoded().height_ao.enabled,
             height_ao_pipeline: {
-                let source = shaders::height_ao_source()?;
+                let source = crate::shader_sources::concordia_height_ao()?;
                 let module = crate::core::shader_registry::create_labeled_shader_module(
                     device,
                     "concordia.height_ao.shader",

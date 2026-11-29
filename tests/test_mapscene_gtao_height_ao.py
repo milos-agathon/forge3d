@@ -68,6 +68,28 @@ def test_unobstructed_sloped_plane_has_unit_height_visibility():
     np.testing.assert_allclose(data["height_visibility"][1:-1,1:-1],1.0,atol=1e-4)
 
 
+def test_missing_height_receiver_is_visible_inside_an_occluded_basin():
+    model = scene(effects=(), cartography=False, height_ao=True)
+    model.recipe.layers = []
+    heights = np.full((32, 32), 12.0, dtype=np.float32)
+    heights[6:26, 6:26] = 0.0
+    model.recipe.terrain.data = heights
+    model.recipe.lighting.settings["height_ao"].update(directions=16, steps=64, max_distance=32.0)
+    _, intact = capture(model)
+    rows, cols = intact["height_visibility"].shape
+    center = (rows // 2, cols // 2)
+    assert intact["height_visibility"][center] < 1.0
+
+    marker = -9999.0
+    missing = heights.copy()
+    missing[13:19, 13:19] = marker
+    model.recipe.terrain.data = missing
+    model.recipe.terrain.metadata["nodata"] = marker
+    _, masked = capture(model)
+    assert masked["height_visibility"][center] == 1.0
+    assert masked["height_visibility"][rows // 2, cols // 3] < 1.0
+
+
 def test_nonoccluded_luminance_changes_by_less_than_two_percent():
     from _concordia_ao_reference import ao_reference_metrics
     metrics,_=ao_reference_metrics()

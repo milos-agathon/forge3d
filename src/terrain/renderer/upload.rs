@@ -29,7 +29,7 @@ impl TerrainScene {
         &self,
         params: &render_params::TerrainRenderParams,
         offline_hdr_output: bool,
-    ) -> OverlayBinding {
+    ) -> Result<OverlayBinding> {
         let overlays = params.overlays();
         let (env_debug_mode, debug_mode) = color_debug_modes(params.debug_mode);
         let debug_mode_f = if (100..=113).contains(&debug_mode)
@@ -151,9 +151,10 @@ impl TerrainScene {
             lut: None,
         };
 
-        pyo3::Python::with_gil(|py| {
+        pyo3::Python::with_gil(|py| -> Result<()> {
             for overlay_py in overlays {
                 let overlay_ref = overlay_py.borrow(py);
+                overlay_ref.check_gpu_generation()?;
                 if let Some(lut) = overlay_ref.raster_lut() {
                     binding.uniform.params0 = [0.0, 1.0, overlay_ref.strength_value(), 0.0];
                     binding.uniform.params1[0] = 1.0;
@@ -185,9 +186,10 @@ impl TerrainScene {
                     break;
                 }
             }
-        });
+            Ok(())
+        })?;
 
-        binding
+        Ok(binding)
     }
 
     pub(super) fn upload_heightmap_texture(

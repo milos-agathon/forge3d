@@ -7,7 +7,7 @@ impl Scene {
     #[pyo3(text_signature = "($self)")]
     pub fn enable_water_surface(&mut self) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         let renderer = crate::core::water_surface::WaterSurfaceRenderer::new(
             &g.device,
             wgpu::TextureFormat::Rgba8UnormSrgb,

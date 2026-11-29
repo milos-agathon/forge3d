@@ -17,6 +17,7 @@ pub(crate) use gpu::{harness, initialize_for_context, selftest};
 pub(crate) use gpu::{harness_for_test, harness_window_for_test};
 #[cfg(test)]
 pub(crate) use gpu_report::DdOperation;
+pub(crate) use gpu_report::DdSelftestReport;
 pub(crate) use jitter::jitter_demo;
 pub use product::{two_prod, two_prod_fma, two_prod_split};
 pub use types::{

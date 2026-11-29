@@ -12,8 +12,9 @@ impl LabelCompositor {
             "anamnesis.label.composite",
             &[self.allocation_owner.id()],
         );
-        let g = crate::core::gpu::try_ctx()?;
-        let mut timing = OneShotTiming::for_current_device();
+        let g = &self.gpu_generation;
+        g.check_handle()?;
+        let mut timing = OneShotTiming::for_device(g.device.clone(), g.queue.clone());
         let mut encoder = g
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -122,9 +123,10 @@ impl LabelCompositor {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        g.device.poll(wgpu::Maintain::Wait);
+        crate::core::gpu::wait_for_device_idle(&g.device);
+        g.check_live()?;
         receiver
-            .recv()
+            .try_recv()
             .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?
             .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
         let data = slice.get_mapped_range();
@@ -144,6 +146,8 @@ impl LabelCompositor {
                 crate::core::certificate::record_pass(label, 0.0, count);
             }
         }
+        g.check_live()?;
+        crate::core::certificate::observe_gpu_generation(g, false);
         capture.finish();
         let array = Array3::from_shape_vec((self.height as usize, self.width as usize, 4), pixels)
             .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;

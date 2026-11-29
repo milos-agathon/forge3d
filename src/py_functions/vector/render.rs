@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::gpu::{try_ctx_generation, GpuGeneration};
 use crate::vector::api::{PointDef, PolylineDef};
 use crate::vector::{LineRenderer, PointRenderer};
 
@@ -10,6 +11,7 @@ pub(super) const IDENTITY_VIEW_PROJ: [[f32; 4]; 4] = [
 ];
 
 pub(super) struct UploadedVectorScene {
+    pub(super) gpu: Arc<GpuGeneration>,
     pub(super) device: Arc<wgpu::Device>,
     pub(super) queue: Arc<wgpu::Queue>,
     pub(super) point_renderer: PointRenderer,
@@ -38,9 +40,10 @@ pub(super) fn vector_runtime_err<E: std::fmt::Display>(error: E) -> PyErr {
     PyRuntimeError::new_err(error.to_string())
 }
 
-pub(super) fn gpu_device_queue() -> PyResult<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-    let gpu = crate::core::gpu::try_ctx()?;
-    Ok((Arc::clone(&gpu.device), Arc::clone(&gpu.queue)))
+pub(super) fn finish_vector_gpu(gpu: &Arc<GpuGeneration>) -> PyResult<()> {
+    gpu.check_live()?;
+    crate::core::certificate::observe_gpu_generation(gpu, false);
+    Ok(())
 }
 
 pub(super) fn viewport_dims(width: u32, height: u32) -> [f32; 2] {
@@ -116,7 +119,8 @@ pub(super) fn upload_vector_scene(
     point_defs: &[PointDef],
     poly_defs: &[PolylineDef],
 ) -> PyResult<UploadedVectorScene> {
-    let (device, queue) = gpu_device_queue()?;
+    let gpu = try_ctx_generation()?;
+    let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
     let mut point_renderer =
         PointRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).map_err(vector_runtime_err)?;
     let mut line_renderer =
@@ -141,6 +145,7 @@ pub(super) fn upload_vector_scene(
     }
 
     Ok(UploadedVectorScene {
+        gpu,
         device,
         queue,
         point_renderer,

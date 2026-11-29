@@ -218,6 +218,32 @@ pub(crate) fn _terrain_checkpoint_runtime(py: Python) -> PyResult<Py<PyAny>> {
     Ok(identity.into_py(py))
 }
 
+#[cfg(feature = "resurgam-test-hooks")]
+#[pyfunction]
+pub(crate) fn _test_destroy_terrain_device(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    let context = crate::core::gpu::current_generation().ok_or_else(|| {
+        PyRuntimeError::new_err("initialize the GPU before injecting device loss")
+    })?;
+    context.check_live()?;
+    context.device.destroy();
+    crate::core::gpu::wait_for_device_idle(&context.device);
+    let loss = context
+        .loss()
+        .ok_or_else(|| PyRuntimeError::new_err("wgpu did not deliver the device-loss callback"))?;
+    let info = context.adapter.get_info();
+    let event = PyDict::new_bound(py);
+    event.set_item("generation", context.number)?;
+    event.set_item("reason", &loss.reason)?;
+    event.set_item("detail", &loss.detail)?;
+    event.set_item("adapter", info.name)?;
+    event.set_item("backend", format!("{:?}", info.backend).to_lowercase())?;
+    event.set_item(
+        "deterministic_canaries_passed",
+        context.deterministic_canaries_passed,
+    )?;
+    Ok(event.into_py(py))
+}
+
 /// Render a converged path-traced reference of a real DEM under sun + IBL,
 /// optionally mixed with mesh geometry (terrain stays a first-class primitive
 /// of the shared hybrid traversal).
@@ -353,8 +379,6 @@ pub(crate) fn hybrid_render_terrain_reference(
 
     let certificate_capture =
         crate::core::certificate::begin_render_capture("hybrid_render_terrain_reference");
-    // Fallible first GPU touch: later ctx() calls cannot fail once this succeeds.
-    crate::core::gpu::try_ctx()?;
 
     let dem = heightmap.as_array();
     let (dem_h, dem_w) = (dem.shape()[0] as u32, dem.shape()[1] as u32);
@@ -637,58 +661,85 @@ pub(crate) fn hybrid_render_terrain_reference(
         format!("{},{},{}", desc.albedo[0], desc.albedo[1], desc.albedo[2]),
     );
 
-    let owner = crate::core::resource_tracker::AllocationOwner::new();
-    let _owner_guard = owner.activate();
-    let owner_capture = crate::core::resource_tracker::begin_owner_capture(owner.id());
-    let recoverable = _on_progress.is_some() || _checkpoint.is_some();
-    let (out, dispatch) = if recoverable {
-        let options = if let Some((path, every, resume)) = _checkpoint {
-            Some(TerrainCheckpointOptions {
-                path,
-                every,
-                resume,
-                runtime: crate::path_tracing::hybrid_compute::checkpoint_runtime()?,
-            })
-        } else {
-            None
-        };
-        let call_progress = _on_progress.as_ref()
-            .map(|_| py.import_bound("forge3d.certificate")?.getattr("_call_render_progress"))
-            .transpose()?;
+    let call_progress = _on_progress
+        .as_ref()
+        .map(|_| {
+            py.import_bound("forge3d.certificate")?
+                .getattr("_call_render_progress")
+        })
+        .transpose()?;
+    let mut resume_checkpoint = _checkpoint.as_ref().is_some_and(|(_, _, resume)| *resume);
+    let mut interrupted = false;
+    let (out, dispatch, owner_report, context) = loop {
+        py.check_signals()?;
+        let context = crate::core::gpu::try_ctx_generation()?;
         let mut callback_error = None;
-        let mut on_frame = |progress: FrameProgress, published| {
-            let result = (|| -> PyResult<()> {
-                py.check_signals()?;
-                if let Some((call, callback)) = call_progress.as_ref().zip(_on_progress.as_ref()) {
-                    call.call1((callback, (
-                        progress.frames,
-                        progress.variance_at,
-                        progress.variance,
-                        progress.converged,
-                        published,
-                    )))?;
+        let attempt = crate::core::certificate::terrain_render_attempt(|| {
+            let owner = crate::core::resource_tracker::AllocationOwner::new();
+            let _owner_guard = owner.activate();
+            let owner_capture = crate::core::resource_tracker::begin_owner_capture(owner.id());
+            let (out, dispatch) = context.run_on_live_device::<_, crate::core::error::RenderError>(|| {
+                if _on_progress.is_none() && _checkpoint.is_none() {
+                    let out = HybridPathTracer::new_on(context.clone())?
+                        .render_terrain_reference(&desc)?;
+                    return Ok((out, None));
                 }
-                Ok(())
-            })();
-            result.map_err(|error| {
-                callback_error = Some(error);
-                crate::core::error::RenderError::render("terrain progress callback aborted")
-            })
-        };
-        let rendering =
-            HybridPathTracer::render_terrain_reference_recoverable(&desc, options, &mut on_frame);
+                let options = if let Some((path, every, _)) = &_checkpoint {
+                    Some(TerrainCheckpointOptions {
+                        path: path.clone(),
+                        every: *every,
+                        resume: resume_checkpoint,
+                        runtime: crate::path_tracing::hybrid_compute::checkpoint_runtime_on(
+                            &context,
+                        )?,
+                    })
+                } else {
+                    None
+                };
+                let mut on_frame = |progress: FrameProgress, published| {
+                    resume_checkpoint |= published;
+                    let result = (|| -> PyResult<()> {
+                        py.check_signals()?;
+                        if let Some((call, callback)) =
+                            call_progress.as_ref().zip(_on_progress.as_ref())
+                        {
+                            call.call1((
+                                callback,
+                                (
+                                    progress.frames,
+                                    progress.variance_at,
+                                    progress.variance,
+                                    progress.converged,
+                                    published,
+                                ),
+                            ))?;
+                        }
+                        Ok(())
+                    })();
+                    result.map_err(|error| {
+                        callback_error = Some(error);
+                        crate::core::error::RenderError::render("terrain progress callback aborted")
+                    })
+                };
+                let (out, dispatch) = HybridPathTracer::render_terrain_reference_recoverable(
+                    context.clone(),
+                    &desc,
+                    options,
+                    &mut on_frame,
+                )?;
+                Ok((out, Some(dispatch)))
+            })?;
+            Ok::<_, crate::core::error::RenderError>((out, dispatch, owner_capture.finish()))
+        });
         if let Some(error) = callback_error {
             return Err(error);
         }
-        let (out, dispatch) = rendering?;
-        (out, Some(dispatch))
-    } else {
-        (
-            HybridPathTracer::new()?.render_terrain_reference(&desc)?,
-            None,
-        )
+        match attempt {
+            Ok((out, dispatch, owner_report)) => break (out, dispatch, owner_report, context),
+            Err(_) if context.loss().is_some() => interrupted = true,
+            Err(error) => return Err(error.into()),
+        }
     };
-    let owner_report = owner_capture.finish();
     if owner_report.peak_host_visible_bytes > 512 * 1024 * 1024 {
         return Err(PyRuntimeError::new_err(format!(
             "terrain tile exceeded 512 MiB host-visible budget: {}",
@@ -771,6 +822,7 @@ pub(crate) fn hybrid_render_terrain_reference(
     d.set_item("solar_elevation_deg", sun_elevation_deg)?;
     // The hybrid_pt.* passes (live gpu_ms when timestamps are granted) are
     // recorded inside HybridPathTracer::render_terrain_reference.
+    crate::core::certificate::observe_gpu_generation(&context, interrupted);
     certificate_capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(d.into_py(py))

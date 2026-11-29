@@ -7,6 +7,7 @@ use crate::core::resource_tracker::{TrackedBuffer, TrackedTexture};
 /// any PyO3 attributes so it can be reused by the interactive viewer and
 /// other Rust callers.
 pub struct TerrainScene {
+    pub(super) gpu_generation: Option<Arc<crate::core::gpu::GpuGeneration>>,
     pub(super) concordia: Option<super::interactive::ConcordiaFrame>,
     pub(super) concordia_report: String,
     pub(super) concordia_geometry_signature: Option<[u8; 32]>,
@@ -100,7 +101,7 @@ pub struct TerrainScene {
     pub(super) water_reflection_depth_view: Mutex<wgpu::TextureView>,
     pub(super) water_reflection_size: Mutex<(u32, u32)>,
     pub(super) water_reflection_fallback_view: wgpu::TextureView,
-    pub(super) water_reflection_pipeline: wgpu::RenderPipeline,
+    pub(super) water_reflection_pipeline: once_cell::sync::OnceCell<wgpu::RenderPipeline>,
     pub(super) material_layer_bind_group_layout: wgpu::BindGroupLayout,
     pub(super) visibility_resolve_bind_group_layout: wgpu::BindGroupLayout,
     pub(super) material_layer_uniform_buffer: TrackedBuffer,
@@ -249,10 +250,17 @@ pub struct ViewerTerrainData {
 
 #[pyclass(module = "forge3d._forge3d", name = "TerrainRenderer")]
 pub struct TerrainRenderer {
-    pub(super) scene: TerrainScene,
+    pub(super) gpu_generation: std::sync::Arc<crate::core::gpu::GpuGeneration>,
+    pub(super) scene: Box<TerrainScene>,
     pub(super) last_anamnesis_report: crate::core::anamnesis::CacheReport,
     pub(super) last_anamnesis_graph_submissions: usize,
     pub(super) last_anamnesis_bypass_reason: Option<&'static str>,
+}
+
+impl TerrainRenderer {
+    pub(crate) fn check_gpu_generation(&self) -> PyResult<()> {
+        self.gpu_generation.check_handle().map_err(Into::into)
+    }
 }
 
 pub(super) struct OfflineAccumulationState {
@@ -322,7 +330,8 @@ pub(super) struct OverlayBinding {
 pub(super) struct PipelineCache {
     pub(super) sample_count: u32,
     pub(super) color_format: wgpu::TextureFormat,
-    pub(super) pipeline: wgpu::RenderPipeline,
+    pub(super) forward_shader: super::pipeline_cache::ForwardShader,
+    pub(super) pipeline: Option<wgpu::RenderPipeline>,
     pub(super) clipmap_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) visibility_write_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) visibility_resolve_pipeline: Option<wgpu::RenderPipeline>,
@@ -449,8 +458,13 @@ impl TerrainScene {
     pub(super) fn finish_certificate_capture(
         &self,
         capture: crate::core::certificate::RenderCaptureGuard,
-    ) {
+    ) -> crate::core::error::RenderResult<()> {
+        if let Some(context) = &self.gpu_generation {
+            context.check_live()?;
+            crate::core::certificate::observe_gpu_generation(context, false);
+        }
         capture.finish();
+        Ok(())
     }
 }
 
@@ -618,14 +632,25 @@ mod camera_mode_tests {
 
     #[test]
     fn dem_grid_density_is_opt_in_and_composes_with_camera_options() {
-        for mode in ["mesh:dem", "mesh:zup:dem", "mesh:DEM:zup:north", "mesh:yup:dem"] {
+        for mode in [
+            "mesh:dem",
+            "mesh:zup:dem",
+            "mesh:DEM:zup:north",
+            "mesh:yup:dem",
+        ] {
             assert!(is_dem_mesh_camera_mode(mode));
             assert_eq!(terrain_grid_size(mode, (3000, 2080)), (3000, 2080));
             assert_eq!(terrain_grid_size(mode, (2080, 3000)), (2080, 3000));
             assert_eq!(terrain_grid_size(mode, (1, 32)), (2, 32));
             assert_eq!(terrain_grid_size(mode, (32, 1)), (32, 2));
         }
-        for mode in ["mesh", "mesh:zup", "mesh:yup", "mesh:demonstration", "screen:dem"] {
+        for mode in [
+            "mesh",
+            "mesh:zup",
+            "mesh:yup",
+            "mesh:demonstration",
+            "screen:dem",
+        ] {
             assert!(!is_dem_mesh_camera_mode(mode));
             assert_eq!(terrain_grid_size(mode, (3000, 2080)), (512, 512));
         }

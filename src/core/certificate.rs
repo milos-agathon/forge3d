@@ -102,6 +102,20 @@ pub struct JitterEvidence {
 /// The latest process-wide capture for the explicit diagnostics getter.
 static LAST: Mutex<Option<Arc<FinishedCapture>>> = Mutex::new(None);
 
+struct GpuGenerationEvidence {
+    context: Arc<crate::core::gpu::GpuGeneration>,
+    reserved: bool,
+    observed_transition: bool,
+}
+
+impl Drop for GpuGenerationEvidence {
+    fn drop(&mut self) {
+        if self.reserved {
+            self.context.release_recovery();
+        }
+    }
+}
+
 thread_local! {
     static LAST_ON_THREAD: RefCell<Option<Arc<FinishedCapture>>> = const { RefCell::new(None) };
     static CURRENT_PASSES: RefCell<Vec<PassRecord>> = const { RefCell::new(Vec::new()) };
@@ -113,6 +127,31 @@ thread_local! {
     static CURRENT_JITTER: RefCell<Option<JitterEvidence>> = const { RefCell::new(None) };
     static CURRENT_INPUTS: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
     static CURRENT_MODELS: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
+    static CURRENT_RECOVERIES: RefCell<Vec<GpuGenerationEvidence>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn observe_gpu_generation(
+    ctx: &Arc<crate::core::gpu::GpuGeneration>,
+    interrupted: bool,
+) {
+    if CAPTURE_DEPTH.get() > 0 && CAPTURE_USES_GPU.get() {
+        CURRENT_RECOVERIES.with(|slot| {
+            let mut recoveries = slot.borrow_mut();
+            if let Some(record) = recoveries
+                .iter_mut()
+                .find(|record| record.context.number == ctx.number)
+            {
+                record.observed_transition |= interrupted;
+            } else {
+                let observed_transition = interrupted || !recoveries.is_empty();
+                recoveries.push(GpuGenerationEvidence {
+                    context: Arc::clone(ctx),
+                    reserved: ctx.reserve_recovery(),
+                    observed_transition,
+                });
+            }
+        });
+    }
 }
 
 pub fn record_precision_evidence(evidence: PrecisionEvidence) {
@@ -154,6 +193,39 @@ impl Drop for RenderCaptureGuard {
     }
 }
 
+/// Keep evidence from earlier tiles while a terrain tile is being attempted.
+/// The attempt must return an error before publishing a completed tile.
+#[cfg(feature = "extension-module")]
+pub(crate) fn terrain_render_attempt<T, E>(render: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    use crate::core::degradation::swap_degradation_capture;
+    use crate::core::resource_tracker::ledger_capture_savepoint;
+    use crate::core::shader_contract_runtime::swap_runtime_contract_capture;
+    use crate::core::shader_registry::swap_shader_render_capture;
+
+    let passes = CURRENT_PASSES.with(|slot| slot.borrow().len());
+    let inputs = CURRENT_INPUTS.with(|slot| slot.borrow().clone());
+    let models = CURRENT_MODELS.with(|slot| slot.borrow().clone());
+    let shaders = swap_shader_render_capture(None);
+    swap_shader_render_capture(shaders.clone());
+    let degradations = swap_degradation_capture(None);
+    swap_degradation_capture(degradations.clone());
+    let observations = swap_runtime_contract_capture(None);
+    swap_runtime_contract_capture(observations.clone());
+    let restore_ledger = ledger_capture_savepoint();
+
+    let result = render();
+    if result.is_err() {
+        CURRENT_PASSES.with(|slot| slot.borrow_mut().truncate(passes));
+        CURRENT_INPUTS.with(|slot| slot.replace(inputs));
+        CURRENT_MODELS.with(|slot| slot.replace(models));
+        swap_shader_render_capture(shaders);
+        swap_degradation_capture(degradations);
+        swap_runtime_contract_capture(observations);
+        restore_ledger();
+    }
+    result
+}
+
 /// A progress callback is a caller-owned render boundary. Save only the
 /// in-flight collectors. A successful callback render owns its own LAST
 /// result until the outer render finishes, including when the outer aborts.
@@ -178,6 +250,7 @@ pub(crate) fn with_render_capture_suspended<T>(callback: impl FnOnce() -> T) -> 
         shaders: Option<BTreeMap<String, String>>,
         degradations: Option<Vec<Degradation>>,
         observations: Option<Vec<RuntimeContractObservation>>,
+        recoveries: Vec<GpuGenerationEvidence>,
     }
 
     impl Drop for Suspended {
@@ -197,6 +270,7 @@ pub(crate) fn with_render_capture_suspended<T>(callback: impl FnOnce() -> T) -> 
             swap_shader_render_capture(self.shaders.take());
             swap_degradation_capture(self.degradations.take());
             swap_runtime_contract_capture(self.observations.take());
+            CURRENT_RECOVERIES.replace(std::mem::take(&mut self.recoveries));
         }
     }
 
@@ -218,6 +292,7 @@ pub(crate) fn with_render_capture_suspended<T>(callback: impl FnOnce() -> T) -> 
         shaders: swap_shader_render_capture(None),
         degradations: swap_degradation_capture(None),
         observations: swap_runtime_contract_capture(None),
+        recoveries: CURRENT_RECOVERIES.take(),
     };
     callback()
 }
@@ -238,7 +313,13 @@ fn python_capture_records(method: &str) -> DegradationRecords {
     pyo3::Python::with_gil(|py| {
         let records = py.import_bound("forge3d._degradation")
             .and_then(|module| module.call_method0(method))
-            .and_then(|value| if value.is_none() { Ok(Vec::new()) } else { value.extract() });
+            .and_then(|value| {
+                if value.is_none() {
+                    Ok(Vec::new())
+                } else {
+                    value.extract()
+                }
+            });
         match records {
             Ok(records) => records,
             Err(error) => {
@@ -298,6 +379,7 @@ pub fn begin_render_capture_with_resources(
     begin_shader_render_capture(&BTreeMap::new());
     crate::core::shader_contract_runtime::begin_runtime_contract_capture();
     begin_degradation_capture();
+    CURRENT_RECOVERIES.take();
     CURRENT_PRECISION.with(|slot| slot.borrow_mut().take());
     CURRENT_JITTER.with(|slot| slot.borrow_mut().take());
     CURRENT_INPUTS.with(|inputs| inputs.borrow_mut().clear());
@@ -313,11 +395,13 @@ pub fn begin_render_capture_with_resources(
 
 /// Record one timed GPU pass for the in-flight render, in call order.
 pub fn record_pass(label: &str, gpu_ms: f64, draw_calls: u32) {
-    CURRENT_PASSES.with(|passes| passes.borrow_mut().push(PassRecord {
-        label: label.to_string(),
-        gpu_ms,
-        draw_calls,
-    }));
+    CURRENT_PASSES.with(|passes| {
+        passes.borrow_mut().push(PassRecord {
+            label: label.to_string(),
+            gpu_ms,
+            draw_calls,
+        })
+    });
 }
 
 /// Record a deterministic render input in the active certificate.
@@ -388,12 +472,35 @@ fn finish_render_capture() {
         .into_iter()
         .map(|d| (d.kind, d.name, d.consequence))
         .collect();
+    let recoveries = CURRENT_RECOVERIES.take();
+    let context = uses_gpu.then(|| {
+        recoveries.last().map(|record| Arc::clone(&record.context))
+            .or_else(crate::core::gpu::current_generation)
+    }).flatten();
+    for evidence in recoveries {
+        let ctx = &evidence.context;
+        if let Some((previous, loss, adapter)) =
+            ctx.publish_recovery(evidence.reserved, evidence.observed_transition)
+        {
+            degradations.push((
+                "device_lost".to_owned(),
+                previous.to_string(),
+                format!("{}: {}", loss.reason, loss.detail),
+            ));
+            degradations.push((
+                "device_recovered".to_owned(),
+                ctx.number.to_string(),
+                adapter,
+            ));
+            record_input("gpu_device_generation", ctx.number.to_string());
+        }
+    }
 
     // Re-derive capability_absent entries from the live context so a cleared
     // degradation sink cannot certify a capability gap away: the negotiated
     // CapabilitySet is the source of truth for what this device lacks.
     if uses_gpu {
-        if let Some(ctx) = crate::core::gpu::ctx_if_initialized() {
+        if let Some(ctx) = &context {
             for (name, feature, consequence) in crate::core::capabilities::WANTED {
                 let absent = ctx.capabilities.wanted.contains(*feature)
                     && !ctx.capabilities.granted.contains(*feature);
@@ -433,7 +540,7 @@ fn finish_render_capture() {
             BTreeMap::new(),
         )
     } else {
-        match crate::core::gpu::ctx_if_initialized() {
+        match context {
             Some(ctx) => {
                 let info = ctx.adapter.get_info();
                 let adapter = AdapterSnapshot {
@@ -507,6 +614,7 @@ fn finish_render_capture() {
 }
 
 pub fn abort_render_capture() {
+    CURRENT_RECOVERIES.take();
     abort_ledger_capture();
     crate::core::shader_registry::abort_shader_render_capture();
     crate::core::shader_contract_runtime::abort_runtime_contract_capture();
@@ -642,7 +750,9 @@ pub fn execution_report_json() -> Result<String, RenderError> {
 /// Serialize the calling thread's completed capture for render-owned certificates.
 pub(crate) fn calling_thread_execution_report_json() -> Result<String, RenderError> {
     if CAPTURE_DEPTH.get() > 0 {
-        return Err(RenderError::render("the calling thread's render capture is still active"));
+        return Err(RenderError::render(
+            "the calling thread's render capture is still active",
+        ));
     }
     LAST_ON_THREAD.with(|slot| {
         let last = slot.borrow();
@@ -716,7 +826,9 @@ pub(crate) fn completed_ledger_report(
         slot.borrow()
             .as_ref()
             .map(|capture| capture.ledger.clone())
-            .ok_or_else(|| RenderError::render("no completed render allocation capture on the calling thread"))
+            .ok_or_else(|| {
+                RenderError::render("no completed render allocation capture on the calling thread")
+            })
     })
 }
 

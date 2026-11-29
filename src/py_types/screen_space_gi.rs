@@ -4,6 +4,7 @@ use super::super::*;
 #[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "ScreenSpaceGI")]
 pub struct PyScreenSpaceGI {
+    gpu_generation: Arc<crate::core::gpu::GpuGeneration>,
     manager: crate::core::screen_space_effects::ScreenSpaceEffectsManager,
     width: u32,
     height: u32,
@@ -15,14 +16,16 @@ impl PyScreenSpaceGI {
     #[new]
     #[pyo3(signature = (width=1280, height=720))]
     pub fn new(width: u32, height: u32) -> PyResult<Self> {
-        let g = crate::core::gpu::try_ctx()?;
+        let g = crate::core::gpu::try_ctx_generation()?;
         let manager = crate::core::screen_space_effects::ScreenSpaceEffectsManager::new(
             g.device.as_ref(),
             width,
             height,
         )
         .map_err(|e| PyRuntimeError::new_err(format!("failed to create GI manager: {e}")))?;
+        g.check_handle()?;
         Ok(Self {
+            gpu_generation: g,
             manager,
             width,
             height,
@@ -31,7 +34,7 @@ impl PyScreenSpaceGI {
 
     /// Enable SSAO
     pub fn enable_ssao(&mut self) -> PyResult<()> {
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         self.manager
             .enable_effect(
                 g.device.as_ref(),
@@ -42,7 +45,7 @@ impl PyScreenSpaceGI {
 
     /// Enable SSGI
     pub fn enable_ssgi(&mut self) -> PyResult<()> {
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         self.manager
             .enable_effect(
                 g.device.as_ref(),
@@ -53,7 +56,7 @@ impl PyScreenSpaceGI {
 
     /// Enable SSR
     pub fn enable_ssr(&mut self) -> PyResult<()> {
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         self.manager
             .enable_effect(
                 g.device.as_ref(),
@@ -77,7 +80,7 @@ impl PyScreenSpaceGI {
 
     /// Resize underlying GBuffer to a new size
     pub fn resize(&mut self, width: u32, height: u32) -> PyResult<()> {
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         self.manager
             .gbuffer_mut()
             .resize(g.device.as_ref(), width, height)
@@ -89,7 +92,7 @@ impl PyScreenSpaceGI {
 
     /// Execute enabled GI passes for the current frame
     pub fn execute(&mut self) -> PyResult<()> {
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         let mut encoder = g
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {

@@ -15,6 +15,7 @@ use std::sync::Arc;
 #[pyclass(module = "forge3d._forge3d", name = "Colormap1D")]
 #[derive(Clone)]
 pub struct Colormap1D {
+    pub(crate) gpu_generation: Arc<crate::core::gpu::GpuGeneration>,
     pub(crate) lut: Arc<crate::terrain::ColormapLUT>,
     pub(crate) domain: (f32, f32),
     pub(crate) stops: Vec<(f32, String)>,
@@ -73,7 +74,7 @@ impl Colormap1D {
         let resolution = 256usize;
         let lut_data = interpolate_colormap(&stops_sorted, &colors, domain, resolution)?;
 
-        let ctx = crate::core::gpu::try_ctx()?;
+        let ctx = crate::core::gpu::try_ctx_generation()?;
         let lut = crate::terrain::ColormapLUT::new_single_palette(
             &ctx.device,
             &ctx.queue,
@@ -82,8 +83,10 @@ impl Colormap1D {
             srgb,
         )
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        ctx.check_live()?;
 
         Ok(Self {
+            gpu_generation: ctx,
             lut: Arc::new(lut),
             domain,
             stops: stops_sorted,

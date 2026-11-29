@@ -187,8 +187,20 @@ impl HybridPathTracer {
         &self,
         desc: &AetherSpectralReferenceDesc,
     ) -> Result<AetherSpectralReferenceOutput, RenderError> {
+        self.context.check_handle()?;
+        let output = self
+            .context
+            .run_on_live_device(|| self.dispatch_aether_spectral_reference(desc))?;
+        crate::core::certificate::observe_gpu_generation(&self.context, false);
+        Ok(output)
+    }
+
+    fn dispatch_aether_spectral_reference(
+        &self,
+        desc: &AetherSpectralReferenceDesc,
+    ) -> Result<AetherSpectralReferenceOutput, RenderError> {
         validate_desc(desc)?;
-        let context = try_ctx()?;
+        let context = &self.context;
         let device = &context.device;
         let queue = &context.queue;
         let terrain_scene = TerrainPtScene::new(
@@ -415,7 +427,7 @@ impl HybridPathTracer {
         ];
         group1_entries.extend(
             hybrid_scene
-                .get_mesh_bind_entries()?
+                .get_mesh_bind_entries_on(context)?
                 .into_iter()
                 .enumerate()
                 .map(|(index, mut entry)| {

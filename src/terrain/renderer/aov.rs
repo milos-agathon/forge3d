@@ -1653,7 +1653,7 @@ impl TerrainScene {
 
         self.record_render_timings(&mut timing);
         self.store_render_timing(timing);
-        self.finish_certificate_capture(certificate_capture);
+        self.finish_certificate_capture(certificate_capture)?;
 
         let media_diagnostics_json = if media_enabled {
             Some(serde_json::to_string(&self.realtime_media_diagnostics()?)?)
@@ -1678,6 +1678,7 @@ impl TerrainScene {
             final_width,
             final_height,
         )
+        .with_gpu_generation(self.gpu_generation.clone())
         .with_visibility_depth(visibility_depth)
         .with_building_ids(building_ids.map(|target| target.internal_texture));
 
@@ -1688,7 +1689,8 @@ impl TerrainScene {
             final_width,
             final_height,
             self.color_format,
-        );
+        )
+        .with_gpu_generation(self.gpu_generation.clone());
 
         Ok((beauty_frame, aov_frame))
     }

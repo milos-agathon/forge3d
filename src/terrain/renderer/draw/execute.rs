@@ -1266,7 +1266,7 @@ impl TerrainScene {
                 } else if geometry.is_clipmap() {
                     "terrain_pbr_pom.clipmap.shader"
                 } else {
-                    "terrain_pbr_pom.shader"
+                    pipeline_cache.forward_shader.label()
                 },
             );
             pass.set_pipeline(if let Some(frame) = render_targets.concordia.as_ref() {
@@ -1299,7 +1299,10 @@ impl TerrainScene {
                     })?
                 }
             } else {
-                &pipeline_cache.pipeline
+                pipeline_cache
+                    .pipeline
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("terrain forward pipeline is missing"))?
             });
             pass.set_bind_group(0, bind_group, &[]);
             pass.set_bind_group(1, light_bind_group, &[]);

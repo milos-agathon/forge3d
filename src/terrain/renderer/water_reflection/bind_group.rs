@@ -124,6 +124,21 @@ impl TerrainScene {
                 .bind_group()
                 .expect("LightBuffer should always provide a bind group");
 
+            let reflection_pipeline = self.water_reflection_pipeline.get_or_try_init(|| {
+                Self::create_render_pipeline(
+                    &self.device,
+                    &self.bind_group_layout,
+                    light_buffer_guard.bind_group_layout(),
+                    &self.ibl_bind_group_layout,
+                    &self.shadow_bind_group_layout,
+                    &self.fog_bind_group_layout,
+                    &self.water_reflection_bind_group_layout,
+                    &self.material_layer_bind_group_layout,
+                    self.color_format,
+                    1,
+                    crate::terrain::renderer::pipeline_cache::ForwardShader::General,
+                )
+            })?;
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("terrain.reflection_pass"),
@@ -153,7 +168,7 @@ impl TerrainScene {
                 });
 
                 crate::core::shader_registry::record_shader_use("terrain_pbr_pom.shader");
-                pass.set_pipeline(&self.water_reflection_pipeline);
+                pass.set_pipeline(reflection_pipeline);
                 pass.set_bind_group(0, &reflection_bind_group, &[]);
                 pass.set_bind_group(1, light_bind_group, &[]);
                 pass.set_bind_group(2, ibl_bind_group, &[]);

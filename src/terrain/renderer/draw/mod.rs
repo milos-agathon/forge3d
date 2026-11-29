@@ -219,10 +219,16 @@ impl TerrainScene {
                 effective_msaa
             );
         }
-        self.ensure_pipeline_sample_count(
+        let shader = self.forward_shader_for_draw(
+            params,
+            &height_inputs.heightmap_texture,
+            &materials.overlay_binding.uniform,
+        );
+        self.ensure_forward_pipeline(
             effective_msaa,
             is_clipmap_camera_mode(&params.camera_mode),
             render_format,
+            shader,
         )?;
         let render_targets = if media_enabled {
             self.create_realtime_media_render_targets(params)?
@@ -320,6 +326,7 @@ impl TerrainScene {
                 GraphScheduler::disabled(Vec::new(), EngineFingerprint::current().canonical_bytes())
             }
         };
+        scheduler.defer_cache_writes();
         let source_key = cache
             .map(|options| leaf_key(&options.height_bytes))
             .unwrap_or_else(|| leaf_key(bytemuck::cast_slice(&height_inputs.heightmap_data)));
@@ -729,7 +736,11 @@ impl TerrainScene {
         }
         self.record_render_timings(&mut timing);
         self.store_render_timing(timing);
-        self.finish_certificate_capture(certificate_capture);
+        if let Some(context) = &self.gpu_generation {
+            context.check_live()?;
+        }
+        scheduler.commit_cache_writes()?;
+        self.finish_certificate_capture(certificate_capture)?;
         let report = scheduler.into_report();
         let frame = crate::Frame::new(
             self.device.clone(),
@@ -738,7 +749,8 @@ impl TerrainScene {
             render_targets.out_width,
             render_targets.out_height,
             self.color_format,
-        );
+        )
+        .with_gpu_generation(self.gpu_generation.clone());
         Ok((frame, report, submitted))
     }
 }

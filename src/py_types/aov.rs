@@ -3,6 +3,7 @@ use super::super::*;
 #[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "AovFrame")]
 pub struct AovFrame {
+    gpu_generation: Option<Arc<crate::core::gpu::GpuGeneration>>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     albedo_texture: Option<crate::core::resource_tracker::TrackedTexture>,
@@ -180,6 +181,7 @@ impl AovFrame {
         height: u32,
     ) -> Self {
         Self {
+            gpu_generation: None,
             device,
             queue,
             albedo_texture,
@@ -197,6 +199,21 @@ impl AovFrame {
             width,
             height,
         }
+    }
+
+    pub(crate) fn with_gpu_generation(
+        mut self,
+        generation: Option<Arc<crate::core::gpu::GpuGeneration>>,
+    ) -> Self {
+        self.gpu_generation = generation;
+        self
+    }
+
+    pub(crate) fn check_gpu_generation(&self) -> crate::core::error::RenderResult<()> {
+        if let Some(generation) = &self.gpu_generation {
+            generation.check_handle()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn with_visibility_depth(
@@ -224,6 +241,7 @@ impl AovFrame {
     }
 
     fn read_texture_rgba_f32(&self, texture: &wgpu::Texture) -> anyhow::Result<Vec<f32>> {
+        self.check_gpu_generation()?;
         crate::core::hdr::read_hdr_texture(
             &self.device,
             &self.queue,
@@ -333,6 +351,7 @@ impl AovFrame {
         texture: Option<&crate::core::resource_tracker::TrackedTexture>,
         name: &str,
     ) -> PyResult<&'py numpy::PyArray3<f32>> {
+        self.check_gpu_generation()?;
         let rgba = py
             .allow_threads(|| self.read_media_data(texture, name))
             .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
@@ -348,6 +367,7 @@ impl AovFrame {
         texture: Option<&crate::core::resource_tracker::TrackedTexture>,
         name: &str,
     ) -> PyResult<()> {
+        self.check_gpu_generation()?;
         let rgba = self
             .read_media_data(texture, name)
             .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
@@ -431,6 +451,7 @@ impl AovFrame {
         Bound<'py, numpy::PyArray2<f32>>,
         Bound<'py, numpy::PyArray2<f32>>,
     )> {
+        self.check_gpu_generation()?;
         let textures = self.visibility_depth.as_ref().ok_or_else(|| {
             PyRuntimeError::new_err("Visibility requires single-sample, unscaled AOV rendering")
         })?;
@@ -467,6 +488,7 @@ impl AovFrame {
         &self,
         py: Python<'py>,
     ) -> PyResult<Option<Bound<'py, numpy::PyArray2<u8>>>> {
+        self.check_gpu_generation()?;
         let Some(texture) = self.interactive_surface_kind.as_ref() else {
             return Ok(None);
         };
@@ -490,6 +512,7 @@ impl AovFrame {
 
     /// C01 internal co-written batch IDs: 0 terrain/sky, batch index + 1 otherwise.
     fn _building_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray2<u32>>> {
+        self.check_gpu_generation()?;
         let texture = self.building_ids.as_ref().ok_or_else(|| {
             PyRuntimeError::new_err("Building identity was not requested for this frame")
         })?;
@@ -514,6 +537,7 @@ impl AovFrame {
     /// `0` is `SOURCE_ID_NONE` (no attribution); nonzero values are the
     /// stable ids recorded in the provenance manifest's `source_table`.
     fn source_id<'py>(&self, py: Python<'py>) -> PyResult<&'py numpy::PyArray2<u32>> {
+        self.check_gpu_generation()?;
         let texture = self.source_id_texture.as_ref().ok_or_else(|| {
             PyRuntimeError::new_err(
                 "Source-id AOV not available (enable AovSettings.source_id before rendering)",
@@ -539,6 +563,7 @@ impl AovFrame {
     }
 
     fn albedo<'py>(&self, py: Python<'py>) -> PyResult<&'py numpy::PyArray3<f32>> {
+        self.check_gpu_generation()?;
         let rgba = py
             .allow_threads(|| self.read_albedo_data())
             .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
@@ -549,6 +574,7 @@ impl AovFrame {
     }
 
     fn normal<'py>(&self, py: Python<'py>) -> PyResult<&'py numpy::PyArray3<f32>> {
+        self.check_gpu_generation()?;
         let rgba = py
             .allow_threads(|| self.read_normal_data())
             .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
@@ -559,6 +585,7 @@ impl AovFrame {
     }
 
     fn depth<'py>(&self, py: Python<'py>) -> PyResult<&'py numpy::PyArray2<f32>> {
+        self.check_gpu_generation()?;
         let data = py
             .allow_threads(|| self.read_depth_data())
             .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
@@ -587,6 +614,7 @@ impl AovFrame {
     }
 
     fn save_albedo(&self, path: &str) -> PyResult<()> {
+        self.check_gpu_generation()?;
         let rgba = self
             .read_albedo_data()
             .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
@@ -595,6 +623,7 @@ impl AovFrame {
     }
 
     fn save_normal(&self, path: &str) -> PyResult<()> {
+        self.check_gpu_generation()?;
         let rgba = self
             .read_normal_data()
             .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
@@ -606,6 +635,7 @@ impl AovFrame {
     }
 
     fn save_depth(&self, path: &str) -> PyResult<()> {
+        self.check_gpu_generation()?;
         let depth = self
             .read_depth_data()
             .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
@@ -630,6 +660,7 @@ impl AovFrame {
     }
 
     fn save_all(&self, output_dir: &str, base_name: &str) -> PyResult<()> {
+        self.check_gpu_generation()?;
         let dir = Path::new(output_dir);
         std::fs::create_dir_all(dir)
             .map_err(|e| PyRuntimeError::new_err(format!("failed to create directory: {e}")))?;
@@ -670,6 +701,8 @@ impl AovFrame {
 
     #[cfg(feature = "images")]
     fn save_exr(&self, path: &str, beauty_frame: &crate::Frame) -> PyResult<()> {
+        self.check_gpu_generation()?;
+        beauty_frame.check_gpu_generation()?;
         if beauty_frame.dimensions() != (self.width, self.height) {
             return Err(PyValueError::new_err(format!(
                 "beauty frame size {:?} does not match AOV size {:?}",

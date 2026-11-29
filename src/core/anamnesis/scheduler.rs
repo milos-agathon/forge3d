@@ -5,7 +5,7 @@
 //! cached producers are still present in the compiled graph and their output
 //! resources therefore retain the same declared state transitions.
 
-use super::key::{pass_key, InputKey, PassKey};
+use super::key::{pass_key, InputKey, PassKey, PassKeyMaterial};
 use super::report::CacheReport;
 use super::store::ContentStore;
 use crate::core::framegraph_impl::{PassDesc, RendererGraphPlan, ResourceBarrier, ResourceHandle};
@@ -40,6 +40,14 @@ pub struct GraphScheduler {
     report: CacheReport,
     capability_fingerprint_bytes: Vec<u8>,
     engine_fingerprint_bytes: Vec<u8>,
+    pending_writes: Option<Vec<PendingGraphWrite>>,
+}
+
+struct PendingGraphWrite {
+    key: PassKey,
+    blob: Vec<u8>,
+    derivation: PassKeyMaterial,
+    wall_ms: f64,
 }
 
 pub enum GraphPassAction<'a> {
@@ -69,6 +77,7 @@ impl GraphScheduler {
             report: CacheReport::default(),
             capability_fingerprint_bytes,
             engine_fingerprint_bytes,
+            pending_writes: None,
         }
     }
 
@@ -85,7 +94,24 @@ impl GraphScheduler {
             report: CacheReport::default(),
             capability_fingerprint_bytes,
             engine_fingerprint_bytes,
+            pending_writes: None,
         }
+    }
+
+    /// Retain computed blobs until the caller has finished validating the GPU
+    /// work. Dropping a failed render also drops its unpublished blobs.
+    pub(crate) fn defer_cache_writes(&mut self) {
+        self.pending_writes = Some(Vec::new());
+    }
+
+    pub(crate) fn commit_cache_writes(&mut self) -> Result<()> {
+        if let (Some(store), Some(writes)) = (&self.store, self.pending_writes.take()) {
+            for write in writes {
+                store.put_measured(write.key, &write.blob, write.derivation, None, write.wall_ms)?;
+                self.report.bytes_written += write.blob.len() as u64;
+            }
+        }
+        Ok(())
     }
 
     pub fn execute_graph<F, R>(
@@ -278,15 +304,14 @@ impl GraphScheduler {
                             ))
                         }
                     };
-                    store.put_measured(
-                        key,
-                        &blob,
-                        derivation,
-                        None,
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    )?;
+                    let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
                     self.report.misses.push(pass.name.clone());
-                    self.report.bytes_written += blob.len() as u64;
+                    if let Some(writes) = &mut self.pending_writes {
+                        writes.push(PendingGraphWrite { key, blob, derivation, wall_ms });
+                    } else {
+                        store.put_measured(key, &blob, derivation, None, wall_ms)?;
+                        self.report.bytes_written += blob.len() as u64;
+                    }
                 }
             } else {
                 materialize_deferred(graph, &ordered, &mut deferred, pass, &mut run, &mut self.report)?;
@@ -645,8 +670,21 @@ mod tests {
 
         let (changed_graph, changed_leaf) = build_graph(b"changed-first-uniform");
         let changed_leaf_keys = BTreeMap::from([(changed_leaf, super::super::leaf_key(b"leaf"))]);
-        let mut changed = GraphScheduler::new(store, b"caps".to_vec(), engine);
-        changed
+        let mut rejected = GraphScheduler::new(store.clone(), b"caps".to_vec(), engine.clone());
+        rejected.defer_cache_writes();
+        let failure = rejected.execute_graph_with(&changed_graph, &changed_leaf_keys, |pass, action| {
+            assert!(matches!(action, GraphPassAction::Execute { .. }));
+            if pass.name == "second" {
+                return Err(Error::other("render lost its device"));
+            }
+            Ok(GraphPassOutcome::Executed(pass.name.as_bytes().to_vec()))
+        });
+        assert!(failure.is_err());
+        drop(rejected);
+
+        let mut changed = GraphScheduler::new(store.clone(), b"caps".to_vec(), engine);
+        changed.defer_cache_writes();
+        let keys = changed
             .execute_graph_with(
                 &changed_graph,
                 &changed_leaf_keys,
@@ -664,7 +702,18 @@ mod tests {
         assert_eq!(changed.report().hits, Vec::<String>::new());
         assert_eq!(changed.report().misses, ["first", "second"]);
         assert_eq!(changed.report().bytes_read, 0);
+        assert_eq!(changed.report().bytes_written, 0);
+        let changed_pass_keys: Vec<_> = keys.iter()
+            .filter_map(|(handle, key)| (*handle != changed_leaf).then_some(*key))
+            .collect();
+        for &key in &changed_pass_keys {
+            assert!(store.get(key).unwrap().is_none());
+        }
+        changed.commit_cache_writes().unwrap();
         assert!(changed.report().bytes_written > 0);
+        for key in changed_pass_keys {
+            assert!(store.get(key).unwrap().is_some());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

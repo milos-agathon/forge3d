@@ -87,7 +87,7 @@ impl Scene {
                 })?;
 
         // Upload to GPU
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         let vsize = (verts.len() * std::mem::size_of::<crate::core::text_mesh::VertexPN>()) as u64;
         let isize = (inds.len() * std::mem::size_of::<u32>()) as u64;
         let vbuf = crate::core::resource_tracker::tracked_create_buffer(

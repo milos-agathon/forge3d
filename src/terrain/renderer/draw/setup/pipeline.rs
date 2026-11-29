@@ -99,18 +99,35 @@ impl TerrainScene {
         needs_clipmap: bool,
         color_format: wgpu::TextureFormat,
     ) -> Result<()> {
+        self.ensure_forward_pipeline(
+            effective_msaa,
+            needs_clipmap,
+            color_format,
+            crate::terrain::renderer::pipeline_cache::ForwardShader::General,
+        )
+    }
+
+    pub(in crate::terrain::renderer) fn ensure_forward_pipeline(
+        &self,
+        effective_msaa: u32,
+        needs_clipmap: bool,
+        color_format: wgpu::TextureFormat,
+        shader: crate::terrain::renderer::pipeline_cache::ForwardShader,
+    ) -> Result<()> {
         let mut pipeline_cache = self
             .pipeline
             .lock()
             .map_err(|_| anyhow!("TerrainRenderer pipeline mutex poisoned"))?;
-        if pipeline_cache.sample_count != effective_msaa
+        if pipeline_cache.pipeline.is_none()
+            || pipeline_cache.forward_shader != shader
+            || pipeline_cache.sample_count != effective_msaa
             || pipeline_cache.color_format != color_format
         {
             let light_buffer = self
                 .light_buffer
                 .lock()
                 .map_err(|_| anyhow!("Light buffer mutex poisoned"))?;
-            pipeline_cache.pipeline = Self::create_render_pipeline(
+            pipeline_cache.pipeline = Some(Self::create_render_pipeline(
                 self.device.as_ref(),
                 &self.bind_group_layout,
                 light_buffer.bind_group_layout(),
@@ -121,7 +138,9 @@ impl TerrainScene {
                 &self.material_layer_bind_group_layout,
                 color_format,
                 effective_msaa,
-            )?;
+                shader,
+            )?);
+            pipeline_cache.forward_shader = shader;
             // Invalidate so the clipmap variant is rebuilt at the new sample
             // count on next use.
             pipeline_cache.clipmap_pipeline = None;
