@@ -932,7 +932,7 @@ def test_required_physical_python_receipt_rejects_missing_groups_and_skips(tmp_p
         verify_required_cases(report)
 
 
-def test_hosted_full_python_requires_every_shard_and_keeps_the_time_limit() -> None:
+def test_full_python_requires_every_shard_and_keeps_the_time_limit() -> None:
     import json
 
     jobs = _workflow_data("test-python-wheel.yml")["jobs"]
@@ -940,35 +940,40 @@ def test_hosted_full_python_requires_every_shard_and_keeps_the_time_limit() -> N
     assert run["timeout-minutes"] == "${{ inputs.physical_windows_gpu && 90 || 45 }}"
     assert run["strategy"]["fail-fast"] == "false"
     shard_matrix = run["strategy"]["matrix"]["shard"]
-    assert "inputs.test_mode == 'full' && !inputs.physical_windows_gpu" in shard_matrix
+    assert "inputs.test_mode == 'full' &&" in shard_matrix
     for image in ("ubuntu-", "macos-"):
         assert f"startsWith(inputs.runner, '{image}')" in shard_matrix
-    linux, macos, unsharded = [
+    assert "inputs.physical_windows_gpu || startsWith(inputs.runner, 'macos-')" in shard_matrix
+    linux, macos_and_physical_windows, unsharded = [
         json.loads(value) for value in re.findall(r"'(\[[^']*\])'", shard_matrix)
     ]
     assert linux == [f"{index}-of-8" for index in range(1, 9)]
-    assert macos == ["1-of-2", "2-of-2"]
+    assert macos_and_physical_windows == ["1-of-2", "2-of-2"]
     assert unsharded == ["all"]
 
     full = next(step for step in run["steps"] if step.get("name") == "Run full default Python lane")
     assert "matrix.shard != 'all' && format('-p scripts.ci_pytest_shards" in full["run"]
-    receipt = next(step for step in run["steps"] if step.get("name") == "Upload hosted Python collection receipt")
+    receipt = next(step for step in run["steps"] if step.get("name") == "Upload Python collection receipt")
     assert receipt["with"]["path"] == "python-full-shard.json"
     assert receipt["with"]["if-no-files-found"] == "error"
     verify = jobs["verify-hosted-full-shards"]
     assert verify["if"] == (
-        "inputs.test_mode == 'full' && !inputs.physical_windows_gpu && "
-        "(startsWith(inputs.runner, 'ubuntu-') || startsWith(inputs.runner, 'macos-'))"
+        "inputs.test_mode == 'full' && "
+        "(inputs.physical_windows_gpu || startsWith(inputs.runner, 'ubuntu-') || "
+        "startsWith(inputs.runner, 'macos-'))"
     )
     assert verify["needs"] == ["test"]
     assert "continue-on-error" not in verify
     download = next(step for step in verify["steps"] if step.get("uses", "").startswith("actions/download-artifact"))
     assert download["with"]["path"] == "python-full-shards"
-    assert "python-full-" in download["with"]["pattern"]
+    assert download["with"]["pattern"] == (
+        "python-full-${{ inputs.physical_windows_gpu && 'Windows' || "
+        "startsWith(inputs.runner, 'ubuntu-') && 'Linux' || 'macOS' }}-*-*-of-*"
+    )
 
     release_jobs = _workflow_data("ci.yml")["jobs"]
     summary = release_jobs["full-acceptance-summary"]
-    for name in ("test-python-full-linux", "test-python-full-macos"):
+    for name in ("test-python-full-linux", "test-python-full-macos", "test-python-full-windows"):
         assert name in summary["needs"]
         assert ".github/workflows/test-python-wheel.yml" in release_jobs[name]["uses"]
 

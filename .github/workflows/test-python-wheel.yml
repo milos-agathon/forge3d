@@ -56,11 +56,12 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ${{ fromJSON(inputs.python_versions) }}
-        # The 45-minute hosted runs reached 14% on Linux and 56% on macOS.
+        # The unsharded runs reached 14% on hosted Linux, 56% on hosted macOS,
+        # and 84% on physical Windows before their existing job limits.
         shard: >-
-          ${{ fromJSON(inputs.test_mode == 'full' && !inputs.physical_windows_gpu &&
+          ${{ fromJSON(inputs.test_mode == 'full' &&
             ((startsWith(inputs.runner, 'ubuntu-') && '["1-of-8","2-of-8","3-of-8","4-of-8","5-of-8","6-of-8","7-of-8","8-of-8"]') ||
-             (startsWith(inputs.runner, 'macos-') && '["1-of-2","2-of-2"]')) ||
+             ((inputs.physical_windows_gpu || startsWith(inputs.runner, 'macos-')) && '["1-of-2","2-of-2"]')) ||
             '["all"]') }}
     steps:
       - uses: actions/checkout@v4
@@ -310,7 +311,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
 
-      - name: Upload hosted Python collection receipt
+      - name: Upload Python collection receipt
         if: always() && inputs.test_mode == 'full' && matrix.shard != 'all'
         uses: actions/upload-artifact@v4
         with:
@@ -320,8 +321,8 @@ jobs:
           retention-days: 1
 
   verify-hosted-full-shards:
-    name: Verify complete hosted Python coverage
-    if: inputs.test_mode == 'full' && !inputs.physical_windows_gpu && (startsWith(inputs.runner, 'ubuntu-') || startsWith(inputs.runner, 'macos-'))
+    name: ${{ inputs.physical_windows_gpu && 'Verify complete physical Python coverage' || 'Verify complete hosted Python coverage' }}
+    if: inputs.test_mode == 'full' && (inputs.physical_windows_gpu || startsWith(inputs.runner, 'ubuntu-') || startsWith(inputs.runner, 'macos-'))
     needs: [test]
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -331,7 +332,7 @@ jobs:
           ref: ${{ inputs.ref }}
       - uses: actions/download-artifact@v4
         with:
-          pattern: python-full-${{ startsWith(inputs.runner, 'ubuntu-') && 'Linux' || 'macOS' }}-*-*-of-*
+          pattern: python-full-${{ inputs.physical_windows_gpu && 'Windows' || startsWith(inputs.runner, 'ubuntu-') && 'Linux' || 'macOS' }}-*-*-of-*
           path: python-full-shards
       - name: Verify every selected node ID ran in exactly one shard
         env:
