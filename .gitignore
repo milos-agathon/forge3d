@@ -426,6 +426,12 @@ examples/**/*.py
 !examples/measured_sections/
 !examples/measured_sections/*.py
 !examples/measured_sections/*.json
+!examples/japan_earthquakes/
+!examples/japan_earthquakes/*.py
+!examples/japan_earthquakes/*.rs
+!examples/japan_earthquakes/*.wgsl
+!examples/japan_earthquakes_3d.rs
+!examples/japan_earthquakes/README.md
 !examples/_chronos_video.py
 !examples/c07_grindelwald_eiger.py
 !examples/c07_swiss_sources.py

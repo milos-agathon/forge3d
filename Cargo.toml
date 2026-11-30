@@ -125,6 +125,9 @@ env_logger = "0.10"
 sha2 = "0.10"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+ab_glyph = "0.2"
+# Preserve the desktop's exact geographic endpoints in native example handoffs.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync"] }
 
 [build-dependencies]
@@ -214,3 +217,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[[example]]
+name = "japan_earthquakes_3d"
+path = "examples/japan_earthquakes_3d.rs"
