@@ -1,0 +1,49 @@
+name: Artifact retention across job retries
+
+on:
+  push:
+    branches: [release/1.53.0-collection-retry-proof]
+
+permissions:
+  contents: read
+
+jobs:
+  sibling:
+    name: Unchanged sibling artifact
+    runs-on: ubuntu-latest
+    steps:
+      - run: printf '%s\n' "$GITHUB_RUN_ATTEMPT" > receipt.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: collection-retry-proof-sibling
+          path: receipt.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  target:
+    name: Retried artifact producer
+    runs-on: ubuntu-latest
+    steps:
+      - run: printf '%s\n' "$GITHUB_RUN_ATTEMPT" > receipt.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: collection-retry-proof-target
+          path: receipt.txt
+          if-no-files-found: error
+          retention-days: 1
+      - name: End the initial attempt after its upload
+        if: github.run_attempt == 1
+        run: exit 1
+
+  verify:
+    name: Verify the new artifact and preserved sibling
+    needs: [sibling, target]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: collection-retry-proof-*
+          path: receipts
+      - run: |
+          grep -Fx 1 receipts/collection-retry-proof-sibling/receipt.txt
+          grep -Fx 2 receipts/collection-retry-proof-target/receipt.txt
