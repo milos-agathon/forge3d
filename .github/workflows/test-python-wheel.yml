@@ -290,13 +290,15 @@ jobs:
           import pytest
 
           previous_module = None
+          previous_case = None
 
 
           @pytest.hookimpl(tryfirst=True)
           def pytest_runtest_setup(item):
-              global previous_module
+              global previous_module, previous_case
               module = str(item.path)
-              if module == previous_module:
+              if module == previous_module and item.path.name != "test_raster_styles.py":
+                  previous_case = item.nodeid
                   return
               child = subprocess.run(
                   ["/usr/bin/true"],
@@ -308,12 +310,13 @@ jobs:
                   spawned = os.posix_spawn("/usr/bin/true", ["/usr/bin/true"], {})
                   _, wait_status = os.waitpid(spawned, 0)
                   pytest.fail(
-                      f"Diagnostic child returned {child.returncode} after {previous_module} "
+                      f"Diagnostic child returned {child.returncode} after {previous_case} "
                       f"before {item.nodeid}. posix_spawn control returned "
                       f"{os.waitstatus_to_exitcode(wait_status)}.",
                       pytrace=False,
                   )
               previous_module = module
+              previous_case = item.nodeid
           PY
 
       - name: Run full default Python lane
