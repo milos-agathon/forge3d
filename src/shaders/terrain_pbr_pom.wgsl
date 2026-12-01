@@ -1928,14 +1928,38 @@ fn sample_shadow_pcf_terrain(
 /// Shadow maps use normalized heights [0, h_exag] to match XY scale [-0.5, 0.5]
 /// This function computes shadow-normalized position from tex_coord (not interpolated world_pos)
 /// CRITICAL: The main shader uses a fullscreen triangle (3 vertices) where interpolated
-/// world_position is INCORRECT at most fragments. We must compute both XY and Z from tex_coord.
-fn normalize_for_shadow(tex_coord: vec2<f32>) -> vec3<f32> {
+/// world_position is INCORRECT at most fragments. Screen mode must compute both XY
+/// and Z from tex_coord. Mesh mode has a real vertex surface, so the fragment's
+/// interpolated world_position is the surface the rasterizer drew — and the one
+/// the shadow caster must agree with.
+///
+/// The heightmap bilinear sample is a *different* surface inside a cell: the
+/// visible mesh is two triangles split along one diagonal, the caster along the
+/// other, and bilinear interpolation is neither. On a saddle cell
+/// (corners `[[0, 800], [800, 0]]`) the cell centre is 0 m on the mesh, 800 m on
+/// the old caster and 400 m at the bilinear receiver — a mismatch the metre slab
+/// scales to the full relief. Mesh receivers therefore use their own surface.
+fn normalize_for_shadow(world_pos: vec3<f32>, tex_coord: vec2<f32>) -> vec3<f32> {
+    let camera_mode = u32(u_terrain.camera_mode_params.x);
+    let h_exag = u_terrain.spacing_h_exag.z;
+    if (camera_mode != 0u) {
+        // MESH MODE: the interpolated vertex position is the visible surface.
+        // The shadow slab is centred on zero for Z-up and absolute for Y-up,
+        // exactly as `terrain_shadow_depth.wgsl::vs_shadow` builds it.
+        let h_center = det_barrier((u_shading.clamp0.x + u_shading.clamp0.y) * 0.5);
+        return select(
+            vec3<f32>(world_pos.x, world_pos.y, world_pos.z - det_barrier(h_center * h_exag)),
+            world_pos,
+            camera_mode == 2u,
+        );
+    }
     let h_min = u_shading.clamp0.x;
     let h_max = u_shading.clamp0.y;
-    let h_exag = u_terrain.spacing_h_exag.z;
     let spacing = u_terrain.spacing_h_exag.x;
     let h_range = max(h_max - h_min, 1e-6);
 
+    // SCREEN MODE: the fullscreen triangle has no vertex surface, so the
+    // bilinear height sample at this fragment's UV is the drawn surface.
     // Compute world XY from tex_coord (not from interpolated world_position!)
     // This matches what the shadow depth shader does: world_xy = (uv - 0.5) * spacing
     let world_xy = (tex_coord - vec2<f32>(0.5, 0.5)) * spacing;
@@ -1956,7 +1980,7 @@ fn normalize_for_shadow(tex_coord: vec2<f32>) -> vec3<f32> {
     return select(
         vec3<f32>(world_xy.x, world_xy.y, shadow_z),
         vec3<f32>(world_xy.x, shadow_height, world_xy.y),
-        u_terrain.camera_mode_params.x == 2.0,
+        camera_mode == 2u,
     );
 }
 
@@ -1970,9 +1994,10 @@ fn calculate_shadow_terrain(world_pos: vec3<f32>, normal: vec3<f32>, view_depth:
     // Select appropriate cascade
     let cascade_idx = select_cascade_terrain(view_depth);
 
-    // Normalize world position for shadow lookup (match shadow map's normalized heights)
-    // Compute from tex_coord since world_pos is incorrectly interpolated for fullscreen triangle
-    let shadow_pos = normalize_for_shadow(tex_coord);
+    // Normalize world position for shadow lookup (match shadow map's normalized heights).
+    // Mesh receivers use the interpolated vertex surface; screen mode reconstructs
+    // from tex_coord because its fullscreen triangle has no vertex surface.
+    let shadow_pos = normalize_for_shadow(world_pos, tex_coord);
 
     // Sample shadow with PCF for current cascade
     var shadow_factor = sample_shadow_pcf_terrain(shadow_pos, normal, cascade_idx);
@@ -2025,7 +2050,7 @@ fn debug_shadow_with_vis(
     }
 
     let cascade_idx = select_cascade_terrain(view_depth);
-    let shadow_pos = normalize_for_shadow(tex_coord);
+    let shadow_pos = normalize_for_shadow(world_pos, tex_coord);
     let shadow_vis = sample_shadow_pcf_terrain(shadow_pos, normal, cascade_idx);
     let cascade_color = get_cascade_debug_color(cascade_idx);
 
@@ -6216,7 +6241,7 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
         let cascade_idx_dbg = 0u;  // Force cascade 0
 
         // Get shadow UV coordinates and NDC using normalized position
-        let shadow_pos_dbg = normalize_for_shadow(input.tex_coord);
+        let shadow_pos_dbg = normalize_for_shadow(input.world_position, input.tex_coord);
         let cascade_dbg = csm_uniforms.cascades[cascade_idx_dbg];
         let light_space_pos_dbg = det_mat4_mul_vec4(cascade_dbg.light_view_proj, vec4<f32>(shadow_pos_dbg, 1.0));
         let ndc_dbg = det_div3(light_space_pos_dbg.xyz, vec3<f32>(light_space_pos_dbg.w));

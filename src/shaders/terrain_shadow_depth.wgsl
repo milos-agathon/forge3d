@@ -125,19 +125,23 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32) -> VertexOutput {
     let quad_x = quad_idx % quads_per_row;
     let quad_y = quad_idx / quads_per_row;
     
-    // Vertex offsets for the two triangles in a quad
-    // Triangle 0: (0,0), (1,0), (0,1)
-    // Triangle 1: (1,0), (1,1), (0,1)
+    // Vertex offsets for the two triangles in a quad.
+    // This triangulation must match the visible mesh in
+    // terrain_pbr_pom.wgsl exactly: (0,0),(1,0),(1,1) and (0,0),(1,1),(0,1).
+    // The mesh and the caster previously split each cell along *opposite*
+    // diagonals, so on a saddle cell the caster sat at the far corner's height
+    // while the drawn surface was at the near corner's — up to the full relief
+    // of false occlusion.
     var dx: u32;
     var dy: u32;
     if (tri_in_quad == 0u) {
-        // First triangle
+        // First triangle: (0,0), (1,0), (1,1)
         if (vertex_in_tri == 0u) { dx = 0u; dy = 0u; }
         else if (vertex_in_tri == 1u) { dx = 1u; dy = 0u; }
-        else { dx = 0u; dy = 1u; }
+        else { dx = 1u; dy = 1u; }
     } else {
-        // Second triangle
-        if (vertex_in_tri == 0u) { dx = 1u; dy = 0u; }
+        // Second triangle: (0,0), (1,1), (0,1)
+        if (vertex_in_tri == 0u) { dx = 0u; dy = 0u; }
         else if (vertex_in_tri == 1u) { dx = 1u; dy = 1u; }
         else { dx = 0u; dy = 1u; }
     }
