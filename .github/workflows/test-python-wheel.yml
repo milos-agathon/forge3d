@@ -280,35 +280,40 @@ jobs:
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
               print(reason, file=summary)
 
-      - name: Observe and close test-owned metadata worker pools
+      - name: Locate the first module boundary with a failing child launch
         shell: bash
         run: |
           cat > forge3d_macos_worker_probe.py <<'PY'
-          import sys
-          import threading
+          import os
+          import subprocess
 
           import pytest
 
-          closed_pools = 0
+          previous_module = None
 
 
-          @pytest.hookimpl(wrapper=True)
-          def pytest_runtest_teardown(item, nextitem):
-              result = yield
-              global closed_pools
-              anamnesis = sys.modules.get("forge3d.anamnesis")
-              if anamnesis is not None and anamnesis._SIGNATURE_EXECUTOR is not None:
-                  anamnesis._SIGNATURE_EXECUTOR.shutdown(wait=True)
-                  anamnesis._SIGNATURE_EXECUTOR = None
-                  anamnesis._SIGNATURE_EXECUTOR_PID = None
-                  closed_pools += 1
-              return result
-
-
-          def pytest_terminal_summary(terminalreporter):
-              workers = sorted(thread.name for thread in threading.enumerate())
-              terminalreporter.write_line(f"Diagnostic closed metadata pools: {closed_pools}")
-              terminalreporter.write_line(f"Diagnostic remaining Python threads: {workers}")
+          @pytest.hookimpl(tryfirst=True)
+          def pytest_runtest_setup(item):
+              global previous_module
+              module = str(item.path)
+              if module == previous_module:
+                  return
+              child = subprocess.run(
+                  ["/usr/bin/true"],
+                  cwd=item.config.rootpath,
+                  capture_output=True,
+                  check=False,
+              )
+              if child.returncode != 0:
+                  spawned = os.posix_spawn("/usr/bin/true", ["/usr/bin/true"], {})
+                  _, wait_status = os.waitpid(spawned, 0)
+                  pytest.fail(
+                      f"Diagnostic child returned {child.returncode} after {previous_module} "
+                      f"before {item.nodeid}. posix_spawn control returned "
+                      f"{os.waitstatus_to_exitcode(wait_status)}.",
+                      pytrace=False,
+                  )
+              previous_module = module
           PY
 
       - name: Run full default Python lane
