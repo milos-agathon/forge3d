@@ -951,6 +951,19 @@ def test_full_python_requires_every_shard_and_keeps_the_time_limit() -> None:
     assert macos_and_physical_windows == ["1-of-2", "2-of-2"]
     assert unsharded == ["all"]
 
+    for operation in ("exclude", "include"):
+        expression = run["strategy"]["matrix"][operation]
+        assert "inputs.test_mode == 'full' && !inputs.physical_windows_gpu &&" in expression
+        assert "startsWith(inputs.runner, 'macos-')" in expression
+        assert expression.endswith(" || '[]') }}")
+    exclude = run["strategy"]["matrix"]["exclude"]
+    include = run["strategy"]["matrix"]["include"]
+    assert 'contains(fromJSON(inputs.python_versions), \'3.13\')' in include
+    assert json.loads(re.search(r"'(\[\{[^']*\}\])'", exclude)[1]) == [{"python-version": "3.13"}]
+    assert json.loads(re.search(r"'(\[\{[^']*\}\])'", include)[1]) == [
+        {"python-version": "3.13", "shard": f"{index}-of-4"} for index in range(1, 5)
+    ]
+
     full = next(step for step in run["steps"] if step.get("name") == "Run full default Python lane")
     assert "matrix.shard != 'all' && format('-p scripts.ci_pytest_shards" in full["run"]
     receipt = next(step for step in run["steps"] if step.get("name") == "Upload Python collection receipt")
