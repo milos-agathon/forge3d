@@ -301,7 +301,7 @@ jobs:
         env:
           FORGE3D_NO_BOOTSTRAP: '1'
         run: >-
-          python scripts/ci_pytest_lane.py --profile full -v --tb=short
+          python scripts/ci_pytest_lane.py --profile full -v --tb=short --maxfail=1
           --durations=30 -rs --junitxml=python-full-junit.xml
           ${{ steps.physical-test-routing.outputs.args }}
           ${{ steps.approved-nvidia-routing.outputs.args }}

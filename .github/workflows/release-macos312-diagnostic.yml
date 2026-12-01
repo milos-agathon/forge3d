@@ -1,8 +1,8 @@
-name: Release macOS Python 3.13 isolation proof
+name: Release macOS Python 3.12 failure diagnostic
 
 on:
   push:
-    branches: [release/1.53.0-macos313-proof]
+    branches: [release/1.53.0-macos312-diagnostic]
 
 permissions:
   contents: read
@@ -38,14 +38,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  candidate-macos-313:
-    name: Full hosted macOS Python 3.13 isolation proof
+  candidate-macos-312:
+    name: Full hosted macOS Python 3.12 failure diagnostic
     needs: [reuse]
     uses: ./.github/workflows/test-python-wheel.yml
     with:
       ref: ce9324910ab9f1666d7219816aac644f955cace4
       runner: macos-latest
-      python_versions: '["3.13"]'
+      python_versions: '["3.12"]'
       wheel_artifact: wheels-macos
       test_mode: full
       restore_lfs: true
