@@ -1,0 +1,51 @@
+name: Release macOS Python 3.13 isolation proof
+
+on:
+  push:
+    branches: [release/1.53.0-macos313-proof]
+
+permissions:
+  contents: read
+
+jobs:
+  reuse:
+    name: Restage candidate artifact ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: 15435472697
+            name: wheels-macos
+          - id: 15434221292
+            name: lfs-fixture-bundles
+          - id: 15434053683
+            name: vtpack-fixture-macOS-ce9324910ab9f1666d7219816aac644f955cace4
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46536399243
+          artifact-ids: ${{ matrix.id }}
+          path: candidate-artifact
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: candidate-artifact/
+          if-no-files-found: error
+          retention-days: 1
+
+  candidate-macos-313:
+    name: Full hosted macOS Python 3.13 isolation proof
+    needs: [reuse]
+    uses: ./.github/workflows/test-python-wheel.yml
+    with:
+      ref: ce9324910ab9f1666d7219816aac644f955cace4
+      runner: macos-latest
+      python_versions: '["3.13"]'
+      wheel_artifact: wheels-macos
+      test_mode: full
+      restore_lfs: true
+      prebuilt_vtpack: true
