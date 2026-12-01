@@ -1,8 +1,8 @@
-name: Release macOS Python 3.13 isolation proof
+name: Release macOS Python 3.13 crash diagnostic
 
 on:
   push:
-    branches: [release/1.53.0-macos313-proof]
+    branches: [release/1.53.0-macos313-crash-diagnostic]
 
 permissions:
   contents: read
@@ -39,7 +39,7 @@ jobs:
           retention-days: 1
 
   candidate-macos-313:
-    name: Full hosted macOS Python 3.13 isolation proof
+    name: Full hosted macOS Python 3.13 crash diagnostic
     needs: [reuse]
     uses: ./.github/workflows/test-python-wheel.yml
     with:

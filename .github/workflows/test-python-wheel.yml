@@ -56,23 +56,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ${{ fromJSON(inputs.python_versions) }}
-        # The unsharded runs reached 14% on hosted Linux, 56% on hosted macOS,
-        # and 84% on physical Windows before their existing job limits.
-        shard: >-
-          ${{ fromJSON(inputs.test_mode == 'full' &&
-            ((startsWith(inputs.runner, 'ubuntu-') && '["1-of-8","2-of-8","3-of-8","4-of-8","5-of-8","6-of-8","7-of-8","8-of-8"]') ||
-             ((inputs.physical_windows_gpu || startsWith(inputs.runner, 'macos-')) && '["1-of-2","2-of-2"]')) ||
-            '["all"]') }}
-        # CPython 3.13 on hosted macOS twice lost ordinary subprocesses late
-        # in a half-suite process. Keep each process shorter at the same coverage.
-        exclude: >-
-          ${{ fromJSON(inputs.test_mode == 'full' && !inputs.physical_windows_gpu &&
-            startsWith(inputs.runner, 'macos-') && '[{"python-version":"3.13"}]' || '[]') }}
-        include: >-
-          ${{ fromJSON(inputs.test_mode == 'full' && !inputs.physical_windows_gpu &&
-            startsWith(inputs.runner, 'macos-') && contains(fromJSON(inputs.python_versions), '3.13') &&
-            '[{"python-version":"3.13","shard":"1-of-4"},{"python-version":"3.13","shard":"2-of-4"},
-              {"python-version":"3.13","shard":"3-of-4"},{"python-version":"3.13","shard":"4-of-4"}]' || '[]') }}
+        shard: ["3-of-4"]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -301,12 +285,60 @@ jobs:
         env:
           FORGE3D_NO_BOOTSTRAP: '1'
         run: >-
-          python scripts/ci_pytest_lane.py --profile full -v --tb=short
+          python scripts/ci_pytest_lane.py --profile full -v --tb=short --maxfail=1
           --durations=30 -rs --junitxml=python-full-junit.xml
           ${{ steps.physical-test-routing.outputs.args }}
           ${{ steps.approved-nvidia-routing.outputs.args }}
           ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}
           ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0}', matrix.shard) || '' }}
+
+      - name: Record macOS Python crash frames
+        if: always() && runner.os == 'macOS'
+        shell: python
+        run: |
+          import json
+          from pathlib import Path
+
+          directory = Path.home() / "Library" / "Logs" / "DiagnosticReports"
+          paths = sorted(directory.glob("*.ips"))
+          found = False
+          for path in paths:
+              if not path.name.lower().startswith(("python", "git-", "forge3d-vtpack-")):
+                  continue
+              try:
+                  _, payload = path.read_text(encoding="utf-8").split("\n", 1)
+                  report = json.loads(payload)
+                  thread_index = report.get("faultingThread")
+                  threads = report.get("threads", [])
+                  frames = threads[thread_index]["frames"] if isinstance(thread_index, int) else []
+                  images = report.get("usedImages", [])
+                  stack = [
+                      {
+                          "image": images[frame["imageIndex"]].get("name"),
+                          "symbol": frame.get("symbol"),
+                          "offset": frame.get("imageOffset"),
+                      }
+                      for frame in frames
+                      if isinstance(frame.get("imageIndex"), int)
+                      and 0 <= frame["imageIndex"] < len(images)
+                  ]
+              except (OSError, ValueError, KeyError, IndexError) as error:
+                  print(f"{path.name}: crash record could not be decoded ({type(error).__name__})")
+                  continue
+              found = True
+              termination = report.get("termination", {})
+              print(json.dumps({
+                  "report": path.name,
+                  "process": report.get("procName"),
+                  "parent": report.get("parentProc"),
+                  "exception": report.get("exception", {}).get("type"),
+                  "signal": report.get("exception", {}).get("signal"),
+                  "termination_namespace": termination.get("namespace"),
+                  "termination_code": termination.get("code"),
+                  "frames": stack,
+              }))
+          if not found:
+              print("No matching macOS process crash report was available.")
 
       - name: Record full Python timings and explicit skips
         if: always() && inputs.test_mode == 'full'
