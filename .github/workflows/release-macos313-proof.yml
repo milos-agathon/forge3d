@@ -30,6 +30,7 @@ jobs:
           run-id: 46536399243
           artifact-ids: ${{ matrix.id }}
           path: candidate-artifact
+          merge-multiple: true
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
