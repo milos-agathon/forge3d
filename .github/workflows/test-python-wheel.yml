@@ -63,16 +63,6 @@ jobs:
             ((startsWith(inputs.runner, 'ubuntu-') && '["1-of-8","2-of-8","3-of-8","4-of-8","5-of-8","6-of-8","7-of-8","8-of-8"]') ||
              ((inputs.physical_windows_gpu || startsWith(inputs.runner, 'macos-')) && '["1-of-2","2-of-2"]')) ||
             '["all"]') }}
-        # CPython 3.13 on hosted macOS twice lost ordinary subprocesses late
-        # in a half-suite process. Keep each process shorter at the same coverage.
-        exclude: >-
-          ${{ fromJSON(inputs.test_mode == 'full' && !inputs.physical_windows_gpu &&
-            startsWith(inputs.runner, 'macos-') && '[{"python-version":"3.13"}]' || '[]') }}
-        include: >-
-          ${{ fromJSON(inputs.test_mode == 'full' && !inputs.physical_windows_gpu &&
-            startsWith(inputs.runner, 'macos-') && contains(fromJSON(inputs.python_versions), '3.13') &&
-            '[{"python-version":"3.13","shard":"1-of-4"},{"python-version":"3.13","shard":"2-of-4"},
-              {"python-version":"3.13","shard":"3-of-4"},{"python-version":"3.13","shard":"4-of-4"}]' || '[]') }}
     steps:
       - uses: actions/checkout@v4
         with:
