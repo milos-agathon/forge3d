@@ -8553,8 +8553,8 @@
     "review": "2026-11-20: shadow-only split of studio_branch_relief_lut for PR 4. The viewer.rs LUT and render-frame cast sites belong to the viewer PR and are intentionally omitted here. The two remaining files narrow bounded cascade-index ratios and the SHADOW_GRID_RES u32 constant; no absolute world coordinate is narrowed, and Anchor remains the sole production world-position narrowing owner.",
     "base_count": 1966,
     "base_digest": "dcfac38dbf42db4b4ee7e1d36777ab8e9f43c6694f113cbbcd043517b88ebf8c",
-    "result_count": 1967,
-    "result_digest": "5d250a6c93a32a764225bc6475864a0d5628b93f680045ebd1eab6183da4c775",
+    "result_count": 1966,
+    "result_digest": "014c37fa13397f5c7abe7f0abdbed6d64f107b6cba490c377c139281d82ddb25",
     "files": {
       "src/terrain/renderer/shadows/render.rs": {
         "base": [
@@ -8643,61 +8643,6 @@
             "as_f32",
             6,
             "light_view_proj: stored_light_view_proj, terrain_params: [terrain_spacing, height_exag, height_min, height_max], grid_params: [ SHADOW_GRID_RES as f32, if y_up { 1.0"
-          ]
-        ]
-      },
-      "src/terrain/renderer/shadows/setup.rs": {
-        "base": [
-          [
-            "src/terrain/renderer/shadows/setup.rs",
-            "prepare_shadow_setup_with_mode",
-            "as_f32",
-            1,
-            "let aspect = params.size_px.0 as f32 / params.size_px.1 as f32"
-          ],
-          [
-            "src/terrain/renderer/shadows/setup.rs",
-            "prepare_shadow_setup_with_mode",
-            "as_f32",
-            2,
-            "let aspect = params.size_px.0 as f32 / params.size_px.1 as f32"
-          ],
-          [
-            "src/terrain/renderer/shadows/setup.rs",
-            "prepare_shadow_setup_with_mode",
-            "as_f32",
-            3,
-            "let step = (shadow_far - last) / remaining.max(1) as f32"
-          ]
-        ],
-        "result": [
-          [
-            "src/terrain/renderer/shadows/setup.rs",
-            "prepare_shadow_setup_with_mode",
-            "as_f32",
-            1,
-            "let aspect = params.size_px.0 as f32 / params.size_px.1 as f32"
-          ],
-          [
-            "src/terrain/renderer/shadows/setup.rs",
-            "prepare_shadow_setup_with_mode",
-            "as_f32",
-            2,
-            "let aspect = params.size_px.0 as f32 / params.size_px.1 as f32"
-          ],
-          [
-            "src/terrain/renderer/shadows/setup.rs",
-            "prepare_shadow_setup_with_mode",
-            "as_f32",
-            3,
-            "let t = i as f32 / cascade_count as f32"
-          ],
-          [
-            "src/terrain/renderer/shadows/setup.rs",
-            "prepare_shadow_setup_with_mode",
-            "as_f32",
-            4,
-            "let t = i as f32 / cascade_count as f32"
           ]
         ]
       }

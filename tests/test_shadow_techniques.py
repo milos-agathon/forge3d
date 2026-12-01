@@ -1288,3 +1288,80 @@ def test_native_vsm_casts_shadow_moment_visibility_pcss_and_msm(
         assert mean_abs <= 0.01, (
             f"{mode} caster diverges from the receiver curve: MAE={mean_abs:.6f}"
         )
+
+
+@pytest.mark.skipif(
+    not terrain_rendering_available(),
+    reason="no terrain-safe GPU for the engine's render path",
+)
+def test_a_saddle_cell_caster_matches_the_visible_mesh(tmp_path):
+    """The caster must triangulate a cell the way the visible mesh does.
+
+    A checkerboard DEM makes every cell a saddle: corners
+    ``[[lo, hi], [hi, lo]]``. The visible mesh splits TL->BR, so its centre is
+    ``lo``; the caster used to split TR->BL, so its centre was ``hi``. Under a
+    near-vertical sun the drawn surface must stay lit — a caster that floats a
+    full relief above it shadows every cell instead.
+
+    Mesh mode is the path where the rasterizer has a real vertex surface, so
+    this is the camera mode that can distinguish the two triangulations.
+    """
+    import forge3d as f3d
+    from forge3d import terrain_demo as td
+    from forge3d.config import ShadowParams
+
+    from _terrain_runtime import _write_test_hdr
+
+    dem = np.zeros((64, 64), dtype=np.float32)
+    dem[::2, ::2] = 120.0
+    dem[1::2, 1::2] = 120.0
+    colormap = td._build_colormap((0.0, 120.0), colormap_name="terrain", heightmap=dem)
+    hdr = tmp_path / "sky.hdr"
+    _write_test_hdr(hdr)
+    renderer = f3d.TerrainRenderer(f3d.Session(window=False))
+    ibl = f3d.IBL.from_hdr(str(hdr), intensity=0.0)
+
+    def render(enabled: bool) -> np.ndarray:
+        params = td._build_params(
+            size=(256, 256),
+            render_scale=1.0,
+            terrain_span=4000.0,
+            msaa=1,
+            z_scale=1.0,
+            exposure=1.0,
+            domain=(0.0, 120.0),
+            colormap=colormap,
+            albedo_mode="material",
+            colormap_strength=0.5,
+            ibl_enabled=False,
+            light_azimuth_deg=0.0,
+            light_elevation_deg=89.0,
+            sun_intensity=5.0,
+            cam_radius=3000.0,
+            cam_phi_deg=90.0,
+            cam_theta_deg=35.0,
+            fov_y_deg=45.0,
+            camera_mode="mesh:zup:north:dem",
+            clip=(0.1, 8000.0),
+            shadow_config=ShadowParams(
+                enabled=enabled, technique="hard", map_size=2048, cascades=1
+            ),
+        )
+        frame = renderer.render_terrain_pbr_pom(
+            material_set=f3d.MaterialSet.terrain_default(),
+            env_maps=ibl,
+            params=params,
+            heightmap=dem,
+            target=None,
+        )
+        return np.asarray(frame.to_numpy())[..., :3].astype(np.float64)
+
+    without = render(False)
+    with_shadow = render(True)
+    changed = np.abs(without - with_shadow).sum(axis=2) > 8
+    mean_abs = float(np.abs(without - with_shadow).mean())
+
+    assert changed.mean() < 0.01, (
+        f"the saddle field shadowed itself over {changed.mean():.1%} of the frame"
+    )
+    assert mean_abs < 0.5, f"the saddle field darkened by {mean_abs:.2f} on average"

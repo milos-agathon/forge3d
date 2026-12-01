@@ -1438,10 +1438,10 @@ def test_terrain_shadow_relief_lut_is_reviewed_inventory_transition():
     record = _ledger_data()["terrain_shadow_relief_lut"]
     assert record["review"]
     files = record["files"]
-    assert set(files) == {
-        "src/terrain/renderer/shadows/render.rs",
-        "src/terrain/renderer/shadows/setup.rs",
-    }
+    # Only render.rs narrows anything: setup.rs keeps main's split arithmetic
+    # (the scale-relative split experiment is out of this PR), so it is back to
+    # its base inventory and is not part of this record.
+    assert set(files) == {"src/terrain/renderer/shadows/render.rs"}
     sites = _current_production_inventory()
     assert (len(sites), _inventory_digest(sites)) == (
         record["result_count"], record["result_digest"],
