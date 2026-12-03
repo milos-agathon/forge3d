@@ -91,9 +91,69 @@ jobs:
           print("Adapter:", forge3d.device_probe())
           PY
 
-      - name: Run the first failing C01 beauty case in a clean process
+      - name: Record native frame contents before C01 overlays
+        run: |
+          mkdir -p "$RUNNER_TEMP/forge3d-beauty-diagnostic"
+          cat > "$RUNNER_TEMP/forge3d-beauty-diagnostic/beauty_diagnostic.py" <<'PY'
+          import hashlib
+          import json
+
+          import pytest
+
+
+          @pytest.hookimpl(wrapper=True)
+          def pytest_runtest_call(item):
+              relevant = (
+                  "test_world_vectors_keep_offline_output_paths[accumulation]",
+                  "test_world_vectors_keep_offline_output_paths[hdr]",
+                  "test_building_beauty_is_independent_of_aov_route[offline-hdr]",
+              )
+              if item.name not in relevant or not item.nodeid.startswith("tests/test_c01_completion_gpu.py::"):
+                  return (yield)
+
+              import forge3d._forge3d as native
+              from forge3d import map_scene
+              import numpy as np
+
+              capture = item.config.pluginmanager.getplugin("capturemanager")
+              original = map_scene._render_terrain_renderer_result
+              render_count = 0
+
+              def record(recipe, heightmap, *args, **kwargs):
+                  nonlocal render_count
+                  render_count += 1
+                  result = original(recipe, heightmap, *args, **kwargs)
+                  observation = {
+                      "case": item.nodeid,
+                      "render": render_count,
+                      "layers": [type(layer).__name__ for layer in recipe.layers],
+                      "native_degradations": native.native_degradations(),
+                  }
+                  if result is not None:
+                      pixels = np.asarray(result.rgba)
+                      observation.update({
+                          "shape": pixels.shape,
+                          "nonzero_per_channel": np.count_nonzero(pixels, axis=(0, 1)).tolist(),
+                          "digest": hashlib.sha256(pixels.tobytes()).hexdigest(),
+                          "buildings": result.metadata.get("building_scatter_stats"),
+                      })
+                  with capture.global_and_fixture_disabled():
+                      print("C01 native frame:", json.dumps(observation), flush=True)
+                  return result
+
+              map_scene._render_terrain_renderer_result = record
+              try:
+                  return (yield)
+              finally:
+                  map_scene._render_terrain_renderer_result = original
+          PY
+          echo "PYTHONPATH=$RUNNER_TEMP/forge3d-beauty-diagnostic" >> "$GITHUB_ENV"
+
+      - name: Run the three consecutive C01 cases in a clean process
         run: >-
-          python -m pytest -v --tb=long -rs --junitxml=macos-beauty-isolated.xml
+          python -m pytest -v --tb=long -rs -p beauty_diagnostic --junitxml=macos-beauty-sequence.xml
+          'tests/test_c01_completion_gpu.py::test_world_vectors_keep_offline_output_paths[accumulation]'
+          'tests/test_c01_completion_gpu.py::test_world_vectors_keep_offline_output_paths[hdr]'
           'tests/test_c01_completion_gpu.py::test_building_beauty_is_independent_of_aov_route[offline-hdr]'
 
       - name: Run the original Python 3.12 shard until the first failure
@@ -101,6 +161,7 @@ jobs:
         run: >-
           python scripts/ci_pytest_lane.py --profile full -v --tb=long --maxfail=1
           --durations=30 -rs --junitxml=macos-shard-trace.xml
+          -p beauty_diagnostic
           --deselect=tests/test_cinema_solver.py
           --deselect=tests/test_mapscene_buildings.py
           --deselect=tests/test_mapscene_building_anchoring.py
