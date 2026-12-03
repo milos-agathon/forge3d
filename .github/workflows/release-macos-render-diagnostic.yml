@@ -1,0 +1,87 @@
+name: Release macOS render diagnostic
+
+on:
+  push:
+    branches: [codex/forge3d-1.53.0-macos-render-diagnostic]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  diagnose:
+    name: Diagnose two render tests on the release wheel
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      EXPECTED_SHA: '5d3ba76913f3dd919812de0f5cfc63cfb55bb5ec'
+      FORGE3D_NO_BOOTSTRAP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.EXPECTED_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.17'
+
+      - name: Download the wheel from the failing Full Acceptance run
+        uses: actions/download-artifact@v4
+        with:
+          name: wheels-macos
+          path: dist/
+          run-id: 47098478091
+          github-token: ${{ github.token }}
+
+      - name: Install and verify the exact release wheel
+        id: installed
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          sw_vers
+          uname -m
+          python scripts/install_compatible_wheel.py dist
+          python -m pip install pytest pyyaml numpy pillow mypy pyproj rasterio scipy shapely
+          python - <<'PY'
+          import importlib.metadata
+          import os
+          from pathlib import Path
+          import sys
+
+          import forge3d
+          import forge3d._forge3d as native
+
+          package = Path(forge3d.__file__).resolve()
+          extension = Path(native.__file__).resolve()
+          assert all(path.is_relative_to(Path(sys.prefix).resolve()) for path in (package, extension))
+          assert forge3d.__version__ == native.__version__ == importlib.metadata.version("forge3d") == "1.53.0"
+          assert os.environ["EXPECTED_SHA"].encode() in extension.read_bytes()
+          print("Python:", sys.version)
+          print("Package:", package)
+          print("Native extension:", extension)
+          print("Adapter:", forge3d.device_probe())
+          PY
+
+      - name: Capture the C01 terrain render traceback
+        run: >-
+          python -m pytest -vv --tb=long
+          tests/test_c01_owner_decisions.py::test_c01_triplanar_projection_follows_steep_surface_geometry
+          --junitxml=c01-diagnostic.xml
+
+      - name: Capture the OBLIQUA camera render traceback
+        if: always() && steps.installed.outcome == 'success'
+        run: >-
+          python -m pytest -vv --tb=long
+          tests/test_obliqua_camera.py::test_default_equivalent_pinhole_metadata_is_byte_exact
+          --junitxml=obliqua-diagnostic.xml
+
+      - name: Retain the diagnostic reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-render-diagnostic
+          path: |
+            c01-diagnostic.xml
+            obliqua-diagnostic.xml
+          if-no-files-found: warn
+          retention-days: 7
