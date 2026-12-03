@@ -91,7 +91,7 @@ jobs:
           print("Adapter:", forge3d.device_probe())
           PY
 
-      - name: Record native frame contents before C01 overlays
+      - name: Record native frames and the pixels eligible for C01 overlays
         run: |
           mkdir -p "$RUNNER_TEMP/forge3d-beauty-diagnostic"
           cat > "$RUNNER_TEMP/forge3d-beauty-diagnostic/beauty_diagnostic.py" <<'PY'
@@ -117,7 +117,41 @@ jobs:
 
               capture = item.config.pluginmanager.getplugin("capturemanager")
               original = map_scene._render_terrain_renderer_result
+              original_visibility = map_scene.frame_visibility
               render_count = 0
+
+              def emit(prefix, observation):
+                  with capture.global_and_fixture_disabled():
+                      print(prefix, json.dumps(observation), flush=True)
+
+              class AovObserver:
+                  def __init__(self, aov_frame):
+                      self.aov_frame = aov_frame
+
+                  def __getattr__(self, name):
+                      return getattr(self.aov_frame, name)
+
+                  def _visibility_depth(self):
+                      textures = self.aov_frame._visibility_depth()
+                      emit("C01 native visibility depth:", {
+                          "case": item.nodeid,
+                          "textures": [{
+                              "shape": depth.shape,
+                              "zero": int(np.count_nonzero(depth == 0)),
+                              "clear": int(np.count_nonzero(depth == 1)),
+                              "digest": hashlib.sha256(depth.tobytes()).hexdigest(),
+                          } for depth in textures],
+                      })
+                      return textures
+
+              def record_visibility(recipe, aov_frame):
+                  observed = AovObserver(aov_frame) if aov_frame is not None else None
+                  scene_depth, uv, terrain = original_visibility(recipe, observed)
+                  emit("C01 eligible terrain:", {
+                      "case": item.nodeid,
+                      "eligible_pixels": int(np.count_nonzero(terrain & np.isfinite(uv).all(axis=-1))),
+                  })
+                  return scene_depth, uv, terrain
 
               def record(recipe, heightmap, *args, **kwargs):
                   nonlocal render_count
@@ -137,21 +171,24 @@ jobs:
                           "digest": hashlib.sha256(pixels.tobytes()).hexdigest(),
                           "buildings": result.metadata.get("building_scatter_stats"),
                       })
-                  with capture.global_and_fixture_disabled():
-                      print("C01 native frame:", json.dumps(observation), flush=True)
+                  emit("C01 native frame:", observation)
                   return result
 
               map_scene._render_terrain_renderer_result = record
+              map_scene.frame_visibility = record_visibility
               try:
                   return (yield)
               finally:
                   map_scene._render_terrain_renderer_result = original
+                  map_scene.frame_visibility = original_visibility
           PY
           echo "PYTHONPATH=$RUNNER_TEMP/forge3d-beauty-diagnostic" >> "$GITHUB_ENV"
 
-      - name: Run the three consecutive C01 cases in a clean process
+      - name: Run the preceding native draw and Rust build before the three C01 cases
         run: >-
           python -m pytest -v --tb=long -rs -p beauty_diagnostic --junitxml=macos-beauty-sequence.xml
+          tests/test_astro_night_golden.py::test_night_frame_custom_aspects_preserve_the_moon_disc
+          tests/test_bidi_conformance.py::test_bidi_conformance
           'tests/test_c01_completion_gpu.py::test_world_vectors_keep_offline_output_paths[accumulation]'
           'tests/test_c01_completion_gpu.py::test_world_vectors_keep_offline_output_paths[hdr]'
           'tests/test_c01_completion_gpu.py::test_building_beauty_is_independent_of_aov_route[offline-hdr]'
