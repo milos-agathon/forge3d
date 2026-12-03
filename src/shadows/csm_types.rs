@@ -94,8 +94,13 @@ pub struct CsmUniforms {
     pub technique_reserved: [f32; 4],
     /// Cascade blend range (0.0 = no blend, 0.1 = 10% blend at boundaries)
     pub cascade_blend_range: f32,
+    /// World span of the terrain for the shadow lookup. 0 = the shader falls
+    /// back to `u_terrain.spacing_h_exag.x`, which is what mesh modes pack.
+    /// Screen mode packs a unit spacing into `u_terrain` but its caster and
+    /// ortho camera work in metres, so the receiver needs the real span here.
+    pub terrain_span: f32,
     /// Padding for std430 alignment (storage buffer) - must reach 864 bytes total
-    pub _padding2: [f32; 27], // Additional padding: 108 bytes to reach 864 total
+    pub _padding2: [f32; 26], // Additional padding: 104 bytes to reach 864 total
 }
 
 impl Default for CsmUniforms {
@@ -128,7 +133,8 @@ impl Default for CsmUniforms {
             technique_params: [0.0, 0.0, 0.0005, 1.0],
             technique_reserved: [0.0; 4],
             cascade_blend_range: 0.1,
-            _padding2: [0.0; 27],
+            terrain_span: 0.0,
+            _padding2: [0.0; 26],
         }
     }
 }

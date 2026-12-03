@@ -726,7 +726,10 @@ struct CsmUniforms {
     technique_reserved: vec4<f32>,     // 16 bytes, offset 736
     cascade_blend_range: f32,          // 4 bytes, offset 752
     // std430: 108 bytes padding to reach 864 total
-    _pad2a: f32,
+    // World span of the terrain for the shadow lookup (0 = use
+    // u_terrain.spacing_h_exag.x). Screen mode packs a unit spacing into
+    // u_terrain but the caster and the ortho camera work in metres.
+    terrain_span: f32,
     _pad2b: f32,
     _pad2c: f32,
     _pad2d: array<vec4<f32>, 6>,
@@ -1961,8 +1964,11 @@ fn normalize_for_shadow(world_pos: vec3<f32>, tex_coord: vec2<f32>) -> vec3<f32>
     // SCREEN MODE: the fullscreen triangle has no vertex surface, so the
     // bilinear height sample at this fragment's UV is the drawn surface.
     // Compute world XY from tex_coord (not from interpolated world_position!)
-    // This matches what the shadow depth shader does: world_xy = (uv - 0.5) * spacing
-    let world_xy = (tex_coord - vec2<f32>(0.5, 0.5)) * spacing;
+    // This matches what the shadow depth shader does: world_xy = (uv - 0.5) * span.
+    // `u_terrain` packs a unit spacing in screen mode, so the span the caster
+    // and the ortho camera used comes from the CSM uniforms.
+    let span = select(spacing, csm_uniforms.terrain_span, csm_uniforms.terrain_span > 0.0);
+    let world_xy = (tex_coord - vec2<f32>(0.5, 0.5)) * span;
 
     // Sample height directly from heightmap at this fragment's UV
     // This matches what the shadow depth shader does
@@ -1982,6 +1988,15 @@ fn normalize_for_shadow(world_pos: vec3<f32>, tex_coord: vec2<f32>) -> vec3<f32>
         vec3<f32>(world_xy.x, shadow_height, world_xy.y),
         camera_mode == 2u,
     );
+}
+
+/// The direct-sun factor production shading applies for this visibility.
+///
+/// `[SHADOW_MIN, 1]` floored at 0.30. The debug modes call this instead of
+/// re-deriving a factor: mode 32 used to show the IBL-softened 0.80 while
+/// production applied 0.30, so the diagnostic disagreed with the picture.
+fn direct_shadow_factor(shadow_visibility: f32) -> f32 {
+    return max(det_mix(SHADOW_MIN, 1.0, shadow_visibility), 0.30);
 }
 
 /// Calculate shadow visibility for terrain
@@ -5859,10 +5874,11 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
         return out;
     } else if (debug_mode == DBG_SHADOW_FACTOR) {
         // ── SPRINT 1 MODE 31: Shadow Factor ──
-        // Shows CSM shadow visibility as grayscale.
+        // Shows the raw CSM visibility as grayscale (the production direct
+        // factor is mode 32's input after `direct_shadow_factor`).
         // White = fully lit, Black = fully shadowed.
         // If ROI_A is too dark here, shadows are over-aggressive.
-        out.color = vec4<f32>(vec3<f32>(shadow_factor), 1.0);
+        out.color = vec4<f32>(vec3<f32>(shadow_visibility), 1.0);
         return out;
     } else if (debug_mode == DBG_PRE_TONEMAP) {
         // ── SPRINT 1 MODE 32: Pre-Tonemap Linear Color ──
@@ -5874,7 +5890,7 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
         let ambient_dbg = 0.18;
         let sun_peak_dbg = 0.42;
         let base_diff_dbg = ambient_dbg + det_barrier(det_barrier((sun_peak_dbg - ambient_dbg) * ndotl_dbg) * sun_int_dbg);
-        let ao_shadow_dbg = max(shadow_factor, 0.30) * max(occlusion, 0.65);
+        let ao_shadow_dbg = direct_shadow_factor(shadow_visibility) * max(occlusion, 0.65);
         let lit_dbg = base_diff_dbg * det_barrier(ao_shadow_dbg);
         let pre_tonemap = albedo * (det_barrier(lit_dbg) + AMBIENT_FLOOR * 0.35);
         let exposure_dbg = max(u_shading.light_params.w, 0.0);
@@ -6123,7 +6139,7 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
             // (`shadow_factor` above is the IBL-softened variant capped at
             // 0.8..1 by SHADOW_IBL_FACTOR; feeding it here capped cast shadows
             // at a 20% diffuse dip, which is why shadows were invisible.)
-            let shadow_clamped = max(det_mix(SHADOW_MIN, 1.0, shadow_visibility), 0.30);
+            let shadow_clamped = direct_shadow_factor(shadow_visibility);
 
             // Heightfield ray-traced sun visibility: modulates direct sun lighting
             // When sun_visibility disabled, texture is 1x1 white (1.0 = fully lit)

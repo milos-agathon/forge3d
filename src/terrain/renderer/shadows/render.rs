@@ -118,6 +118,10 @@ impl TerrainScene {
             (light_max.x - light_min.x) / self.csm_renderer.config.shadow_map_size as f32;
 
         self.csm_renderer.uniforms.light_direction = [light_dir.x, light_dir.y, light_dir.z, 0.0];
+        // Screen mode packs a unit spacing into u_terrain, but the caster and
+        // its ortho camera work in metres. Publish the span the caster used so
+        // the receiver's shadow lookup covers the same ground.
+        self.csm_renderer.uniforms.terrain_span = terrain_spacing;
         self.csm_renderer.uniforms.light_view = light_view.to_cols_array();
         self.csm_renderer.uniforms.cascade_count = cascade_count;
         self.csm_renderer.uniforms.pcf_kernel_size = self.csm_renderer.config.pcf_kernel_size;
@@ -144,6 +148,8 @@ impl TerrainScene {
         self.csm_renderer.upload_uniforms(&self.queue);
 
         const SHADOW_GRID_RES: u32 = 1024;
+        // `dem_grid` is the visible mesh's grid for every mesh mode. Screen
+        // mode has no vertex grid, so it keeps the fixed caster resolution.
         let grid_size = dem_grid.unwrap_or((SHADOW_GRID_RES, SHADOW_GRID_RES));
         let vertices_per_cascade = terrain_grid_vertex_count(grid_size)?;
 
@@ -201,19 +207,16 @@ impl TerrainScene {
                 // no frame translation belongs on the projection.
                 light_view_proj: stored_light_view_proj,
                 terrain_params: [terrain_spacing, height_exag, height_min, height_max],
+                // x/y are the caster grid, z is the second dimension (the DEM
+                // is not square), w is the vertical axis flag.
                 grid_params: [
-                    SHADOW_GRID_RES as f32,
+                    grid_size.0 as f32,
                     if y_up { 1.0 } else { 0.0 },
-                    0.0,
+                    grid_size.1 as f32,
                     0.0,
                 ],
                 height_curve,
             };
-            if dem_grid.is_some() {
-                // The shader uses the bound height texture for both grid dimensions.
-                shadow_uniforms.grid_params[0] = 0.0;
-            }
-
             let shadow_uniform_buffer = tracked_create_buffer_init(
                 self.device.as_ref(),
                 &wgpu::util::BufferInitDescriptor {
