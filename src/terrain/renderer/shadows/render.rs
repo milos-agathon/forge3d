@@ -202,7 +202,7 @@ impl TerrainScene {
         for cascade_idx in 0..cascade_count {
             let cascade = &self.csm_renderer.uniforms.cascades[cascade_idx as usize];
             let stored_light_view_proj = cascade.light_view_proj;
-            let mut shadow_uniforms = ShadowPassUniforms {
+            let shadow_uniforms = ShadowPassUniforms {
                 // The depth geometry is centred on zero in shader code now;
                 // no frame translation belongs on the projection.
                 light_view_proj: stored_light_view_proj,
