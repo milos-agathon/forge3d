@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   diagnose:
-    name: Diagnose two render tests on the release wheel
+    name: Trace the first failure in the original macOS shard
     runs-on: macos-latest
     timeout-minutes: 45
     env:
@@ -25,6 +25,35 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13.17'
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt
+
+      - name: Download shared LFS fixtures from Full Acceptance
+        uses: actions/download-artifact@v4
+        with:
+          name: lfs-fixture-bundles
+          path: lfs-fixture-bundles/
+          run-id: 47098478091
+          github-token: ${{ github.token }}
+
+      - name: Restore Python TIFF fixtures
+        run: python -m zipfile -e lfs-fixture-bundles/python-tiffs.zip .
+
+      - name: Download the exact VT-store fixture tool
+        uses: actions/download-artifact@v4
+        with:
+          name: vtpack-fixture-macOS-5d3ba76913f3dd919812de0f5cfc63cfb55bb5ec
+          path: ci-fixture-tools/
+          run-id: 47098478091
+          github-token: ${{ github.token }}
+
+      - name: Set the prebuilt VT-store fixture tool path
+        run: |
+          test -f ci-fixture-tools/forge3d-vtpack
+          chmod u+x ci-fixture-tools/forge3d-vtpack
+          echo "FORGE3D_TEST_VTPACK=$PWD/ci-fixture-tools/forge3d-vtpack" >> "$GITHUB_ENV"
 
       - name: Download the wheel from the failing Full Acceptance run
         uses: actions/download-artifact@v4
@@ -62,26 +91,31 @@ jobs:
           print("Adapter:", forge3d.device_probe())
           PY
 
-      - name: Capture the C01 terrain render traceback
+      - name: Run the original Python 3.13 shard until the first failure
         run: >-
-          python -m pytest -vv --tb=long
-          tests/test_c01_owner_decisions.py::test_c01_triplanar_projection_follows_steep_surface_geometry
-          --junitxml=c01-diagnostic.xml
-
-      - name: Capture the OBLIQUA camera render traceback
-        if: always() && steps.installed.outcome == 'success'
-        run: >-
-          python -m pytest -vv --tb=long
-          tests/test_obliqua_camera.py::test_default_equivalent_pinhole_metadata_is_byte_exact
-          --junitxml=obliqua-diagnostic.xml
+          python scripts/ci_pytest_lane.py --profile full -v --tb=long --maxfail=1
+          --durations=30 -rs --junitxml=macos-shard-trace.xml
+          --deselect=tests/test_cinema_solver.py
+          --deselect=tests/test_mapscene_buildings.py
+          --deselect=tests/test_mapscene_building_anchoring.py
+          --deselect=tests/test_mapscene_furniture.py
+          --deselect=tests/test_mapscene_render_png.py
+          --deselect=tests/test_mapscene_screen_space_settings.py
+          --deselect=tests/test_categoria_gpu.py
+          --deselect=tests/test_littera_surface_agreement.py
+          --deselect=tests/test_msdf_fidelity.py::test_physical_gpu_msdf_outline_fidelity
+          --deselect=tests/test_msdf_fidelity.py::test_physical_magnified_msdf_sharp_corner_ablation
+          --deselect=tests/test_c01_review_gpu.py::test_visible_ridge_classes_use_native_pixel_centre_cells
+          --deselect=tests/test_terrain_material_recipes_gpu.py
+          --deselect=tests/test_geospatial_materials_gpu.py
+          --deselect=tests/test_curved_labels.py::test_physical_mapscene_consumes_curved_arabic_plan_without_mutation
+          -p scripts.ci_pytest_shards --forge3d-hosted-shard=1-of-2
 
       - name: Retain the diagnostic reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: macos-render-diagnostic
-          path: |
-            c01-diagnostic.xml
-            obliqua-diagnostic.xml
+          path: macos-shard-trace.xml
           if-no-files-found: warn
           retention-days: 7
