@@ -112,12 +112,12 @@ jobs:
                   return (yield)
 
               import forge3d._forge3d as native
-              from forge3d import map_scene
+              from forge3d import _map_scene_projection, map_scene
               import numpy as np
 
               capture = item.config.pluginmanager.getplugin("capturemanager")
               original = map_scene._render_terrain_renderer_result
-              original_visibility = map_scene.frame_visibility
+              original_visibility = _map_scene_projection.frame_visibility
               render_count = 0
 
               def emit(prefix, observation):
@@ -175,12 +175,12 @@ jobs:
                   return result
 
               map_scene._render_terrain_renderer_result = record
-              map_scene.frame_visibility = record_visibility
+              _map_scene_projection.frame_visibility = record_visibility
               try:
                   return (yield)
               finally:
                   map_scene._render_terrain_renderer_result = original
-                  map_scene.frame_visibility = original_visibility
+                  _map_scene_projection.frame_visibility = original_visibility
           PY
           echo "PYTHONPATH=$RUNNER_TEMP/forge3d-beauty-diagnostic" >> "$GITHUB_ENV"
 
