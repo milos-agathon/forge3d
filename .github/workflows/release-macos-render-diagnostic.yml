@@ -91,10 +91,67 @@ jobs:
           print("Adapter:", forge3d.device_probe())
           PY
 
+      - name: Record wind-frame contents and native diagnostics
+        run: |
+          mkdir -p "$RUNNER_TEMP/forge3d-wind-diagnostic"
+          cat > "$RUNNER_TEMP/forge3d-wind-diagnostic/wind_diagnostic.py" <<'PY'
+          import hashlib
+          import json
+
+          import pytest
+
+
+          @pytest.hookimpl(wrapper=True)
+          def pytest_runtest_call(item):
+              target = "tests/test_c01_completion_gpu.py::test_shared_renderer_restores_fullscreen_wind_after_3d_depth_mode"
+              if item.nodeid != target:
+                  return (yield)
+
+              import forge3d._forge3d as native
+              import numpy as np
+              import test_tv22_scatter_wind as wind_tests
+
+              original = wind_tests._render_frame
+              previous = native.native_degradations()
+              print("Wind test prior native degradations:", json.dumps(previous), flush=True)
+
+              def record(renderer, materials, ibl, params, elevations, batches, time_seconds=0.0):
+                  nonlocal previous
+                  pixels = original(renderer, materials, ibl, params, elevations, batches, time_seconds)
+                  current = native.native_degradations()
+                  print("Wind render:", json.dumps({
+                      "camera": params.python_object.camera_mode,
+                      "time": time_seconds,
+                      "shape": pixels.shape,
+                      "dtype": str(pixels.dtype),
+                      "nonzero_per_channel": np.count_nonzero(pixels, axis=(0, 1)).tolist(),
+                      "digest": hashlib.sha256(pixels.tobytes()).hexdigest(),
+                      "scatter": renderer.get_scatter_stats(),
+                      "native_degradations": current if current != previous else [],
+                  }), flush=True)
+                  previous = current
+                  return pixels
+
+              wind_tests._render_frame = record
+              try:
+                  return (yield)
+              finally:
+                  wind_tests._render_frame = original
+          PY
+          echo "PYTHONPATH=$RUNNER_TEMP/forge3d-wind-diagnostic" >> "$GITHUB_ENV"
+
+      - name: Run the first failing wind test in a clean process
+        run: >-
+          python -m pytest -v --tb=long -rs -p wind_diagnostic
+          --junitxml=macos-wind-isolated.xml
+          tests/test_c01_completion_gpu.py::test_shared_renderer_restores_fullscreen_wind_after_3d_depth_mode
+
       - name: Run the original Python 3.13 shard until the first failure
+        if: ${{ !cancelled() && steps.installed.outcome == 'success' }}
         run: >-
           python scripts/ci_pytest_lane.py --profile full -v --tb=long --maxfail=1
           --durations=30 -rs --junitxml=macos-shard-trace.xml
+          -p wind_diagnostic
           --deselect=tests/test_cinema_solver.py
           --deselect=tests/test_mapscene_buildings.py
           --deselect=tests/test_mapscene_building_anchoring.py
@@ -116,6 +173,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: macos-render-diagnostic
-          path: macos-shard-trace.xml
+          path: macos-*.xml
           if-no-files-found: warn
           retention-days: 7
