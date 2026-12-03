@@ -19,6 +19,41 @@ def _medium() -> dict:
     return json.loads((FIXTURE / "medium.json").read_text(encoding="utf-8"))
 
 
+def test_shader_builder_bindings_reject_unreviewed_sources() -> None:
+    from scripts.nephele_shader_analyzer import _assignment, _balanced, _split_args
+    from scripts.nephele_shader_builders import builder_variants
+
+    root = Path(__file__).resolve().parents[1]
+    cases = (
+        (
+            "src/core/overlays.rs",
+            "create_labeled_shader_module(",
+            "&source",
+            "overlay_shader_source",
+            "overlay_shader_source(shared_depth, linear_light)?",
+            "unknown_overlay_source(shared_depth, linear_light)?",
+        ),
+        (
+            "src/path_tracing/hybrid_compute/render_terrain.rs",
+            'create_labeled_shader_module(device, "hybrid-pt-terrain-categorical-kernel"',
+            "source",
+            "hybrid_categorical_terrain",
+            "Some((albedo, &categorical_source))",
+            "Some((albedo, &unreviewed_source))",
+        ),
+    )
+    for relative, constructor, expression, key, production, control in cases:
+        path = root / relative
+        text = path.read_text(encoding="utf-8")
+        selected = ["executed builder output"]
+        sources = {key: selected}
+        for rust, expected in ((text, selected), (text.replace(production, control, 1), [])):
+            assert builder_variants(
+                expression, path, rust, rust.index(constructor),
+                _assignment, sources, _balanced, _split_args,
+            ) == expected
+
+
 def test_majorant_probe_covers_domain_and_never_undercuts_the_medium() -> None:
     medium = _medium()
     pairs = acceptance.majorant_probe(medium, count=200_000)

@@ -1,0 +1,225 @@
+name: Release macOS render diagnostic
+
+on:
+  push:
+    branches: [codex/forge3d-1.53.0-macos-render-diagnostic]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  diagnose:
+    name: Trace the first failure in the original macOS 3.12 shard
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      EXPECTED_SHA: '5d3ba76913f3dd919812de0f5cfc63cfb55bb5ec'
+      FORGE3D_NO_BOOTSTRAP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.EXPECTED_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt
+
+      - name: Download shared LFS fixtures from Full Acceptance
+        uses: actions/download-artifact@v4
+        with:
+          name: lfs-fixture-bundles
+          path: lfs-fixture-bundles/
+          run-id: 47098478091
+          github-token: ${{ github.token }}
+
+      - name: Restore Python TIFF fixtures
+        run: python -m zipfile -e lfs-fixture-bundles/python-tiffs.zip .
+
+      - name: Download the exact VT-store fixture tool
+        uses: actions/download-artifact@v4
+        with:
+          name: vtpack-fixture-macOS-5d3ba76913f3dd919812de0f5cfc63cfb55bb5ec
+          path: ci-fixture-tools/
+          run-id: 47098478091
+          github-token: ${{ github.token }}
+
+      - name: Set the prebuilt VT-store fixture tool path
+        run: |
+          test -f ci-fixture-tools/forge3d-vtpack
+          chmod u+x ci-fixture-tools/forge3d-vtpack
+          echo "FORGE3D_TEST_VTPACK=$PWD/ci-fixture-tools/forge3d-vtpack" >> "$GITHUB_ENV"
+
+      - name: Download the wheel from the failing Full Acceptance run
+        uses: actions/download-artifact@v4
+        with:
+          name: wheels-macos
+          path: dist/
+          run-id: 47098478091
+          github-token: ${{ github.token }}
+
+      - name: Install and verify the exact release wheel
+        id: installed
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          sw_vers
+          uname -m
+          python scripts/install_compatible_wheel.py dist
+          python -m pip install pytest pyyaml numpy pillow mypy pyproj rasterio scipy shapely
+          python - <<'PY'
+          import importlib.metadata
+          import os
+          from pathlib import Path
+          import sys
+
+          import forge3d
+          import forge3d._forge3d as native
+
+          package = Path(forge3d.__file__).resolve()
+          extension = Path(native.__file__).resolve()
+          assert all(path.is_relative_to(Path(sys.prefix).resolve()) for path in (package, extension))
+          assert forge3d.__version__ == native.__version__ == importlib.metadata.version("forge3d") == "1.53.0"
+          assert os.environ["EXPECTED_SHA"].encode() in extension.read_bytes()
+          print("Python:", sys.version)
+          print("Package:", package)
+          print("Native extension:", extension)
+          print("Adapter:", forge3d.device_probe())
+          PY
+
+      - name: Record native frames and the pixels eligible for C01 overlays
+        run: |
+          mkdir -p "$RUNNER_TEMP/forge3d-beauty-diagnostic"
+          cat > "$RUNNER_TEMP/forge3d-beauty-diagnostic/beauty_diagnostic.py" <<'PY'
+          import hashlib
+          import json
+
+          import pytest
+
+
+          @pytest.hookimpl(wrapper=True)
+          def pytest_runtest_call(item):
+              relevant = (
+                  "test_world_vectors_keep_offline_output_paths[accumulation]",
+                  "test_world_vectors_keep_offline_output_paths[hdr]",
+                  "test_building_beauty_is_independent_of_aov_route[offline-hdr]",
+              )
+              if item.name not in relevant or not item.nodeid.startswith("tests/test_c01_completion_gpu.py::"):
+                  return (yield)
+
+              import forge3d._forge3d as native
+              from forge3d import _map_scene_projection, map_scene
+              import numpy as np
+
+              capture = item.config.pluginmanager.getplugin("capturemanager")
+              original = map_scene._render_terrain_renderer_result
+              original_visibility = _map_scene_projection.frame_visibility
+              render_count = 0
+
+              def emit(prefix, observation):
+                  with capture.global_and_fixture_disabled():
+                      print(prefix, json.dumps(observation), flush=True)
+
+              class AovObserver:
+                  def __init__(self, aov_frame):
+                      self.aov_frame = aov_frame
+
+                  def __getattr__(self, name):
+                      return getattr(self.aov_frame, name)
+
+                  def _visibility_depth(self):
+                      textures = self.aov_frame._visibility_depth()
+                      emit("C01 native visibility depth:", {
+                          "case": item.nodeid,
+                          "textures": [{
+                              "shape": depth.shape,
+                              "zero": int(np.count_nonzero(depth == 0)),
+                              "clear": int(np.count_nonzero(depth == 1)),
+                              "digest": hashlib.sha256(depth.tobytes()).hexdigest(),
+                          } for depth in textures],
+                      })
+                      return textures
+
+              def record_visibility(recipe, aov_frame):
+                  observed = AovObserver(aov_frame) if aov_frame is not None else None
+                  scene_depth, uv, terrain = original_visibility(recipe, observed)
+                  emit("C01 eligible terrain:", {
+                      "case": item.nodeid,
+                      "eligible_pixels": int(np.count_nonzero(terrain & np.isfinite(uv).all(axis=-1))),
+                  })
+                  return scene_depth, uv, terrain
+
+              def record(recipe, heightmap, *args, **kwargs):
+                  nonlocal render_count
+                  render_count += 1
+                  result = original(recipe, heightmap, *args, **kwargs)
+                  observation = {
+                      "case": item.nodeid,
+                      "render": render_count,
+                      "layers": [type(layer).__name__ for layer in recipe.layers],
+                      "native_degradations": native.native_degradations(),
+                  }
+                  if result is not None:
+                      pixels = np.asarray(result.rgba)
+                      observation.update({
+                          "shape": pixels.shape,
+                          "nonzero_per_channel": np.count_nonzero(pixels, axis=(0, 1)).tolist(),
+                          "digest": hashlib.sha256(pixels.tobytes()).hexdigest(),
+                          "buildings": result.metadata.get("building_scatter_stats"),
+                      })
+                  emit("C01 native frame:", observation)
+                  return result
+
+              map_scene._render_terrain_renderer_result = record
+              _map_scene_projection.frame_visibility = record_visibility
+              try:
+                  return (yield)
+              finally:
+                  map_scene._render_terrain_renderer_result = original
+                  _map_scene_projection.frame_visibility = original_visibility
+          PY
+          echo "PYTHONPATH=$RUNNER_TEMP/forge3d-beauty-diagnostic" >> "$GITHUB_ENV"
+
+      - name: Run the preceding native draw and Rust build before the three C01 cases
+        run: >-
+          python -m pytest -v --tb=long -rs -p beauty_diagnostic --junitxml=macos-beauty-sequence.xml
+          tests/test_astro_night_golden.py::test_night_frame_custom_aspects_preserve_the_moon_disc
+          tests/test_bidi_conformance.py::test_bidi_conformance
+          'tests/test_c01_completion_gpu.py::test_world_vectors_keep_offline_output_paths[accumulation]'
+          'tests/test_c01_completion_gpu.py::test_world_vectors_keep_offline_output_paths[hdr]'
+          'tests/test_c01_completion_gpu.py::test_building_beauty_is_independent_of_aov_route[offline-hdr]'
+
+      - name: Run the original Python 3.12 shard until the first failure
+        if: ${{ !cancelled() && steps.installed.outcome == 'success' }}
+        run: >-
+          python scripts/ci_pytest_lane.py --profile full -v --tb=long --maxfail=1
+          --durations=30 -rs --junitxml=macos-shard-trace.xml
+          -p beauty_diagnostic
+          --deselect=tests/test_cinema_solver.py
+          --deselect=tests/test_mapscene_buildings.py
+          --deselect=tests/test_mapscene_building_anchoring.py
+          --deselect=tests/test_mapscene_furniture.py
+          --deselect=tests/test_mapscene_render_png.py
+          --deselect=tests/test_mapscene_screen_space_settings.py
+          --deselect=tests/test_categoria_gpu.py
+          --deselect=tests/test_littera_surface_agreement.py
+          --deselect=tests/test_msdf_fidelity.py::test_physical_gpu_msdf_outline_fidelity
+          --deselect=tests/test_msdf_fidelity.py::test_physical_magnified_msdf_sharp_corner_ablation
+          --deselect=tests/test_c01_review_gpu.py::test_visible_ridge_classes_use_native_pixel_centre_cells
+          --deselect=tests/test_terrain_material_recipes_gpu.py
+          --deselect=tests/test_geospatial_materials_gpu.py
+          --deselect=tests/test_curved_labels.py::test_physical_mapscene_consumes_curved_arabic_plan_without_mutation
+          -p scripts.ci_pytest_shards --forge3d-hosted-shard=2-of-2
+
+      - name: Retain the diagnostic reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-render-diagnostic
+          path: macos-*.xml
+          if-no-files-found: warn
+          retention-days: 7
