@@ -107,8 +107,11 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32) -> VertexOutput {
     let z_scale = u_shadow.terrain_params.y;
     let height_min = u_shadow.terrain_params.z;
     let height_max = u_shadow.terrain_params.w;
-    var grid_res = vec2<u32>(u32(u_shadow.grid_params.x));
-    if (u_shadow.grid_params.x == 0.0) {
+    // x/y are the caster grid the terrain renderer passes (the visible mesh's
+    // own grid in every mesh mode); z carries the second dimension so a
+    // non-square DEM keeps its aspect. A zero grid falls back to the texture.
+    var grid_res = vec2<u32>(u32(u_shadow.grid_params.x), u32(u_shadow.grid_params.z));
+    if (grid_res.x < 2u || grid_res.y < 2u) {
         grid_res = max(textureDimensions(height_tex, 0), vec2<u32>(2u));
     }
     

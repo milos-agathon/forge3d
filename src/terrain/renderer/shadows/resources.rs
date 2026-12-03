@@ -43,7 +43,8 @@ impl TerrainScene {
             technique_params: [0.0; 4],
             technique_reserved: [0.0; 4],
             cascade_blend_range: 0.0,
-            _padding2: [0.0; 27],
+            terrain_span: 0.0,
+            _padding2: [0.0; 26],
         };
         let csm_uniform_buffer = tracked_create_buffer_init(
             device,
