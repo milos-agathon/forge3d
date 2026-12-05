@@ -10,24 +10,25 @@ permissions:
 
 jobs:
   replay:
-    name: Python 3.11 shard ${{ matrix.shard }} with first failure traceback
+    name: Python 3.13 shard ${{ matrix.shard }} with first failure traceback
     runs-on: macos-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [1-of-2, 1-of-4, 3-of-4]
+        shard: [1-of-4]
     env:
+      PYTHONNOUSERSITE: '1'
       FORGE3D_NO_BOOTSTRAP: '1'
       FORGE3D_TEST_INSTALLED_WHEEL: '1'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 8f18ce7f27d492f248fc62c1817dcd6640e205b3
+          ref: 8ccf11e30d8fd04b80a762b74c751dfd192333c7
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.13'
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: rustfmt
@@ -35,26 +36,26 @@ jobs:
         with:
           name: wheels-macos
           path: candidate-artifacts/wheels-macos
-          run-id: 47533932080
+          run-id: 47546249927
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@v4
         with:
           name: lfs-fixture-bundles
           path: candidate-artifacts/lfs-fixture-bundles
-          run-id: 47533932080
+          run-id: 47546249927
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@v4
         with:
-          name: vtpack-fixture-macOS-8f18ce7f27d492f248fc62c1817dcd6640e205b3
-          path: candidate-artifacts/vtpack-fixture-macOS-8f18ce7f27d492f248fc62c1817dcd6640e205b3
-          run-id: 47533932080
+          name: vtpack-fixture-macOS-8ccf11e30d8fd04b80a762b74c751dfd192333c7
+          path: candidate-artifacts/vtpack-fixture-macOS-8ccf11e30d8fd04b80a762b74c751dfd192333c7
+          run-id: 47546249927
           github-token: ${{ github.token }}
       - name: Install exact candidate wheel and restore accepted fixtures
         run: |
           python scripts/install_compatible_wheel.py candidate-artifacts/wheels-macos
           python -m pip install pytest pyyaml numpy pillow mypy pyproj rasterio scipy shapely
           python -m zipfile -e candidate-artifacts/lfs-fixture-bundles/python-tiffs.zip .
-          vtpack="$PWD/candidate-artifacts/vtpack-fixture-macOS-8f18ce7f27d492f248fc62c1817dcd6640e205b3/forge3d-vtpack"
+          vtpack="$PWD/candidate-artifacts/vtpack-fixture-macOS-8ccf11e30d8fd04b80a762b74c751dfd192333c7/forge3d-vtpack"
           chmod +x "$vtpack"
           printf 'FORGE3D_TEST_VTPACK=%s\n' "$vtpack" >> "$GITHUB_ENV"
       - name: Replay the full collection with immediate tracebacks
