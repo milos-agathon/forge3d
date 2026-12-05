@@ -28,7 +28,10 @@ impl TerrainScene {
             technique_params: csm.technique_params,
             technique_reserved: csm.technique_reserved,
             cascade_blend_range: csm.cascade_blend_range,
-            _padding2: [0.0; 27],
+            // The fragment shader reads this copy, so the span the depth pass
+            // recorded has to travel with it.
+            terrain_span: csm.terrain_span,
+            _padding2: [0.0; 26],
         };
 
         let terrain_csm_buffer = tracked_create_buffer_init(

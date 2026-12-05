@@ -8547,5 +8547,112 @@
         ]
       }
     }
+  },
+  "terrain_shadow_relief_lut": {
+    "branch_commit": "98040910",
+    "review": "2026-11-20: shadow-only split of studio_branch_relief_lut for PR 4. The viewer.rs LUT and render-frame cast sites belong to the viewer PR and are intentionally omitted here. The two remaining files narrow bounded cascade-index ratios and the SHADOW_GRID_RES u32 constant; no absolute world coordinate is narrowed, and Anchor remains the sole production world-position narrowing owner.",
+    "base_count": 1966,
+    "base_digest": "dcfac38dbf42db4b4ee7e1d36777ab8e9f43c6694f113cbbcd043517b88ebf8c",
+    "result_count": 1967,
+    "result_digest": "7b360edb8690c1d699ce5c11791b19a6315f717dde3e935294b64aa6306d62aa",
+    "files": {
+      "src/terrain/renderer/shadows/render.rs": {
+        "base": [
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        1,
+                        "let step = (far_plane - near_plane) / cascade_count as f32"
+              ],
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        2,
+                        "fallback.push((near_plane + step * i as f32).min(far_plane))"
+              ],
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        3,
+                        "let texel_size = (light_max.x - light_min.x) / self.csm_renderer.config.shadow_map_size as f32"
+              ],
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        4,
+                        "self.csm_renderer.uniforms.shadow_map_size = self.csm_renderer.config.shadow_map_size as f32"
+              ],
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        5,
+                        "let terrain_width = heightmap_width.max(heightmap_height).max(1) as f32"
+              ],
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        6,
+                        "height_exag }, height_min, height_max, ], grid_params: [ SHADOW_GRID_RES as f32, if y_up { 1.0"
+              ]
+    ],
+        "result": [
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        1,
+                        "let step = (far_plane - near_plane) / cascade_count as f32"
+              ],
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        2,
+                        "fallback.push((near_plane + step * i as f32).min(far_plane))"
+              ],
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        3,
+                        "let texel_size = (light_max.x - light_min.x) / self.csm_renderer.config.shadow_map_size as f32"
+              ],
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        4,
+                        "self.csm_renderer.uniforms.shadow_map_size = self.csm_renderer.config.shadow_map_size as f32"
+              ],
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        5,
+                        "let terrain_width = heightmap_width.max(heightmap_height).max(1) as f32"
+              ],
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        6,
+                        "light_view_proj: stored_light_view_proj, terrain_params: [terrain_spacing, height_exag, height_min, height_max], grid_params: [ grid_size.0 as f32, if y_up { 1.0"
+              ],
+              [
+                        "src/terrain/renderer/shadows/render.rs",
+                        "<module>",
+                        "as_f32",
+                        7,
+                        "0.0 }, grid_size.1 as f32, 0.0, ], height_curve,"
+              ]
+    ]
+      }
+    }
   }
 }

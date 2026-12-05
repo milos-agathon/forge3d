@@ -726,7 +726,10 @@ struct CsmUniforms {
     technique_reserved: vec4<f32>,     // 16 bytes, offset 736
     cascade_blend_range: f32,          // 4 bytes, offset 752
     // std430: 108 bytes padding to reach 864 total
-    _pad2a: f32,
+    // World span of the terrain for the shadow lookup (0 = use
+    // u_terrain.spacing_h_exag.x). Screen mode packs a unit spacing into
+    // u_terrain but the caster and the ortho camera work in metres.
+    terrain_span: f32,
     _pad2b: f32,
     _pad2c: f32,
     _pad2d: array<vec4<f32>, 6>,
@@ -1928,17 +1931,44 @@ fn sample_shadow_pcf_terrain(
 /// Shadow maps use normalized heights [0, h_exag] to match XY scale [-0.5, 0.5]
 /// This function computes shadow-normalized position from tex_coord (not interpolated world_pos)
 /// CRITICAL: The main shader uses a fullscreen triangle (3 vertices) where interpolated
-/// world_position is INCORRECT at most fragments. We must compute both XY and Z from tex_coord.
-fn normalize_for_shadow(tex_coord: vec2<f32>) -> vec3<f32> {
+/// world_position is INCORRECT at most fragments. Screen mode must compute both XY
+/// and Z from tex_coord. Mesh mode has a real vertex surface, so the fragment's
+/// interpolated world_position is the surface the rasterizer drew — and the one
+/// the shadow caster must agree with.
+///
+/// The heightmap bilinear sample is a *different* surface inside a cell: the
+/// visible mesh is two triangles split along one diagonal, the caster along the
+/// other, and bilinear interpolation is neither. On a saddle cell
+/// (corners `[[0, 800], [800, 0]]`) the cell centre is 0 m on the mesh, 800 m on
+/// the old caster and 400 m at the bilinear receiver — a mismatch the metre slab
+/// scales to the full relief. Mesh receivers therefore use their own surface.
+fn normalize_for_shadow(world_pos: vec3<f32>, tex_coord: vec2<f32>) -> vec3<f32> {
+    let camera_mode = u32(u_terrain.camera_mode_params.x);
+    let h_exag = u_terrain.spacing_h_exag.z;
+    if (camera_mode != 0u) {
+        // MESH MODE: the interpolated vertex position is the visible surface.
+        // The shadow slab is centred on zero for Z-up and absolute for Y-up,
+        // exactly as `terrain_shadow_depth.wgsl::vs_shadow` builds it.
+        let h_center = det_barrier((u_shading.clamp0.x + u_shading.clamp0.y) * 0.5);
+        return select(
+            vec3<f32>(world_pos.x, world_pos.y, world_pos.z - det_barrier(h_center * h_exag)),
+            world_pos,
+            camera_mode == 2u,
+        );
+    }
     let h_min = u_shading.clamp0.x;
     let h_max = u_shading.clamp0.y;
-    let h_exag = u_terrain.spacing_h_exag.z;
     let spacing = u_terrain.spacing_h_exag.x;
     let h_range = max(h_max - h_min, 1e-6);
 
+    // SCREEN MODE: the fullscreen triangle has no vertex surface, so the
+    // bilinear height sample at this fragment's UV is the drawn surface.
     // Compute world XY from tex_coord (not from interpolated world_position!)
-    // This matches what the shadow depth shader does: world_xy = (uv - 0.5) * spacing
-    let world_xy = (tex_coord - vec2<f32>(0.5, 0.5)) * spacing;
+    // This matches what the shadow depth shader does: world_xy = (uv - 0.5) * span.
+    // `u_terrain` packs a unit spacing in screen mode, so the span the caster
+    // and the ortho camera used comes from the CSM uniforms.
+    let span = select(spacing, csm_uniforms.terrain_span, csm_uniforms.terrain_span > 0.0);
+    let world_xy = (tex_coord - vec2<f32>(0.5, 0.5)) * span;
 
     // Sample height directly from heightmap at this fragment's UV
     // This matches what the shadow depth shader does
@@ -1946,17 +1976,27 @@ fn normalize_for_shadow(tex_coord: vec2<f32>) -> vec3<f32> {
     let h_norm = clamp(det_div(h_raw - h_min, h_range), 0.0, 1.0);
 
     // Apply height curve (must match shadow depth shader)
-    let h_curved = apply_height_curve01(h_norm);
+    let h_curved = det_barrier(apply_height_curve01(h_norm));
 
-    // Compute shadow-normalized Z (matches shadow depth shader: world_z = h_curved * h_exag)
-    let shadow_z = h_curved * h_exag;
-    
+    // Mesh shadow slab: metre relief centred on zero, matching
+    // terrain_shadow_depth.wgsl (never the 1-metre z_scale compression the
+    // mesh clip position uses — sun rays exit it after metres of travel).
+    let shadow_z = det_barrier((h_curved - 0.5) * h_range) * h_exag;
     let shadow_height = det_fma(h_curved, h_max - h_min, h_min) * h_exag;
     return select(
         vec3<f32>(world_xy.x, world_xy.y, shadow_z),
         vec3<f32>(world_xy.x, shadow_height, world_xy.y),
-        u_terrain.camera_mode_params.x == 2.0,
+        camera_mode == 2u,
     );
+}
+
+/// The direct-sun factor production shading applies for this visibility.
+///
+/// `[SHADOW_MIN, 1]` floored at 0.30. The debug modes call this instead of
+/// re-deriving a factor: mode 32 used to show the IBL-softened 0.80 while
+/// production applied 0.30, so the diagnostic disagreed with the picture.
+fn direct_shadow_factor(shadow_visibility: f32) -> f32 {
+    return max(det_mix(SHADOW_MIN, 1.0, shadow_visibility), 0.30);
 }
 
 /// Calculate shadow visibility for terrain
@@ -1969,9 +2009,10 @@ fn calculate_shadow_terrain(world_pos: vec3<f32>, normal: vec3<f32>, view_depth:
     // Select appropriate cascade
     let cascade_idx = select_cascade_terrain(view_depth);
 
-    // Normalize world position for shadow lookup (match shadow map's normalized heights)
-    // Compute from tex_coord since world_pos is incorrectly interpolated for fullscreen triangle
-    let shadow_pos = normalize_for_shadow(tex_coord);
+    // Normalize world position for shadow lookup (match shadow map's normalized heights).
+    // Mesh receivers use the interpolated vertex surface; screen mode reconstructs
+    // from tex_coord because its fullscreen triangle has no vertex surface.
+    let shadow_pos = normalize_for_shadow(world_pos, tex_coord);
 
     // Sample shadow with PCF for current cascade
     var shadow_factor = sample_shadow_pcf_terrain(shadow_pos, normal, cascade_idx);
@@ -2024,7 +2065,7 @@ fn debug_shadow_with_vis(
     }
 
     let cascade_idx = select_cascade_terrain(view_depth);
-    let shadow_pos = normalize_for_shadow(tex_coord);
+    let shadow_pos = normalize_for_shadow(world_pos, tex_coord);
     let shadow_vis = sample_shadow_pcf_terrain(shadow_pos, normal, cascade_idx);
     let cascade_color = get_cascade_debug_color(cascade_idx);
 
@@ -5833,10 +5874,11 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
         return out;
     } else if (debug_mode == DBG_SHADOW_FACTOR) {
         // ── SPRINT 1 MODE 31: Shadow Factor ──
-        // Shows CSM shadow visibility as grayscale.
+        // Shows the raw CSM visibility as grayscale (the production direct
+        // factor is mode 32's input after `direct_shadow_factor`).
         // White = fully lit, Black = fully shadowed.
         // If ROI_A is too dark here, shadows are over-aggressive.
-        out.color = vec4<f32>(vec3<f32>(shadow_factor), 1.0);
+        out.color = vec4<f32>(vec3<f32>(shadow_visibility), 1.0);
         return out;
     } else if (debug_mode == DBG_PRE_TONEMAP) {
         // ── SPRINT 1 MODE 32: Pre-Tonemap Linear Color ──
@@ -5848,7 +5890,7 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
         let ambient_dbg = 0.18;
         let sun_peak_dbg = 0.42;
         let base_diff_dbg = ambient_dbg + det_barrier(det_barrier((sun_peak_dbg - ambient_dbg) * ndotl_dbg) * sun_int_dbg);
-        let ao_shadow_dbg = max(shadow_factor, 0.30) * max(occlusion, 0.65);
+        let ao_shadow_dbg = direct_shadow_factor(shadow_visibility) * max(occlusion, 0.65);
         let lit_dbg = base_diff_dbg * det_barrier(ao_shadow_dbg);
         let pre_tonemap = albedo * (det_barrier(lit_dbg) + AMBIENT_FLOOR * 0.35);
         let exposure_dbg = max(u_shading.light_params.w, 0.0);
@@ -6091,9 +6133,13 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
             // Also apply POM occlusion with same clamp
             ao_clamped = det_barrier(ao_clamped) * max(occlusion, 0.65);
 
-            // P2-S3: Shadow factor clamped to [0.30, 1.0]
-            // Use the already-mapped shadow value from CSM
-            let shadow_clamped = max(shadow_factor, 0.30);
+            // P2-S3: Shadow factor clamped to [0.30, 1.0].
+            // The raw CSM visibility drives the direct diffuse term — mapped to
+            // [SHADOW_MIN, 1] and floored at 0.30 as this clamp documents.
+            // (`shadow_factor` above is the IBL-softened variant capped at
+            // 0.8..1 by SHADOW_IBL_FACTOR; feeding it here capped cast shadows
+            // at a 20% diffuse dip, which is why shadows were invisible.)
+            let shadow_clamped = direct_shadow_factor(shadow_visibility);
 
             // Heightfield ray-traced sun visibility: modulates direct sun lighting
             // When sun_visibility disabled, texture is 1x1 white (1.0 = fully lit)
@@ -6211,7 +6257,7 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
         let cascade_idx_dbg = 0u;  // Force cascade 0
 
         // Get shadow UV coordinates and NDC using normalized position
-        let shadow_pos_dbg = normalize_for_shadow(input.tex_coord);
+        let shadow_pos_dbg = normalize_for_shadow(input.world_position, input.tex_coord);
         let cascade_dbg = csm_uniforms.cascades[cascade_idx_dbg];
         let light_space_pos_dbg = det_mat4_mul_vec4(cascade_dbg.light_view_proj, vec4<f32>(shadow_pos_dbg, 1.0));
         let ndc_dbg = det_div3(light_space_pos_dbg.xyz, vec3<f32>(light_space_pos_dbg.w));

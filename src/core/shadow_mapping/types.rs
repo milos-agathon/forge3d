@@ -166,6 +166,7 @@ mod layout_lock_tests {
                 "technique_params" => std::mem::offset_of!(CsmUniforms, technique_params),
                 "technique_reserved" => std::mem::offset_of!(CsmUniforms, technique_reserved),
                 "cascade_blend_range" => std::mem::offset_of!(CsmUniforms, cascade_blend_range),
+                "terrain_span" => std::mem::offset_of!(CsmUniforms, terrain_span),
                 other => panic!("WGSL CsmUniforms field `{other}` has no Rust counterpart"),
             }
         }

@@ -47,7 +47,10 @@ struct CsmUniforms {
     technique_params: vec4<f32>,
     technique_reserved: vec4<f32>,  // Reserved for future use
     cascade_blend_range: f32,       // Cascade blend range (0.0 = no blend, 0.1 = 10% blend)
-    _pad2a: f32,
+    // World span of the terrain for the shadow lookup (0 = use
+    // u_terrain.spacing_h_exag.x). Screen mode packs a unit spacing into
+    // u_terrain but the caster and the ortho camera work in metres.
+    terrain_span: f32,
     _pad2b: f32,
     _pad2c: f32,
     _pad2d: array<vec4<f32>, 6>,
