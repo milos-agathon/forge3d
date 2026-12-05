@@ -6,6 +6,17 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [1.53.1]
+
+### Fixed
+
+- ALPHA preserves faint terrain drapes and overlays through GPU upload and display encoding. Categorical colour remains visible below the class ownership threshold. [#346](https://github.com/milos-agathon/forge3d/pull/346)
+- Tiled terrain posters recover from GPU device loss and restart the interrupted tile. [#340](https://github.com/milos-agathon/forge3d/pull/340)
+
+### Performance
+
+- Terrain relighting reuses the coarse ambient occlusion texture while the effective elevation samples stay the same. [#350](https://github.com/milos-agathon/forge3d/pull/350)
+
 ## [1.53.0]
 
 ### Added
