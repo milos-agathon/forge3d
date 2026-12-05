@@ -932,7 +932,7 @@ def test_required_physical_python_receipt_rejects_missing_groups_and_skips(tmp_p
         verify_required_cases(report)
 
 
-def test_full_python_requires_every_shard_and_keeps_the_time_limit() -> None:
+def test_full_python_requires_every_shard_and_keeps_the_time_limit(tmp_path, monkeypatch) -> None:
     import json
 
     jobs = _workflow_data("test-python-wheel.yml")["jobs"]
@@ -950,12 +950,35 @@ def test_full_python_requires_every_shard_and_keeps_the_time_limit() -> None:
     assert linux == [f"{index}-of-8" for index in range(1, 9)]
     assert macos_and_physical_windows == ["1-of-2", "2-of-2"]
     assert unsharded == ["all"]
+    macos_part = run["strategy"]["matrix"]["macos-part"]
+    assert "inputs.test_mode == 'full' && !inputs.physical_windows_gpu" in macos_part
+    assert "startsWith(inputs.runner, 'macos-')" in macos_part
+    assert [json.loads(value) for value in re.findall(r"'(\[[^']*\])'", macos_part)] == [[1, 2], [0]]
+
+    resolve = next(step for step in run["steps"] if step.get("id") == "python-shard")
+    output = tmp_path / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    for shard, part, expected in (
+        ("1-of-2", "1", "1-of-4"),
+        ("2-of-2", "1", "2-of-4"),
+        ("1-of-2", "2", "3-of-4"),
+        ("2-of-2", "2", "4-of-4"),
+        ("2-of-2", "0", "2-of-2"),
+        ("8-of-8", "0", "8-of-8"),
+    ):
+        monkeypatch.setenv("PYTHON_SHARD", shard)
+        monkeypatch.setenv("MACOS_PART", part)
+        output.write_text("", encoding="utf-8")
+        exec(resolve["run"], {})
+        assert output.read_text(encoding="utf-8") == f"shard={expected}\n"
 
     full = next(step for step in run["steps"] if step.get("name") == "Run full default Python lane")
     assert "matrix.shard != 'all' && format('-p scripts.ci_pytest_shards" in full["run"]
+    assert "steps.python-shard.outputs.shard" in full["run"]
     receipt = next(step for step in run["steps"] if step.get("name") == "Upload Python collection receipt")
     assert receipt["with"]["path"] == "python-full-shard.json"
     assert receipt["with"]["if-no-files-found"] == "error"
+    assert "steps.python-shard.outputs.shard" in receipt["with"]["name"]
     verify = jobs["verify-hosted-full-shards"]
     assert verify["if"] == (
         "inputs.test_mode == 'full' && "

@@ -44,7 +44,7 @@ permissions:
 
 jobs:
   test:
-    name: Python ${{ inputs.test_mode }} (${{ inputs.physical_windows_gpu && 'Windows NVIDIA Vulkan' || inputs.runner }}, ${{ matrix.python-version }})${{ matrix.shard != 'all' && format(' {0}', matrix.shard) || '' }}
+    name: Python ${{ inputs.test_mode }} (${{ inputs.physical_windows_gpu && 'Windows NVIDIA Vulkan' || inputs.runner }}, ${{ matrix.python-version }})${{ matrix.shard != 'all' && format(' {0}', matrix.shard) || '' }}${{ matrix.macos-part != 0 && format(' part {0}', matrix.macos-part) || '' }}
     runs-on: ${{ inputs.physical_windows_gpu && fromJSON('["self-hosted", "Windows", "X64", "forge3d-gpu", "gpu-nvidia"]') || inputs.runner }}
     # Physical full runs include the 600-frame TESSELLA test (34m23s measured).
     # Reuse TESSELLA's 90-minute physical allowance; hosted runs use the owner-approved 45-minute allowance.
@@ -63,6 +63,11 @@ jobs:
             ((startsWith(inputs.runner, 'ubuntu-') && '["1-of-8","2-of-8","3-of-8","4-of-8","5-of-8","6-of-8","7-of-8","8-of-8"]') ||
              ((inputs.physical_windows_gpu || startsWith(inputs.runner, 'macos-')) && '["1-of-2","2-of-2"]')) ||
             '["all"]') }}
+        # Half-suite Metal processes failed OBLIQUA renders that passed in the
+        # corresponding quarter-suite processes on the same wheel.
+        macos-part: >-
+          ${{ fromJSON(inputs.test_mode == 'full' && !inputs.physical_windows_gpu &&
+            startsWith(inputs.runner, 'macos-') && '[1,2]' || '[0]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -286,6 +291,25 @@ jobs:
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
               print(reason, file=summary)
 
+      - name: Resolve full Python shard
+        id: python-shard
+        if: inputs.test_mode == 'full' && matrix.shard != 'all'
+        shell: python
+        env:
+          PYTHON_SHARD: ${{ matrix.shard }}
+          MACOS_PART: ${{ matrix.macos-part }}
+        run: |
+          import os
+          from pathlib import Path
+
+          shard = os.environ["PYTHON_SHARD"]
+          part = int(os.environ["MACOS_PART"])
+          if part:
+              index, count = map(int, shard.split("-of-"))
+              shard = f"{index + (part - 1) * count}-of-{count * 2}"
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"shard={shard}", file=output)
+
       - name: Run full default Python lane
         if: inputs.test_mode == 'full'
         env:
@@ -296,7 +320,7 @@ jobs:
           ${{ steps.physical-test-routing.outputs.args }}
           ${{ steps.approved-nvidia-routing.outputs.args }}
           ${{ runner.os != 'macOS' && '--deselect=tests/test_raster_styles_gpu.py' || '' }}
-          ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0}', matrix.shard) || '' }}
+          ${{ matrix.shard != 'all' && format('-p scripts.ci_pytest_shards --forge3d-hosted-shard={0}', steps.python-shard.outputs.shard) || '' }}
 
       - name: Record full Python timings and explicit skips
         if: always() && inputs.test_mode == 'full'
@@ -306,7 +330,7 @@ jobs:
         if: always() && inputs.test_mode == 'full'
         uses: actions/upload-artifact@v4
         with:
-          name: python-full-${{ runner.os }}-${{ matrix.python-version }}${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}
+          name: python-full-${{ runner.os }}-${{ matrix.python-version }}${{ matrix.shard != 'all' && format('-{0}', steps.python-shard.outputs.shard) || '' }}
           path: python-full-junit.xml
           if-no-files-found: warn
           retention-days: 1
@@ -315,7 +339,7 @@ jobs:
         if: always() && inputs.test_mode == 'full' && matrix.shard != 'all'
         uses: actions/upload-artifact@v4
         with:
-          name: python-full-${{ runner.os }}-${{ matrix.python-version }}-${{ matrix.shard }}-collection
+          name: python-full-${{ runner.os }}-${{ matrix.python-version }}-${{ steps.python-shard.outputs.shard }}-collection
           path: python-full-shard.json
           if-no-files-found: error
           retention-days: 1
