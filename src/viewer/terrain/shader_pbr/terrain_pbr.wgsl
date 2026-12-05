@@ -865,9 +865,11 @@ fn terrain_fragment(in: VertexOutput) -> TerrainFragment {
     }
     let overlay_rgb = select(overlay.rgb, rgba_straight_rgb(overlay), overlay_is_premultiplied);
     let overlay_alpha = overlay.a * overlay_opacity;
-    let alpha_cutoff = select(0.01, 0.0, overlay_is_premultiplied && !categorical_enabled);
-    let solid_background = overlay_enabled && solid_surface && overlay_alpha <= alpha_cutoff;
-    let visible_class = overlay_enabled && overlay_alpha > alpha_cutoff && class_index != 0u;
+    // The class-ID visibility threshold is part of the exported ownership
+    // contract. Linear-light color uses all positive coverage independently.
+    let color_cutoff = select(0.01, 0.0, overlay_is_premultiplied);
+    let solid_background = overlay_enabled && solid_surface && overlay_alpha <= color_cutoff;
+    let visible_class = overlay_enabled && overlay_alpha > 0.01 && class_index != 0u;
     
     // When solid=false and overlay is enabled, discard fragments where overlay alpha is low
     // This hides the base surface outside the region of interest (like rayshader solid=FALSE)
@@ -877,7 +879,7 @@ fn terrain_fragment(in: VertexOutput) -> TerrainFragment {
         discard;
     }
     
-    let preserve_overlay_active = overlay_enabled && overlay_preserve_colors && overlay_alpha > alpha_cutoff;
+    let preserve_overlay_active = overlay_enabled && overlay_preserve_colors && overlay_alpha > color_cutoff;
 
     if overlay_is_premultiplied {
         if overlay_enabled && !overlay_preserve_colors && overlay_alpha > 0.0 {
@@ -998,6 +1000,7 @@ fn terrain_fragment(in: VertexOutput) -> TerrainFragment {
     }
 
     let linear_hdr_output = u.lens_params.w > 0.5;
+    let preserve_class_display = preserve_overlay_active && class_index != 0u && !linear_hdr_output;
     if preserve_overlay_active {
         let preserve_linear = preserve_overlay_lighting(
             color,
@@ -1020,7 +1023,7 @@ fn terrain_fragment(in: VertexOutput) -> TerrainFragment {
             }
             // Preserve the selected display palette after scene shading, as
             // for legacy categorical snapshots. HDR still receives lit paint.
-            if visible_class && !linear_hdr_output {
+            if preserve_class_display {
                 color = base;
             } else {
                 color = rgba_over_opaque(paint, overlay_alpha, base);
@@ -1092,7 +1095,7 @@ fn terrain_fragment(in: VertexOutput) -> TerrainFragment {
         color = u.background.rgb;
     }
 
-    if visible_class && overlay_preserve_colors && !linear_hdr_output {
+    if preserve_class_display {
         let alpha = clamp(overlay_alpha, 0.0, 1.0);
         if overlay_is_premultiplied {
             color = rgba_over_opaque(overlay_rgb, alpha, color);
