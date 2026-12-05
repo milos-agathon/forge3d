@@ -115,7 +115,7 @@ impl TerrainScene {
                     resource: wgpu::BindingResource::TextureView(
                         self.ao_debug_view
                             .as_ref()
-                            .or(self.coarse_ao_view.as_ref())
+                            .or(self.coarse_ao_view())
                             .unwrap_or(&self.ao_debug_fallback_view),
                     ),
                 },
