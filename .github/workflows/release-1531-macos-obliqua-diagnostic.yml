@@ -1,0 +1,67 @@
+name: Diagnose Forge3D 1.53.1 OBLIQUA on macOS
+
+on:
+  push:
+    branches: [release/1.53.1-macos-obliqua-diagnostic]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  render:
+    name: OBLIQUA (${{ matrix.build }})
+    runs-on: macos-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: candidate
+            source: 8f18ce7f27d492f248fc62c1817dcd6640e205b3
+            version: 1.53.1
+          - build: published
+            source: 5d3ba76913f3dd919812de0f5cfc63cfb55bb5ec
+            version: 1.53.0
+    env:
+      FORGE3D_NO_BOOTSTRAP: '1'
+      FORGE3D_TEST_INSTALLED_WHEEL: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.source }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        if: matrix.build == 'candidate'
+        with:
+          name: wheels-macos
+          path: dist/
+          run-id: 47533932080
+          github-token: ${{ github.token }}
+      - name: Install candidate wheel
+        if: matrix.build == 'candidate'
+        run: python scripts/install_compatible_wheel.py dist
+      - name: Install released wheel
+        if: matrix.build == 'published'
+        run: >-
+          python -m pip install --only-binary=:all: forge3d==1.53.0
+      - name: Install the test dependencies
+        run: python -m pip install pytest numpy pillow
+      - name: Verify the selected wheel and adapter
+        env:
+          EXPECTED_VERSION: ${{ matrix.version }}
+        run: |
+          python - <<'PY'
+          import os
+          import forge3d
+          assert forge3d.__version__ == os.environ["EXPECTED_VERSION"]
+          print(forge3d.__version__, forge3d.__file__, forge3d.device_probe())
+          PY
+      - name: Run the first failed render in isolation
+        run: |
+          python -m pytest -x -vv --tb=long -s \
+            tests/test_obliqua_albedo.py::test_albedo_certificate_inputs_are_recorded \
+            tests/test_obliqua_camera.py::test_pinhole_tile_is_byte_exact_full_frame_crop
