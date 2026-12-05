@@ -531,7 +531,7 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
     from . import map_scene as ms
     from ._map_scene_render import _ring_contains
     from ._native import get_native_module
-    from ._rgba_composite import RgbaLayer, to_linear_premultiplied, to_srgb8
+    from ._rgba_composite import RgbaLayer, display_result, display_working_layer, to_linear_premultiplied
     layers = [layer for layer in projected_recipe.layers if isinstance(layer, ms.VectorOverlay)]
     if not layers:
         return base, False
@@ -542,7 +542,7 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
     original = base
 
     def finish(image):
-        return to_srgb8(image).data if linear_light else image
+        return display_result(image, original) if linear_light else image
 
     def write_swatch(rows, cols, rgba):
         if linear_light:
@@ -554,12 +554,13 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
             paint_mask[rows, cols] = True
 
     # Depth and UV remain covered by the ledger for the compositor's lifetime.
+    float_buffers = 1 if isinstance(base, RgbaLayer) else 2
     reservation = get_native_module()._reserve_label_depth_host_allocation(
-        width * height * (4 + 8 + (2 * 4 * np.dtype(np.float64).itemsize if linear_light else 0)),
+        width * height * (4 + 8 + (float_buffers * 4 * np.dtype(np.float64).itemsize if linear_light else 0)),
         'mapscene.vector_visibility')
     try:
         if linear_light:
-            base = to_linear_premultiplied(RgbaLayer(base, "srgb", "straight"))
+            base = display_working_layer(base)
         registered_projector = registered_depth = registered_uv = None
         composited = False
         for layer in layers:
@@ -609,7 +610,7 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
                     # Exact paint owns a binary coverage threshold and a
                     # declared display swatch. It does not blend colors.
                     painted, drawn = ms._composite_native_vector_layers(
-                        np.zeros_like(original), one_recipe, linear_light=False,
+                        np.zeros(original.shape, dtype=np.uint8), one_recipe, linear_light=False,
                     )
                 else:
                     painted, drawn = ms._composite_native_vector_layers(np.zeros_like(base) if exact else base, one_recipe)
