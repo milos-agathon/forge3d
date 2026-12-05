@@ -24,10 +24,11 @@ fn material_map_image(
 
 fn premultiplied_drape_texels(bytes: &[u8], max_dimension: u32) -> Result<(u32, u32, &[u8])> {
     let (header, texels) = bytes
-        .split_at_checked(8)
+        .split_first_chunk::<8>()
         .ok_or_else(|| anyhow!("Missing RGBA16F drape dimensions"))?;
-    let width = u32::from_le_bytes(header[..4].try_into().unwrap());
-    let height = u32::from_le_bytes(header[4..].try_into().unwrap());
+    let [w0, w1, w2, w3, h0, h1, h2, h3] = *header;
+    let width = u32::from_le_bytes([w0, w1, w2, w3]);
+    let height = u32::from_le_bytes([h0, h1, h2, h3]);
     if width == 0 || height == 0 || width > max_dimension || height > max_dimension {
         return Err(anyhow!("Invalid RGBA16F drape dimensions {width}x{height}"));
     }
