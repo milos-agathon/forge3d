@@ -1401,6 +1401,15 @@ jobs:
           python scripts/terrain_ci_probe.py --mode terrain --require-nvidia-vulkan --json "$env:FORGE3D_EXPECTED_ADAPTER_PROBE"
           exit $LASTEXITCODE
 
+      - name: Run approved physical-only Python render cases
+        shell: pwsh
+        env:
+          WGPU_BACKENDS: vulkan
+        run: |
+          $dir = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR "required-physical-python"
+          python -m scripts.ci_required_nvidia_python --artifact-dir "$dir"
+          exit $LASTEXITCODE
+
       # Run before the visual-golden catalog: SUTURA remains executable even
       # when an independently governed pixel golden or certificate is stale.
       - name: Run SUTURA MapScene integrity gate

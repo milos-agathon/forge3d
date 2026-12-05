@@ -32,7 +32,7 @@ from ._map_scene_common import (
 from ._map_scene_compiler import _FrozenLabelPlans, _SceneCompiler
 from ._rgba_composite import (
     CompositingMode, RgbaLayer, fade_composited_srgb8, over, over_srgb8, resize,
-    to_linear_premultiplied, to_srgb8, validate_compositing_mode,
+    display_result, display_working_layer, to_linear_premultiplied, to_srgb8, validate_compositing_mode,
 )
 from ._material_preparation import material_preparation_context, scoped_material_preparation
 from ._map_scene_labels import (
@@ -3806,9 +3806,9 @@ def _composite_native_point_cloud_layers(base: Any, recipe: "SceneRecipe") -> tu
         source = np.asarray(overlay)
         if source.shape != base.shape or source.dtype != np.float32:
             raise RuntimeError("linear native point-cloud compositor must return float32 RGBA")
-        backdrop = to_linear_premultiplied(RgbaLayer(base, "srgb", "straight"))
+        backdrop = display_working_layer(base)
         layer = to_linear_premultiplied(RgbaLayer(source, "linear", "straight"))
-        rgba = to_srgb8(over(layer, backdrop)).data
+        rgba = display_result(over(layer, backdrop), base)
     else:
         rgba = _alpha_composite_rgba(base, overlay)
     return rgba, True, metadata
@@ -4198,9 +4198,8 @@ def _composite_native_label_layers(
     import numpy as np
 
     height, width = base.shape[:2]
-    composited = np.ascontiguousarray(base, dtype=np.uint8)
-    working = (to_linear_premultiplied(RgbaLayer(composited, "srgb", "straight"))
-               if linear_light else None)
+    composited = base if linear_light else np.ascontiguousarray(base, dtype=np.uint8)
+    working = display_working_layer(base) if linear_light else None
     rendered_any = False
     required = ("set_raster_overlay", "set_native_text_atlas", "enable_native_text",
                 "add_native_text_rect_uv_halo", "render_rgba")
@@ -4217,7 +4216,7 @@ def _composite_native_label_layers(
             native_scene = (scene_cls(int(width), int(height)) if scene_factory is None else
                             scene_factory(scene_cls, int(width), int(height)))
         if not all(hasattr(native_scene, name) for name in required):
-            return composited, rendered_any
+            break
         if hasattr(native_scene, "disable_terrain"):
             native_scene.disable_terrain()
         if working is None:
@@ -4247,7 +4246,7 @@ def _composite_native_label_layers(
             composited = opaque if batch["alpha"] >= 1.0 else _fade_label_run(composited, opaque, batch["alpha"])
         rendered_any = True
     if working is not None and rendered_any:
-        composited = to_srgb8(working).data
+        composited = display_result(working, base)
     return composited, rendered_any
 
 
@@ -5081,7 +5080,8 @@ def _composite_native_building_layers(base: Any, recipe: "SceneRecipe") -> tuple
     if mesh_rgba.ndim != 3 or mesh_rgba.shape[2] != 4:
         raise RuntimeError("MapScene native building compositor returned an invalid RGBA image")
 
-    out = np.ascontiguousarray(base, dtype=np.uint8).copy()
+    working = display_working_layer(base) if _uses_linear_compositing(recipe) else None
+    out = working.data.copy() if working is not None else np.ascontiguousarray(base, dtype=np.uint8).copy()
     shadow_mesh = _native_building_projected_shadow_mesh(batches, light_dir)
     if shadow_mesh is not None:
         shadow_positions, shadow_indices, shadow_normals = shadow_mesh
@@ -5105,10 +5105,8 @@ def _composite_native_building_layers(base: Any, recipe: "SceneRecipe") -> tuple
             shadow_mask = np.where(shadow_rgb_max > 8.0, shadow_rgb_max / 255.0, 0.0).clip(0.0, 1.0)
             if np.any(shadow_mask > 0.01):
                 transmittance = 1.0 - 0.34 * shadow_mask[..., None]
-                if _uses_linear_compositing(recipe):
-                    working = to_linear_premultiplied(RgbaLayer(out, "srgb", "straight"))
-                    working.data[..., :3] *= transmittance
-                    out = to_srgb8(working).data
+                if working is not None:
+                    out[..., :3] *= transmittance
                 else:
                     rgb = out[..., :3].astype(np.float32)
                     rgb *= transmittance
@@ -5117,8 +5115,9 @@ def _composite_native_building_layers(base: Any, recipe: "SceneRecipe") -> tuple
     mesh_rgb = mesh_rgba[..., :3].astype(np.uint8, copy=False)
     mesh_mask = np.any(mesh_rgb > 8, axis=2)
     if np.any(mesh_mask):
-        out[mesh_mask, :3] = mesh_rgb[mesh_mask]
-        out[mesh_mask, 3] = 255
+        mesh_pixels = mesh_rgba[mesh_mask].astype(np.uint8)
+        mesh_pixels[:, 3] = 255
+        out[mesh_mask] = display_working_layer(mesh_pixels).data if working is not None else mesh_pixels
     metadata = {
         "building_backend": "native_instanced_mesh",
         "building_batch_count": len(batches),
@@ -5126,6 +5125,8 @@ def _composite_native_building_layers(base: Any, recipe: "SceneRecipe") -> tuple
         "building_roof_types": roof_types,
         "building_shadow_model": "projected_native_shadow_mesh",
     }
+    if working is not None:
+        out = display_result(RgbaLayer(out, "linear", "premultiplied"), base)
     return out, True, metadata
 
 
@@ -5187,9 +5188,9 @@ def _composite_textured_landmark_layers(base: Any, recipe: "SceneRecipe") -> tup
 
     import numpy as np
 
-    out = np.ascontiguousarray(base, dtype=np.uint8).copy()
-    working = to_linear_premultiplied(RgbaLayer(out, "srgb", "straight")) if _uses_linear_compositing(recipe) else None
-    height, width = out.shape[:2]
+    working = display_working_layer(base) if _uses_linear_compositing(recipe) else None
+    out = None if working is not None else np.ascontiguousarray(base, dtype=np.uint8).copy()
+    height, width = base.shape[:2]
     rendered = 0
     material_count = 0
     primitive_count = 0
@@ -5239,7 +5240,7 @@ def _composite_textured_landmark_layers(base: Any, recipe: "SceneRecipe") -> tup
     if rendered == 0:
         return base, False, {}
     if working is not None:
-        out = to_srgb8(working).data
+        out = display_result(working, base)
     return out, True, {
         "gltf_textured_backend": "mapscene_textured_landmark",
         "gltf_textured_layer_count": rendered,
@@ -5574,78 +5575,101 @@ def _render_native_offscreen_result(
         base = _mapscene_paint_protected_surface(base, recipe, visibility, result.metadata, protected_mask)
     # Remember declared paint before any later display compositing can cover it.
     paint_rgba = base.copy()
-    native_buildings = result.metadata.get("building_backend") == "terrain_scatter_instanced_mesh"
-    building_metadata: dict[str, Any] = {}
-    if not native_buildings:
-        base, native_buildings, building_metadata = _composite_native_building_layers(base, recipe)
-    base, textured_landmarks, textured_metadata = _composite_textured_landmark_layers(base, recipe)
-    from ._map_scene_projection import composite_protected_buildings
-    building_paint_mask = np.zeros_like(protected_mask)
-    base = composite_protected_buildings(base, result.aov_frame, result.metadata,
-                                        paint_mask=building_paint_mask)
-    paint_rgba[building_paint_mask] = base[building_paint_mask]
-    protected_mask |= building_paint_mask
-    base, native_labels = _composite_native_label_layers(base, recipe, plans)
-    precise_vector_blend_mode = "linear_light" if _uses_linear_compositing(recipe) else "legacy"
-    if vector_recipe is recipe:
-        if recipe.output.precise_vector_blend_mode == "linear_light":
-            precise_vector_blend_mode = "linear_light"
-            base, native_vectors = _composite_native_vector_layers(base, vector_recipe, linear_light=True)
-        else:
-            base, native_vectors = _composite_native_vector_layers(base, vector_recipe)
-    else:
-        from ._map_scene_projection import composite_projected_vectors
-        vector_paint_mask = np.zeros_like(protected_mask)
-        base, native_vectors = composite_projected_vectors(base, vector_recipe, recipe, visibility=visibility,
-                                                          paint_mask=vector_paint_mask)
-        paint_rgba[vector_paint_mask] = base[vector_paint_mask]
-        protected_mask |= vector_paint_mask
-    base, native_point_clouds, point_tile_metadata = _composite_native_point_cloud_layers(base, recipe)
-    blocks = _native_composite_blocks(
-        recipe,
-        native_labels=native_labels,
-        native_vectors=native_vectors,
-        native_buildings=native_buildings,
-        native_point_clouds=native_point_clouds,
-        plans=plans,
-    )
-    if blocks:
-        raise MapSceneNativeUnavailable(blocks)
+    display_allocation = None
+    if _uses_linear_compositing(recipe):
+        from ._native import get_native_module
 
-    composited = base
-    # Map furniture (graticule, scale bar, north arrow, title) draws over
-    # everything, matching the old compositor's final step.
-    _compose_furniture(composited, recipe)
-    metadata = dict(result.metadata)
-    if native_buildings:
-        metadata.update(building_metadata)
-    if textured_landmarks:
-        metadata.update(textured_metadata)
-    if native_point_clouds:
-        metadata.update(point_tile_metadata)
-    # Only declared exact paint has a display-swatch encoding. All other
-    # pixels retain the native HDR radiance, including screen effects.
-    # Labels, ordinary vectors, point clouds and furniture can cover paint.
-    # Encode a swatch only when the final RGBA still equals that saved paint.
-    hdr_overlay_mask = _mapscene_exact_hdr_mask(composited, paint_rgba, protected_mask, metadata, result.hdr_frame)
-    vector_layers = [layer for layer in vector_recipe.layers if isinstance(layer, VectorOverlay)]
-    if vector_layers and any(
-        _vector_layer_requires_precise_raster(layer) for layer in vector_layers
-    ):
-        metadata["vector_backend"] = "python_precise_raster"
-        if native_vectors:
-            metadata["precise_vector_blend_mode"] = precise_vector_blend_mode
-    elif native_vectors:
-        metadata["vector_backend"] = "native_oit"
-    return _MapSceneNativeRenderResult(
-        rgba=composited,
-        aov_frame=result.aov_frame,
-        hdr_frame=result.hdr_frame,
-        hdr_overlay_mask=hdr_overlay_mask,
-        metadata=metadata,
-        source_map=result.source_map,
-        contributing_tiles=result.contributing_tiles,
-    )
+        display_allocation = get_native_module()._reserve_label_depth_host_allocation(
+            base.size * np.dtype(np.float64).itemsize, "mapscene.display_composite",
+        )
+    try:
+        if display_allocation is not None:
+            base = display_working_layer(base)
+        native_buildings = result.metadata.get("building_backend") == "terrain_scatter_instanced_mesh"
+        building_metadata: dict[str, Any] = {}
+        if not native_buildings:
+            base, native_buildings, building_metadata = _composite_native_building_layers(base, recipe)
+        base, textured_landmarks, textured_metadata = _composite_textured_landmark_layers(base, recipe)
+        from ._map_scene_projection import composite_protected_buildings
+        building_paint_mask = np.zeros_like(protected_mask)
+        composite_protected_buildings(paint_rgba, result.aov_frame, result.metadata,
+                                     paint_mask=building_paint_mask)
+        if building_paint_mask.any():
+            swatches = paint_rgba[building_paint_mask]
+            if isinstance(base, RgbaLayer):
+                base.data[building_paint_mask] = display_working_layer(swatches).data
+            else:
+                base[building_paint_mask] = swatches
+        protected_mask |= building_paint_mask
+        base, native_labels = _composite_native_label_layers(base, recipe, plans)
+        precise_vector_blend_mode = "linear_light" if _uses_linear_compositing(recipe) else "legacy"
+        if vector_recipe is recipe:
+            if recipe.output.precise_vector_blend_mode == "linear_light":
+                precise_vector_blend_mode = "linear_light"
+                base, native_vectors = _composite_native_vector_layers(base, vector_recipe, linear_light=True)
+            else:
+                base, native_vectors = _composite_native_vector_layers(base, vector_recipe)
+        else:
+            from ._map_scene_projection import composite_projected_vectors
+            vector_paint_mask = np.zeros_like(protected_mask)
+            base, native_vectors = composite_projected_vectors(base, vector_recipe, recipe, visibility=visibility,
+                                                              paint_mask=vector_paint_mask)
+            if vector_paint_mask.any():
+                if isinstance(base, RgbaLayer):
+                    swatches = RgbaLayer(base.data[vector_paint_mask], "linear", "premultiplied")
+                    paint_rgba[vector_paint_mask] = to_srgb8(swatches).data
+                else:
+                    paint_rgba[vector_paint_mask] = base[vector_paint_mask]
+            protected_mask |= vector_paint_mask
+        base, native_point_clouds, point_tile_metadata = _composite_native_point_cloud_layers(base, recipe)
+        blocks = _native_composite_blocks(
+            recipe,
+            native_labels=native_labels,
+            native_vectors=native_vectors,
+            native_buildings=native_buildings,
+            native_point_clouds=native_point_clouds,
+            plans=plans,
+        )
+        if blocks:
+            raise MapSceneNativeUnavailable(blocks)
+
+        # Map furniture (graticule, scale bar, north arrow, title) draws over
+        # everything, matching the old compositor's final step.
+        _compose_furniture(base, recipe)
+        composited = to_srgb8(base).data if isinstance(base, RgbaLayer) else base
+        metadata = dict(result.metadata)
+        if native_buildings:
+            metadata.update(building_metadata)
+        if textured_landmarks:
+            metadata.update(textured_metadata)
+        if native_point_clouds:
+            metadata.update(point_tile_metadata)
+        # Only declared exact paint has a display-swatch encoding. All other
+        # pixels retain the native HDR radiance, including screen effects.
+        # Labels, ordinary vectors, point clouds and furniture can cover paint.
+        # Encode a swatch only when the final RGBA still equals that saved paint.
+        hdr_overlay_mask = _mapscene_exact_hdr_mask(composited, paint_rgba, protected_mask, metadata, result.hdr_frame)
+        vector_layers = [layer for layer in vector_recipe.layers if isinstance(layer, VectorOverlay)]
+        if vector_layers and any(
+            _vector_layer_requires_precise_raster(layer) for layer in vector_layers
+        ):
+            metadata["vector_backend"] = "python_precise_raster"
+            if native_vectors:
+                metadata["precise_vector_blend_mode"] = precise_vector_blend_mode
+        elif native_vectors:
+            metadata["vector_backend"] = "native_oit"
+        return _MapSceneNativeRenderResult(
+            rgba=composited,
+            aov_frame=result.aov_frame,
+            hdr_frame=result.hdr_frame,
+            hdr_overlay_mask=hdr_overlay_mask,
+            metadata=metadata,
+            source_map=result.source_map,
+            contributing_tiles=result.contributing_tiles,
+        )
+    finally:
+        if display_allocation is not None:
+            display_allocation.close()
 
 
 @dataclass

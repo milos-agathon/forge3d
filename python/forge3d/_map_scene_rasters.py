@@ -460,12 +460,12 @@ def _overlay_in_terrain_uv(layer, recipe, shape):
 
 @contextmanager
 def terrain_raster_drape(recipe, heightmap):
-    """Keep one ordered straight-alpha UV albedo map alive through native draw."""
+    """Keep the composed UV albedo input alive through native draw."""
     import numpy as np
     from .map_scene import MapSceneNativeUnavailable, RasterOverlay, _uses_linear_compositing
     from ._map_scene_validation import diagnostic_block
     from ._native import get_native_module
-    from ._rgba_composite import RgbaLayer, over, to_linear_premultiplied, to_srgb8
+    from ._rgba_composite import RgbaLayer, over, to_linear_premultiplied
     from .helpers.offscreen import save_png_deterministic
     blocks = raster_route_blocks(recipe)
     if blocks:
@@ -541,14 +541,21 @@ def terrain_raster_drape(recipe, heightmap):
                 raise MapSceneNativeUnavailable([diagnostic_block(
                     layer=str(layer.layer_id), reason=f'RasterOverlay cannot be aligned to terrain UV: {exc}',
                     required_native='readable, aligned RasterOverlay source')]) from exc
-        if working is not None:
-            rgba = to_srgb8(working).data
-        else:
-            np.divide(accum[..., :3], accum[..., 3:4], out=accum[..., :3], where=accum[..., 3:4] > 0.0)
-            rgba = np.clip(np.rint(accum * 255.0), 0, 255).astype(np.uint8)
         with tempfile.TemporaryDirectory(prefix='forge3d-terrain-drape-') as directory:
-            path = Path(directory) / 'albedo.png'
-            save_png_deterministic(path, rgba)
+            if working is not None:
+                # Private transfer to the filterable RGBA16F texture. Keep the
+                # existing file snapshot and cache identity path, with no sRGB8
+                # round trip between the CPU and GPU compositors.
+                path = Path(directory) / 'albedo.rgba16f'
+                height, width = working.shape[:2]
+                with path.open('wb') as stream:
+                    stream.write(struct.pack('<II', width, height))
+                    working.data.astype('<f2').tofile(stream)
+            else:
+                np.divide(accum[..., :3], accum[..., 3:4], out=accum[..., :3], where=accum[..., 3:4] > 0.0)
+                rgba = np.clip(np.rint(accum * 255.0), 0, 255).astype(np.uint8)
+                path = Path(directory) / 'albedo.png'
+                save_png_deterministic(path, rgba)
             yield str(path), len(layers)
     finally:
         reservation.close()

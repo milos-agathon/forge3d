@@ -22,6 +22,36 @@ fn material_map_image(
     }
 }
 
+fn premultiplied_drape_texels(bytes: &[u8], max_dimension: u32) -> Result<(u32, u32, &[u8])> {
+    let (header, texels) = bytes
+        .split_at_checked(8)
+        .ok_or_else(|| anyhow!("Missing RGBA16F drape dimensions"))?;
+    let width = u32::from_le_bytes(header[..4].try_into().unwrap());
+    let height = u32::from_le_bytes(header[4..].try_into().unwrap());
+    if width == 0 || height == 0 || width > max_dimension || height > max_dimension {
+        return Err(anyhow!("Invalid RGBA16F drape dimensions {width}x{height}"));
+    }
+    let texel_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|count| count.checked_mul(8));
+    if texel_bytes != Some(texels.len()) {
+        return Err(anyhow!("Invalid RGBA16F drape payload length"));
+    }
+    // Nonnegative finite binary16 encodings have the same order as their
+    // values. This also rejects negative channels, infinities and NaNs.
+    for pixel in texels.chunks_exact(8) {
+        let alpha = u16::from_le_bytes([pixel[6], pixel[7]]);
+        if alpha > half::f16::ONE.to_bits()
+            || pixel[..6]
+                .chunks_exact(2)
+                .any(|channel| u16::from_le_bytes([channel[0], channel[1]]) > alpha)
+        {
+            return Err(anyhow!("Expected normalized linear premultiplied RGBA16F drape texels"));
+        }
+    }
+    Ok((width, height, texels))
+}
+
 pub(in crate::terrain::renderer) struct UploadedHeightInputs {
     pub(in crate::terrain::renderer) width: u32,
     pub(in crate::terrain::renderer) height: u32,
@@ -442,6 +472,23 @@ impl TerrainScene {
         format: wgpu::TextureFormat,
         snapshots: Option<&std::collections::BTreeMap<String, Vec<u8>>>,
     ) -> Result<(TrackedTexture, wgpu::TextureView)> {
+        if let Some(path) = path.filter(|path| {
+            format == wgpu::TextureFormat::Rgba16Float && path.ends_with(".rgba16f")
+        }) {
+            let owned;
+            let bytes = match snapshots {
+                Some(maps) => maps
+                    .get(path)
+                    .ok_or_else(|| anyhow!("Missing terrain material snapshot '{path}'"))?,
+                None => {
+                    owned = std::fs::read(path)?;
+                    &owned
+                }
+            };
+            let (width, height, texels) =
+                premultiplied_drape_texels(bytes, self.device.limits().max_texture_dimension_2d)?;
+            return self.upload_material_map_texels(width, height, texels, label, format);
+        }
         let (width, height, pixels) = if let Some(path) = path {
             let image = material_map_image(path, snapshots)
                 .map_err(|err| anyhow!("Failed to load terrain material map '{}': {err}", path))?;
@@ -467,6 +514,32 @@ impl TerrainScene {
             (1, 1, fallback_rgba.to_vec())
         };
 
+        if format == wgpu::TextureFormat::Rgba16Float {
+            use crate::core::color_composite::LinearPremultiplied;
+            let linear: Vec<_> = pixels
+                .chunks_exact(4)
+                .map(|pixel| LinearPremultiplied::from_srgb8(pixel).rgba16f_bits())
+                .collect();
+            self.upload_material_map_texels(
+                width,
+                height,
+                bytemuck::cast_slice(&linear),
+                label,
+                format,
+            )
+        } else {
+            self.upload_material_map_texels(width, height, &pixels, label, format)
+        }
+    }
+
+    fn upload_material_map_texels(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        label: &'static str,
+        format: wgpu::TextureFormat,
+    ) -> Result<(TrackedTexture, wgpu::TextureView)> {
         let texture = tracked_create_texture(
             self.device.as_ref(),
             &wgpu::TextureDescriptor {
@@ -484,16 +557,12 @@ impl TerrainScene {
                 view_formats: &[],
             },
         )?;
-        let (padded, padded_bpr) = if format == wgpu::TextureFormat::Rgba16Float {
-            use crate::core::color_composite::LinearPremultiplied;
-            let linear: Vec<_> = pixels
-                .chunks_exact(4)
-                .map(|pixel| LinearPremultiplied::from_srgb8(pixel).rgba16f_bits())
-                .collect();
-            pad_material_map_rows(width, height, bytemuck::cast_slice(&linear), 8)
+        let pixel_bytes = if format == wgpu::TextureFormat::Rgba16Float {
+            8
         } else {
-            pad_material_map_rows(width, height, &pixels, 4)
+            4
         };
+        let (padded, padded_bpr) = pad_material_map_rows(width, height, pixels, pixel_bytes);
         self.queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &texture,
@@ -528,11 +597,12 @@ impl TerrainScene {
     ) -> Result<wgpu::BindGroup> {
         let ibl_resources = env_maps.ensure_gpu_resources(&self.device, &self.queue, &self.adapter)?;
         let (sin_theta, cos_theta) = env_maps.rotation_rad().sin_cos();
+        let specular_mip_count = u8::try_from(ibl_resources.specular_mip_count.max(1))?;
         let ibl_uniforms = IblUniforms {
             intensity: env_maps.intensity.max(0.0),
             sin_theta,
             cos_theta,
-            specular_mip_count: ibl_resources.specular_mip_count.max(1) as f32,
+            specular_mip_count: f32::from(specular_mip_count),
         };
         let ibl_uniform_buffer = tracked_create_buffer_init(
             self.device.as_ref(),
@@ -594,6 +664,30 @@ fn pad_material_map_rows(width: u32, height: u32, pixels: &[u8], pixel_bytes: us
 
 #[cfg(test)]
 mod snapshot_tests {
+    #[test]
+    fn validates_premultiplied_drape_upload_payload() {
+        use super::premultiplied_drape_texels;
+
+        let opacity = half::f16::from_f32(0.001).to_le_bytes();
+        let mut encoded = [0; 16];
+        encoded[..4].copy_from_slice(&1u32.to_le_bytes());
+        encoded[4..8].copy_from_slice(&1u32.to_le_bytes());
+        for channel in encoded[8..].chunks_exact_mut(2) {
+            channel.copy_from_slice(&opacity);
+        }
+        assert_eq!(
+            premultiplied_drape_texels(&encoded, 1).unwrap(),
+            (1, 1, &encoded[8..])
+        );
+        assert!(premultiplied_drape_texels(&encoded[..6], 1).is_err());
+        assert!(premultiplied_drape_texels(&encoded[..15], 1).is_err());
+        assert!(premultiplied_drape_texels(&encoded, 0).is_err());
+        encoded[8..10].copy_from_slice(&half::f16::ONE.to_le_bytes());
+        assert!(premultiplied_drape_texels(&encoded, 1).is_err());
+        encoded[8..10].copy_from_slice(&half::f16::NAN.to_le_bytes());
+        assert!(premultiplied_drape_texels(&encoded, 1).is_err());
+    }
+
     #[test]
     fn material_map_decode_uses_owned_snapshot_without_reopening_source() {
         let path = "missing-source.png";
