@@ -659,7 +659,9 @@ mod tests {
         assert!(driver.contains("record_shader_use(\"hybrid-pt-kernel\")"));
         let python_driver = include_str!("../../py_functions/path_tracing/aether_reference.rs");
         assert!(python_driver.contains("AETHER_REFERENCE_TRACER"));
-        assert!(python_driver.contains("get_or_try_init(HybridPathTracer::new)"));
+        assert!(python_driver.contains("if *generation == context.number => Arc::clone(tracer)"));
+        assert!(python_driver.contains("HybridPathTracer::new_on(Arc::clone(&context))?"));
+        assert!(python_driver.contains("*cached = Some((context.number, Arc::clone(&tracer)))"));
     }
 
     #[test]
