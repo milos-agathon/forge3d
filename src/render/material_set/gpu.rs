@@ -7,7 +7,7 @@ use log::{info, warn};
 #[cfg(feature = "extension-module")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "extension-module")]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 #[cfg(feature = "extension-module")]
 use wgpu::{
     AddressMode, Extent3d, FilterMode, ImageDataLayout, Origin3d, SamplerDescriptor,
@@ -27,6 +27,8 @@ pub(crate) const MAX_LAYERS: usize = 4;
 
 #[cfg(feature = "extension-module")]
 pub(crate) struct GpuMaterialSet {
+    device: Weak<wgpu::Device>,
+    prepared: Arc<PreparedMaterialSet>,
     pub(crate) texture: TrackedTexture,
     pub(crate) view: wgpu::TextureView,
     pub(crate) sampler: wgpu::Sampler,
@@ -231,65 +233,76 @@ impl PreparedMaterialSet {
 impl MaterialSet {
     /// Prepare the same owned pixels while the ordinary device initializes.
     pub(crate) fn prepare_material_upload(&self) -> Option<PreparedMaterialSet> {
-        self.gpu_cache.get().is_none().then(||
-            PreparedMaterialSet::new(&self.materials, &self._texture_paths, false))
+        let empty = self.gpu_cache.lock().unwrap_or_else(|error| error.into_inner()).is_none();
+        empty.then(|| PreparedMaterialSet::new(&self.materials, &self._texture_paths, false))
     }
 
     pub(crate) fn upload_prepared_material(
-        &self, device: &wgpu::Device, queue: &wgpu::Queue, prepared: PreparedMaterialSet,
+        &self, device: &Arc<wgpu::Device>, queue: &wgpu::Queue, prepared: PreparedMaterialSet,
     ) -> Result<()> {
-        self.gpu_cache.get_or_try_init(|| {
-            GpuMaterialSet::new(device, queue, prepared).map(Arc::new)
-        }).map(|_| ())
+        Self::gpu_for_device(&self.gpu_cache, device, queue, || prepared).map(|_| ())
     }
 
     pub(crate) fn gpu(
         &self,
-        device: &wgpu::Device,
+        device: &Arc<wgpu::Device>,
         queue: &wgpu::Queue,
     ) -> Result<Arc<GpuMaterialSet>> {
-        self.gpu_cache
-            .get_or_try_init(|| {
-                let gpu =
-                    GpuMaterialSet::new(device, queue, PreparedMaterialSet::new(&self.materials, &self._texture_paths, false))?;
-                Ok(Arc::new(gpu))
-            })
-            .map(Arc::clone)
+        Self::gpu_for_device(&self.gpu_cache, device, queue, || {
+            PreparedMaterialSet::new(&self.materials, &self._texture_paths, false)
+        })
     }
 
     /// Physical terrain encodes untextured linear reflectance into the sRGB
     /// texture, so it keeps a separate upload from the stylized path.
     pub(crate) fn gpu_physical(
         &self,
-        device: &wgpu::Device,
+        device: &Arc<wgpu::Device>,
         queue: &wgpu::Queue,
     ) -> Result<Arc<GpuMaterialSet>> {
-        self.physical_gpu_cache
-            .get_or_try_init(|| {
-                let gpu = GpuMaterialSet::new(
-                    device,
-                    queue,
-                    PreparedMaterialSet::new(&self.materials, &self._texture_paths, true),
-                )?;
-                Ok(Arc::new(gpu))
-            })
-            .map(Arc::clone)
+        Self::gpu_for_device(&self.physical_gpu_cache, device, queue, || {
+            PreparedMaterialSet::new(&self.materials, &self._texture_paths, true)
+        })
+    }
+
+    fn gpu_for_device(
+        cache: &Mutex<Option<Arc<GpuMaterialSet>>>,
+        device: &Arc<wgpu::Device>,
+        queue: &wgpu::Queue,
+        prepare: impl FnOnce() -> PreparedMaterialSet,
+    ) -> Result<Arc<GpuMaterialSet>> {
+        let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(gpu) = cache.as_ref() {
+            if gpu.device.ptr_eq(&Arc::downgrade(device)) {
+                return Ok(gpu.clone());
+            }
+        }
+        let prepared = cache.as_ref().map_or_else(
+            || Arc::new(prepare()),
+            |gpu| gpu.prepared.clone(),
+        );
+        let gpu = Arc::new(GpuMaterialSet::new(device, queue, prepared)?);
+        *cache = Some(gpu.clone());
+        Ok(gpu)
     }
 }
 
 #[cfg(feature = "extension-module")]
 impl GpuMaterialSet {
     fn new(
-        device: &wgpu::Device,
+        device: &Arc<wgpu::Device>,
         queue: &wgpu::Queue,
-        prepared: PreparedMaterialSet,
+        prepared: Arc<PreparedMaterialSet>,
     ) -> Result<Self> {
-        let PreparedMaterialSet { target_width, target_height, layer_count,
-            mip_level_count, layer_pixels, mut identity } = prepared;
+        let target_width = prepared.target_width;
+        let target_height = prepared.target_height;
+        let layer_count = prepared.layer_count;
+        let mip_level_count = prepared.mip_level_count;
+        let mut identity = prepared.identity.clone();
         let layer_count_u32 = layer_count as u32;
         let texture_descriptor = material_texture_descriptor(target_width, target_height, layer_count_u32, mip_level_count);
         let texture = tracked_create_texture(device, &texture_descriptor)?;
-        for (layer_idx, mip_chain) in layer_pixels.iter().enumerate() {
+        for (layer_idx, mip_chain) in prepared.layer_pixels.iter().enumerate() {
             let mut mip_width = target_width;
             let mut mip_height = target_height;
             for (mip_level, pixels) in mip_chain.iter().enumerate() {
@@ -374,6 +387,8 @@ impl GpuMaterialSet {
         }
 
         Ok(Self {
+            device: Arc::downgrade(device),
+            prepared,
             texture,
             view,
             sampler,

@@ -179,7 +179,7 @@ impl TerrainScene {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
-        _target_format: wgpu::TextureFormat,
+        target_format: wgpu::TextureFormat,
         width: u32,
         height: u32,
         background_initialized: bool,
@@ -263,8 +263,16 @@ impl TerrainScene {
             }
         };
 
+        if super::pipeline_cache::needs_fxc_specialization(&self.adapter) {
+            if let Err(error) = self.ensure_pipeline_sample_count(1, false, target_format) {
+                log::error!(target: "terrain.viewer", "failed to prepare terrain pipeline: {error}");
+                return false;
+            }
+        }
         let pipeline_guard = self.pipeline.lock().unwrap();
-        let pipeline = &pipeline_guard.pipeline;
+        let Some(pipeline) = pipeline_guard.pipeline.as_ref() else {
+            return false;
+        };
         let lut_view = &self.height_curve_identity_view;
         let lut_sampler = &self.sampler_linear;
 

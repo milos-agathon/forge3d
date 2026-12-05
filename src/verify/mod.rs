@@ -118,6 +118,13 @@ const PROVEN_TARGETS: &[Target] = &[
         kind: "entry",
     },
     Target {
+        module: "concordia_height_ao",
+        path: "src/shaders/concordia_height_ao.wgsl",
+        entry: "sample_height",
+        contract: "shaders/contracts/concordia_height_ao.toml",
+        kind: "lemma",
+    },
+    Target {
         module: "terrain_masked_patch",
         path: "src/shaders/hybrid_terrain_traversal.wgsl",
         entry: "terrain_patch_coeff",
@@ -583,6 +590,7 @@ fn load_target_source(target: Target) -> anyhow::Result<String> {
         "concordia_label_fade_linear" => {
             Ok(crate::shader_sources::CONCORDIA_LABEL_FADE_LINEAR.to_owned())
         }
+        "concordia_height_ao" => crate::shader_sources::concordia_height_ao(),
         "masked_height" => Ok(format!("{}\n{}", include_str!("../shaders/includes/determinism.wgsl"),
             include_str!("../shaders/includes/masked_height.wgsl"))),
         "viewer_masked_grid" => Ok(crate::viewer::TERRAIN_SHADER.to_owned()),
@@ -641,6 +649,9 @@ fn embedded_contract(path: &str) -> Option<&'static str> {
         }
         "shaders/contracts/hybrid_terrain_categorical.toml" => {
             include_str!("../../shaders/contracts/hybrid_terrain_categorical.toml")
+        }
+        "shaders/contracts/concordia_height_ao.toml" => {
+            include_str!("../../shaders/contracts/concordia_height_ao.toml")
         }
         "shaders/contracts/masked_height.toml" => include_str!("../../shaders/contracts/masked_height.toml"),
         "shaders/contracts/viewer_masked_grid.toml" => include_str!("../../shaders/contracts/viewer_masked_grid.toml"),

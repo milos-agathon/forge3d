@@ -723,6 +723,32 @@ pub(crate) fn inverse_kernel() -> String {
     .join("\n")
 }
 
+/// Assemble the same masked-height AO source for rendering and numerical proofs.
+pub(crate) fn concordia_height_ao() -> anyhow::Result<String> {
+    use anyhow::Context;
+
+    let common = include_str!("shaders/heightfield_ao.wgsl").replace("\r\n", "\n");
+    let (bindings, kernel) = common
+        .split_once("fn sample_height(")
+        .context("height AO sampling function missing")?;
+    let (_, dispatch) = kernel
+        .split_once("@compute")
+        .context("height AO compute entry missing")?;
+    let strength = "let final_ao = mix(1.0, ao, strength);";
+    anyhow::ensure!(
+        dispatch.matches(strength).count() == 1,
+        "expected one height AO strength application"
+    );
+    let dispatch = dispatch.replace(
+        strength,
+        "let final_ao = clamp(mix(1.0, ao, strength), 0.0, 1.0);",
+    );
+    Ok(format!(
+        "{bindings}{}\n@compute{dispatch}",
+        include_str!("shaders/concordia_height_ao.wgsl")
+    ))
+}
+
 pub(crate) fn terrain() -> String {
     assemble_parts(terrain_parts())
 }

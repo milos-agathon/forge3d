@@ -169,6 +169,7 @@ pub(crate) fn vector_oit_and_pick_demo(
             crate::core::certificate::record_pass("vector.demo.compose", 0.0, 1);
             crate::core::certificate::record_pass("vector.demo.pick", 0.0, 2);
         }
+        finish_vector_gpu(&scene.gpu)?;
         _certificate_capture.finish();
         crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
         Ok((rgba, pick_id))

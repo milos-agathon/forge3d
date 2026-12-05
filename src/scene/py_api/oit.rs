@@ -12,7 +12,7 @@ impl Scene {
         quality: Option<&str>,
     ) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
 
         // Parse mode
         let oit_mode = match mode {
@@ -163,7 +163,7 @@ impl Scene {
             Ok(renderer.is_dual_source_supported())
         } else {
             // Check hardware support without creating renderer
-            let g = crate::core::gpu::try_ctx()?;
+            let g = self.gpu_generation.checked_lease()?;
             let test_renderer = crate::core::dual_source_oit::DualSourceOITRenderer::new(
                 &g.device,
                 256,

@@ -1,6 +1,7 @@
 //! On-disk state at the boundary after terrain_publish and ReSTIR spatial reuse.
 use super::render_terrain::{TerrainReferenceDesc, TerrainStatistics, WELFORD_WINDOW};
 use super::*;
+use crate::core::gpu::vulkan_device_identity;
 use crate::core::resource_tracker::tracked_host_allocation;
 use crate::path_tracing::restir::Reservoir;
 use sha2::{Digest, Sha256};
@@ -112,9 +113,15 @@ fn hash(mut reader: impl BufRead) -> std::io::Result<[u8; 32]> {
 }
 
 pub(crate) fn checkpoint_runtime() -> Result<CheckpointIdentity, RenderError> {
+    let context = try_ctx_generation()?;
+    checkpoint_runtime_on(&context)
+}
+
+pub(crate) fn checkpoint_runtime_on(
+    ctx: &GpuGeneration,
+) -> Result<CheckpointIdentity, RenderError> {
     let build = super::native_build_id::checkpoint_build_id()
         .ok_or_else(|| invalid("loaded native image has no linker build identifier"))?;
-    let ctx = try_ctx()?;
     let info = ctx.adapter.get_info();
     if ctx.software_fallback || info.device_type == wgpu::DeviceType::Cpu {
         return Err(invalid("adapter is a software renderer"));
@@ -159,72 +166,6 @@ pub(crate) fn checkpoint_runtime() -> Result<CheckpointIdentity, RenderError> {
             digest_debug((ctx.device.features(), ctx.device.limits())),
         ),
     ])
-}
-
-// wgpu 0.19 reports model IDs, which can match across two distinct cards.
-// Use the Vulkan 1.1 device ID query through wgpu's existing HAL. The small
-// pNext record mirrors VkPhysicalDeviceIDProperties from the Vulkan ABI.
-#[cfg(any(
-    windows,
-    all(unix, not(target_vendor = "apple"), not(target_os = "emscripten"))
-))]
-fn vulkan_device_identity(adapter: &wgpu::Adapter) -> Option<([u8; 16], [u8; 16])> {
-    #[repr(C)]
-    struct DeviceIdProperties {
-        s_type: i32,
-        p_next: *mut std::ffi::c_void,
-        device_uuid: [u8; 16],
-        driver_uuid: [u8; 16],
-        device_luid: [u8; 8],
-        device_node_mask: u32,
-        device_luid_valid: u32,
-    }
-
-    fn default_properties<Device, Properties: Default>(
-        _: unsafe extern "system" fn(Device, *mut Properties),
-    ) -> Properties {
-        Properties::default()
-    }
-
-    // SAFETY: the HAL borrow remains live inside the callback. The query
-    // writes only the Vulkan properties struct and its aligned pNext record.
-    // Neither their pointers nor any HAL handles are retained or destroyed.
-    unsafe {
-        adapter.as_hal::<wgpu::hal::api::Vulkan, _, _>(|raw| {
-            let raw = raw?;
-            let instance = raw.shared_instance();
-            const VK_API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
-            if instance.instance_api_version() < VK_API_VERSION_1_1 {
-                return None;
-            }
-            let query = instance
-                .raw_instance()
-                .fp_v1_1()
-                .get_physical_device_properties2;
-            let mut id = DeviceIdProperties {
-                s_type: 1_000_071_004, // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES
-                p_next: std::ptr::null_mut(),
-                device_uuid: [0; 16],
-                driver_uuid: [0; 16],
-                device_luid: [0; 8],
-                device_node_mask: 0,
-                device_luid_valid: 0,
-            };
-            let mut properties = default_properties(query);
-            properties.p_next = std::ptr::from_mut(&mut id).cast();
-            query(raw.raw_physical_device(), &mut properties);
-            (id.device_uuid != [0; 16] && id.driver_uuid != [0; 16])
-                .then_some((id.device_uuid, id.driver_uuid))
-        })
-    }
-}
-
-#[cfg(not(any(
-    windows,
-    all(unix, not(target_vendor = "apple"), not(target_os = "emscripten"))
-)))]
-fn vulkan_device_identity(_adapter: &wgpu::Adapter) -> Option<([u8; 16], [u8; 16])> {
-    None
 }
 
 fn digest_debug(value: impl std::fmt::Debug) -> [u8; 32] {
@@ -679,16 +620,7 @@ impl StateResource<'_> {
         let mut encoder = device.create_command_encoder(&Default::default());
         self.copy(&mut encoder, &staging, width, height, false);
         let submission = queue.submit([encoder.finish()]);
-        let slice = staging.slice(..);
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = send.send(result);
-        });
-        device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
-        receive
-            .recv()
-            .map_err(RenderError::readback)?
-            .map_err(RenderError::readback)?;
+        let slice = super::render_terrain::map_terrain_readback(device, &staging, submission)?;
         {
             let bytes = slice.get_mapped_range();
             for data in bytes.chunks_exact(stride) {

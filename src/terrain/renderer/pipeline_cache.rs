@@ -1,6 +1,56 @@
 use super::*;
 use crate::terrain::renderer::core::TERRAIN_DEPTH_FORMAT;
 
+pub(super) fn needs_fxc_specialization(adapter: &wgpu::Adapter) -> bool {
+    crate::core::gpu::deterministic_mode() && adapter.get_info().backend == wgpu::Backend::Dx12
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::terrain::renderer) enum ForwardShader {
+    General,
+    LocalPcf,
+}
+
+impl ForwardShader {
+    pub(in crate::terrain::renderer) fn label(self) -> &'static str {
+        match self {
+            Self::General => "terrain_pbr_pom.shader",
+            Self::LocalPcf => "terrain_pbr_pom.local_pcf.shader",
+        }
+    }
+
+    // FXC expands both sides of many uniform branches before compiling the
+    // fragment. Specialize only facts established by the textures and uniforms
+    // for this draw. All arithmetic and texture sampling come from the usual source.
+    fn specialize(self, mut source: String) -> Result<String> {
+        if self == Self::LocalPcf {
+            for (expression, constant) in [
+                ("height_pages.header.enabled", "0u"),
+                ("textureNumLevels(height_tex)", "1u"),
+                ("u_overlay.params3.w > ORBIS_GLOBE_FRAME_FLAG_OFFSET * 0.5", "false"),
+                ("u_overlay.params7.y > 0.5", "false"),
+                // FXC otherwise traces streamed feedback writes into later fragment derivatives.
+                ("u_overlay.params7.w > 1.5", "false"),
+                ("water_reflection_uniforms.optics.x > 0.5", "false"),
+                ("u32(u_overlay.params1.y + 0.5)", "0u"),
+                ("terrain_vt_uniforms.config0.x > 0u", "false"),
+                ("let technique = csm_uniforms.technique;", "let technique = 1u;"),
+                ("density_raw > 0.0 && fog_uniforms.media_params.x < 0.5", "false"),
+                ("fog_uniforms.sky_params0.x > 0.5", "false"),
+                ("u_overlay.params4.x > 0.5", "false"),
+                ("reflection_probe_grid.grid_origin,", "vec4<f32>(0.0),"),
+            ] {
+                anyhow::ensure!(
+                    source.contains(expression),
+                    "missing terrain shader expression: {expression}"
+                );
+                source = source.replace(expression, constant);
+            }
+        }
+        Ok(source)
+    }
+}
+
 impl TerrainScene {
     fn create_fullscreen_blit_pipeline(
         device: &wgpu::Device,
@@ -173,6 +223,35 @@ impl TerrainScene {
         crate::shader_sources::terrain_visbuffer_resolve(Self::terrain_atlas_is_bindless(device))
     }
 
+    pub(in crate::terrain::renderer) fn forward_shader_for_draw(
+        &self,
+        params: &crate::terrain::render_params::TerrainRenderParams,
+        heightmap: &wgpu::Texture,
+        overlay: &OverlayUniforms,
+    ) -> ForwardShader {
+        let decoded = params.decoded();
+        if needs_fxc_specialization(&self.adapter)
+            && self.height_streaming.is_none()
+            && heightmap.mip_level_count() == 1
+            && !is_clipmap_camera_mode(&params.camera_mode)
+            && overlay.params3[3] <= super::upload::ORBIS_GLOBE_FRAME_FLAG_OFFSET * 0.5
+            && overlay.params7[1] <= 0.5
+            && overlay.params7[3] <= 1.5
+            && overlay.params1[1] == 0.0
+            && overlay.params4[0] <= 0.5
+            && !params.water_optics.physical
+            && !decoded.vt.enabled
+            && self.shadow_technique == crate::lighting::types::ShadowTechnique::PCF.as_u32()
+            && decoded.fog.density <= 0.0
+            && !decoded.sky.enabled
+            && !decoded.reflection_probes.enabled
+        {
+            ForwardShader::LocalPcf
+        } else {
+            ForwardShader::General
+        }
+    }
+
     pub(super) fn create_render_pipeline(
         device: &wgpu::Device,
         bind_group_layout: &wgpu::BindGroupLayout,
@@ -184,11 +263,13 @@ impl TerrainScene {
         material_layer_bind_group_layout: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
         sample_count: u32,
+        forward_shader: ForwardShader,
     ) -> Result<wgpu::RenderPipeline> {
-        let shader_source = Self::preprocess_terrain_shader(device, false);
+        let shader_source =
+            forward_shader.specialize(Self::preprocess_terrain_shader(device, false))?;
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
-            "terrain_pbr_pom.shader",
+            forward_shader.label(),
             &shader_source,
         );
 
@@ -988,5 +1069,25 @@ impl TerrainScene {
                 )
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod forward_shader_tests {
+    use super::ForwardShader;
+
+    #[test]
+    fn local_pcf_validates_for_both_material_atlases() {
+        for source in [crate::shader_sources::terrain(), crate::shader_sources::terrain_bindless()] {
+            assert_eq!(ForwardShader::General.specialize(source.clone()).unwrap(), source);
+            let local = ForwardShader::LocalPcf.specialize(source).unwrap();
+            let module = naga::front::wgsl::parse_str(&local).expect("local terrain WGSL");
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .expect("valid local terrain pipeline");
+        }
     }
 }

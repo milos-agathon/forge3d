@@ -12,7 +12,9 @@ impl Scene {
         offset_xy: Option<(i32, i32)>,
         scale: Option<f32>,
     ) -> PyResult<()> {
+        let gpu = self.gpu_generation.checked_lease()?;
         RasterOverlayTarget {
+            gpu: &gpu,
             allocation_owner: &self.allocation_owner,
             renderer: self.overlay_renderer.as_mut(),
             width: self.width,
@@ -30,7 +32,7 @@ impl Scene {
     pub fn disable_overlay(&mut self) -> PyResult<()> {
         if let Some(ref mut ov) = self.overlay_renderer {
             ov.set_enabled(false);
-            let g = crate::core::gpu::try_ctx()?;
+            let g = self.gpu_generation.checked_lease()?;
             ov.upload_uniforms(&g.queue);
         }
         self.overlay_enabled = false;
@@ -42,7 +44,7 @@ impl Scene {
         if let Some(ref mut ov) = self.overlay_renderer {
             ov.set_overlay_alpha(alpha);
             ov.set_enabled(true);
-            let g = crate::core::gpu::try_ctx()?;
+            let g = self.gpu_generation.checked_lease()?;
             ov.upload_uniforms(&g.queue);
         }
         self.overlay_enabled = true;
@@ -56,7 +58,7 @@ impl Scene {
             if let Some(a) = alpha {
                 ov.set_altitude_alpha(a);
             }
-            let g = crate::core::gpu::try_ctx()?;
+            let g = self.gpu_generation.checked_lease()?;
             ov.upload_uniforms(&g.queue);
         }
         Ok(())
@@ -66,7 +68,7 @@ impl Scene {
     pub fn disable_altitude_overlay(&mut self) -> PyResult<()> {
         if let Some(ref mut ov) = self.overlay_renderer {
             ov.set_altitude_enabled(false);
-            let g = crate::core::gpu::try_ctx()?;
+            let g = self.gpu_generation.checked_lease()?;
             ov.upload_uniforms(&g.queue);
         }
         Ok(())
@@ -88,7 +90,7 @@ impl Scene {
     pub fn set_altitude_overlay_alpha(&mut self, alpha: f32) -> PyResult<()> {
         if let Some(ref mut ov) = self.overlay_renderer {
             ov.set_altitude_alpha(alpha);
-            let g = crate::core::gpu::try_ctx()?;
+            let g = self.gpu_generation.checked_lease()?;
             ov.upload_uniforms(&g.queue);
         }
         Ok(())
@@ -114,7 +116,7 @@ impl Scene {
             let cb = b.unwrap_or(0.0);
             let ca = a.unwrap_or(0.75);
             ov.set_contour_color(cr, cg, cb, ca);
-            let gctx = crate::core::gpu::try_ctx()?;
+            let gctx = self.gpu_generation.checked_lease()?;
             ov.upload_uniforms(&gctx.queue);
         }
         Ok(())
@@ -124,7 +126,7 @@ impl Scene {
     pub fn disable_gpu_contours(&mut self) -> PyResult<()> {
         if let Some(ref mut ov) = self.overlay_renderer {
             ov.set_contours_enabled(false);
-            let g = crate::core::gpu::try_ctx()?;
+            let g = self.gpu_generation.checked_lease()?;
             ov.upload_uniforms(&g.queue);
         }
         Ok(())
@@ -134,6 +136,7 @@ impl Scene {
 // Keep these bounded raster conversions in their reviewed inventory owner.
 // Scene and the private label compositor share this upload implementation.
 pub(in crate::scene) struct RasterOverlayTarget<'a> {
+    pub gpu: &'a crate::core::gpu::GpuContext,
     pub allocation_owner: &'a AllocationOwner,
     pub renderer: Option<&'a mut OverlayRenderer>,
     pub width: u32,
@@ -201,7 +204,7 @@ impl RasterOverlayTarget<'_> {
         } else {
             (wgpu::TextureFormat::Rgba8Unorm, 4, rgba.as_slice())
         };
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu;
         let tex = crate::core::resource_tracker::tracked_create_texture(
             &g.device,
             &wgpu::TextureDescriptor {

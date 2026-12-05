@@ -136,6 +136,7 @@ impl Scene {
 
     #[pyo3(text_signature = "($self, samples)")]
     pub fn set_msaa_samples(&mut self, samples: u32) -> PyResult<u32> {
+        let gpu = self.gpu_generation.checked_lease()?;
         const SUPPORTED: [u32; 4] = [1, 2, 4, 8];
         if !SUPPORTED.contains(&samples) {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
@@ -147,8 +148,7 @@ impl Scene {
             return Ok(samples);
         }
 
-        let caps = DeviceCaps::from_current_device()
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        let caps = DeviceCaps::from_context(&gpu);
         if samples > 1 {
             if !caps.msaa_supported {
                 return Err(pyo3::exceptions::PyRuntimeError::new_err(

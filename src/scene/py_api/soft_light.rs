@@ -7,7 +7,7 @@ impl Scene {
     #[pyo3(text_signature = "($self)")]
     pub fn enable_soft_light_radius(&mut self) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();
-        let g = crate::core::gpu::try_ctx()?;
+        let g = self.gpu_generation.checked_lease()?;
         let renderer = crate::core::soft_light_radius::SoftLightRadiusRenderer::new(&g.device)?;
 
         self.soft_light_radius_renderer = Some(renderer);

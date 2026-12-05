@@ -174,12 +174,12 @@
   },
   "degradations": [],
   "engine": {
-    "git_sha": "fd2a491eb330",
+    "git_sha": "150eef8bbf24",
     "version": "1.53.0",
     "wgsl_module_hashes": {
       "concordia.ao_filter.shader": "b78182a96a1e3913a29f7d6af1baf83a00b1ccceee6109b6c67cfc6a3e08c8ad",
       "concordia.compose.shader": "7a4be4fae4608d5bf09c510aa59c6314536e68e88f0123a771d3ce5a8da9c462",
-      "concordia.geometry.shader": "11bf5bda4106474b400d39ff704288a811636599fafba1f6dda305f542411d20",
+      "concordia.geometry.shader": "1d473bb4b347ecdf545096d10183742b6c88fb76f6827cbfaee945b56ca87fb5",
       "concordia.gtao.shader": "a17a39c8baf66585c6d892574488a81cb0bc8a100263da51fe53008713589ed0",
       "concordia.hzb.shader": "2f04dffe097070463bad16139fb185f7383135dabdb67f2aa37285be69f3e990",
       "concordia.scatter.shader": "2657a6668a0cb1a2104106f991eda8dbdd434e02b02af963952614840403f32b",
@@ -198,62 +198,62 @@
   "passes": [
     {
       "draw_calls": 0,
-      "gpu_ms": 0.005119999870657921,
+      "gpu_ms": 0.0030720001086592674,
       "label": "concordia.resources"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 3.432447910308838,
+      "gpu_ms": 4.938752174377441,
       "label": "concordia.shadows"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 4.5004801750183105,
+      "gpu_ms": 4.345856189727783,
       "label": "concordia.geometry"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.0030720001086592674,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.sky"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 4.385791778564453,
+      "gpu_ms": 4.219903945922852,
       "label": "terrain.main"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.3543039858341217,
+      "gpu_ms": 0.3184640109539032,
       "label": "concordia.depth_pyramid"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.3266560137271881,
+      "gpu_ms": 0.3235839903354645,
       "label": "concordia.ao"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.27852800488471985,
+      "gpu_ms": 0.27955201268196106,
       "label": "p5.ssao"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.317440003156662,
+      "gpu_ms": 0.3123199939727783,
       "label": "concordia.ssgi"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.27852800488471985,
+      "gpu_ms": 0.2744320034980774,
       "label": "p5.ssgi"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.04710400104522705,
+      "gpu_ms": 0.048128001391887665,
       "label": "concordia.temporal"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.04198399931192398,
+      "gpu_ms": 0.04095999896526337,
       "label": "concordia.output_transform"
     }
   ],
@@ -261,7 +261,7 @@
   "signature": {
     "alg": "ed25519",
     "pubkey": "293714d07f70116c88cea0db72023726047d3de56cb4f3f6964305937952f46e",
-    "sig": "aedc8c0b69d07a83ec22bd92bbd40dbbc46b1bed93e3ea89597161e634f801a1414f417ca8f8d72f8735b1cac98f8102ff3b73dd79502103b46edace7193f104",
+    "sig": "cc6a67ba784859d558f8592448b45ef9d54621b9db22faf0fb7aede1f64dd4b0573e810a74123a2c954050d2b45a88fb6ae79f9a4fc52ecc1494476896dce806",
     "signed_fields": [
       "adapter",
       "allocations",

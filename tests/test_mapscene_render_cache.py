@@ -58,7 +58,7 @@ def fake_renderer(monkeypatch, tmp_path) -> list[float]:
     monkeypatch.setattr(ms, "_native_ibl_path", lambda recipe: (environment, False))
     monkeypatch.setattr(ms, "_terrain_resources_for_recipe", lambda recipe: (
         Resources(), recipe.lighting.settings["ibl"]["path"]))
-    monkeypatch.setattr(adapter, "_reject_gpu_errors", lambda: None)
+    monkeypatch.setattr(adapter, "_reject_gpu_errors", lambda start_epoch=None: None)
     monkeypatch.setattr(anamnesis, "get_native_module", lambda: SimpleNamespace(
         _anamnesis_plain_key=plain_key,
         capabilities=lambda: {"backend": "unit-cpu", "granted": [], "limits": {},

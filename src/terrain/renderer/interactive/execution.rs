@@ -528,6 +528,7 @@ impl TerrainScene {
                     self.device.clone(), self.queue.clone(), None, None, None,
                     None, None, None, None, None, None, width, height,
                 )
+                .with_gpu_generation(self.gpu_generation.clone())
                 .with_visibility_depth(Some(depth))
                 .with_interactive_surface_kind(kind))
             })
@@ -546,7 +547,10 @@ impl TerrainScene {
                 texture,
                 "concordia.export.hdr",
             )?;
-            Some(crate::HdrFrame::new(self.device.clone(), self.queue.clone(), snapshot, width, height))
+            Some(
+                crate::HdrFrame::new(self.device.clone(), self.queue.clone(), snapshot, width, height)
+                    .with_gpu_generation(self.gpu_generation.clone()),
+            )
         } else {
             None
         };
@@ -749,7 +753,7 @@ impl TerrainScene {
         crate::core::certificate::record_input("concordia.pipeline", self.concordia_report.clone());
         crate::core::certificate::record_model("concordia.ao","bounded height-horizon * GTAO-contact visibility product; combined GTAO excludes terrain-to-terrain samples; buildings use GTAO once");
         crate::core::certificate::record_model("concordia.readback","routine GPU frame has no intermediate image transfers; the returned Frame counts completed final beauty reads");
-        self.finish_certificate_capture(capture);
+        self.finish_certificate_capture(capture)?;
         let readbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         self.concordia_readbacks = Some(readbacks.clone());
         Ok(crate::Frame::new(
@@ -760,6 +764,7 @@ impl TerrainScene {
             height,
             wgpu::TextureFormat::Rgba8Unorm,
         )
+        .with_gpu_generation(self.gpu_generation.clone())
         .with_readback_counter(readbacks)
         .with_interactive_exports(hdr, visibility))
     }

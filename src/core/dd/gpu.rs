@@ -4,13 +4,10 @@ use super::gpu_report::{DdHarnessReport, DdOperation, DdSelftestReport, TwoProdV
 use super::proof::{bits_equal, reduce_chunk, selected_product};
 use super::*;
 use crate::core::error::{RenderError, RenderResult};
-use once_cell::sync::OnceCell;
 
 const ADVERSARIAL_COUNT: u64 = 1_000_000;
 const MIN_GENERATED_COUNT: u64 = 100_000_000;
 const CHUNK: u32 = 262_144;
-
-static CAPABILITY: OnceCell<Result<DdSelftestReport, String>> = OnceCell::new();
 
 fn adapter_fields(context: &crate::core::gpu::GpuContext) -> (String, String) {
     let info = context.adapter.get_info();
@@ -113,9 +110,11 @@ fn initialize(context: &crate::core::gpu::GpuContext) -> Result<DdSelftestReport
     ))
 }
 
-pub(crate) fn initialize_for_context(context: &crate::core::gpu::GpuContext) -> RenderResult<()> {
+pub(crate) fn initialize_for_context(
+    context: &crate::core::gpu::GpuGeneration,
+) -> RenderResult<()> {
     if crate::core::gpu::deterministic_mode() {
-        let state = CAPABILITY.get_or_init(|| initialize(context));
+        let state = context.dd_capability.get_or_init(|| initialize(context));
         if let Err(reason) = state {
             return Err(RenderError::degraded_capability(reason));
         }
@@ -124,16 +123,22 @@ pub(crate) fn initialize_for_context(context: &crate::core::gpu::GpuContext) -> 
 }
 
 pub fn selftest() -> RenderResult<DdSelftestReport> {
-    let context = crate::core::gpu::try_ctx()?;
-    match CAPABILITY.get_or_init(|| initialize(context)) {
+    let context = crate::core::gpu::try_ctx_generation()?;
+    selftest_on(&context)
+}
+
+pub(super) fn selftest_on(
+    context: &crate::core::gpu::GpuGeneration,
+) -> RenderResult<DdSelftestReport> {
+    match context.dd_capability.get_or_init(|| initialize(context)) {
         Ok(report) => Ok(report.clone()),
         Err(reason) => Err(RenderError::degraded_capability(reason)),
     }
 }
 
 fn run_harness(op: DdOperation, generated: u64, adversarial: u64) -> RenderResult<DdHarnessReport> {
-    let capability = selftest()?;
-    let context = crate::core::gpu::try_ctx()?;
+    let context = crate::core::gpu::try_ctx_generation()?;
+    let capability = selftest_on(&context)?;
     let capture = crate::core::certificate::begin_render_capture("dupla.dd_harness");
     let pipeline = HarnessPipeline::new(&context.device, capability.two_prod_variant)?;
     let mut mismatches = 0;
@@ -184,6 +189,8 @@ fn run_harness(op: DdOperation, generated: u64, adversarial: u64) -> RenderResul
         cited_bound_u2: op.bound(),
     };
     crate::core::certificate::record_precision_evidence(evidence);
+    context.check_live()?;
+    crate::core::certificate::observe_gpu_generation(&context, false);
     capture.finish();
     let certificate_json = crate::core::certificate::execution_report_json()?;
     Ok(DdHarnessReport {

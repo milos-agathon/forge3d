@@ -3,6 +3,7 @@ use super::super::*;
 #[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "HdrFrame")]
 pub struct HdrFrame {
+    gpu_generation: Option<Arc<crate::core::gpu::GpuGeneration>>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     texture: crate::core::resource_tracker::TrackedTexture,
@@ -20,6 +21,7 @@ impl HdrFrame {
         height: u32,
     ) -> Self {
         Self {
+            gpu_generation: None,
             device,
             queue,
             texture,
@@ -28,7 +30,23 @@ impl HdrFrame {
         }
     }
 
+    pub(crate) fn with_gpu_generation(
+        mut self,
+        generation: Option<Arc<crate::core::gpu::GpuGeneration>>,
+    ) -> Self {
+        self.gpu_generation = generation;
+        self
+    }
+
+    pub(crate) fn check_gpu_generation(&self) -> crate::core::error::RenderResult<()> {
+        if let Some(generation) = &self.gpu_generation {
+            generation.check_handle()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_rgba_f32(&self) -> anyhow::Result<Vec<f32>> {
+        self.check_gpu_generation()?;
         crate::core::hdr::read_hdr_texture(
             &self.device,
             &self.queue,
@@ -65,6 +83,7 @@ impl HdrFrame {
     }
 
     fn to_numpy_f32<'py>(&self, py: Python<'py>) -> PyResult<&'py PyArray3<f32>> {
+        self.check_gpu_generation()?;
         let data = py
             .allow_threads(|| self.read_rgba_f32())
             .map_err(|err| PyRuntimeError::new_err(format!("HDR readback failed: {err:#}")))?;
@@ -77,6 +96,7 @@ impl HdrFrame {
     }
 
     fn save(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        self.check_gpu_generation()?;
         let path_obj = Path::new(path);
         let ext = path_obj
             .extension()

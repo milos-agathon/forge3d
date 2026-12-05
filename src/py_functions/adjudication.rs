@@ -34,22 +34,25 @@ pub(crate) fn render_adjudication_pair(
         ));
     }
 
-    let g = crate::core::gpu::try_ctx()?;
+    let g = crate::core::gpu::try_ctx_generation()?;
     let desc = crate::path_tracing::reference_scene::adjudication_scene();
 
     // CENSOR F-04: one shared timing instance so the certificate records the
     // PT scope first and the raster scope second (same order as the fallback);
     // falls back to 0.0 pass records when TIMESTAMP_QUERY is not granted.
-    let mut timing = crate::core::gpu_timing::OneShotTiming::for_current_device();
-    let pt_hdr = crate::path_tracing::adjudication::render_pt_reference(
-        &g.device,
-        &g.queue,
-        &desc,
-        width,
-        height,
-        spp,
-        Some(&mut timing),
-    )?;
+    let mut timing =
+        crate::core::gpu_timing::OneShotTiming::for_device(g.device.clone(), g.queue.clone());
+    let pt_hdr = g.run_on_live_device(|| {
+        crate::path_tracing::adjudication::render_pt_reference(
+            &g.device,
+            &g.queue,
+            &desc,
+            width,
+            height,
+            spp,
+            Some(&mut timing),
+        )
+    })?;
     let certificate_enabled = certificate
         .as_ref()
         .is_some_and(|value| !value.is_none() && !matches!(value.extract::<bool>(), Ok(false)));
@@ -88,7 +91,7 @@ pub(crate) fn render_adjudication_pair(
             })
             .transpose()?
     };
-    let (raster_hdr, cache_report) =
+    let (raster_hdr, cache_report) = g.run_on_live_device(|| {
         crate::offscreen::adjudication_raster::render_raster_reference_incremental(
             g.device.as_ref(),
             g.queue.as_ref(),
@@ -97,7 +100,8 @@ pub(crate) fn render_adjudication_pair(
             height,
             Some(&mut timing),
             cache_options.as_ref(),
-        )?;
+        )
+    })?;
 
     // Tonemap parity by construction: one shared operator (Reinhard, see
     // core::tonemap::resolve_reference_hdr_to_rgba8), same exposure, both paths.
@@ -136,6 +140,8 @@ pub(crate) fn render_adjudication_pair(
         crate::core::certificate::record_pass("adjudication.path_trace", 0.0, spp);
         crate::core::certificate::record_pass("adjudication.raster", 0.0, 5);
     }
+    g.check_live()?;
+    crate::core::certificate::observe_gpu_generation(&g, false);
     certificate_capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
 

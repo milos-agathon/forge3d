@@ -6,9 +6,13 @@ use pyo3::types::PyDict;
 use sha2::{Digest, Sha256};
 
 pub(super) fn terrain_render_error(context: &str, error: anyhow::Error) -> PyErr {
-    if let Some(crate::core::error::RenderError::DegradedCapability(message)) = error.downcast_ref()
-    {
-        return crate::core::error::DegradedCapability::new_err(message.clone());
+    if let Some(error) = error.downcast_ref::<crate::core::error::RenderError>() {
+        if let Some(code) = error.device_code() {
+            return crate::core::error::RenderError::coded_py_err(code, error);
+        }
+        if let crate::core::error::RenderError::DegradedCapability(message) = error {
+            return crate::core::error::DegradedCapability::new_err(message.clone());
+        }
     }
     PyRuntimeError::new_err(format!("{context}: {error:#}"))
 }
@@ -73,11 +77,15 @@ fn anamnesis_resource_state(
     material_set: &crate::render::material_set::MaterialSet,
     env_maps: &crate::lighting::ibl_wrapper::IBL,
     adapter: &wgpu::Adapter,
-    device: &wgpu::Device,
+    device: &std::sync::Arc<wgpu::Device>,
     queue: &wgpu::Queue,
 ) -> PyResult<Vec<u8>> {
     let mut state = Vec::new();
-    append_content_digest(&mut state, b"material", &material_set.anamnesis_bytes(device, queue)?);
+    append_content_digest(
+        &mut state,
+        b"material",
+        &material_set.anamnesis_bytes(device, queue)?,
+    );
     let ibl = env_maps
         .anamnesis_bytes()
         .map_err(|error| PyRuntimeError::new_err(format!("{error:#}")))?;
@@ -272,7 +280,10 @@ fn terrain_cache_options<'py>(
     scene
         .append_anamnesis_external_state(&mut shadow_bytes)
         .map_err(|error| PyRuntimeError::new_err(format!("{error:#}")))?;
-    super::anamnesis::TerrainCacheOptions::new(root, state, height_bytes, shadow_bytes)
+    let context = scene.gpu_generation.as_deref()
+        .ok_or_else(|| PyRuntimeError::new_err("terrain cache requires an offscreen device generation"))?;
+    context.check_handle()?;
+    super::anamnesis::TerrainCacheOptions::new(root, state, height_bytes, shadow_bytes, context)
         .map(|mut options| {
             options.material_maps = material_maps;
             Some(options)
@@ -290,10 +301,17 @@ impl TerrainRenderer {
         material_set: &crate::render::material_set::MaterialSet,
         env_maps: &crate::lighting::ibl_wrapper::IBL,
     ) -> PyResult<Option<Py<pyo3::types::PyBytes>>> {
+        self.check_gpu_generation()?;
         if !self.scene.supports_anamnesis_cache() {
             return Ok(None);
         }
-        let mut state = anamnesis_resource_state(material_set, env_maps, &self.scene.adapter, &self.scene.device, &self.scene.queue)?;
+        let mut state = anamnesis_resource_state(
+            material_set,
+            env_maps,
+            &self.scene.adapter,
+            &self.scene.device,
+            &self.scene.queue,
+        )?;
         self.scene
             .append_anamnesis_external_state(&mut state)
             .map_err(|error| PyRuntimeError::new_err(format!("{error:#}")))?;
@@ -318,27 +336,40 @@ impl TerrainRenderer {
             // context again. A failed initializer must not be retried here.
             ready.call_method0("result")?;
         }
-        let ctx = crate::core::gpu::try_ctx()?;
+        let ctx = crate::core::gpu::try_ctx_generation()?;
         if let Some(prepared) = prepared {
-            py.allow_threads(|| material_set.upload_prepared_material(&ctx.device, &ctx.queue, prepared))
-                .map_err(|error| PyRuntimeError::new_err(format!("{error:#}")))?;
+            py.allow_threads(|| {
+                material_set.upload_prepared_material(&ctx.device, &ctx.queue, prepared)
+            })
+            .map_err(|error| PyRuntimeError::new_err(format!("{error:#}")))?;
         }
-        let mut state = anamnesis_resource_state(material_set, env_maps, &ctx.adapter, &ctx.device, &ctx.queue)?;
+        let mut state = anamnesis_resource_state(
+            material_set,
+            env_maps,
+            &ctx.adapter,
+            &ctx.device,
+            &ctx.queue,
+        )?;
         super::anamnesis::append_default_external_state(&mut state);
         Ok(pyo3::types::PyBytes::new_bound(py, &Sha256::digest(state)).unbind())
     }
 
     #[new]
     pub fn new(session: &crate::core::session::Session) -> PyResult<Self> {
-        let ctx = crate::core::gpu::try_ctx()?;
-        let scene = TerrainScene::new(
-            ctx.device.clone(),
-            ctx.queue.clone(),
-            session.adapter.clone(),
-        )
-        .map_err(|e| terrain_render_error("Failed to create TerrainRenderer", e))?;
+        let ctx = &session.context;
+        ctx.check_handle()?;
+        // Keep the constructed renderer state off the Python thread's stack.
+        // The loss guard and PyO3 only need to move its owning pointer.
+        let mut scene = ctx.run_on_live_device(|| {
+            TerrainScene::new(ctx.device.clone(), ctx.queue.clone(), ctx.adapter.clone())
+                .map(Box::new)
+        })
+            .map_err(|e| terrain_render_error("Failed to create TerrainRenderer", e))?;
+        ctx.check_handle()?;
+        scene.gpu_generation = Some(ctx.clone());
 
         Ok(Self {
+            gpu_generation: ctx.clone(),
             scene,
             last_anamnesis_report: crate::core::anamnesis::CacheReport::default(),
             last_anamnesis_graph_submissions: 0,
@@ -349,6 +380,7 @@ impl TerrainRenderer {
     #[pyo3(signature = (lights))]
     #[allow(deprecated)]
     fn set_lights(&self, py: Python, lights: &PyAny) -> PyResult<()> {
+        self.check_gpu_generation()?;
         use pyo3::types::PyList;
 
         let lights_list = lights
@@ -406,6 +438,7 @@ impl TerrainRenderer {
         certificate: Option<Bound<'py, PyAny>>,
         cache: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Py<crate::Frame>> {
+        self.check_gpu_generation()?;
         self.last_anamnesis_report = crate::core::anamnesis::CacheReport::default();
         self.last_anamnesis_graph_submissions = 0;
         self.last_anamnesis_bypass_reason = None;
@@ -474,9 +507,8 @@ impl TerrainRenderer {
             water_mask.as_ref(),
             time_seconds,
         )?;
-        let (frame, report, graph_submissions) = self
-            .scene
-            .render_internal(
+        let (frame, report, graph_submissions) = self.gpu_generation
+            .run_on_live_device(|| self.scene.render_internal(
                 material_set,
                 env_maps,
                 params,
@@ -484,7 +516,7 @@ impl TerrainRenderer {
                 water_mask,
                 time_seconds,
                 cache_options.as_ref(),
-            )
+            ))
             .map_err(|e| terrain_render_error("Rendering failed", e))?;
         self.last_anamnesis_report = report;
         self.last_anamnesis_graph_submissions = graph_submissions;
@@ -507,6 +539,7 @@ impl TerrainRenderer {
         certificate: Option<Bound<'py, PyAny>>,
         cache: Option<Bound<'py, PyAny>>,
     ) -> PyResult<(Py<crate::Frame>, Py<crate::AovFrame>)> {
+        self.check_gpu_generation()?;
         self.last_anamnesis_report = crate::core::anamnesis::CacheReport::default();
         self.last_anamnesis_graph_submissions = 0;
         self.last_anamnesis_bypass_reason = None;
@@ -548,16 +581,15 @@ impl TerrainRenderer {
             })?;
         }
 
-        let (frame, aov_frame) = self
-            .scene
-            .render_internal_with_aov(
+        let (frame, aov_frame) = self.gpu_generation
+            .run_on_live_device(|| self.scene.render_internal_with_aov(
                 material_set,
                 env_maps,
                 params,
                 heightmap,
                 water_mask,
                 time_seconds,
-            )
+            ))
             .map_err(|e| terrain_render_error("Rendering with AOV failed", e))?;
 
         crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
@@ -580,6 +612,7 @@ impl TerrainRenderer {
         capture_radiance_provider: bool,
         capture_scatter_components: bool,
     ) -> PyResult<PyObject> {
+        self.check_gpu_generation()?;
         let media = params.media.as_ref().ok_or_else(|| {
             PyRuntimeError::new_err("NEPHELE acceptance capture requires TerrainRenderParams.media")
         })?;
@@ -759,7 +792,7 @@ impl TerrainRenderer {
             .scene
             .realtime_media_staging_bytes()
             .map_err(|error| PyRuntimeError::new_err(format!("{error:#}")))?;
-        self.scene.finish_certificate_capture(acceptance_capture);
+        self.scene.finish_certificate_capture(acceptance_capture)?;
         let allocation_report = crate::core::certificate::completed_ledger_report()
             .map_err(|error| PyRuntimeError::new_err(format!("{error:#}")))?;
         let memory = PyDict::new_bound(py);
@@ -810,7 +843,10 @@ impl TerrainRenderer {
             result.set_item(name, array.into_pyarray_bound(py))?;
         }
         if let Some(luminance) = multiple_scatter_luminance {
-            result.set_item("in_scatter_multiple_luminance", luminance.into_pyarray_bound(py))?;
+            result.set_item(
+                "in_scatter_multiple_luminance",
+                luminance.into_pyarray_bound(py),
+            )?;
         }
         result.set_item("termination_slice", termination.into_pyarray_bound(py))?;
         result.set_item("froxel_depth", froxel_depth)?;
@@ -876,6 +912,7 @@ impl TerrainRenderer {
     #[cfg(feature = "enable-gpu-instancing")]
     #[pyo3(signature = (batches))]
     pub fn set_scatter_batches(&mut self, batches: &PyAny) -> PyResult<()> {
+        self.check_gpu_generation()?;
         use pyo3::types::{PyDict, PyList};
 
         let batch_list = batches
@@ -1372,6 +1409,7 @@ impl TerrainRenderer {
         virtual_size_px: (u32, u32),
         fallback_color: Option<Vec<f32>>,
     ) -> PyResult<()> {
+        self.check_gpu_generation()?;
         use pyo3::prelude::*;
 
         // Extract image data from numpy array or bytes
@@ -1506,6 +1544,7 @@ impl TerrainRenderer {
     /// pixels. Background pixels return `None`.
     #[pyo3(text_signature = "(self, pixels)")]
     fn pick_visibility_pixels(&self, pixels: Vec<(u32, u32)>) -> PyResult<Vec<Option<(u32, u32)>>> {
+        self.check_gpu_generation()?;
         self.scene
             .pick_visibility_pixels(&pixels)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))
@@ -1654,6 +1693,7 @@ impl TerrainRenderer {
         max_resident_bytes: Option<u64>,
         max_gpu_visible_bytes: Option<u64>,
     ) -> PyResult<()> {
+        self.check_gpu_generation()?;
         use std::sync::Arc;
 
         if !(terrain_extent_m.is_finite() && terrain_extent_m > 0.0) {
@@ -1735,6 +1775,7 @@ impl TerrainRenderer {
         overview_lonlat_bounds: Option<(f64, f64, f64, f64)>,
         max_gpu_visible_bytes: Option<u64>,
     ) -> PyResult<()> {
+        self.check_gpu_generation()?;
         if !(terrain_extent_m.is_finite() && terrain_extent_m > 0.0) {
             return Err(PyRuntimeError::new_err(
                 "terrain_extent_m must be a positive finite value",
@@ -1798,6 +1839,7 @@ impl TerrainRenderer {
         overview_lonlat_bounds: Option<(f64, f64, f64, f64)>,
         max_gpu_visible_bytes: Option<u64>,
     ) -> PyResult<()> {
+        self.check_gpu_generation()?;
         self.enable_height_streaming_cog_globe_with_overview_capacity(
             dataset,
             terrain_extent_m,
@@ -1832,6 +1874,7 @@ impl TerrainRenderer {
         camera_pos: (f32, f32, f32),
         max_uploads: usize,
     ) -> PyResult<PyObject> {
+        self.check_gpu_generation()?;
         let queue = self.scene.queue.clone();
         let feedback_uvs = self
             .scene
@@ -1877,6 +1920,7 @@ impl TerrainRenderer {
         camera_ecef: (f64, f64, f64),
         max_uploads: usize,
     ) -> PyResult<PyObject> {
+        self.check_gpu_generation()?;
         let camera = glam::DVec3::new(camera_ecef.0, camera_ecef.1, camera_ecef.2);
         if !camera.is_finite() || camera.length_squared() == 0.0 {
             return Err(PyRuntimeError::new_err(
@@ -1891,6 +1935,7 @@ impl TerrainRenderer {
     /// Test-only completion barrier for submitted uploads and pending reads.
     /// Streaming and rendering retain their nonblocking production paths.
     fn _wait_height_streaming(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.check_gpu_generation()?;
         let device = self.scene.device.clone();
         let runtime = self.scene.height_streaming.as_mut();
         py.allow_threads(move || {

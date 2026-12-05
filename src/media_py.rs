@@ -451,10 +451,10 @@ fn render_volumetric_reference(
         ],
     )
     .map_err(media_error)?;
-    let tracer = crate::path_tracing::hybrid_compute::HybridPathTracer::new()
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    let output = tracer
-        .render_terrain_media_reference(
+    let gpu = crate::core::gpu::try_ctx_generation()?;
+    let output =
+        crate::path_tracing::hybrid_compute::HybridPathTracer::render_terrain_media_reference_on(
+            &gpu,
             &desc,
             &context,
             homogeneous_medium_reach,
@@ -469,7 +469,7 @@ fn render_volumetric_reference(
             full_viewport,
             crop_origin,
             [forward.to_array(), right.to_array(), camera_up.to_array()],
-        )
+        )?
         .map_err(media_error)?;
     let dict = PyDict::new_bound(py);
     let camera_contract = PyDict::new_bound(py);
@@ -546,6 +546,7 @@ fn render_volumetric_reference(
     diagnostics.set_item("multiple_scatter_luminance", py.None())?;
     diagnostics.set_item("energy_accounting_residual", py.None())?;
     dict.set_item("diagnostics", diagnostics)?;
+    gpu.check_live()?;
     capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(dict.into())

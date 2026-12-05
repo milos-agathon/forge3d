@@ -128,6 +128,7 @@ pub(crate) fn vector_render_oit_py(
             crate::core::certificate::record_pass("vector.oit", 0.0, 1);
             crate::core::certificate::record_pass("vector.oit.compose", 0.0, 1);
         }
+        finish_vector_gpu(&scene.gpu)?;
         _certificate_capture.finish();
         crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
         Ok(result)
@@ -313,6 +314,7 @@ pub(crate) fn vector_render_oit_edl_py(
             crate::core::certificate::record_pass("vector.oit.compose", 0.0, 1);
             crate::core::certificate::record_pass("vector.edl", 0.0, 1);
         }
+        finish_vector_gpu(&scene.gpu)?;
         _certificate_capture.finish();
         crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
         Ok(result)

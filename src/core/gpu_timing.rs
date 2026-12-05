@@ -719,7 +719,7 @@ impl OneShotTiming {
     /// not granted, or manager construction fails (each pass then records 0.0
     /// and the `capability_absent` degradation already explains why).
     pub fn for_current_device() -> Self {
-        let Some(ctx) = crate::core::gpu::ctx_if_initialized() else {
+        let Some(ctx) = crate::core::gpu::current_generation().filter(|ctx| ctx.loss().is_none()) else {
             return Self::inert();
         };
         Self::for_device(ctx.device.clone(), ctx.queue.clone())

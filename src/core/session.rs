@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "Session")]
 pub struct Session {
-    pub(crate) adapter: Arc<wgpu::Adapter>,
+    pub(crate) context: Arc<super::gpu::GpuGeneration>,
     window: bool,
 }
 
@@ -34,36 +34,41 @@ impl Session {
             ));
         }
 
-        // Honor an explicit backend request, or raise if it conflicts with the
-        // already-locked global context. The backend is chosen from
-        // WGPU_BACKENDS at first GPU touch and cannot change afterward, so we
-        // set the env var (consumed by the strict parser in try_ctx) only when
-        // no context exists yet.
+        // An explicit request can establish the backend at initialization or
+        // redirect recovery when the caller opts in after a loss.
         if let Some(name) = backend {
             let requested = name.to_ascii_lowercase();
-            match super::gpu::active_backend() {
-                Some(active) if !active.eq_ignore_ascii_case(&requested) => {
-                    return Err(PyRuntimeError::new_err(format!(
-                        "Session(backend='{name}') conflicts with the already-initialized \
-                         '{active}' GPU context. Set WGPU_BACKENDS before first use instead."
-                    )));
+            match super::gpu::current_generation() {
+                Some(context) => {
+                    let active = format!("{:?}", context.adapter.get_info().backend).to_lowercase();
+                    if active != requested {
+                        if context.loss().is_none() {
+                            return Err(PyRuntimeError::new_err(format!(
+                                "Session(backend='{name}') conflicts with the already-initialized \
+                                 '{active}' GPU context. Set WGPU_BACKENDS before first use instead."
+                            )));
+                        }
+                        if !super::gpu::allow_recovery_adapter_change() {
+                            return Err(super::error::RenderError::device_coded(
+                                "device_recovery_adapter_changed",
+                                format!("lost generation {} used {active}; requested {requested}", context.number),
+                            ).into());
+                        }
+                        std::env::set_var("WGPU_BACKENDS", &requested);
+                    }
                 }
-                Some(_) => {}
                 None => std::env::set_var("WGPU_BACKENDS", &requested),
             }
         }
 
-        let ctx = super::gpu::try_ctx()?;
+        let context = super::gpu::try_ctx_generation()?;
 
-        Ok(Self {
-            adapter: Arc::clone(&ctx.adapter),
-            window,
-        })
+        Ok(Self { context, window })
     }
 
     /// Get session information string.
     pub fn info(&self) -> PyResult<String> {
-        let adapter_info = self.adapter.get_info();
+        let adapter_info = self.context.adapter.get_info();
         Ok(format!(
             "Session(backend={:?}, device='{}', type={:?}, window={})",
             adapter_info.backend, adapter_info.name, adapter_info.device_type, self.window
@@ -73,19 +78,19 @@ impl Session {
     /// Get adapter name.
     #[getter]
     pub fn adapter_name(&self) -> PyResult<String> {
-        Ok(self.adapter.get_info().name.clone())
+        Ok(self.context.adapter.get_info().name)
     }
 
     /// Get backend name.
     #[getter]
     pub fn backend(&self) -> PyResult<String> {
-        Ok(format!("{:?}", self.adapter.get_info().backend))
+        Ok(format!("{:?}", self.context.adapter.get_info().backend))
     }
 
     /// Get device type.
     #[getter]
     pub fn device_type(&self) -> PyResult<String> {
-        Ok(format!("{:?}", self.adapter.get_info().device_type))
+        Ok(format!("{:?}", self.context.adapter.get_info().device_type))
     }
 
     /// Python repr for debugging.

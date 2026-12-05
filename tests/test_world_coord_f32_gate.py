@@ -493,16 +493,22 @@ LATER_REVIEWED_TRANSITIONS = (
 )
 
 
-def _strip_comments_and_strings(text: str) -> str:
+def _strip_comments_and_strings(text: str, *, rust_lifetimes: bool = False) -> str:
+    # Preserve the lexer used for historical freezes until each file's
+    # ordered inventory has been compared under the Rust character rule.
+    char_literal = (
+        r"'(?:[^'\\\r\n]|\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.))'"
+        if rust_lifetimes else r"'(?:\\.|[^'\\])*'"
+    )
     pattern = re.compile(
-        r"//[^\n]*|/\*.*?\*/|r#*\".*?\"#*|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
+        r"//[^\n]*|/\*.*?\*/|r#*\".*?\"#*|\"(?:\\.|[^\"\\])*\"|" + char_literal,
         re.S,
     )
     return pattern.sub(lambda match: " " * len(match.group(0)), text)
 
 
-def _remove_cfg_test_modules(text: str) -> str:
-    text = _strip_comments_and_strings(text)
+def _remove_cfg_test_modules(text: str, *, rust_lifetimes: bool = False) -> str:
+    text = _strip_comments_and_strings(text, rust_lifetimes=rust_lifetimes)
     marker = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*mod\s+\w+\s*\{")
     while match := marker.search(text):
         depth = 1
@@ -551,8 +557,8 @@ CONVERSION_PATTERNS = {
 }
 
 
-def _conversion_inventory_text(rel: str, raw: str):
-    text = _remove_cfg_test_modules(raw)
+def _conversion_inventory_text(rel: str, raw: str, *, rust_lifetimes: bool = False):
+    text = _remove_cfg_test_modules(raw, rust_lifetimes=rust_lifetimes)
     spans = _function_spans(text)
     matches = []
     for operation, pattern in CONVERSION_PATTERNS.items():
@@ -577,9 +583,12 @@ def _conversion_inventory_text(rel: str, raw: str):
 
 def _complete_conversion_inventory():
     sites = []
+    lifetime_aware = _ledger_data()["resurgam"]["lifetime_aware_files"]
     for path in sorted((ROOT / "src").rglob("*.rs")):
         rel = path.relative_to(ROOT).as_posix()
-        sites.extend(_conversion_inventory_text(rel, path.read_text(encoding="utf-8")))
+        sites.extend(_conversion_inventory_text(
+            rel, path.read_text(encoding="utf-8"), rust_lifetimes=rel in lifetime_aware,
+        ))
     return sites
 
 
@@ -612,8 +621,26 @@ def _undo_vacuum_inventory(sites):
     return prior
 
 
+def _pre_resurgam_inventory():
+    sites = _current_production_inventory()
+    transition = _ledger_data()["resurgam"]
+    assert (len(sites), _inventory_digest(sites)) == (
+        transition["result_count"], transition["result_digest"],
+    ), "RESURGAM inventory drift"
+    # Five existing sample and pixel conversions moved from the public wrapper
+    # to the dispatch method. Preserve their order, statements and operations.
+    return [
+        (site[0], "render_aether_spectral_reference", *site[2:])
+        if site[:2] == (
+            "src/path_tracing/hybrid_compute/aether_reference.rs",
+            "dispatch_aether_spectral_reference",
+        ) else site
+        for site in sites
+    ]
+
+
 def _pre_vacuum_inventory():
-    return _undo_vacuum_inventory(_undo_alpha_inventory(_current_production_inventory()))
+    return _undo_vacuum_inventory(_undo_alpha_inventory(_pre_resurgam_inventory()))
 
 
 def _undo_littera_delivery(sites):
@@ -2113,10 +2140,23 @@ def test_littera_delivery_transition_is_exact():
     )
 
 
+def test_rust_lifetimes_do_not_hide_conversions_between_signatures():
+    source = r"""
+        fn sample(value: Sample<'_>) -> f32 {
+            let delimiter = '}';
+            let escaped = '\u{27}';
+            value.count as f32
+        }
+        fn next<'a>(value: &'a f32) -> f32 { *value }
+    """
+    sites = _conversion_inventory_text("source.rs", source, rust_lifetimes=True)
+    assert sites == [("source.rs", "sample", "as_f32", 1, "value.count as f32")]
+
+
 def test_vacuum_inventory_transition_rejects_unreviewed_sites():
     import pytest
 
-    sites = _undo_alpha_inventory(_current_production_inventory())
+    sites = _undo_alpha_inventory(_pre_resurgam_inventory())
     _undo_vacuum_inventory(sites)
     changed = "src/terrain/masked_height.rs"
     index = next(i for i, site in enumerate(sites) if site[0] == changed)
@@ -2136,7 +2176,7 @@ def test_vacuum_inventory_transition_rejects_unreviewed_sites():
 def test_alpha_inventory_transition_rejects_unreviewed_sites():
     import pytest
 
-    sites = _current_production_inventory()
+    sites = _pre_resurgam_inventory()
     _undo_vacuum_inventory(_undo_alpha_inventory(sites))
     changed = "src/viewer/terrain/overlay/stack/composite.rs"
     index = next(i for i, site in enumerate(sites) if site[0] == changed)

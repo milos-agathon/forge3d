@@ -5,7 +5,7 @@
 use std::fmt;
 
 use super::error::RenderResult;
-pub use super::gpu::{try_ctx, GpuContext};
+pub use super::gpu::{try_ctx, GpuContext, GpuContextLease};
 
 /// High-level engine/adapter information collected from the active GPU context.
 #[derive(Debug, Clone)]
@@ -41,7 +41,7 @@ impl fmt::Display for EngineInfo {
 /// Returns a device error (catchable `RuntimeError` in Python) instead of
 /// panicking when no adapter — hardware or software fallback — is available.
 pub fn engine_info() -> RenderResult<EngineInfo> {
-    let ctx = try_ctx()?;
+    let ctx = super::gpu::try_ctx_generation()?;
     let adapter_info = ctx.adapter.get_info();
     let limits = ctx.device.limits();
 

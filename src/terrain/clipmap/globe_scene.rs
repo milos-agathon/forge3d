@@ -322,6 +322,7 @@ impl GlobeScene {
         heading: f64,
         pitch: f64,
     ) -> PyResult<Py<crate::Frame>> {
+        self.renderer.check_gpu_generation()?;
         let waypoint = validate_waypoint(lon, lat, altitude, heading, pitch).map_err(|error| {
             self.waypoint_validation_error(
                 Waypoint {
@@ -348,6 +349,7 @@ impl GlobeScene {
         py: Python<'_>,
         waypoints: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<GlobeMetrics> {
+        self.renderer.check_gpu_generation()?;
         let path = match waypoints {
             Some(values) => {
                 let mut path = Vec::new();

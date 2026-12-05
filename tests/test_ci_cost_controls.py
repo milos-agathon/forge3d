@@ -861,6 +861,210 @@ def test_full_windows_python_requires_physical_adapter_without_reducing_coverage
     assert "--ignore" not in full["run"] and " -k " not in full["run"]
 
 
+def test_approved_physical_python_routing_has_a_required_nvidia_destination(
+    tmp_path, monkeypatch
+) -> None:
+    from scripts.ci_required_nvidia_python import REQUIRED_CASES
+
+    workflow = _workflow_data("test-python-wheel.yml")
+    steps = workflow["jobs"]["test"]["steps"]
+    route = next(
+        step for step in steps if step.get("id") == "approved-nvidia-routing"
+    )
+    assert route["if"] == (
+        "inputs.test_mode == 'full' && !inputs.physical_windows_gpu && "
+        "(runner.os == 'Linux' || runner.os == 'macOS')"
+    )
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    exec(compile(route["run"], "approved-nvidia-routing", "exec"), {})
+    options = output.read_text(encoding="utf-8").removeprefix("args=").split()
+    assert options == [f"--deselect={selector}" for selector in REQUIRED_CASES]
+    assert sum(REQUIRED_CASES.values()) == 90
+    full = next(step for step in steps if step.get("name") == "Run full default Python lane")
+    assert full["run"].count("${{ steps.approved-nvidia-routing.outputs.args }}") == 1
+
+    jobs = _workflow_data("ci.yml")["jobs"]
+    physical = jobs["test-golden-images-nvidia"]
+    names = [step.get("name") for step in physical["steps"]]
+    routed = names.index("Run approved physical-only Python render cases")
+    assert names.index("Require physical NVIDIA Vulkan terrain adapter") < routed
+    assert "test-golden-images-nvidia" in jobs["full-acceptance-summary"]["needs"]
+    step = physical["steps"][routed]
+    assert "python -m scripts.ci_required_nvidia_python --artifact-dir" in step["run"]
+    assert "exit $LASTEXITCODE" in step["run"]
+    assert "if" not in step and "continue-on-error" not in step
+
+
+def test_required_physical_python_receipt_rejects_missing_groups_and_skips(tmp_path) -> None:
+    from xml.etree import ElementTree
+    import pytest
+
+    from scripts.ci_required_nvidia_python import (
+        JUnitValidationError,
+        REQUIRED_CASES,
+        verify_required_cases,
+    )
+
+    suite = ElementTree.Element("testsuite")
+    for selector, count in REQUIRED_CASES.items():
+        path, _, function = selector.partition("::")
+        classname = Path(path).with_suffix("").as_posix().replace("/", ".")
+        for index in range(count):
+            ElementTree.SubElement(
+                suite, "testcase", classname=classname, name=f"{function or 'test_case'}[{index}]"
+            )
+    report = tmp_path / "junit.xml"
+    ElementTree.ElementTree(suite).write(report)
+    assert verify_required_cases(report) == 90
+
+    case = suite[0]
+    original = case.attrib["classname"]
+    case.set("classname", "tests.unrelated")
+    ElementTree.ElementTree(suite).write(report)
+    with pytest.raises(JUnitValidationError, match="test_categoria_gpu.py"):
+        verify_required_cases(report)
+    case.set("classname", original)
+    ElementTree.SubElement(case, "skipped")
+    ElementTree.ElementTree(suite).write(report)
+    with pytest.raises(JUnitValidationError, match="zero-skip"):
+        verify_required_cases(report)
+
+
+def test_full_python_requires_every_shard_and_keeps_the_time_limit() -> None:
+    import json
+
+    jobs = _workflow_data("test-python-wheel.yml")["jobs"]
+    run = jobs["test"]
+    assert run["timeout-minutes"] == "${{ inputs.physical_windows_gpu && 90 || 45 }}"
+    assert run["strategy"]["fail-fast"] == "false"
+    shard_matrix = run["strategy"]["matrix"]["shard"]
+    assert "inputs.test_mode == 'full' &&" in shard_matrix
+    for image in ("ubuntu-", "macos-"):
+        assert f"startsWith(inputs.runner, '{image}')" in shard_matrix
+    assert "inputs.physical_windows_gpu || startsWith(inputs.runner, 'macos-')" in shard_matrix
+    linux, macos_and_physical_windows, unsharded = [
+        json.loads(value) for value in re.findall(r"'(\[[^']*\])'", shard_matrix)
+    ]
+    assert linux == [f"{index}-of-8" for index in range(1, 9)]
+    assert macos_and_physical_windows == ["1-of-2", "2-of-2"]
+    assert unsharded == ["all"]
+
+    full = next(step for step in run["steps"] if step.get("name") == "Run full default Python lane")
+    assert "matrix.shard != 'all' && format('-p scripts.ci_pytest_shards" in full["run"]
+    receipt = next(step for step in run["steps"] if step.get("name") == "Upload Python collection receipt")
+    assert receipt["with"]["path"] == "python-full-shard.json"
+    assert receipt["with"]["if-no-files-found"] == "error"
+    verify = jobs["verify-hosted-full-shards"]
+    assert verify["if"] == (
+        "inputs.test_mode == 'full' && "
+        "(inputs.physical_windows_gpu || startsWith(inputs.runner, 'ubuntu-') || "
+        "startsWith(inputs.runner, 'macos-'))"
+    )
+    assert verify["needs"] == ["test"]
+    assert "continue-on-error" not in verify
+    download = next(step for step in verify["steps"] if step.get("uses", "").startswith("actions/download-artifact"))
+    assert download["with"]["path"] == "python-full-shards"
+    assert download["with"]["pattern"] == (
+        "python-full-${{ inputs.physical_windows_gpu && 'Windows' || "
+        "startsWith(inputs.runner, 'ubuntu-') && 'Linux' || 'macOS' }}-*-*-of-*"
+    )
+
+    release_jobs = _workflow_data("ci.yml")["jobs"]
+    summary = release_jobs["full-acceptance-summary"]
+    for name in ("test-python-full-linux", "test-python-full-macos", "test-python-full-windows"):
+        assert name in summary["needs"]
+        assert ".github/workflows/test-python-wheel.yml" in release_jobs[name]["uses"]
+
+
+def test_hosted_python_shard_receipts_prove_coverage_after_filters(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    import sys
+    from xml.etree import ElementTree
+
+    import pytest
+
+    from scripts.ci_pytest_shards import JUNIT, RECEIPT, verify_coverage
+
+    config = tmp_path / "pytest.ini"
+    config.write_text("[pytest]\nmarkers = excluded: sample filtered test\n", encoding="utf-8")
+    sample = tmp_path / "test_sample.py"
+    sample.write_text(
+        "import pytest\n"
+        "def test_a(): pass\n"
+        "@pytest.mark.skip(reason='example skip')\n"
+        "def test_b(): pass\n"
+        "@pytest.mark.parametrize('value', ['a::b'])\n"
+        "def test_c(value): pass\n"
+        "@pytest.mark.excluded\n"
+        "def test_marked(): assert False\n"
+        "def test_deselected(): assert False\n",
+        encoding="utf-8",
+    )
+    skipped = tmp_path / "test_module_skip.py"
+    skipped.write_text(
+        "import pytest\npytest.skip('example collection skip', allow_module_level=True)\n",
+        encoding="utf-8",
+    )
+
+    reports = tmp_path / "reports"
+    env = {
+        **os.environ,
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+    }
+    for index in (1, 2):
+        checkout = reports / str(index)
+        checkout.mkdir(parents=True)
+        run = subprocess.run(
+            [
+                sys.executable, "-m", "pytest",
+                "-c", str(config), "--rootdir", str(tmp_path), str(sample), str(skipped),
+                "-m", "not excluded", "--deselect=test_sample.py::test_deselected",
+                "-p", "scripts.ci_pytest_shards", f"--forge3d-hosted-shard={index}-of-2",
+                f"--junitxml={JUNIT}", "-q",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert run.returncode == 0, run.stdout + run.stderr
+        collection = reports / f"{index}-collection"
+        collection.mkdir()
+        (checkout / RECEIPT).rename(collection / RECEIPT)
+
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    verify_coverage(reports, [version])
+    paths = sorted(reports.rglob(RECEIPT))
+    recorded = sorted(
+        node for path in paths for node in json.loads(path.read_text(encoding="utf-8"))["selected"]
+    )
+    assert recorded == [
+        "test_sample.py::test_a",
+        "test_sample.py::test_b",
+        "test_sample.py::test_c[a::b]",
+    ]
+
+    report = reports / "1" / JUNIT
+    original = report.read_bytes()
+    xml = ElementTree.parse(report)
+    case = next(
+        case for case in xml.iter("testcase") if case.get("name") == "test_c[a::b]"
+    )
+    case.set("name", "test_replaced")
+    xml.write(report)
+    with pytest.raises(ValueError, match="JUnit outcomes do not match the selected nodes"):
+        verify_coverage(reports, [version])
+    report.write_bytes(original)
+
+    paths[0].rename(paths[0].with_suffix(".missing"))
+    with pytest.raises(ValueError, match="missing or duplicate shards"):
+        verify_coverage(reports, [version])
+
+
 def test_optional_metal_absence_is_outside_full_verdict() -> None:
     jobs = _workflow_data("ci.yml")["jobs"]
     assert "test-substratia-gpu" not in jobs["full-acceptance-summary"]["needs"]

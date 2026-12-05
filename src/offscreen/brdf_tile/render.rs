@@ -12,7 +12,7 @@ pub(super) fn render_brdf_tile(
     queue: &wgpu::Queue,
     request: BrdfTileRenderRequest,
 ) -> Result<Vec<u8>> {
-    log_gpu_info_once();
+    log_gpu_info_once(device);
 
     let request = request.prepare()?;
     log_render_request(&request);

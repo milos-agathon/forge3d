@@ -193,8 +193,10 @@ pub(crate) fn vector_render_analytic_py(
     let mut lookup = super::coverage_cache::compiled_coverage_scene(scene_json)?;
     let compiled = lookup.compiled.clone();
     let geometry = compiled.geometry();
-    let (device, queue) = gpu_device_queue()?;
-    let output = render_compiled_coverage(&device, &queue, &compiled)?;
+    let gpu = crate::core::gpu::try_ctx_generation()?;
+    let output =
+        gpu.run_on_live_device(|| render_compiled_coverage(&gpu.device, &gpu.queue, &compiled))?;
+    finish_vector_gpu(&gpu)?;
     lookup.commit()?;
     capture.finish();
     let execution_report_json = crate::core::certificate::execution_report_json()?;

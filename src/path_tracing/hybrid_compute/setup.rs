@@ -2,15 +2,23 @@ use super::*;
 
 impl HybridPathTracer {
     pub fn new() -> Result<Self, RenderError> {
-        Self::new_with_source(crate::shader_sources::hybrid_kernel())
+        Self::new_on(try_ctx_generation()?)
+    }
+
+    pub(crate) fn new_on(context: Arc<GpuGeneration>) -> Result<Self, RenderError> {
+        Self::new_with_source(crate::shader_sources::hybrid_kernel(), context)
     }
 
     /// Build all pipelines from a caller-supplied assembled kernel. Used by
     /// render_terrain_reference when a validated SdfScene is specialized into
     /// the shared shader's constant declarations before module creation.
-    pub(super) fn new_with_source(shader_src: String) -> Result<Self, RenderError> {
-        let device = &try_ctx()?.device;
-        Self::new_with_source_and_scene(shader_src, Self::create_scene_layout(device), false)
+    pub(super) fn new_with_source(
+        shader_src: String,
+        context: Arc<GpuGeneration>,
+    ) -> Result<Self, RenderError> {
+        context.check_live()?;
+        let layout = Self::create_scene_layout(&context.device);
+        Self::new_with_source_and_scene(shader_src, layout, false, context)
     }
 
     /// Build all pipelines from an assembled kernel and an explicit group-1
@@ -20,8 +28,9 @@ impl HybridPathTracer {
         shader_src: String,
         scene_layout: wgpu::BindGroupLayout,
         fused: bool,
+        context: Arc<GpuGeneration>,
     ) -> Result<Self, RenderError> {
-        let device = &try_ctx()?.device;
+        let device = &context.device;
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
             "hybrid-pt-kernel",
@@ -161,7 +170,9 @@ impl HybridPathTracer {
             },
         );
 
+        context.check_live()?;
         Ok(Self {
+            context,
             pipeline_terrain_publish,
             layouts,
             pipeline,

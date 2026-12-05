@@ -22,6 +22,8 @@ crate-type = ["lib", "cdylib"]
 default = ["images", "enable-gpu-instancing", "enable-staging-rings"]
 # Enable this when building the Python extension (maturin will pass this feature).
 extension-module = ["pyo3/extension-module"]
+# Private acceptance hook. The wheel's maturin feature list excludes it.
+resurgam-test-hooks = ["extension-module"]
 # Debug-only runtime contract assertions for proven shader inputs.
 shader-contract-asserts = []
 # AETHER's CPU multiple-scattering bake is an offline acceptance tool. Runtime
