@@ -10,9 +10,13 @@ permissions:
 
 jobs:
   replay:
-    name: Python 3.11 shard 1-of-2 with first failure traceback
+    name: Python 3.11 shard ${{ matrix.shard }} with first failure traceback
     runs-on: macos-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1-of-2, 1-of-4, 3-of-4]
     env:
       FORGE3D_NO_BOOTSTRAP: '1'
       FORGE3D_TEST_INSTALLED_WHEEL: '1'
@@ -29,11 +33,20 @@ jobs:
           components: rustfmt
       - uses: actions/download-artifact@v4
         with:
-          pattern: |
-            wheels-macos
-            lfs-fixture-bundles
-            vtpack-fixture-macOS-8f18ce7f27d492f248fc62c1817dcd6640e205b3
-          path: candidate-artifacts/
+          name: wheels-macos
+          path: candidate-artifacts/wheels-macos
+          run-id: 47533932080
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: lfs-fixture-bundles
+          path: candidate-artifacts/lfs-fixture-bundles
+          run-id: 47533932080
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: vtpack-fixture-macOS-8f18ce7f27d492f248fc62c1817dcd6640e205b3
+          path: candidate-artifacts/vtpack-fixture-macOS-8f18ce7f27d492f248fc62c1817dcd6640e205b3
           run-id: 47533932080
           github-token: ${{ github.token }}
       - name: Install exact candidate wheel and restore accepted fixtures
@@ -44,9 +57,12 @@ jobs:
           vtpack="$PWD/candidate-artifacts/vtpack-fixture-macOS-8f18ce7f27d492f248fc62c1817dcd6640e205b3/forge3d-vtpack"
           chmod +x "$vtpack"
           printf 'FORGE3D_TEST_VTPACK=%s\n' "$vtpack" >> "$GITHUB_ENV"
-      - name: Replay the original collection with immediate tracebacks
+      - name: Replay the full collection with immediate tracebacks
+        env:
+          DIAGNOSTIC_SHARD: ${{ matrix.shard }}
         run: |
           python - <<'PY'
+          import os
           import subprocess
           import sys
           import forge3d
@@ -66,14 +82,15 @@ jobs:
           raise SystemExit(subprocess.call([
               sys.executable, "scripts/ci_pytest_lane.py", "--profile", "full",
               "-x", "-v", "--tb=long", "-rs", "--junitxml=macos-replay.xml",
-              "-p", "scripts.ci_pytest_shards", "--forge3d-hosted-shard=1-of-2",
+              "-p", "scripts.ci_pytest_shards",
+              f"--forge3d-hosted-shard={os.environ['DIAGNOSTIC_SHARD']}",
               *(f"--deselect={path}" for path in omitted),
           ]))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: macos-obliqua-shard-replay
+          name: macos-obliqua-shard-replay-${{ matrix.shard }}
           path: |
             macos-replay.xml
             python-full-shard.json
