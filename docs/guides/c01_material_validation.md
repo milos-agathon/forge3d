@@ -1,4 +1,4 @@
-# C01 validation on current main
+# C01 validation for Forge3D 1.53.0
 
 C01 landed on main at `cf678e48a332e982c96db11ba747d7c913746c63`.
 The November 15 evidence below covers the earlier candidate
@@ -32,9 +32,16 @@ The 1.53.0 rehearsal used the integrated native shaders and the camera fix
 from #342 on an NVIDIA GeForce RTX 3070 with Vulkan and driver 610.60. All 23
 canonical recipe pixel comparisons passed. All 23 old certificates then
 failed the fresh shader-identity comparison across 12 distinct module labels.
-The protected production signing run refreshed all 23 certificates from
-versioned main `fd2a491eb33020b6b8baea930efff93b08987d15`. All 23 signatures verified against the pinned public key. The same recipe catalog then passed
-all 23 pixel and signed shader-identity checks with zero skips. [Camera fix](https://github.com/milos-agathon/forge3d/pull/342) · [Production signing run](https://github.com/milos-agathon/forge3d/actions/runs/46253798648)
+The first protected production signing run refreshed the 23 certificates from
+versioned main at `fd2a491eb33020b6b8baea930efff93b08987d15`.
+[Camera fix](https://github.com/milos-agathon/forge3d/pull/342) · [First signing run](https://github.com/milos-agathon/forge3d/actions/runs/46253798648)
+
+The scoped 1.53.0 refresh signed all 23 recipes from
+`150eef8bbf24c4e63fb8d160637e7fa3236b2d9a`, with the integrated deterministic
+CATEGORIA and ALPHA shader changes. All 23 signatures verified against the
+pinned public key and the assembled shader identities. A separate read-only
+run passed all 23 canonical pixel comparisons with zero skips.
+[Protected signing run](https://github.com/milos-agathon/forge3d/actions/runs/46272533756) · [Signed certificate files](https://github.com/milos-agathon/forge3d/pull/351)
 
 The sections below retain historical runtimes, revisions and acceptance
 records.

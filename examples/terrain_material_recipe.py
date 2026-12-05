@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-from hashlib import file_digest
 import json
 from pathlib import Path
 import subprocess
@@ -22,6 +21,7 @@ try:
 except ImportError:
     pass
 import forge3d as f3d
+from forge3d.bundle import _compute_sha256
 
 
 def _encode_movie(frame_dir: Path, destination: Path, fps: int, frames: int) -> None:
@@ -62,8 +62,7 @@ def run(args: argparse.Namespace) -> dict:
     grid = f3d.MaterialGrid(crs, transform * (.5, .5), (transform.a, -transform.e), "m", elevation_units)
     for name, path in (("dem", args.dem), ("classes", args.classes), ("recipe", args.recipe)):
         if path is not None:
-            with Path(path).open("rb") as source:
-                source_info[name + "_sha256"] = file_digest(source, "sha256").hexdigest()
+            source_info[name + "_sha256"] = _compute_sha256(Path(path))
     classes = None
     if args.classes:
         with rasterio.open(args.classes) as src:
@@ -149,8 +148,7 @@ def run(args: argparse.Namespace) -> dict:
         _encode_movie(frame_dir, output / "flyover.mp4", args.fps, args.frames)
         encode_seconds = time.perf_counter() - encode_started
     native_path = Path(f3d._forge3d.__file__)
-    with native_path.open("rb") as native:
-        native_sha256 = file_digest(native, "sha256").hexdigest()
+    native_sha256 = _compute_sha256(native_path)
     record = {"source": source_info, "grid": grid.to_dict(), "display_transform": "sRGB",
               "runtime": {"source": f3d.__file__, "native": str(native_path), "native_sha256": native_sha256},
               "requested_quality": {"samples": scene_recipe.output.samples, "hdr": scene_recipe.output.hdr,
