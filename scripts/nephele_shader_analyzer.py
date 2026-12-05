@@ -321,7 +321,7 @@ def analyze_shaders(repo_root:Path)->dict[str,Any]:
         from scripts.nephele_shader_builders import execute_builders, builder_variants
         builder_sources = execute_builders(repo_root, _balanced, _assignment)
     def executed_variants(expression, path, text, before):
-        return builder_variants(expression,path,text,before,_assignment,builder_sources) if builder_sources else []
+        return builder_variants(expression,path,text,before,_assignment,builder_sources,_balanced,_split_args) if builder_sources else []
     include_edges=[]; embedded_sources={}; shader_source_files=[]; naga_files=[]; construction_files=set(); wrapper_specs={}; wrapper_calls=set(); wrapper_delegations=[]; self_naga=[]; sites=[]; assemblies={}; unresolved=[]
     for path,text in rust.items():
         relative=path.relative_to(repo_root).as_posix()

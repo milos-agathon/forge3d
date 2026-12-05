@@ -38,14 +38,14 @@ impl Cartography {
     }
 
     fn stack(&mut self, scene: &TerrainScene) -> Result<&mut FloatStack> {
-        if self.working.is_none() {
-            self.working = Some(FloatStack::new(
+        match &mut self.working {
+            Some(stack) => Ok(stack),
+            slot @ None => Ok(slot.insert(FloatStack::new(
                 scene,
                 self.output.width(),
                 self.output.height(),
-            )?);
+            )?)),
         }
-        Ok(self.working.as_mut().expect("float cartography allocated"))
     }
 
     pub(super) fn publish(
@@ -133,30 +133,32 @@ impl FloatStack {
     }
 
     fn raster_source(&mut self, scene: &TerrainScene) -> Result<&wgpu::TextureView> {
-        if self.source.is_none() {
-            let [width, height] = self.extent;
-            let image = tracked_create_texture(
-                &scene.device,
-                &wgpu::TextureDescriptor {
-                    label: Some("concordia.cartography.source"),
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
+        match &mut self.source {
+            Some((_, view)) => Ok(view),
+            slot @ None => {
+                let [width, height] = self.extent;
+                let image = tracked_create_texture(
+                    &scene.device,
+                    &wgpu::TextureDescriptor {
+                        label: Some("concordia.cartography.source"),
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: SOURCE_FORMAT,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
                     },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: SOURCE_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-            )?;
-            let view = image.create_view(&Default::default());
-            self.source = Some((image, view));
+                )?;
+                let view = image.create_view(&Default::default());
+                Ok(&slot.insert((image, view)).1)
+            }
         }
-        Ok(&self.source.as_ref().expect("raster source allocated").1)
     }
 
     fn blend(
@@ -167,8 +169,9 @@ impl FloatStack {
         source: Option<&wgpu::TextureView>,
     ) -> Result<()> {
         let next = 1 - self.front;
-        let source =
-            source.unwrap_or_else(|| &self.source.as_ref().expect("raster source allocated").1);
+        let source = source
+            .or_else(|| self.source.as_ref().map(|(_, view)| view))
+            .ok_or_else(|| anyhow!("cartography blend requires a raster source"))?;
         self.dispatch(
             scene,
             encoder,
