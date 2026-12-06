@@ -36,8 +36,8 @@ def test_gate_accepts_full_summary_even_with_failed_optional_job(monkeypatch, ev
 
     monkeypatch.setattr(gate, "api_items", api)
     assert gate.find_green_full_run("milos-agathon/forge3d", SHA)["id"] == 12
-    assert "workflows/ci.yml/runs?head_sha=" + SHA + "&status=completed" in calls[0]
-    assert calls[1].endswith("/actions/runs/12/jobs?filter=latest")
+    assert calls[0].endswith(f"/workflows/ci.yml/runs?head_sha={SHA}&status=completed&per_page=25")
+    assert calls[1].endswith("/actions/runs/12/jobs?filter=latest&per_page=25")
 
 
 @pytest.mark.parametrize("candidate,job", [
