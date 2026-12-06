@@ -42,6 +42,11 @@ def execute_builders(root: Path, balanced, assignment) -> dict[str, list[str]]:
     point = function('src/vector/point/renderer/shared.rs', 'shared_depth_source')
     overlay_path = 'src/core/overlays.rs'
     overlay = '\n'.join(function(overlay_path, name) for name in ('shared_depth_source', 'overlay_shader_source'))
+    pipeline_path = 'src/terrain/renderer/pipeline_cache.rs'
+    forward_preprocess = '\n'.join(function(pipeline_path, name) for name in (
+        'preprocess_terrain_shader', 'preprocess_terrain_shader_with_orbis',
+    ))
+    forward_specialize = function(pipeline_path, 'specialize')
     sdf_specializer_path = 'src/path_tracing/hybrid_compute/sdf_scene.rs'
     sdf_registry = read('src/sdf/mod.rs')
     sdf_type_start = sdf_registry.index('#[derive(Clone, Debug)]\npub struct SdfScene')
@@ -107,6 +112,29 @@ mod point {
   use crate::core::error::RenderError;
   pub struct PointRenderer; impl PointRenderer { POINT_FUNCTION }
 }
+mod terrain_forward {
+  type Result<T> = anyhow::Result<T>;
+  mod wgpu { pub struct Device(pub bool); }
+  struct TerrainScene;
+  impl TerrainScene {
+    // The device only supplies its atlas capability to the production source assembly.
+    fn terrain_atlas_is_bindless(device: &wgpu::Device) -> bool { device.0 }
+    FORWARD_PREPROCESS
+  }
+  #[derive(PartialEq, Eq)]
+  enum ForwardShader { General, LocalPcf }
+  impl ForwardShader { FORWARD_SPECIALIZE }
+  pub fn sources() -> Vec<(String, String)> {
+    let mut sources = Vec::new();
+    for bindless in [false, true] {
+      let source = TerrainScene::preprocess_terrain_shader(&wgpu::Device(bindless), false);
+      for (label, variant) in [("general", ForwardShader::General), ("local-pcf", ForwardShader::LocalPcf)] {
+        sources.push((format!("terrain-forward-{bindless}-{label}"), variant.specialize(source.clone()).unwrap()));
+      }
+    }
+    sources
+  }
+}
 mod viewer_pbr {
   const TERRAIN_PBR_SHADER: &str = VIEWER_PBR;
   const SMOOTH_NORMALS_LINE: &str = VIEWER_SMOOTH_LINE;
@@ -131,7 +159,7 @@ fn main() {
     ("terrain-true", interactive::terrain_source(true).unwrap()),
     ("scatter", interactive::scatter_source().unwrap()),
     ("atmosphere", interactive::atmosphere_source().unwrap()),
-    ("height-ao", interactive::height_ao_source().unwrap()),
+    ("height-ao", shader_sources::concordia_height_ao().unwrap()),
     ("froxels", interactive::froxel_source().unwrap()),
     ("hzb-linear", core::screen_space_effects::hzb::linear_depth_source()),
     ("hzb-legacy", HZB.to_owned()),
@@ -143,6 +171,7 @@ fn main() {
     ("fog-legacy", FOG.to_owned()),
   ];
   for (name, source) in records { std::fs::write(out.join(format!("{name}.wgsl")), source).unwrap(); }
+  for (name, source) in terrain_forward::sources() { std::fs::write(out.join(format!("{name}.wgsl")), source).unwrap(); }
   for (name, source) in viewer_pbr::sources() { std::fs::write(out.join(format!("{name}.wgsl")), source).unwrap(); }
   for shared_depth in [false, true] {
     for linear_light in [false, true] {
@@ -160,6 +189,7 @@ fn main() {
 '''
     substitutions = dict(SHADER_SOURCES=json.dumps((root/'src/shader_sources.rs').as_posix()),
                          INTERACTIVE=json.dumps((root/'src/terrain/renderer/interactive/shaders.rs').as_posix()),
+                         FORWARD_PREPROCESS=forward_preprocess, FORWARD_SPECIALIZE=forward_specialize,
                          RECONSTRUCTION=reconstruction, HZB_FUNCTION=hzb, SSAO_FUNCTIONS=ssao,
                          FILTER_PREFIX=filter_prefix, TAA_FUNCTION=taa, POINT_FUNCTION=point, OVERLAY_FUNCTION=overlay,
                          GTAO=constant('src/core/screen_space_effects.rs','GTAO_SHADER_SRC'),
@@ -193,8 +223,10 @@ fn main() {
         sources={p.stem:p.read_text(encoding='utf-8') for p in temporary.glob('*.wgsl')}
     return {name:[sources[k] for k in keys] for name,keys in {
         'terrain_source': ['terrain-false','terrain-true'],
+        'forward_terrain_source': [f'terrain-forward-{atlas}-{variant}' for atlas in ('false', 'true')
+                                   for variant in ('general', 'local-pcf')],
         'scatter_source':['scatter'],
-        'atmosphere_source':['atmosphere'], 'height_ao_source':['height-ao'],
+        'atmosphere_source':['atmosphere'], 'concordia_height_ao':['height-ao'],
         'shared_contacts_source':['contacts'], 'concordia_gtao_source':['gtao'],
         'shared_geometry_source':['taa'], 'shared_depth_source':['points'],
         'hzb_sources':['hzb-linear','hzb-legacy'], 'filter_source':['ao-filter'],
@@ -270,16 +302,22 @@ def builder_variants(expr, path, text, before, assignment, sources, balanced, sp
     if re.fullmatch(r'[A-Za-z_]\w*',bare):
         value=assignment(text,bare,before)
         if value is not None: bare=value.strip()
+    if (path.as_posix().endswith('/src/terrain/renderer/pipeline_cache.rs')
+            and re.fullmatch(
+                r'forward_shader\.specialize\(\s*Self::preprocess_terrain_shader\(device,\s*false\)\s*\)\s*\?',
+                bare,
+            )):
+        return sources['forward_terrain_source']
     if (path.as_posix().endswith('/src/core/overlays.rs')
             and re.fullmatch(r'overlay_shader_source\s*\(\s*shared_depth\s*,\s*linear_light\s*\)\s*\?', bare)):
         return sources['overlay_shader_source']
-    factory=re.fullmatch(r'(?:[A-Za-z_]\w*::)*(terrain_source|scatter_source|atmosphere_source|height_ao_source|shared_contacts_source|concordia_gtao_source|shared_geometry_source|shared_depth_source|terrain_pbr_shader_source)\s*\((.*)\)\s*\??',bare,re.S)
+    factory=re.fullmatch(r'(?:[A-Za-z_]\w*::)*(terrain_source|scatter_source|atmosphere_source|concordia_height_ao|shared_contacts_source|concordia_gtao_source|shared_geometry_source|shared_depth_source|terrain_pbr_shader_source)\s*\((.*)\)\s*\??',bare,re.S)
     if factory:
         owners = {
             'terrain_source':'src/terrain/renderer/pipeline_cache.rs',
             'scatter_source':'src/render/mesh_instanced.rs',
             'atmosphere_source':'src/terrain/renderer/interactive.rs',
-            'height_ao_source':'src/terrain/renderer/interactive.rs',
+            'concordia_height_ao':'src/terrain/renderer/interactive.rs',
             'shared_contacts_source':'src/core/screen_space_effects/ssao/constructor.rs',
             'concordia_gtao_source':'src/core/screen_space_effects/ssao/constructor.rs',
             'shared_geometry_source':'src/core/taa.rs',

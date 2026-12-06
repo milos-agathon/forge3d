@@ -26,6 +26,22 @@ def test_shader_builder_bindings_reject_unreviewed_sources() -> None:
     root = Path(__file__).resolve().parents[1]
     cases = (
         (
+            "src/terrain/renderer/pipeline_cache.rs",
+            "forward_shader.label()",
+            "&shader_source",
+            "forward_terrain_source",
+            "forward_shader.specialize(Self::preprocess_terrain_shader(device, false))?",
+            "forward_shader.specialize(Self::unreviewed_terrain_shader(device, false))?",
+        ),
+        (
+            "src/terrain/renderer/interactive.rs",
+            '"concordia.height_ao.shader"',
+            "&source",
+            "concordia_height_ao",
+            "crate::shader_sources::concordia_height_ao()?",
+            "crate::shader_sources::unreviewed_height_ao()?",
+        ),
+        (
             "src/core/overlays.rs",
             "create_labeled_shader_module(",
             "&source",

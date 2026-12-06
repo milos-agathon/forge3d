@@ -881,7 +881,7 @@ def test_approved_physical_python_routing_has_a_required_nvidia_destination(
     exec(compile(route["run"], "approved-nvidia-routing", "exec"), {})
     options = output.read_text(encoding="utf-8").removeprefix("args=").split()
     assert options == [f"--deselect={selector}" for selector in REQUIRED_CASES]
-    assert sum(REQUIRED_CASES.values()) == 90
+    assert sum(REQUIRED_CASES.values()) == 93
     full = next(step for step in steps if step.get("name") == "Run full default Python lane")
     assert full["run"].count("${{ steps.approved-nvidia-routing.outputs.args }}") == 1
 
@@ -917,7 +917,7 @@ def test_required_physical_python_receipt_rejects_missing_groups_and_skips(tmp_p
             )
     report = tmp_path / "junit.xml"
     ElementTree.ElementTree(suite).write(report)
-    assert verify_required_cases(report) == 90
+    assert verify_required_cases(report) == 93
 
     case = suite[0]
     original = case.attrib["classname"]
