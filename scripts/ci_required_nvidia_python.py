@@ -13,7 +13,7 @@ from scripts.assert_junit_zero_skips import JUnitValidationError, verify_junit
 
 
 REQUIRED_CASES = {
-    "tests/test_categoria_gpu.py": 64,
+    "tests/test_categoria_gpu.py": 67,
     "tests/test_littera_surface_agreement.py": 15,
     "tests/test_msdf_fidelity.py::test_physical_gpu_msdf_outline_fidelity": 2,
     "tests/test_msdf_fidelity.py::test_physical_magnified_msdf_sharp_corner_ablation": 2,
