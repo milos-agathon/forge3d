@@ -21,7 +21,6 @@ impl TerrainScene {
         far_plane: f32,
         height_curve: [f32; 4],
         y_up: bool,
-        shared_frame: bool,
     ) -> Result<wgpu::BindGroup> {
         let light_dir = sun_direction.normalize();
         let vertical = if y_up { glam::Vec3::Y } else { glam::Vec3::Z };
@@ -33,16 +32,11 @@ impl TerrainScene {
 
         let half_spacing = terrain_spacing * 0.5;
         let height_extent = (height_max - height_min).max(1e-6) * height_exag;
-        let shadow_z_min = if shared_frame {
-            -0.5 * height_extent
-        } else {
-            0.0
-        };
-        let shadow_z_max = if shared_frame {
-            0.5 * height_extent
-        } else {
-            height_exag
-        };
+        // Mesh slab extent: the depth geometry is centred on zero over the
+        // metre relief (see terrain_shadow_depth.wgsl), so the light frustum
+        // fits the same box. y-up keeps its absolute-elevation slab.
+        let shadow_z_min = -0.5 * height_extent;
+        let shadow_z_max = 0.5 * height_extent;
 
         let (terrain_min, terrain_max) = if y_up {
             (
@@ -124,6 +118,10 @@ impl TerrainScene {
             (light_max.x - light_min.x) / self.csm_renderer.config.shadow_map_size as f32;
 
         self.csm_renderer.uniforms.light_direction = [light_dir.x, light_dir.y, light_dir.z, 0.0];
+        // Screen mode packs a unit spacing into u_terrain, but the caster and
+        // its ortho camera work in metres. Publish the span the caster used so
+        // the receiver's shadow lookup covers the same ground.
+        self.csm_renderer.uniforms.terrain_span = terrain_spacing;
         self.csm_renderer.uniforms.light_view = light_view.to_cols_array();
         self.csm_renderer.uniforms.cascade_count = cascade_count;
         self.csm_renderer.uniforms.pcf_kernel_size = self.csm_renderer.config.pcf_kernel_size;
@@ -150,6 +148,8 @@ impl TerrainScene {
         self.csm_renderer.upload_uniforms(&self.queue);
 
         const SHADOW_GRID_RES: u32 = 1024;
+        // `dem_grid` is the visible mesh's grid for every mesh mode. Screen
+        // mode has no vertex grid, so it keeps the fixed caster resolution.
         let grid_size = dem_grid.unwrap_or((SHADOW_GRID_RES, SHADOW_GRID_RES));
         let vertices_per_cascade = terrain_grid_vertex_count(grid_size)?;
 
@@ -202,41 +202,21 @@ impl TerrainScene {
         for cascade_idx in 0..cascade_count {
             let cascade = &self.csm_renderer.uniforms.cascades[cascade_idx as usize];
             let stored_light_view_proj = cascade.light_view_proj;
-            let mut shadow_uniforms = ShadowPassUniforms {
-                light_view_proj: if shared_frame {
-                    (glam::Mat4::from_cols_array_2d(&stored_light_view_proj)
-                        * glam::Mat4::from_translation(glam::Vec3::new(
-                            0.0,
-                            0.0,
-                            -0.5 * height_extent,
-                        )))
-                    .to_cols_array_2d()
-                } else {
-                    stored_light_view_proj
-                },
-                terrain_params: [
-                    terrain_spacing,
-                    if shared_frame {
-                        height_extent
-                    } else {
-                        height_exag
-                    },
-                    height_min,
-                    height_max,
-                ],
+            let shadow_uniforms = ShadowPassUniforms {
+                // The depth geometry is centred on zero in shader code now;
+                // no frame translation belongs on the projection.
+                light_view_proj: stored_light_view_proj,
+                terrain_params: [terrain_spacing, height_exag, height_min, height_max],
+                // x/y are the caster grid, z is the second dimension (the DEM
+                // is not square), w is the vertical axis flag.
                 grid_params: [
-                    SHADOW_GRID_RES as f32,
+                    grid_size.0 as f32,
                     if y_up { 1.0 } else { 0.0 },
-                    0.0,
+                    grid_size.1 as f32,
                     0.0,
                 ],
                 height_curve,
             };
-            if dem_grid.is_some() {
-                // The shader uses the bound height texture for both grid dimensions.
-                shadow_uniforms.grid_params[0] = 0.0;
-            }
-
             let shadow_uniform_buffer = tracked_create_buffer_init(
                 self.device.as_ref(),
                 &wgpu::util::BufferInitDescriptor {

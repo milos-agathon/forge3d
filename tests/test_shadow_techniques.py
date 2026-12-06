@@ -5,13 +5,18 @@ different techniques (including VSM/EVSM/MSM) produce visually different outputs
 """
 
 import hashlib
+import math
 import os
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from _terrain_runtime import HARDWARE_DEVICE_TYPES, SOFTWARE_ADAPTER_TOKENS
+from _terrain_runtime import (
+    HARDWARE_DEVICE_TYPES,
+    SOFTWARE_ADAPTER_TOKENS,
+    terrain_rendering_available,
+)
 from forge3d.terrain_params import ShadowSettings
 from forge3d.config import ShadowParams, _SHADOW_TECHNIQUES, validate_shadow_technique, load_renderer_config
 
@@ -25,6 +30,110 @@ def test_shadow_depth_height_curve_uses_receiver_primitives():
     assert "curved = pow(t, power);" not in source
     assert "curved = height_curve_lut_sample(t);" in source
     assert "return det_mix(t, curved, strength);" in source
+
+
+def test_shadow_slab_matches_between_depth_caster_and_fragment_lookup():
+    """Both shadow sides must describe the same vertical slab.
+
+    The bug this locks: the depth caster compressed elevation into a
+    one-metre ``z_scale`` slab, so a sun ray exited it after a few metres of
+    horizontal travel and nothing could occlude anything. Metre relief is
+    centred on zero on both sides now, and the y-up branch keeps absolute
+    elevation on both sides.
+    """
+    root = Path(__file__).parent.parent
+    depth = (root / "src" / "shaders" / "terrain_shadow_depth.wgsl").read_text(
+        encoding="utf-8"
+    )
+    pbr = (root / "src" / "shaders" / "terrain_pbr_pom.wgsl").read_text(
+        encoding="utf-8"
+    )
+
+    assert "let world_z = det_barrier((height_curved - 0.5) * height_range) * z_scale;" in depth
+    assert "let shadow_z = det_barrier((h_curved - 0.5) * h_range) * h_exag;" in pbr
+    assert "let world_z = height_curved * z_scale;" not in depth
+    assert "let shadow_z = h_curved * h_exag;" not in pbr
+
+    assert "det_mix(height_min, height_max, height_curved) * z_scale" in depth
+    assert "det_fma(h_curved, h_max - h_min, h_min) * h_exag" in pbr
+
+
+def test_stylized_direct_diffuse_reads_raw_csm_visibility():
+    """The [0.30, 1.0] direct clamp must consume CSM visibility, not the
+    IBL-softened factor (which is capped at 0.8-1 and hid cast shadows)."""
+    pbr = (
+        Path(__file__).parent.parent / "src" / "shaders" / "terrain_pbr_pom.wgsl"
+    ).read_text(encoding="utf-8")
+
+    assert "let shadow_clamped = direct_shadow_factor(shadow_visibility);" in pbr
+    assert "let shadow_clamped = max(shadow_factor, 0.30);" not in pbr
+
+
+@pytest.mark.skipif(
+    not terrain_rendering_available(),
+    reason="no terrain-safe GPU for the engine's render path",
+)
+def test_mapscene_shadows_darken_terrain_behind_a_cliff(tmp_path):
+    """The production MapScene path must actually cast a terrain shadow.
+
+    A step DEM puts an 800 m cliff beside flat ground. With CSM enabled the
+    flat low side must darken substantially while the high side stays put; a
+    shader that silently loses the shadow slab produces identical frames.
+    """
+    import forge3d as f3d
+
+    dem = np.zeros((128, 128), dtype=np.float32)
+    dem[:, 64:] = 800.0
+    source = tmp_path / "step.npy"
+    np.save(source, dem)
+
+    def render(enabled: bool) -> np.ndarray:
+        scene = f3d.MapScene(
+            terrain=f3d.TerrainSource(
+                path=source,
+                crs="EPSG:32632",
+                metadata={"bounds": [0.0, 0.0, 2000.0, 2000.0]},
+            ),
+            lighting=f3d.LightingPreset(
+                settings={
+                    "renderer_config": {
+                        "shadows": {
+                            "enabled": enabled,
+                            "technique": "hard",
+                            "map_size": 1024,
+                            "cascades": 3,
+                        }
+                    },
+                    "sun": {
+                        "azimuth_deg": 135.0,
+                        "elevation_deg": 30.0,
+                        "intensity": 5.0,
+                    },
+                    "exaggeration": 1.0,
+                }
+            ),
+            output=f3d.OutputSpec(256, 256),
+        )
+        assert not scene.compile_plan().validation_report.render_blocked()
+        path = tmp_path / f"shadow-{enabled}.png"
+        scene.render(str(path))
+        return f3d.png_to_numpy(str(path))[..., :3].astype(np.float64)
+
+    without = render(False)
+    with_shadow = render(True)
+    low_off = float(without[:, :128].mean())
+    low_on = float(with_shadow[:, :128].mean())
+    high_off = float(without[:, 128:].mean())
+    high_on = float(with_shadow[:, 128:].mean())
+
+    assert low_on < low_off * 0.90, (
+        f"the cliff must shadow the low ground: {low_off:.2f} -> {low_on:.2f}"
+    )
+    assert abs(high_on - high_off) <= high_off * 0.02 + 1.0, (
+        f"the unshadowed high ground must stay put: {high_off:.2f} -> {high_on:.2f}"
+    )
+    changed = np.abs(without - with_shadow).sum(axis=2) > 8
+    assert changed.mean() > 0.20, f"shadows changed only {changed.mean():.1%} of the frame"
 
 
 def test_viewer_csm_allocation_and_rebuild_are_technique_aware():
@@ -1180,3 +1289,257 @@ def test_native_vsm_casts_shadow_moment_visibility_pcss_and_msm(
         assert mean_abs <= 0.01, (
             f"{mode} caster diverges from the receiver curve: MAE={mean_abs:.6f}"
         )
+
+
+@pytest.mark.skipif(
+    not terrain_rendering_available(),
+    reason="no terrain-safe GPU for the engine's render path",
+)
+def test_a_saddle_cell_caster_matches_the_visible_mesh(tmp_path):
+    """The caster must triangulate a cell the way the visible mesh does.
+
+    A checkerboard DEM makes every cell a saddle: corners
+    ``[[lo, hi], [hi, lo]]``. The visible mesh splits TL->BR, so its centre is
+    ``lo``; the caster used to split TR->BL, so its centre was ``hi``. Under a
+    near-vertical sun the drawn surface must stay lit — a caster that floats a
+    full relief above it shadows every cell instead.
+
+    Mesh mode is the path where the rasterizer has a real vertex surface, so
+    this is the camera mode that can distinguish the two triangulations.
+    """
+    import forge3d as f3d
+    from forge3d import terrain_demo as td
+    from forge3d.config import ShadowParams
+
+    from _terrain_runtime import _write_test_hdr
+
+    dem = np.zeros((64, 64), dtype=np.float32)
+    dem[::2, ::2] = 120.0
+    dem[1::2, 1::2] = 120.0
+    colormap = td._build_colormap((0.0, 120.0), colormap_name="terrain", heightmap=dem)
+    hdr = tmp_path / "sky.hdr"
+    _write_test_hdr(hdr)
+    renderer = f3d.TerrainRenderer(f3d.Session(window=False))
+    ibl = f3d.IBL.from_hdr(str(hdr), intensity=0.0)
+
+    def render(enabled: bool) -> np.ndarray:
+        params = td._build_params(
+            size=(256, 256),
+            render_scale=1.0,
+            terrain_span=4000.0,
+            msaa=1,
+            z_scale=1.0,
+            exposure=1.0,
+            domain=(0.0, 120.0),
+            colormap=colormap,
+            albedo_mode="material",
+            colormap_strength=0.5,
+            ibl_enabled=False,
+            light_azimuth_deg=0.0,
+            light_elevation_deg=89.0,
+            sun_intensity=5.0,
+            cam_radius=3000.0,
+            cam_phi_deg=90.0,
+            cam_theta_deg=35.0,
+            fov_y_deg=45.0,
+            camera_mode="mesh:zup:north:dem",
+            clip=(0.1, 8000.0),
+            shadow_config=ShadowParams(
+                enabled=enabled, technique="hard", map_size=2048, cascades=1
+            ),
+        )
+        frame = renderer.render_terrain_pbr_pom(
+            material_set=f3d.MaterialSet.terrain_default(),
+            env_maps=ibl,
+            params=params,
+            heightmap=dem,
+            target=None,
+        )
+        return np.asarray(frame.to_numpy())[..., :3].astype(np.float64)
+
+    without = render(False)
+    with_shadow = render(True)
+    changed = np.abs(without - with_shadow).sum(axis=2) > 8
+    mean_abs = float(np.abs(without - with_shadow).mean())
+
+    assert changed.mean() < 0.01, (
+        f"the saddle field shadowed itself over {changed.mean():.1%} of the frame"
+    )
+    assert mean_abs < 0.5, f"the saddle field darkened by {mean_abs:.2f} on average"
+
+
+@pytest.mark.skipif(
+    not terrain_rendering_available(),
+    reason="no terrain-safe GPU for the engine's render path",
+)
+def test_screen_mode_shadow_follows_an_off_centre_cliff(tmp_path):
+    """A cliff 500 m from the frame centre must still cast its shadow.
+
+    Screen mode packs a unit spacing into `u_terrain` while the caster and its
+    ortho camera work in metres. The receiver used the unit spacing, so its
+    lookup covered only the middle of the shadow map: a centred cliff cast a
+    shadow, and the same cliff moved 500 m east cast none at all.
+    """
+    import forge3d as f3d
+    from forge3d import terrain_demo as td
+    from forge3d.config import ShadowParams
+
+    from _terrain_runtime import _write_test_hdr
+
+    size, span, relief, sun_elevation = 128, 2000.0, 120.0, 30.0
+    metres_per_pixel = span / size
+    colormap = td._build_colormap(
+        (0.0, relief), colormap_name="terrain", heightmap=np.zeros((size, size), np.float32)
+    )
+    hdr = tmp_path / "sky.hdr"
+    _write_test_hdr(hdr)
+    renderer = f3d.TerrainRenderer(f3d.Session(window=False))
+    ibl = f3d.IBL.from_hdr(str(hdr), intensity=0.0)
+
+    def render(cliff_column: int, enabled: bool) -> np.ndarray:
+        dem = np.zeros((size, size), dtype=np.float32)
+        dem[:, cliff_column:] = relief
+        params = td._build_params(
+            size=(size, size),
+            render_scale=1.0,
+            terrain_span=span,
+            msaa=1,
+            z_scale=1.0,
+            exposure=1.0,
+            domain=(0.0, relief),
+            colormap=colormap,
+            albedo_mode="material",
+            colormap_strength=0.5,
+            ibl_enabled=False,
+            light_azimuth_deg=45.0,
+            light_elevation_deg=sun_elevation,
+            sun_intensity=5.0,
+            cam_radius=800.0,
+            cam_phi_deg=140.0,
+            cam_theta_deg=55.0,
+            fov_y_deg=45.0,
+            camera_mode="screen",
+            clip=(0.1, 6000.0),
+            shadow_config=ShadowParams(
+                enabled=enabled, technique="hard", map_size=2048, cascades=1
+            ),
+        )
+        frame = renderer.render_terrain_pbr_pom(
+            material_set=f3d.MaterialSet.terrain_default(),
+            env_maps=ibl,
+            params=params,
+            heightmap=dem,
+            target=None,
+        )
+        return np.asarray(frame.to_numpy())[..., :3].astype(np.float64)
+
+    def shadow_mask(cliff_column: int) -> np.ndarray:
+        without = render(cliff_column, False)
+        with_shadow = render(cliff_column, True)
+        return np.abs(without - with_shadow).sum(axis=2) > 8
+
+    centred = shadow_mask(64)
+    shifted = shadow_mask(96)
+
+    # The shadow is a band beside each cliff, not the whole frame: the ground
+    # beyond its physical length stays lit.
+    assert 0.03 < centred.mean() < 0.15, f"centred cliff changed {centred.mean():.1%}"
+    assert 0.03 < shifted.mean() < 0.15, f"off-centre cliff changed {shifted.mean():.1%}"
+
+    # It sits on the shadow side of its own cliff, and moves with it.
+    centred_x = np.nonzero(centred)[1]
+    shifted_x = np.nonzero(shifted)[1]
+    assert centred_x.max() <= 64 and shifted_x.max() <= 96
+    expected_shift = 32 * metres_per_pixel / metres_per_pixel  # 500 m in pixels
+    assert abs((shifted_x.mean() - centred_x.mean()) - expected_shift) <= 4.0, (
+        f"the shadow did not follow the cliff: {centred_x.mean():.1f} -> "
+        f"{shifted_x.mean():.1f} px"
+    )
+
+@pytest.mark.skipif(
+    not terrain_rendering_available(),
+    reason="no terrain-safe GPU for the engine's render path",
+)
+def test_plain_mesh_caster_uses_the_visible_grid(tmp_path):
+    """Plain mesh mode must not cast shadows from texels it never draws.
+
+    The visible grid is 512 across while the caster was 1024. A ridge in a
+    single odd column of a 1024-column DEM is skipped by the 512 mesh (which
+    samples even columns) but was sampled by the caster, so the frame shadowed
+    itself from geometry it did not contain.
+    """
+    import forge3d as f3d
+    from forge3d import terrain_demo as td
+    from forge3d.config import ShadowParams
+
+    from _terrain_runtime import _write_test_hdr
+
+    size, span, relief = 1023, 4000.0, 40.0
+    dem = np.zeros((size, size), dtype=np.float32)
+    dem[:, 511] = relief
+    colormap = td._build_colormap((0.0, relief), colormap_name="terrain", heightmap=dem)
+    hdr = tmp_path / "sky.hdr"
+    _write_test_hdr(hdr)
+    renderer = f3d.TerrainRenderer(f3d.Session(window=False))
+    ibl = f3d.IBL.from_hdr(str(hdr), intensity=0.0)
+
+    def render(enabled: bool) -> np.ndarray:
+        params = td._build_params(
+            size=(256, 256),
+            render_scale=1.0,
+            terrain_span=span,
+            msaa=1,
+            z_scale=1.0,
+            exposure=1.0,
+            domain=(0.0, relief),
+            colormap=colormap,
+            albedo_mode="material",
+            colormap_strength=0.5,
+            ibl_enabled=False,
+            light_azimuth_deg=0.0,
+            light_elevation_deg=20.0,
+            sun_intensity=5.0,
+            cam_radius=span,
+            cam_phi_deg=90.0,
+            cam_theta_deg=35.0,
+            fov_y_deg=45.0,
+            camera_mode="mesh:zup",
+            clip=(0.1, span * 2.0),
+            shadow_config=ShadowParams(
+                enabled=enabled, technique="hard", map_size=2048, cascades=1
+            ),
+        )
+        frame = renderer.render_terrain_pbr_pom(
+            material_set=f3d.MaterialSet.terrain_default(),
+            env_maps=ibl,
+            params=params,
+            heightmap=dem,
+            target=None,
+        )
+        return np.asarray(frame.to_numpy())[..., :3].astype(np.float64)
+
+    without = render(False)
+    with_shadow = render(True)
+    changed = np.abs(without - with_shadow).sum(axis=2) > 8
+    assert changed.mean() < 0.01, (
+        f"the caster sampled a ridge the visible mesh skips ({changed.mean():.1%} of the frame)"
+    )
+
+
+def test_shadow_diagnostics_share_the_production_factor():
+    """Mode 31/32 must not re-derive a factor the shaded path no longer uses.
+
+    Mode 32 used to show `max(shadow_factor, 0.30)` — the IBL-softened 0.80 —
+    while production applied the direct 0.30 floor. The diagnostic has to call
+    the same helper as the shaded path.
+    """
+    pbr = (
+        Path(__file__).parent.parent / "src" / "shaders" / "terrain_pbr_pom.wgsl"
+    ).read_text(encoding="utf-8")
+    assert "fn direct_shadow_factor(shadow_visibility: f32) -> f32 {" in pbr
+    assert "let shadow_clamped = direct_shadow_factor(shadow_visibility);" in pbr
+    assert (
+        "let ao_shadow_dbg = direct_shadow_factor(shadow_visibility) * max(occlusion, 0.65);"
+        in pbr
+    )
+    assert "max(shadow_factor, 0.30)" not in pbr
