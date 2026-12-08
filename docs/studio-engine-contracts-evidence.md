@@ -139,7 +139,12 @@ checkout) passed: all 212 RECORD entries match their installed files (hash and
 size); `forge3d`, `forge3d._forge3d` and all 103 imported `forge3d.*` modules
 resolve under the environment's `site-packages`; the source checkout is not on
 `sys.path`; the installed `.pyd` equals the one inside the wheel. Report:
-`candidate-final2-report.json`.
+`candidate-final2-report.json`. The same check repeated after every run below
+(`candidate-final2-report-post.json`) found the environment unchanged. During `reg3` a
+regression-set test started the conftest's `maturin develop` bootstrap in a child
+process. It wrote an ignored `python/forge3d/_forge3d.pyd` into the checkout and
+modified the tracked `python/forge3d/forge3d.pdb`, which was restored. The installed
+artifact under test was not touched.
 
 ### 5.2 Conformance
 
