@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 from ._raster_sampling import output_nodata, read_band_validity
@@ -16,6 +17,127 @@ from .geometry import MeshBuffers, _mesh_from_py, _mesh_to_py  # internal helper
 
 from ._native import require_native_module as _ensure_native
 
+
+
+# ========== Radiance HDR (RGBE) writing ==========
+
+#: The exact header `write_hdr` emits before the ``-Y <height> +X <width>``
+#: resolution line. Every line is LF-terminated; the blank line ends the
+#: header block as the Radiance format requires.
+RADIANCE_HEADER = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n"
+
+# A peak below 2**-127 has no representable shared exponent above zero (the
+# exponent byte would fall under 1), so the pixel is written as RGBE zero.
+_RGBE_MIN_PEAK = 2.0 ** -127
+# frexp exponent 127 is the largest the biased byte can hold (127 + 128 = 255).
+_RGBE_MAX_PEAK = 2.0 ** 127
+
+
+def rgbe_quantization_step(rgb: np.ndarray) -> np.ndarray:
+    """Per-pixel decode step of `write_hdr` for ``(height, width, 3)`` radiance.
+
+    A pixel whose largest channel is ``m * 2**e`` (``0.5 <= m < 1``) shares the
+    exponent byte ``e + 128``; each channel is stored as ``floor(c * 256 /
+    2**e)`` and decoded as ``byte * 2**(e - 8)`` (the engine's own reader uses
+    the same rule). The decoded value is therefore never above the input and
+    lies less than one step ``2**(e - 8)`` below it. Pixels written as zero
+    report the step ``2**-134``, above anything they could have held.
+    """
+    image = np.asarray(rgb, dtype=np.float64)
+    peak = image.max(axis=-1)
+    _, exponent = np.frexp(np.where(peak >= _RGBE_MIN_PEAK, peak, _RGBE_MIN_PEAK))
+    return np.exp2(exponent.astype(np.float64) - 8.0)
+
+
+def _encode_rgbe(image: np.ndarray) -> np.ndarray:
+    """``(H, W, 3)`` float64 radiance -> ``(H, W, 4)`` uint8 RGBE (Ward's encoding)."""
+    peak = image.max(axis=2)
+    nonzero = peak >= _RGBE_MIN_PEAK
+    _, exponent = np.frexp(np.where(nonzero, peak, 1.0))
+    scale = np.where(nonzero, np.exp2(8.0 - exponent.astype(np.float64)), 0.0)
+    # floor(c * 256 / 2**e) < 256 for every channel because c <= peak < 2**e.
+    mantissa = np.floor(image * scale[..., None])
+    rgbe = np.zeros(image.shape[:2] + (4,), dtype=np.uint8)
+    rgbe[..., :3] = np.clip(mantissa, 0.0, 255.0).astype(np.uint8)
+    rgbe[..., 3] = np.where(nonzero, exponent + 128, 0).astype(np.uint8)
+    return rgbe
+
+
+def write_hdr(path: "str | os.PathLike[str]", rgb: np.ndarray) -> None:
+    """Write linear RGB radiance as an uncompressed Radiance ``.hdr`` file.
+
+    The byte layout is fixed so callers can compare files directly:
+
+    * ``#?RADIANCE``, ``FORMAT=32-bit_rle_rgbe`` and a blank line, each
+      terminated by a single LF;
+    * the resolution line ``-Y <height> +X <width>`` and an LF (row 0 is the
+      top of the image, scanned left to right);
+    * ``height * width`` flat (not run-length encoded) RGBE quads.
+
+    Each pixel shares the exponent of its largest channel, biased by 128, and
+    the channels are truncated to 8-bit mantissas (see
+    `rgbe_quantization_step` for the exact error bound). A pixel whose largest
+    channel is below ``2**-127`` is written as ``0 0 0 0``.
+
+    Parameters
+    ----------
+    path : str | os.PathLike
+        Destination file. It is replaced atomically: the encoded image is
+        written to a sibling temporary file first, so an invalid input or a
+        failed write never touches an existing destination.
+    rgb : np.ndarray
+        ``(height, width, 3)`` real, finite, non-negative linear radiance with
+        ``height, width >= 1``. Values must be below ``2**127``.
+
+    Raises
+    ------
+    ValueError
+        For a wrong shape or dtype, an empty image, a non-finite, negative or
+        unrepresentably large sample. Nothing is written in that case.
+    """
+    import uuid
+    from pathlib import Path as _Path
+
+    source = np.asarray(rgb)
+    if source.dtype == np.bool_ or not (
+        np.issubdtype(source.dtype, np.floating) or np.issubdtype(source.dtype, np.integer)
+    ):
+        raise ValueError(f"rgb must hold real numbers, got dtype {source.dtype}")
+    if source.ndim != 3 or source.shape[2] != 3:
+        raise ValueError(f"rgb must be a (height, width, 3) array, got shape {tuple(source.shape)}")
+    height, width = int(source.shape[0]), int(source.shape[1])
+    if height < 1 or width < 1:
+        raise ValueError(f"rgb must be at least 1x1, got {height}x{width}")
+    image = source.astype(np.float64, copy=False)
+    if not np.isfinite(image).all():
+        raise ValueError("rgb must be finite (no NaN or infinity)")
+    if (image < 0.0).any():
+        raise ValueError("rgb must be non-negative radiance")
+    if (image >= _RGBE_MAX_PEAK).any():
+        raise ValueError("rgb samples must be below 2**127 to fit the RGBE exponent")
+
+    payload = (
+        RADIANCE_HEADER
+        + f"-Y {height} +X {width}\n".encode("ascii")
+        + _encode_rgbe(image).tobytes()
+    )
+
+    destination = _Path(os.fspath(path))
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    # O_EXCL: the sibling name is fresh and never follows an existing link.
+    # Mode 0o666 lets the umask apply exactly as a plain open() would.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    handle = os.open(temporary, flags, 0o666)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(payload)
+        os.replace(temporary, destination)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 # ========== DEM (Digital Elevation Model) Loading ==========
