@@ -119,10 +119,68 @@ pub fn geometry_instance_mesh_gpu_py(
     geometry_instance_mesh_py(py, mesh, transforms)
 }
 
+/// Decode the caller's camera dict for the instanced mesh pass.
+///
+/// Keys: `eye` (required), `target`, `up`, `fov_deg`, `near`, `far` (each
+/// optional, defaulting to the renderer's original fixed camera) and `aspect`
+/// (required here; the Python wrapper derives it from the output size). An
+/// unknown key is refused so a misspelt field cannot silently fall back.
+#[cfg(all(feature = "extension-module", feature = "enable-gpu-instancing"))]
+fn mesh_camera_from_dict(
+    camera: &Bound<'_, PyDict>,
+) -> PyResult<crate::render::mesh_camera::MeshCamera> {
+    use crate::render::mesh_camera as mc;
+
+    const KEYS: [&str; 7] = ["eye", "target", "up", "fov_deg", "aspect", "near", "far"];
+    for key in camera.keys().iter() {
+        let name: String = key
+            .extract()
+            .map_err(|_| PyValueError::new_err("camera keys must be strings"))?;
+        if !KEYS.contains(&name.as_str()) {
+            return Err(PyValueError::new_err(format!(
+                "unknown camera key {name:?}; expected one of {KEYS:?}"
+            )));
+        }
+    }
+    let vector = |key: &str, default: Option<Vec3>| -> PyResult<Vec3> {
+        match camera.get_item(key)? {
+            Some(value) if !value.is_none() => {
+                let xyz: [f32; 3] = value.extract().map_err(|_| {
+                    PyValueError::new_err(format!("camera {key} must be three numbers"))
+                })?;
+                Ok(Vec3::from(xyz))
+            }
+            _ => default.ok_or_else(|| PyValueError::new_err(format!("camera {key} is required"))),
+        }
+    };
+    let scalar = |key: &str, default: Option<f32>| -> PyResult<f32> {
+        match camera.get_item(key)? {
+            Some(value) if !value.is_none() => value
+                .extract::<f32>()
+                .map_err(|_| PyValueError::new_err(format!("camera {key} must be a number"))),
+            _ => default.ok_or_else(|| PyValueError::new_err(format!("camera {key} is required"))),
+        }
+    };
+    let parsed = mc::MeshCamera {
+        eye: vector("eye", None)?,
+        target: vector("target", Some(mc::DEFAULT_TARGET))?,
+        up: vector("up", Some(mc::DEFAULT_UP))?,
+        fov_deg: scalar("fov_deg", Some(mc::DEFAULT_FOV_DEG))?,
+        aspect: scalar("aspect", None)?,
+        near: scalar("near", Some(mc::DEFAULT_NEAR))?,
+        far: scalar("far", Some(mc::DEFAULT_FAR))?,
+    };
+    parsed
+        .validate()
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(parsed)
+}
+
 /// Render an instanced mesh to RGBA8 using GPU instancing (feature-gated).
 #[cfg(all(feature = "extension-module", feature = "enable-gpu-instancing"))]
 #[pyfunction]
-#[pyo3(signature = (width, height, mesh, transforms, certificate=None, cache=None, pbr=None))]
+#[pyo3(signature = (width, height, mesh, transforms, certificate=None, cache=None, pbr=None, camera=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn geometry_instance_mesh_gpu_render_py(
     py: Python<'_>,
     width: u32,
@@ -132,6 +190,7 @@ pub fn geometry_instance_mesh_gpu_render_py(
     certificate: Option<Bound<'_, PyAny>>,
     cache: Option<Bound<'_, PyAny>>,
     pbr: Option<Bound<'_, PyDict>>,
+    camera: Option<Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
     let _ = cache;
     let certificate_capture =
@@ -139,6 +198,9 @@ pub fn geometry_instance_mesh_gpu_render_py(
     if width == 0 || height == 0 {
         return Err(PyValueError::new_err("image dimensions must be positive"));
     }
+    // Validated before any mesh decode or GPU work: a refused camera draws
+    // nothing.
+    let caller_camera = camera.as_ref().map(mesh_camera_from_dict).transpose()?;
     if transforms.ndim() != 2 || transforms.shape()[1] != 16 {
         return Err(PyValueError::new_err(
             "transforms must be 2D of shape (N,16) row-major 4x4",
@@ -213,6 +275,16 @@ pub fn geometry_instance_mesh_gpu_render_py(
         100.0,
     );
     renderer.set_view_proj(view, proj);
+    // The caller's orbit replaces the fixed view above (which is kept
+    // byte-for-byte: its casts are tracked by the f32 inventory ledger). The
+    // engine's own helpers build both matrices, so a mesh shares the terrain
+    // camera conventions exactly.
+    if let Some(caller_camera) = caller_camera {
+        let (view, proj) = caller_camera
+            .view_proj()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        renderer.set_view_proj(view, proj);
+    }
     renderer.set_color([0.85, 0.85, 0.9, 1.0]);
     renderer.set_light([0.3, 0.7, 0.2], 1.2);
 
