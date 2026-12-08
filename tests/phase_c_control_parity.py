@@ -12,7 +12,8 @@ and the legacy no-camera GPU mesh instancing call.
 EXR container bytes are not reproducible run to run even on the control (the
 encoder's output varies), so each AOV export is also recorded as the digest
 of the exact float32 array handed to the EXR writer (``<file>.array``) and
-saved as ``.npy`` for tolerance comparison.
+saved as ``.npy`` for tolerance comparison. The natively saved HDR beauty is
+recorded the same way from its ``hdr_frame`` (``<file>.hdr_frame.array``).
 """
 from __future__ import annotations
 
@@ -56,6 +57,18 @@ def main(out: Path) -> dict[str, str]:
         return original_writer(path, array, channel_prefix=channel_prefix)
 
     _ms._write_exr_array = recording_writer
+
+    original_finalize = _ms.MapScene._finalize_native_result
+
+    def recording_finalize(self, target, compiled, native_result, **kwargs):
+        # The HDR beauty is saved natively (hdr_frame.save); hash its pixels.
+        if native_result.hdr_frame is not None:
+            values = np.ascontiguousarray(native_result.hdr_frame.to_numpy_f32(), dtype=np.float32)
+            digests[Path(target).name + ".hdr_frame.array"] = hashlib.sha256(
+                repr((values.shape, values.dtype.str)).encode() + values.tobytes()).hexdigest()
+        return original_finalize(self, target, compiled, native_result, **kwargs)
+
+    _ms.MapScene._finalize_native_result = recording_finalize
 
     def render(name: str, recipe, suffix: str = ".png") -> None:
         target = out / f"{name}{suffix}"
