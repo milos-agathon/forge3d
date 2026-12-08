@@ -861,7 +861,10 @@ def _mapscene_frame_planes(
         raise RuntimeError(
             f"MapScene requested AOV plane(s) {requested}, but the native render returned no AovFrame"
         )
-    missing = [name for name in requested if not bool(getattr(aov_frame, f"has_{name}", False))]
+    # The native AovFrame reports each plane with ``has_<name>``; a frame
+    # without the flag (an adapter) is read through its getter, which
+    # `_native_aov_array` refuses explicitly when absent.
+    missing = [name for name in requested if getattr(aov_frame, f"has_{name}", True) is False]
     if missing:
         raise RuntimeError(
             f"MapScene requested AOV plane(s) {missing}, but the native frame did not produce them"
@@ -7956,7 +7959,9 @@ class MapScene:
         requested = tuple(name for name in (output.aovs if output is not None else ()) if name in FRAME_PLANES)
         height, width = int(rgba.shape[0]), int(rgba.shape[1])
         projection = None
-        if native_result.terrain_params is not None:
+        # Only native TerrainRenderParams can project; a frame drawn from any
+        # other params carries no projection (reading it raises explicitly).
+        if callable(getattr(native_result.terrain_params, "project_terrain_points", None)):
             projection = TerrainFrameProjection(
                 native_result.terrain_params, width=width, height=height,
                 shared_frame=native_result.projection_shared_frame,

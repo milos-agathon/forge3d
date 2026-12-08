@@ -252,6 +252,20 @@ def test_lifetime_a_b_and_a_failed_c(tmp_path, monkeypatch):
     assert d.projection.params is not b.projection.params
 
 
+
+def test_a_frame_without_native_params_carries_no_projection(tmp_path):
+    """Adapters that render through other params still publish; the projection is explicit."""
+    from types import SimpleNamespace
+
+    scene = map_scene.MapScene(recipe=_recipe(tmp_path))
+    result = map_scene._MapSceneNativeRenderResult(
+        rgba=np.zeros((4, 6, 4), dtype=np.uint8), terrain_params=SimpleNamespace(size_px=(6, 4)),
+    )
+    scene._publish_frame(result.rgba, {}, result, "gpu_terrain")
+    assert scene.last_frame is not None and scene.last_frame.size == (6, 4)
+    with pytest.raises(F.MissingFramePlaneError, match="no terrain projection"):
+        scene.last_frame.projection
+
 @gpu
 def test_a_missing_native_plane_publishes_nothing(tmp_path, monkeypatch):
     original = map_scene._render_terrain_renderer_result
