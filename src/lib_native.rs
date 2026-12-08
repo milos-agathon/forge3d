@@ -210,6 +210,20 @@ pub use shadows::{
     ShadowManager, ShadowManagerConfig,
 };
 
+/// Versioned Python<->native contracts exported as `_forge3d.__contracts__`.
+///
+/// Bump an entry's suffix when its native behaviour changes in a way the
+/// Python package depends on; add an entry for a new native contract.
+#[cfg(feature = "extension-module")]
+pub const NATIVE_CONTRACTS: &[&str] = &[
+    // geometry.instance_mesh_gpu_render(..., camera=)
+    "mesh-gpu-camera/1",
+    // SkySettings(model="hdri") lowered to sky model 4
+    "sky-hdri/1",
+    // IBL.from_hdr / IBL.intensity refuse negative and non-finite values
+    "ibl-intensity/1",
+];
+
 // PyO3 module entry point so Python can `import forge3d._forge3d`
 // This must be named exactly `_forge3d` to match [tool.maturin].module-name in pyproject.toml
 #[cfg(feature = "extension-module")]
@@ -217,6 +231,14 @@ pub use shadows::{
 fn _forge3d(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__doc__", "forge3d native module")?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    // The Python<->native contracts this binary implements. The Python package
+    // refuses to load an extension that lacks any contract it calls into
+    // (`forge3d._native.REQUIRED_NATIVE_CONTRACTS`), so a stale or foreign
+    // `_forge3d` fails at import instead of mid-render.
+    m.add(
+        "__contracts__",
+        pyo3::types::PyTuple::new_bound(_py, NATIVE_CONTRACTS),
+    )?;
     // Typed GPU-error exceptions so Python callers can catch budget/degradation
     // failures precisely (see src/core/error.rs and to_py_err mapping).
     m.add(
