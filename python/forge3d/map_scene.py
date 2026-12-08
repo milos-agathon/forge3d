@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import copy
 import hashlib
 import itertools
 import json
+import logging
 import math
 import os
 import platform
@@ -2178,6 +2180,35 @@ def _mapscene_lighting_extras(settings: Mapping[str, Any]) -> dict[str, Any]:
     return extras
 
 
+def _normalized_ibl_intensity(value: Any) -> float:
+    """``LightingPreset.settings['ibl']['intensity']`` as the renderer uses it.
+
+    ``None`` (or an absent key) is the default ``1.0``; an explicit ``0`` is
+    kept (and ``-0.0`` folds to ``0.0``). Booleans, non-numbers, negative and
+    non-finite values raise ``ValueError`` wherever the intensity is read.
+    """
+    if value is None:
+        return 1.0
+    if isinstance(value, bool):
+        raise ValueError("LightingPreset.settings['ibl']['intensity'] must be a number, not a boolean")
+    try:
+        intensity = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"LightingPreset.settings['ibl']['intensity'] must be a number, got {value!r}"
+        ) from error
+    if not math.isfinite(intensity) or intensity < 0.0:
+        raise ValueError(
+            f"LightingPreset.settings['ibl']['intensity'] must be finite and >= 0, got {value!r}"
+        )
+    return intensity + 0.0
+
+
+def _recipe_ibl_intensity(recipe: "SceneRecipe") -> float:
+    ibl = _metadata_dict(recipe.lighting.settings).get("ibl")
+    return _normalized_ibl_intensity(ibl.get("intensity") if isinstance(ibl, Mapping) else None)
+
+
 def _mapscene_ibl_intensity(ibl: Mapping[str, Any], gi_modes: Sequence[str]) -> float:
     """IBL intensity only reaches the image when ``gi.modes`` includes ``ibl``."""
     if "intensity" in ibl and "ibl" not in gi_modes:
@@ -2185,7 +2216,7 @@ def _mapscene_ibl_intensity(ibl: Mapping[str, Any], gi_modes: Sequence[str]) -> 
             "LightingPreset.settings['ibl']['intensity'] has no effect unless "
             "renderer_config.gi.modes includes 'ibl'"
         )
-    return float(ibl.get("intensity", 1.0))
+    return _normalized_ibl_intensity(ibl.get("intensity"))
 
 
 def _frame_to_rgba(frame: Any, output: "OutputSpec", *, pixel_centres: bool = False) -> Any:
@@ -2279,7 +2310,8 @@ class _TerrainRenderResources:
         self._session = None
         self._renderer = None
         self.material_set = f3d.MaterialSet.terrain_default()
-        self._ibl_cache: dict[Any, Any] = {}
+        # (content digest, intensity) -> IBL, least recently used first.
+        self._ibl_cache: "collections.OrderedDict[tuple[bytes, float], Any]" = collections.OrderedDict()
 
     def _discard_invalid_gpu_resources(self) -> None:
         from ._anamnesis_scene import _gpu_error_epoch
@@ -2314,24 +2346,59 @@ class _TerrainRenderResources:
             context_ready.result()
         return self._renderer._anamnesis_resource_fingerprint(self.material_set, environment)
 
-    def env_maps(self, hdr_path: str) -> Any:
-        # Same-path edits can preserve both size and mtime. A retained IBL
-        # must belong to the decoded source actually requested for this frame.
-        cache_key = hashlib.sha256(Path(hdr_path).read_bytes()).digest()
+    #: Environments retained per shared renderer. Each entry holds prefiltered
+    #: GPU maps, so a long session that sweeps intensities stays bounded.
+    IBL_CACHE_CAPACITY = 4
+
+    def env_maps(self, hdr_path: str, intensity: float = 1.0) -> Any:
+        """The IBL for this HDR file at this intensity, reused when identical.
+
+        Same-path edits can preserve both size and mtime, so the key is the
+        decoded source's content digest. The intensity is part of the IBL the
+        renderer shades with, so it is part of the key too: equal bytes and
+        intensity reuse one IBL, anything else builds a new one.
+        """
+        intensity = _normalized_ibl_intensity(intensity)
+        digest = hashlib.sha256(Path(hdr_path).read_bytes()).digest()
+        cache_key = (digest, intensity)
         env_maps = self._ibl_cache.get(cache_key)
-        if env_maps is None:
-            env_maps = self._f3d.IBL.from_hdr(hdr_path, intensity=1.0)
-            self._ibl_cache[cache_key] = env_maps
+        if env_maps is not None:
+            self._ibl_cache.move_to_end(cache_key)
+            _MAPSCENE_LOG.debug(
+                "ibl reuse path=%s sha256=%s intensity=%r", hdr_path, digest.hex(), intensity,
+            )
+            return env_maps
+        env_maps = self._f3d.IBL.from_hdr(hdr_path, intensity=intensity)
+        # The native IBL stores the intensity as float32.
+        constructed = float(getattr(env_maps, "intensity", intensity))
+        import numpy as np
+
+        if np.float32(constructed) != np.float32(intensity):
+            raise RuntimeError(
+                f"IBL.from_hdr built intensity {constructed!r}, requested {intensity!r}"
+            )
+        self._ibl_cache[cache_key] = env_maps
+        while len(self._ibl_cache) > self.IBL_CACHE_CAPACITY:
+            evicted, _ = self._ibl_cache.popitem(last=False)
+            _MAPSCENE_LOG.debug(
+                "ibl evict sha256=%s intensity=%r", evicted[0].hex(), evicted[1],
+            )
+        _MAPSCENE_LOG.debug(
+            "ibl build path=%s sha256=%s intensity=%r cached=%d",
+            hdr_path, digest.hex(), intensity, len(self._ibl_cache),
+        )
         return env_maps
 
 
 _ACTIVE_TERRAIN_RESOURCES = threading.local()
+_MAPSCENE_LOG = logging.getLogger("forge3d.map_scene")
 
 
 def _terrain_resources_for_recipe(recipe: "SceneRecipe") -> tuple[Any, Any]:
     import forge3d as f3d
 
     holder = getattr(_ACTIVE_TERRAIN_RESOURCES, "holder", None)
+    intensity = _recipe_ibl_intensity(recipe)
     hdr_path, delete_hdr = _native_ibl_path(recipe)
     try:
         if delete_hdr and _recipe_sky_model(recipe) == "hdri":
@@ -2346,7 +2413,7 @@ def _terrain_resources_for_recipe(recipe: "SceneRecipe") -> tuple[Any, Any]:
             resources = _TerrainRenderResources(f3d)
             if holder is not None:
                 holder.append(resources)
-        return resources, resources.env_maps(hdr_path)
+        return resources, resources.env_maps(hdr_path, intensity=intensity)
     except BaseException:
         if holder is not None:
             holder.clear()
