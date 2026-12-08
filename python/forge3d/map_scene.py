@@ -734,6 +734,14 @@ def _load_python_raster_overlays(
     return overlays, blocks
 
 
+from .map_scene_frame import (  # noqa: E402 - public result type of MapScene.render
+    FRAME_PLANES,
+    MapSceneFrame,
+    TerrainFrameProjection,
+    validate_plane as validate_frame_plane,
+)
+
+
 def _numpy_to_exr_writer() -> Any | None:
     from ._native import get_native_symbol
 
@@ -760,6 +768,11 @@ class _MapSceneNativeRenderResult:
     # at composite time (populated only when provenance emission is on).
     source_map: Any | None = None
     contributing_tiles: list[dict[str, Any]] | None = None
+    # The exact TerrainRenderParams this frame was drawn with, and whether the
+    # renderer used the shared (interactive) camera matrices. Together they are
+    # the frame's terrain projection; overlays must not rebuild a second set.
+    terrain_params: Any | None = None
+    projection_shared_frame: bool = False
 
 
 @dataclass
@@ -820,6 +833,47 @@ def _native_aov_array(aov_frame: Any, name: str, target_shape: Sequence[int], *,
     return _resize_nearest_array(getter(), target_shape, pixel_centres=pixel_centres)
 
 
+def _mapscene_frame_planes(
+    recipe: "SceneRecipe", rgba: Any, aov_frame: Any | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The requested AOV planes of one native frame, read once and checked.
+
+    Returns ``(exports, planes)``. ``exports`` are the arrays the AOV files are
+    written from, exactly as before (each read from the `AovFrame` that
+    produced ``rgba`` and resampled to the output size); ``planes`` are their
+    validated, read-only copies in the `MapSceneFrame` layout. A requested
+    plane the frame did not produce, or one that fails validation, raises
+    before anything is published.
+    """
+    output = recipe.output
+    requested = [name for name in (output.aovs if output is not None else ()) if name != "class_id"]
+    if not requested:
+        return {}, {}
+    unsupported = sorted(set(requested) - set(FRAME_PLANES))
+    if unsupported:
+        raise RuntimeError(
+            "MapScene native AOV export supports albedo, normal, depth, and class_id; "
+            f"unsupported: {', '.join(unsupported)}"
+        )
+    if aov_frame is None:
+        raise RuntimeError(
+            f"MapScene requested AOV plane(s) {requested}, but the native render returned no AovFrame"
+        )
+    missing = [name for name in requested if not bool(getattr(aov_frame, f"has_{name}", False))]
+    if missing:
+        raise RuntimeError(
+            f"MapScene requested AOV plane(s) {missing}, but the native frame did not produce them"
+        )
+    pixel_centres = _registered_screen_grid(recipe) is not None
+    height, width = int(rgba.shape[0]), int(rgba.shape[1])
+    exports: dict[str, Any] = {}
+    planes: dict[str, Any] = {}
+    for name in requested:
+        exports[name] = _native_aov_array(aov_frame, name, rgba.shape[:2], pixel_centres=pixel_centres)
+        planes[name] = validate_frame_plane(name, exports[name], height, width)
+    return exports, planes
+
+
 def _write_mapscene_aovs(
     target_path: Path,
     recipe: "SceneRecipe",
@@ -827,11 +881,15 @@ def _write_mapscene_aovs(
     *,
     aov_frame: Any | None = None,
     require_native: bool = False,
+    arrays: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     output = recipe.output
     if output is None or not output.aovs:
         return {}
-    if aov_frame is None:
+    if arrays is not None:
+        # Planes already read and checked from this frame's AovFrame.
+        arrays = {name: arrays[name] for name in output.aovs if name != "class_id"}
+    elif aov_frame is None:
         if require_native:
             raise RuntimeError("MapScene native AOV export requires a renderer AovFrame")
         arrays = _aov_arrays_for_rgba(recipe, rgba, output.aovs)
@@ -2714,6 +2772,10 @@ def _render_terrain_renderer_result_impl(
         metadata=metadata,
         source_map=source_map,
         contributing_tiles=contributing_tiles,
+        terrain_params=params,
+        # Same rule as TerrainProjector: the interactive route and registered
+        # screen grids draw with the shared camera matrices.
+        projection_shared_frame=bool(requested_effects) or _registered_screen_grid(recipe) is not None,
     )
 
 
@@ -5671,6 +5733,8 @@ def _render_native_offscreen_result(
             metadata=metadata,
             source_map=result.source_map,
             contributing_tiles=result.contributing_tiles,
+            terrain_params=result.terrain_params,
+            projection_shared_frame=result.projection_shared_frame,
         )
     finally:
         if display_allocation is not None:
@@ -7160,6 +7224,27 @@ class MapScene:
         self.last_bundle_path: str | None = None
         self._categorical_history_frame: Any | None = None
         self._categorical_history_identity: tuple[Any, ...] | None = None
+        #: The `MapSceneFrame` of the most recent successful native render, or
+        #: ``None``. Cleared when a render starts; see `forge3d.map_scene_frame`.
+        self.last_frame: MapSceneFrame | None = None
+        #: The native ``AovFrame`` that produced the last frame's planes, or
+        #: ``None`` when that render requested no AOVs.
+        self.last_aov_frame: Any | None = None
+        #: The exact native ``TerrainRenderParams`` of the last frame.
+        self.last_terrain_params: Any | None = None
+
+    def release_frame(self) -> None:
+        """Release the retained frame: drop `last_frame` and its native sources."""
+        frame = self.last_frame
+        self._clear_frame()
+        if frame is not None:
+            frame.release()
+
+    def _clear_frame(self) -> None:
+        # The scene's references only; a frame a caller holds stays valid.
+        self.last_frame = None
+        self.last_aov_frame = None
+        self.last_terrain_params = None
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "map_scene", "recipe": self.recipe.to_dict()}
@@ -7488,7 +7573,14 @@ class MapScene:
         For an ordered camera sequence, set ``categorical_history=True`` on
         consecutive renders of the same resident area-majority scene. A
         standalone render clears the sequence's history.
+
+        A successful native render publishes `last_frame` (a `MapSceneFrame`
+        with the beauty, every requested AOV plane and the terrain projection
+        it drew with). The previous frame is dropped before rendering starts,
+        so a failed render leaves ``last_frame`` as ``None``. A cache replay
+        that runs no native render publishes no frame.
         """
+        self._clear_frame()
         history = None
         history_identity = None
         if categorical_history:
@@ -7651,6 +7743,7 @@ class MapScene:
         """
         if (passes is None) != (inputs is None):
             raise ValueError("supply both passes and inputs, or neither for replay")
+        self._clear_frame()
         output = self.recipe.output
         if passes is not None and inputs is not None:
             if not passes:
@@ -7764,6 +7857,29 @@ class MapScene:
             emit_provenance=emit_provenance, provenance_signing_key=provenance_signing_key,
         )
 
+    def _publish_frame(
+        self, rgba: Any, planes: Mapping[str, Any], native_result: _MapSceneNativeRenderResult, backend: str,
+    ) -> None:
+        """Retain this render's `MapSceneFrame` (called only after a successful publish)."""
+        output = self.recipe.output
+        requested = tuple(name for name in (output.aovs if output is not None else ()) if name in FRAME_PLANES)
+        height, width = int(rgba.shape[0]), int(rgba.shape[1])
+        projection = None
+        if native_result.terrain_params is not None:
+            projection = TerrainFrameProjection(
+                native_result.terrain_params, width=width, height=height,
+                shared_frame=native_result.projection_shared_frame,
+            )
+        self.last_frame = MapSceneFrame(
+            beauty=rgba,
+            planes={name: planes[name] for name in requested},
+            requested=requested,
+            projection=projection,
+            backend=backend,
+        )
+        self.last_aov_frame = native_result.aov_frame
+        self.last_terrain_params = native_result.terrain_params
+
     def _finalize_native_result(
         self, target: str, compiled: CompiledScenePlan, native_result: _MapSceneNativeRenderResult,
         *, emit_provenance: bool = False, provenance_signing_key: bytes | None = None,
@@ -7781,12 +7897,16 @@ class MapScene:
         native_metadata = dict(native_result.metadata)
         aov_frame = native_result.aov_frame
         hdr_frame = native_result.hdr_frame
+        # Read and check every requested plane before any file is written: a
+        # requested plane the native frame lacks fails here, publishing nothing.
+        aov_exports, frame_planes = _mapscene_frame_planes(self.recipe, rgba, aov_frame)
         aov_paths = _write_mapscene_aovs(
             target_path,
             self.recipe,
             rgba,
             aov_frame=aov_frame,
             require_native=backend == "gpu_terrain",
+            arrays=aov_exports,
         )
         output_format = str(output.format if output is not None else "png").lower()
         bit_depth = int(output.bit_depth if output is not None else 8)
@@ -8001,7 +8121,10 @@ class MapScene:
         if self.recipe.map_furniture is not None:
             report = self._report_with_feature(report, "mapscene.furniture_composite", "supported")
         render_feature = f"mapscene.render_{output_format}"
-        return self._report_with_feature(report, render_feature, "supported")
+        report = self._report_with_feature(report, render_feature, "supported")
+        # Last step: the frame describes a render whose outputs all published.
+        self._publish_frame(rgba, frame_planes, native_result, backend)
+        return report
 
     def _bundle_path(self, path: str | Path) -> Path:
         bundle_path = Path(path)
