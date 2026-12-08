@@ -1067,6 +1067,24 @@ def _write_minimal_hdr(path: Path) -> None:
     write_hdr(path, np.full((2, 2, 3), [180 / 256, 190 / 256, 205 / 256], dtype=np.float32))
 
 
+def _recipe_sky_model(recipe: "SceneRecipe") -> str | None:
+    """The requested ``settings['sky']['model']`` of an enabled sky, if any."""
+    sky = _metadata_dict(recipe.lighting.settings).get("sky")
+    if not isinstance(sky, Mapping) or not bool(sky.get("enabled", False)):
+        return None
+    return str(sky.get("model", "hosek-wilkie"))
+
+
+def _requested_ibl_source(recipe: "SceneRecipe") -> Any:
+    ibl = _metadata_dict(recipe.lighting.settings).get("ibl")
+    if not isinstance(ibl, Mapping):
+        return None
+    for key in ("path", "hdr_path", "environment_path", "builtin"):
+        if ibl.get(key):
+            return ibl.get(key)
+    return None
+
+
 def _native_ibl_path(recipe: "SceneRecipe") -> tuple[str, bool]:
     import tempfile
 
@@ -2316,6 +2334,12 @@ def _terrain_resources_for_recipe(recipe: "SceneRecipe") -> tuple[Any, Any]:
     holder = getattr(_ACTIVE_TERRAIN_RESOURCES, "holder", None)
     hdr_path, delete_hdr = _native_ibl_path(recipe)
     try:
+        if delete_hdr and _recipe_sky_model(recipe) == "hdri":
+            raise ValueError(
+                "sky model 'hdri' draws the scene's environment map, but no readable HDR was "
+                "found: set LightingPreset.settings['ibl']['path'] (or 'builtin') to an existing "
+                f".hdr/.exr file; requested {_requested_ibl_source(recipe)!r}"
+            )
         if holder:
             resources = holder[0]
         else:

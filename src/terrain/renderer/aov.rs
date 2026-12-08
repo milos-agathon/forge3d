@@ -1256,6 +1256,8 @@ impl TerrainScene {
         let sky_texture = self.render_sky_texture(
             &mut encoder,
             decoded,
+            crate::terrain::renderer::atmosphere::SkyEnvironment::from_ibl(env_maps),
+            &params.camera_mode,
             camera_view,
             camera_proj,
             camera_eye,

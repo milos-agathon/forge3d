@@ -3,9 +3,83 @@ use crate::core::atmosphere::AETHER_RADIOMETRIC_SCALE_MAX;
 use crate::core::resource_tracker::{
     tracked_create_buffer_init, tracked_create_texture, TrackedTexture,
 };
+use crate::formats::hdr::HdrImage;
 use crate::terrain::hosek_sky::hosek_rgb_sky;
+use std::sync::Arc;
 
 pub(super) mod luts;
+
+/// Sky model id of the project HDRI background (`SkySettings(model="hdri")`).
+pub(crate) const SKY_MODEL_HDRI: u32 = 4;
+
+/// The environment an HDRI sky draws: the decoded HDR the IBL was built from
+/// and the IBL's rotation about the environment's vertical axis.
+#[derive(Clone, Copy)]
+pub(crate) struct SkyEnvironment<'a> {
+    pub(crate) image: &'a Arc<HdrImage>,
+    pub(crate) rotation_rad: f32,
+}
+
+impl<'a> SkyEnvironment<'a> {
+    pub(crate) fn from_ibl(ibl: &'a crate::lighting::ibl_wrapper::IBL) -> Option<Self> {
+        ibl.hdr_image().map(|image| Self {
+            image,
+            rotation_rad: ibl.rotation_rad(),
+        })
+    }
+}
+
+/// Terrain geometry frame -> environment frame (+X east, +Y up, +Z south).
+///
+/// Row-major 3x3, the composition the terrain shader applies before every IBL
+/// lookup: `terrain_to_env` (a Y/Z swap, or identity for `mesh:yup` and the
+/// ORBIS globe frame) followed by `rotate_y` by the IBL rotation. Using the
+/// same transform keeps the visible HDRI aligned with the light it casts.
+pub(crate) fn hdri_world_to_env_rows(identity_frame: bool, rotation_rad: f32) -> [[f32; 4]; 3] {
+    let to_env = if identity_frame {
+        glam::Mat3::IDENTITY
+    } else {
+        glam::Mat3::from_cols(glam::Vec3::X, glam::Vec3::Z, glam::Vec3::Y)
+    };
+    let (sin_theta, cos_theta) = rotation_rad.sin_cos();
+    // rotate_y(v) = (x cos + z sin, y, -x sin + z cos), as rows.
+    let rotate = glam::Mat3::from_cols(
+        glam::Vec3::new(cos_theta, 0.0, -sin_theta),
+        glam::Vec3::Y,
+        glam::Vec3::new(sin_theta, 0.0, cos_theta),
+    );
+    let combined = rotate * to_env;
+    let row = |index: usize| {
+        let r = combined.row(index);
+        [r.x, r.y, r.z, 0.0]
+    };
+    [row(0), row(1), row(2)]
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HdriSkyUniforms {
+    world_to_env_rows: [[f32; 4]; 3],
+}
+
+/// One uploaded equirect environment for the HDRI sky.
+struct HdriSkyTexture {
+    /// Identity of the decoded image: its address, pinned alive by `_image`
+    /// so it cannot be reused while this entry exists, and its size.
+    key: (usize, u32, u32),
+    _image: Arc<HdrImage>,
+    _texture: TrackedTexture,
+    view: wgpu::TextureView,
+}
+
+/// Pipeline and texture of the HDRI sky, built on first use so scenes that
+/// never draw an HDRI background pay nothing.
+pub(crate) struct HdriSkyState {
+    bind_group_layout2: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    sampler: wgpu::Sampler,
+    texture: Option<HdriSkyTexture>,
+}
 
 use luts::{AtmosphereGpuLuts, AETHER_LUT_CACHE_CAPACITY};
 
@@ -284,10 +358,186 @@ pub(super) fn create_atmosphere_init_resources(
 }
 
 impl TerrainScene {
+    fn create_hdri_sky_state(&self) -> Result<HdriSkyState> {
+        let device = self.device.as_ref();
+        let bind_group_layout2 =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("terrain.sky.hdri.bgl2"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let shader = crate::core::shader_registry::create_labeled_shader_module(
+            device,
+            "terrain.sky.hdri.shader",
+            &crate::shader_sources::sky_hdri(),
+        );
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("terrain.sky.hdri.pipeline_layout"),
+            bind_group_layouts: &[
+                &self.sky_bind_group_layout0,
+                &self.sky_bind_group_layout1,
+                &bind_group_layout2,
+            ],
+            push_constant_ranges: &[],
+        });
+        let pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
+            device,
+            &wgpu::ComputePipelineDescriptor {
+                label: Some("terrain.sky.hdri.pipeline"),
+                layout: Some(&layout),
+                module: &shader,
+                entry_point: "cs_render_hdri_sky",
+            },
+        )
+        .map_err(|message| anyhow!("terrain.sky.hdri.pipeline: {message}"))?;
+        // Longitude wraps; latitude clamps at the poles (ibl_equirect.wgsl).
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("terrain.sky.hdri.sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        Ok(HdriSkyState {
+            bind_group_layout2,
+            pipeline,
+            sampler,
+            texture: None,
+        })
+    }
+
+    /// Upload `image` as the HDRI sky texture unless it is already resident.
+    fn ensure_hdri_sky_texture(
+        &self,
+        state: &mut HdriSkyState,
+        image: &Arc<HdrImage>,
+    ) -> Result<()> {
+        let key = (Arc::as_ptr(image) as usize, image.width, image.height);
+        if state.texture.as_ref().is_some_and(|entry| entry.key == key) {
+            return Ok(());
+        }
+        let max = self.device.limits().max_texture_dimension_2d;
+        if image.width == 0 || image.height == 0 || image.width > max || image.height > max {
+            return Err(anyhow!(
+                "the HDRI sky environment is {}x{}; it must be non-empty and at most {max}x{max}",
+                image.width,
+                image.height
+            ));
+        }
+        let pixel_count = image.pixel_count();
+        if image.data.len() != pixel_count * 3 {
+            return Err(anyhow!(
+                "the HDRI sky environment holds {} floats, expected {} (RGB)",
+                image.data.len(),
+                pixel_count * 3
+            ));
+        }
+        if !image
+            .data
+            .iter()
+            .all(|value| value.is_finite() && *value >= 0.0)
+        {
+            return Err(anyhow!(
+                "the HDRI sky environment contains negative or non-finite radiance"
+            ));
+        }
+        // RGBA16F rows padded to wgpu's copy alignment: half floats keep the
+        // radiance range and stay filterable on every adapter.
+        let width = image.width as usize;
+        let unpadded = width * 8;
+        let padded = unpadded.div_ceil(256) * 256;
+        let mut bytes = vec![0u8; padded * image.height as usize];
+        let one = half::f16::from_f32(1.0).to_bits().to_le_bytes();
+        for (y, row) in image.data.chunks_exact(width * 3).enumerate() {
+            for (x, rgb) in row.chunks_exact(3).enumerate() {
+                let target = y * padded + x * 8;
+                for (channel, value) in rgb.iter().enumerate() {
+                    let encoded = half::f16::from_f32(*value).to_bits().to_le_bytes();
+                    bytes[target + channel * 2..target + channel * 2 + 2].copy_from_slice(&encoded);
+                }
+                bytes[target + 6..target + 8].copy_from_slice(&one);
+            }
+        }
+        let extent = wgpu::Extent3d {
+            width: image.width,
+            height: image.height,
+            depth_or_array_layers: 1,
+        };
+        let texture = tracked_create_texture(
+            &self.device,
+            &wgpu::TextureDescriptor {
+                label: Some("terrain.sky.hdri.environment"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        )?;
+        self.queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytes,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(u32::try_from(padded)?),
+                rows_per_image: Some(image.height),
+            },
+            extent,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // Replacing the entry frees the previous environment's texture.
+        state.texture = Some(HdriSkyTexture {
+            key,
+            _image: Arc::clone(image),
+            _texture: texture,
+            view,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::terrain) fn render_sky_texture(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         decoded: &crate::terrain::render_params::DecodedTerrainSettings,
+        environment: Option<SkyEnvironment<'_>>,
+        camera_mode: &str,
         view_matrix: glam::Mat4,
         proj_matrix: glam::Mat4,
         eye: glam::Vec3,
@@ -297,6 +547,16 @@ impl TerrainScene {
         if !decoded.sky.enabled || width == 0 || height == 0 {
             return Ok(None);
         }
+        let hdri_environment = if decoded.sky.model == SKY_MODEL_HDRI {
+            Some(environment.ok_or_else(|| {
+                anyhow!(
+                    "sky model 'hdri' draws the scene's environment map, but this frame's IBL was \
+                     not built from an HDR image; build it with IBL.from_hdr(path)"
+                )
+            })?)
+        } else {
+            None
+        };
         let aether_sun_intensity = decoded
             .sky
             .sun_intensity
@@ -450,7 +710,67 @@ impl TerrainScene {
         let gx = (width + 7) / 8;
         let gy = (height + 7) / 8;
         let mut material_scattering_view = None;
-        if decoded.sky.model == 3 {
+        if let Some(environment) = hdri_environment {
+            let mut guard = self
+                .sky_hdri
+                .lock()
+                .map_err(|_| anyhow!("HDRI sky state mutex poisoned"))?;
+            if guard.is_none() {
+                *guard = Some(self.create_hdri_sky_state()?);
+            }
+            let state = guard
+                .as_mut()
+                .ok_or_else(|| anyhow!("HDRI sky state was not created"))?;
+            self.ensure_hdri_sky_texture(state, environment.image)?;
+            let identity_frame = crate::terrain::is_yup_camera_mode(camera_mode)
+                || self.orbis_render_frame_latitude().is_some();
+            let hdri_uniforms = HdriSkyUniforms {
+                world_to_env_rows: hdri_world_to_env_rows(identity_frame, environment.rotation_rad),
+            };
+            let hdri_buffer = tracked_create_buffer_init(
+                &self.device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("terrain.sky.hdri.uniforms"),
+                    contents: bytemuck::bytes_of(&hdri_uniforms),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                },
+            )?;
+            let texture_view = &state
+                .texture
+                .as_ref()
+                .ok_or_else(|| anyhow!("HDRI sky texture was not uploaded"))?
+                .view;
+            let hdri_bg2 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("terrain.sky.hdri.bg2"),
+                layout: &state.bind_group_layout2,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(texture_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&state.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: hdri_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("terrain.sky.hdri.compute"),
+                timestamp_writes: None,
+            });
+            crate::core::shader_registry::record_shader_use("terrain.sky.hdri.shader");
+            cpass.set_pipeline(&state.pipeline);
+            cpass.set_bind_group(0, &sky_bg0, &[]);
+            cpass.set_bind_group(1, &sky_bg1, &[]);
+            cpass.set_bind_group(2, &hdri_bg2, &[]);
+            cpass.dispatch_workgroups(gx, gy, 1);
+            cpass.set_bind_group(0, &directional_bg0, &[]);
+            cpass.dispatch_workgroups(gx, gy, 1);
+        } else if decoded.sky.model == 3 {
             let lut_handle = decoded.sky.lut_handle.as_ref().ok_or_else(|| {
                 anyhow!(
                     "AETHER TerrainRenderer has no typed LUT handle; refusing to render with an implicit or legacy atmosphere"
@@ -596,7 +916,66 @@ impl TerrainScene {
             view: sky_view,
             directional_texture,
             scattering_view: material_scattering_view,
-            linear_hdr: decoded.sky.model == 3,
+            // AETHER and the HDRI both carry linear radiance; the background
+            // blit applies the tonemap and sRGB encode exactly once.
+            linear_hdr: decoded.sky.model == 3 || hdri_environment.is_some(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod hdri_frame_tests {
+    use super::hdri_world_to_env_rows;
+    use glam::Vec3;
+
+    /// Independent transcription of the terrain shader's IBL lookup frame.
+    fn shader_lookup(v: Vec3, identity_frame: bool, rotation: f32) -> Vec3 {
+        let env = if identity_frame {
+            v
+        } else {
+            Vec3::new(v.x, v.z, v.y)
+        };
+        let (s, c) = rotation.sin_cos();
+        Vec3::new(env.x * c + env.z * s, env.y, -env.x * s + env.z * c)
+    }
+
+    fn apply(rows: [[f32; 4]; 3], v: Vec3) -> Vec3 {
+        let dot = |r: [f32; 4]| r[0] * v.x + r[1] * v.y + r[2] * v.z;
+        Vec3::new(dot(rows[0]), dot(rows[1]), dot(rows[2]))
+    }
+
+    #[test]
+    fn hdri_rows_match_the_terrain_ibl_lookup() {
+        let samples = [
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Vec3::new(0.3, -0.8, 0.52).normalize(),
+            Vec3::new(-0.6, 0.1, -0.79).normalize(),
+        ];
+        for identity_frame in [false, true] {
+            for rotation in [0.0f32, 0.5, 1.7, -2.4, std::f32::consts::PI] {
+                let rows = hdri_world_to_env_rows(identity_frame, rotation);
+                for v in samples {
+                    let expected = shader_lookup(v, identity_frame, rotation);
+                    let got = apply(rows, v);
+                    assert!(
+                        (got - expected).length() < 1e-5,
+                        "{v:?} {rotation}: {got:?} vs {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zup_terrain_up_is_the_environment_zenith() {
+        // Z-up geometry: +Z (up) must sample the equirect's first row (env +Y).
+        let rows = hdri_world_to_env_rows(false, 0.0);
+        let zenith = apply(rows, Vec3::Z);
+        assert!((zenith - Vec3::Y).length() < 1e-6, "{zenith:?}");
+        // +Y in the mesh frame is south: the environment's +Z.
+        let south = apply(rows, Vec3::Y);
+        assert!((south - Vec3::Z).length() < 1e-6, "{south:?}");
     }
 }

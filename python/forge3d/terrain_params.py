@@ -1456,9 +1456,18 @@ class SkySettings:
     sky_exposure: float = 1.0     # Sky brightness adjustment
     
     def __post_init__(self) -> None:
-        valid_models = ("hosek-wilkie", "preetham", "approximate", "aether")
+        # "hdri" draws the scene's own environment map (the HDR the IBL is
+        # built from) as the background, in the IBL's world orientation. Only
+        # `sky_exposure` scales it; it never changes the IBL intensity. The
+        # analytic fields keep their normalized defaults and have no effect.
+        valid_models = ("hosek-wilkie", "preetham", "approximate", "aether", "hdri")
         if self.model not in valid_models:
             raise ValueError(f"model must be one of {valid_models}")
+        if self.model == "hdri" and self.aerial_perspective:
+            raise ValueError(
+                "model='hdri' requires aerial_perspective=False: aerial perspective "
+                "evaluates the analytic atmosphere, which an HDRI sky does not define"
+            )
 
         physical_defaults = {
             "turbidity": 2.0,

@@ -274,7 +274,7 @@ impl TerrainScene {
         uniform_buffer: &Arc<crate::core::resource_tracker::TrackedBuffer>,
         ibl_bind_group: &wgpu::BindGroup,
         media_environment_radiance: [f32; 3],
-        media_environment: Option<&crate::formats::hdr::HdrImage>,
+        environment: Option<crate::terrain::renderer::atmosphere::SkyEnvironment>,
         media_environment_intensity: f32,
         height_curve_view: &wgpu::TextureView,
         render_targets: &RenderTargets,
@@ -287,6 +287,7 @@ impl TerrainScene {
         staged_lod_selection: &mut Option<super::super::geometry::StagedLodSelection>,
         terrain_visibility: Option<&mut Option<crate::core::resource_tracker::TrackedTexture>>,
     ) -> Result<()> {
+        let media_environment = environment.map(|environment| environment.image.as_ref());
         let shadow_bind_group = shadow_setup
             .shadow_bind_group
             .as_ref()
@@ -314,6 +315,8 @@ impl TerrainScene {
         let sky_texture = self.render_sky_texture(
             encoder,
             decoded,
+            environment,
+            &params.camera_mode,
             camera_view,
             camera_proj,
             camera_eye,
