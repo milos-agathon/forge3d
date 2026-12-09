@@ -2873,6 +2873,36 @@ def _render_terrain_renderer_result_impl(
     )
 
 
+def _replayed_terrain_params(recipe: "SceneRecipe", compiled: "CompiledScenePlan") -> Any | None:
+    """The terrain projection params a native render of ``recipe`` draws with.
+
+    Mirrors `_render_native_offscreen_result` and
+    `_render_terrain_renderer_result_impl` up to `_build_mapscene_terrain_params`:
+    the same terrain samples and no-data floor, the same CHRONOS frame and the
+    same internal render size. Used when a cache replay publishes a frame
+    without drawing it; camera, clip and size equal those of the drawn frame.
+    """
+    if recipe.output is None:
+        return None
+    heightmap = _load_native_heightmap(recipe.terrain)
+    if heightmap is None:
+        return None
+    heightmap, nodata_height_below = _mapscene_nodata_heightmap(heightmap)
+    frame = getattr(compiled, "frame", None)
+    from ._map_scene_rasters import area_majority_layer
+
+    output = recipe.output
+    exact_size = bool(_mapscene_native_effects(recipe)) or area_majority_layer(recipe) is not None
+    render_size = ((int(output.width), int(output.height)) if exact_size
+                   else (max(64, int(output.width)), max(64, int(output.height))))
+    return _build_mapscene_terrain_params(
+        recipe, heightmap, render_size,
+        nodata_height_below=nodata_height_below,
+        chronos_frame_json=frame.to_json() if frame is not None else None,
+        projection_only=True,
+    )
+
+
 def _render_terrain_renderer_rgba(recipe: "SceneRecipe", heightmap: Any) -> Any | None:
     result = _render_terrain_renderer_result(recipe, heightmap)
     return None if result is None else result.rgba
@@ -7672,7 +7702,8 @@ class MapScene:
         with the beauty, every requested AOV plane and the terrain projection
         it drew with). The previous frame is dropped before rendering starts,
         so a failed render leaves ``last_frame`` as ``None``. A cache replay
-        that runs no native render publishes no frame.
+        publishes a frame too (``replayed=True``): the replayed image and the
+        projection a native render of this recipe draws with, and no planes.
         """
         self._clear_frame()
         history = None
@@ -7777,6 +7808,9 @@ class MapScene:
                 self.last_render_backend = backend or "anamnesis-cache"
                 self.last_render_metadata = metadata
                 self.last_render_path = str(target)
+                # No native render ran in this process, but overlays still need
+                # this image's projection: publish the replayed frame.
+                self._publish_replayed_frame(sequence.frame_blobs[0], compiled)
             self.last_render_metadata = dict(self.last_render_metadata or {})
             self.last_render_metadata.update({
                 "compositing_mode": output.compositing_mode,
@@ -7975,6 +8009,32 @@ class MapScene:
         )
         self.last_aov_frame = native_result.aov_frame
         self.last_terrain_params = native_result.terrain_params
+
+    def _publish_replayed_frame(self, png_bytes: bytes, compiled: CompiledScenePlan) -> None:
+        """Retain the frame of a cache replay: its published bytes and its projection.
+
+        The projection is rebuilt exactly as a native render of this recipe
+        builds it (same terrain samples, no-data floor, CHRONOS frame and
+        internal render size), so it maps points onto the replayed pixels. A
+        cacheable render requests no AOVs, so the frame has no planes.
+        """
+        from ._png import decode_png
+
+        rgba = decode_png(bytes(png_bytes))  # always (H, W, 4) uint8
+        params = _replayed_terrain_params(self.recipe, compiled)
+        projection = None
+        if callable(getattr(params, "project_terrain_points", None)):
+            projection = TerrainFrameProjection(
+                params, width=int(rgba.shape[1]), height=int(rgba.shape[0]),
+                shared_frame=bool(_mapscene_native_effects(self.recipe))
+                or _registered_screen_grid(self.recipe) is not None,
+            )
+        self.last_frame = MapSceneFrame(
+            beauty=rgba, planes={}, requested=(), projection=projection,
+            backend=str(self.last_render_backend or "anamnesis-cache"), replayed=True,
+        )
+        self.last_aov_frame = None
+        self.last_terrain_params = params if projection is not None else None
 
     def _finalize_native_result(
         self, target: str, compiled: CompiledScenePlan, native_result: _MapSceneNativeRenderResult,
