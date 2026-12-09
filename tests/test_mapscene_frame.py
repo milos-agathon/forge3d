@@ -504,6 +504,7 @@ def test_a_failed_render_between_replays_reports_no_stale_frame(tmp_path, monkey
     with pytest.raises(RuntimeError, match="injected replay failure"):
         scene.render(str(tmp_path / "c.png"), cache=str(cache))
     assert scene.last_frame is None and scene.last_terrain_params is None
+    assert not (tmp_path / "c.png").exists(), "a failed replay must not publish its image"
     monkeypatch.undo()
     scene.render(str(tmp_path / "d.png"), cache=str(cache))
     d = scene.last_frame

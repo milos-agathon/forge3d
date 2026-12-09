@@ -7799,18 +7799,22 @@ class MapScene:
             else:
                 # A validated cached terminal frame, a label-only update, or a
                 # conservative fresh path has already produced these PNG bytes.
+                # No native render ran here, but overlays still need this
+                # image's projection: build the replayed frame before writing,
+                # so a failure leaves neither a file nor a frame.
+                backend, metadata, observed_report = getattr(sequence, "_scene_render_records", {}).get(0, (None, {}, None))
+                replayed_backend = backend or "anamnesis-cache"
+                replayed = self._replayed_frame(sequence.frame_blobs[0], compiled, replayed_backend)
                 target_path = Path(str(target))
                 target_path.parent.mkdir(parents=True, exist_ok=True)
                 target_path.write_bytes(sequence.frame_blobs[0])
-                backend, metadata, observed_report = getattr(sequence, "_scene_render_records", {}).get(0, (None, {}, None))
                 report = observed_report or compiled.validation_report
                 self.last_validation_report = report
-                self.last_render_backend = backend or "anamnesis-cache"
+                self.last_render_backend = replayed_backend
                 self.last_render_metadata = metadata
                 self.last_render_path = str(target)
-                # No native render ran in this process, but overlays still need
-                # this image's projection: publish the replayed frame.
-                self._publish_replayed_frame(sequence.frame_blobs[0], compiled)
+                self.last_frame, self.last_terrain_params = replayed
+                self.last_aov_frame = None
             self.last_render_metadata = dict(self.last_render_metadata or {})
             self.last_render_metadata.update({
                 "compositing_mode": output.compositing_mode,
@@ -8010,8 +8014,10 @@ class MapScene:
         self.last_aov_frame = native_result.aov_frame
         self.last_terrain_params = native_result.terrain_params
 
-    def _publish_replayed_frame(self, png_bytes: bytes, compiled: CompiledScenePlan) -> None:
-        """Retain the frame of a cache replay: its published bytes and its projection.
+    def _replayed_frame(
+        self, png_bytes: bytes, compiled: CompiledScenePlan, backend: str,
+    ) -> tuple[MapSceneFrame, Any | None]:
+        """The frame of a cache replay and its params: the published bytes and their projection.
 
         The projection is rebuilt exactly as a native render of this recipe
         builds it (same terrain samples, no-data floor, CHRONOS frame and
@@ -8029,12 +8035,10 @@ class MapScene:
                 shared_frame=bool(_mapscene_native_effects(self.recipe))
                 or _registered_screen_grid(self.recipe) is not None,
             )
-        self.last_frame = MapSceneFrame(
-            beauty=rgba, planes={}, requested=(), projection=projection,
-            backend=str(self.last_render_backend or "anamnesis-cache"), replayed=True,
+        frame = MapSceneFrame(
+            beauty=rgba, planes={}, requested=(), projection=projection, backend=str(backend), replayed=True,
         )
-        self.last_aov_frame = None
-        self.last_terrain_params = params if projection is not None else None
+        return frame, (params if projection is not None else None)
 
     def _finalize_native_result(
         self, target: str, compiled: CompiledScenePlan, native_result: _MapSceneNativeRenderResult,
