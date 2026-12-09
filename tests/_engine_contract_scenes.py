@@ -66,6 +66,90 @@ def ramp_hdr(path: Path, width: int = 64, height: int = 32, bias: float = 0.0) -
     return write_rgbe(path, np.clip(image, 0.0, None))
 
 
+#: Landmarks of the pinned asymmetric environment: (name, compass bearing in
+#: degrees clockwise from north, elevation above the horizon in degrees, hue).
+#: Bearings and elevations differ around the circle, so a mirrored, rotated or
+#: vertically flipped environment puts every landmark somewhere else.
+LANDMARKS = (
+    ("n-west", 335.0, 22.0, "yellow"),
+    ("n-east", 25.0, 14.0, "red"),
+    ("e-north", 65.0, 30.0, "green"),
+    ("e-south", 115.0, 10.0, "cyan"),
+    ("s-east", 155.0, 26.0, "blue"),
+    ("s-west", 205.0, 18.0, "magenta"),
+    ("w-south", 245.0, 28.0, "red"),
+    ("w-north", 295.0, 12.0, "green"),
+)
+#: Angular radius of every landmark disc, degrees.
+LANDMARK_RADIUS_DEG = 5.0
+LANDMARK_HUES = {
+    "red": (1.0, 0.0, 0.0), "yellow": (1.0, 1.0, 0.0), "green": (0.0, 1.0, 0.0),
+    "cyan": (0.0, 1.0, 1.0), "blue": (0.0, 0.0, 1.0), "magenta": (1.0, 0.0, 1.0),
+}
+LANDMARK_SKY = (0.3, 0.3, 0.3)
+#: The pinned bytes of `landmark_hdr()` (tests/fixtures/phase_c/asymmetric_landmarks.hdr).
+LANDMARK_HDR_SHA256 = "fc5eab1cf4921e617527d433520fe49498e599f008b18aa5b2a145a71aac7b78"
+LANDMARK_HDR = Path(__file__).resolve().parent / "fixtures" / "phase_c" / "asymmetric_landmarks.hdr"
+
+
+def env_direction(bearing_deg: float, elevation_deg: float) -> np.ndarray:
+    """Environment-frame unit vector (+X east, +Y up, +Z south) for a compass bearing."""
+    bearing, elevation = math.radians(bearing_deg), math.radians(elevation_deg)
+    return np.array([math.sin(bearing) * math.cos(elevation), math.sin(elevation),
+                     -math.cos(bearing) * math.cos(elevation)])
+
+
+def equirect_directions(width: int, height: int) -> np.ndarray:
+    """Texel-centre directions of an equirect: ``u = atan2(z, x) / 2pi + 0.5``, ``v = acos(y) / pi``."""
+    u = (np.arange(width) + 0.5) / width
+    v = (np.arange(height) + 0.5) / height
+    phi = (u[None, :] - 0.5) * 2.0 * math.pi
+    theta = v[:, None] * math.pi
+    return np.stack([np.cos(phi) * np.sin(theta), np.cos(theta) + 0.0 * phi,
+                     np.sin(phi) * np.sin(theta)], axis=-1)
+
+
+def landmark_hdr(path: Path, width: int = 256, height: int = 128) -> Path:
+    """Write the asymmetric landmark environment (generator of the pinned fixture)."""
+    directions = equirect_directions(width, height)
+    image = np.empty((height, width, 3), dtype=np.float64)
+    image[...] = LANDMARK_SKY
+    image[directions[..., 1] < 0.0] = LOWER_HEMISPHERE
+    cos_radius = math.cos(math.radians(LANDMARK_RADIUS_DEG))
+    for _, bearing, elevation, hue in LANDMARKS:
+        inside = directions @ env_direction(bearing, elevation) >= cos_radius
+        image[inside] = np.asarray(LANDMARK_HUES[hue]) * 3.0
+    return write_rgbe(path, image)
+
+
+def classify_landmark_hue(rgb: np.ndarray) -> np.ndarray:
+    """Name each display pixel's landmark hue by HSV sector ('' when unsaturated or dark)."""
+    values = rgb.astype(np.float64)
+    high, low = values.max(axis=-1), values.min(axis=-1)
+    chroma = high - low
+    saturation = np.where(high > 0, chroma / np.maximum(high, 1e-9), 0.0)
+    r, g, b = values[..., 0], values[..., 1], values[..., 2]
+    safe = np.maximum(chroma, 1e-9)
+    hue = np.where(high == r, ((g - b) / safe) % 6.0,
+                   np.where(high == g, (b - r) / safe + 2.0, (r - g) / safe + 4.0)) * 60.0
+    names = np.full(rgb.shape[:-1], "", dtype=object)
+    sectors = (("red", 0.0), ("yellow", 60.0), ("green", 120.0), ("cyan", 180.0), ("blue", 240.0),
+               ("magenta", 300.0))
+    strong = (saturation > 0.5) & (high > 60)
+    for name, centre in sectors:
+        delta = np.abs((hue - centre + 180.0) % 360.0 - 180.0)
+        names[strong & (delta < 30.0)] = name
+    return names
+
+
+def env_to_zup(env: np.ndarray, rotation_rad: float = 0.0) -> np.ndarray:
+    """Inverse of `zup_to_env`."""
+    s, c = math.sin(rotation_rad), math.cos(rotation_rad)
+    unrotated = np.stack([env[..., 0] * c - env[..., 2] * s, env[..., 1], env[..., 0] * s + env[..., 2] * c],
+                         axis=-1)
+    return unrotated[..., [0, 2, 1]]
+
+
 def quadrant_of_u(u: float) -> str:
     u = u % 1.0
     return min(CARDINAL_CENTRES, key=lambda name: min(abs(u - CARDINAL_CENTRES[name]),
@@ -92,8 +176,12 @@ def flat_recipe(
     fov_deg: float = 50.0,
     heights: np.ndarray | None = None,
     camera_mode: str = "mesh:zup:north",
+    gi_modes: Sequence[str] = ("ibl",),
 ) -> Any:
-    """A 64 m flat (or given) terrain lit by an HDR, every optional effect off."""
+    """A 64 m flat (or given) terrain lit by an HDR, every optional effect off.
+
+    ``gi_modes=()`` with ``hdr_path=None`` is a scene with no environment at all.
+    """
     data = np.zeros((64, 64), np.float32) if heights is None else np.asarray(heights, np.float32)
     ibl: dict[str, Any] = {}
     if hdr_path is not None:
@@ -102,7 +190,7 @@ def flat_recipe(
         ibl["intensity"] = ibl_intensity
     settings: dict[str, Any] = {
         "cli_params": {"camera_mode": camera_mode},
-        "renderer_config": {"gi": {"modes": ["ibl"]}, "shadows": {"enabled": False},
+        "renderer_config": {"gi": {"modes": list(gi_modes)}, "shadows": {"enabled": False},
                             **({"ibl": {"path": str(hdr_path)}} if hdr_path is not None else {})},
         "ibl": ibl,
         "height_ao": {"enabled": False},

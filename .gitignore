@@ -283,6 +283,7 @@ __pycache__/
 *.bmp
 *.exr
 *.hdr
+!tests/fixtures/phase_c/*.hdr
 
 # Whitelist doc/gallery images that must be in the repo
 !docs/assets/highres.png
