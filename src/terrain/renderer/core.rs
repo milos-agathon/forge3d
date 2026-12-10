@@ -209,6 +209,8 @@ pub struct TerrainScene {
     pub(super) culling_stats: crate::terrain::culling::two_phase::CullingStats,
     pub(super) height_streaming: Option<super::streaming::HeightVtFamilyRuntime>,
     pub(in crate::terrain) media_resources: Mutex<Option<super::media::TerrainMediaResources>>,
+    /// HDRI sky pipeline and resident environment, built on first use.
+    pub(in crate::terrain) sky_hdri: Mutex<Option<super::atmosphere::HdriSkyState>>,
     pub(in crate::terrain) media_terrain_occlusion_enabled: Mutex<bool>,
     pub(super) height_detail_blend_override: Option<f32>,
     #[cfg(feature = "enable-globe")]
@@ -272,6 +274,9 @@ pub(super) struct OfflineAccumulationState {
     pub(super) materials: super::draw::PreparedMaterials,
     pub(super) ibl_bind_group: wgpu::BindGroup,
     pub(super) media_environment_radiance: [f32; 3],
+    /// The HDR the IBL was built from and its rotation, for the HDRI sky.
+    pub(super) sky_environment_image: Option<std::sync::Arc<crate::formats::hdr::HdrImage>>,
+    pub(super) sky_environment_rotation_rad: f32,
     pub(super) height_curve_lut_uploaded: Option<(TrackedTexture, wgpu::TextureView)>,
     pub(super) hdr_aov_pipeline: wgpu::RenderPipeline,
     pub(super) hdr_background_blit_pipeline: wgpu::RenderPipeline,

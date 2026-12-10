@@ -6,6 +6,7 @@ from typing import Any, Literal, Mapping, Sequence
 
 from .diagnostics import Diagnostic, ValidationReport
 from .graticule import GraticuleSpec
+from .map_scene_frame import MapSceneFrame
 from .raster_recipe import RasterRecipe
 from .raster_style import RasterHeightSurfaceStyle, CategoricalRasterStyle, BivariateRasterStyle
 from .render_pass import RenderPassInput as RenderPassInput, RenderPassSpec as RenderPassSpec
@@ -145,9 +146,13 @@ class MapScene:
     last_render_path: str | None
     last_render_backend: str | None
     last_render_metadata: dict[str, Any] | None
+    last_frame: MapSceneFrame | None
+    last_aov_frame: Any | None
+    last_terrain_params: Any | None
     compiled_label_plans: dict[str, Any]
     compiled_plan: CompiledScenePlan | None
     def __init__(self, recipe: SceneRecipe | None = ..., *, terrain: TerrainSource | None = ..., camera: OrbitCamera | None = ..., lighting: LightingPreset | None = ..., layers: Sequence[Any] | None = ..., output: OutputSpec | None = ..., target_crs: str | None = ..., map_furniture: MapFurnitureLayer | None = ..., render_policy: str = ..., diagnostics_policy: Mapping[str, Any] | None = ..., reproducibility_profile: ReproducibilityProfile | None = ..., pass_specs: Sequence[RenderPassSpec] | None = ..., pass_inputs: Mapping[str, RenderPassInput] | None = ...) -> None: ...
+    def release_frame(self) -> None: ...
     def to_dict(self) -> dict[str, Any]: ...
     def alignment_report(self) -> dict[str, Any]: ...
     def material_vt_stats(self) -> dict[str, float] | None: ...

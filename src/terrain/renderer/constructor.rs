@@ -923,6 +923,7 @@ impl TerrainScene {
             culling_stats: crate::terrain::culling::two_phase::CullingStats::default(),
             height_streaming: None,
             media_resources: Mutex::new(None),
+            sky_hdri: Mutex::new(None),
             media_terrain_occlusion_enabled: Mutex::new(true),
             height_detail_blend_override: None,
             #[cfg(feature = "enable-globe")]

@@ -588,6 +588,8 @@ impl TerrainScene {
             materials,
             ibl_bind_group,
             media_environment_radiance: media::ibl_mean_radiance(env_maps),
+            sky_environment_image: env_maps.hdr_image().cloned(),
+            sky_environment_rotation_rad: env_maps.rotation_rad(),
             height_curve_lut_uploaded,
             hdr_aov_pipeline,
             hdr_background_blit_pipeline,
@@ -742,9 +744,17 @@ impl TerrainScene {
                 .shadow_bind_group
                 .as_ref()
                 .unwrap_or(&self.noop_shadow.bind_group);
+            let sky_environment = state.sky_environment_image.as_ref().map(|image| {
+                crate::terrain::renderer::atmosphere::SkyEnvironment {
+                    image,
+                    rotation_rad: state.sky_environment_rotation_rad,
+                }
+            });
             let sky_texture = self.render_sky_texture(
                 &mut encoder,
                 &state.decoded,
+                sky_environment,
+                &state.params.camera_mode,
                 view,
                 jittered_proj,
                 eye,

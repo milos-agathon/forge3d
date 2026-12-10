@@ -63,10 +63,10 @@ impl IBL {
     #[staticmethod]
     #[pyo3(signature = (path, intensity=1.0, rotate_deg=0.0, quality="auto"))]
     pub fn from_hdr(path: &str, intensity: f32, rotate_deg: f32, quality: &str) -> PyResult<Self> {
-        // Validate inputs
-        if intensity < 0.0 {
+        // Validate inputs: NaN and infinity fail like a negative value.
+        if !intensity.is_finite() || intensity < 0.0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "intensity must be >= 0",
+                "intensity must be finite and >= 0",
             ));
         }
 
@@ -154,9 +154,9 @@ impl IBL {
     /// Set light intensity
     #[setter]
     pub fn set_intensity(&mut self, value: f32) -> PyResult<()> {
-        if value < 0.0 {
+        if !value.is_finite() || value < 0.0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "intensity must be >= 0",
+                "intensity must be finite and >= 0",
             ));
         }
         self.intensity = value;

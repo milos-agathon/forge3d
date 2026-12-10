@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import copy
 import hashlib
 import itertools
 import json
+import logging
 import math
 import os
 import platform
@@ -734,6 +736,14 @@ def _load_python_raster_overlays(
     return overlays, blocks
 
 
+from .map_scene_frame import (  # noqa: E402 - public result type of MapScene.render
+    FRAME_PLANES,
+    MapSceneFrame,
+    TerrainFrameProjection,
+    validate_plane as validate_frame_plane,
+)
+
+
 def _numpy_to_exr_writer() -> Any | None:
     from ._native import get_native_symbol
 
@@ -760,6 +770,11 @@ class _MapSceneNativeRenderResult:
     # at composite time (populated only when provenance emission is on).
     source_map: Any | None = None
     contributing_tiles: list[dict[str, Any]] | None = None
+    # The exact TerrainRenderParams this frame was drawn with, and whether the
+    # renderer used the shared (interactive) camera matrices. Together they are
+    # the frame's terrain projection; overlays must not rebuild a second set.
+    terrain_params: Any | None = None
+    projection_shared_frame: bool = False
 
 
 @dataclass
@@ -820,6 +835,50 @@ def _native_aov_array(aov_frame: Any, name: str, target_shape: Sequence[int], *,
     return _resize_nearest_array(getter(), target_shape, pixel_centres=pixel_centres)
 
 
+def _mapscene_frame_planes(
+    recipe: "SceneRecipe", rgba: Any, aov_frame: Any | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The requested AOV planes of one native frame, read once and checked.
+
+    Returns ``(exports, planes)``. ``exports`` are the arrays the AOV files are
+    written from, exactly as before (each read from the `AovFrame` that
+    produced ``rgba`` and resampled to the output size); ``planes`` are their
+    validated, read-only copies in the `MapSceneFrame` layout. A requested
+    plane the frame did not produce, or one that fails validation, raises
+    before anything is published.
+    """
+    output = recipe.output
+    requested = [name for name in (output.aovs if output is not None else ()) if name != "class_id"]
+    if not requested:
+        return {}, {}
+    unsupported = sorted(set(requested) - set(FRAME_PLANES))
+    if unsupported:
+        raise RuntimeError(
+            "MapScene native AOV export supports albedo, normal, depth, and class_id; "
+            f"unsupported: {', '.join(unsupported)}"
+        )
+    if aov_frame is None:
+        raise RuntimeError(
+            f"MapScene requested AOV plane(s) {requested}, but the native render returned no AovFrame"
+        )
+    # The native AovFrame reports each plane with ``has_<name>``; a frame
+    # without the flag (an adapter) is read through its getter, which
+    # `_native_aov_array` refuses explicitly when absent.
+    missing = [name for name in requested if getattr(aov_frame, f"has_{name}", True) is False]
+    if missing:
+        raise RuntimeError(
+            f"MapScene requested AOV plane(s) {missing}, but the native frame did not produce them"
+        )
+    pixel_centres = _registered_screen_grid(recipe) is not None
+    height, width = int(rgba.shape[0]), int(rgba.shape[1])
+    exports: dict[str, Any] = {}
+    planes: dict[str, Any] = {}
+    for name in requested:
+        exports[name] = _native_aov_array(aov_frame, name, rgba.shape[:2], pixel_centres=pixel_centres)
+        planes[name] = validate_frame_plane(name, exports[name], height, width)
+    return exports, planes
+
+
 def _write_mapscene_aovs(
     target_path: Path,
     recipe: "SceneRecipe",
@@ -827,11 +886,15 @@ def _write_mapscene_aovs(
     *,
     aov_frame: Any | None = None,
     require_native: bool = False,
+    arrays: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     output = recipe.output
     if output is None or not output.aovs:
         return {}
-    if aov_frame is None:
+    if arrays is not None:
+        # Planes already read and checked from this frame's AovFrame.
+        arrays = {name: arrays[name] for name in output.aovs if name != "class_id"}
+    elif aov_frame is None:
         if require_native:
             raise RuntimeError("MapScene native AOV export requires a renderer AovFrame")
         arrays = _aov_arrays_for_rgba(recipe, rgba, output.aovs)
@@ -996,12 +1059,35 @@ def _mapscene_nodata_heightmap(heightmap: Any) -> tuple[Any, float | None]:
 
 
 def _write_minimal_hdr(path: Path) -> None:
-    with path.open("wb") as handle:
-        handle.write(b"#?RADIANCE\n")
-        handle.write(b"FORMAT=32-bit_rle_rgbe\n\n")
-        handle.write(b"-Y 2 +X 2\n")
-        for _ in range(4):
-            handle.write(bytes([180, 190, 205, 128]))
+    """A flat 2x2 environment for recipes that name no IBL.
+
+    Goes through the public `forge3d.io.write_hdr` encoder. The radiance
+    values are exact 1/256 steps, so the file stays byte-identical to the
+    canonical ``[180, 190, 205, 128]`` quad fixture.
+    """
+    import numpy as np
+
+    from .io import write_hdr
+
+    write_hdr(path, np.full((2, 2, 3), [180 / 256, 190 / 256, 205 / 256], dtype=np.float32))
+
+
+def _recipe_sky_model(recipe: "SceneRecipe") -> str | None:
+    """The requested ``settings['sky']['model']`` of an enabled sky, if any."""
+    sky = _metadata_dict(recipe.lighting.settings).get("sky")
+    if not isinstance(sky, Mapping) or not bool(sky.get("enabled", False)):
+        return None
+    return str(sky.get("model", "hosek-wilkie"))
+
+
+def _requested_ibl_source(recipe: "SceneRecipe") -> Any:
+    ibl = _metadata_dict(recipe.lighting.settings).get("ibl")
+    if not isinstance(ibl, Mapping):
+        return None
+    for key in ("path", "hdr_path", "environment_path", "builtin"):
+        if ibl.get(key):
+            return ibl.get(key)
+    return None
 
 
 def _native_ibl_path(recipe: "SceneRecipe") -> tuple[str, bool]:
@@ -2097,6 +2183,35 @@ def _mapscene_lighting_extras(settings: Mapping[str, Any]) -> dict[str, Any]:
     return extras
 
 
+def _normalized_ibl_intensity(value: Any) -> float:
+    """``LightingPreset.settings['ibl']['intensity']`` as the renderer uses it.
+
+    ``None`` (or an absent key) is the default ``1.0``; an explicit ``0`` is
+    kept (and ``-0.0`` folds to ``0.0``). Booleans, non-numbers, negative and
+    non-finite values raise ``ValueError`` wherever the intensity is read.
+    """
+    if value is None:
+        return 1.0
+    if isinstance(value, bool):
+        raise ValueError("LightingPreset.settings['ibl']['intensity'] must be a number, not a boolean")
+    try:
+        intensity = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"LightingPreset.settings['ibl']['intensity'] must be a number, got {value!r}"
+        ) from error
+    if not math.isfinite(intensity) or intensity < 0.0:
+        raise ValueError(
+            f"LightingPreset.settings['ibl']['intensity'] must be finite and >= 0, got {value!r}"
+        )
+    return intensity + 0.0
+
+
+def _recipe_ibl_intensity(recipe: "SceneRecipe") -> float:
+    ibl = _metadata_dict(recipe.lighting.settings).get("ibl")
+    return _normalized_ibl_intensity(ibl.get("intensity") if isinstance(ibl, Mapping) else None)
+
+
 def _mapscene_ibl_intensity(ibl: Mapping[str, Any], gi_modes: Sequence[str]) -> float:
     """IBL intensity only reaches the image when ``gi.modes`` includes ``ibl``."""
     if "intensity" in ibl and "ibl" not in gi_modes:
@@ -2104,7 +2219,7 @@ def _mapscene_ibl_intensity(ibl: Mapping[str, Any], gi_modes: Sequence[str]) -> 
             "LightingPreset.settings['ibl']['intensity'] has no effect unless "
             "renderer_config.gi.modes includes 'ibl'"
         )
-    return float(ibl.get("intensity", 1.0))
+    return _normalized_ibl_intensity(ibl.get("intensity"))
 
 
 def _frame_to_rgba(frame: Any, output: "OutputSpec", *, pixel_centres: bool = False) -> Any:
@@ -2198,7 +2313,8 @@ class _TerrainRenderResources:
         self._session = None
         self._renderer = None
         self.material_set = f3d.MaterialSet.terrain_default()
-        self._ibl_cache: dict[Any, Any] = {}
+        # (content digest, intensity) -> IBL, least recently used first.
+        self._ibl_cache: "collections.OrderedDict[tuple[bytes, float], Any]" = collections.OrderedDict()
 
     def _discard_invalid_gpu_resources(self) -> None:
         from ._anamnesis_scene import _gpu_error_epoch
@@ -2233,33 +2349,74 @@ class _TerrainRenderResources:
             context_ready.result()
         return self._renderer._anamnesis_resource_fingerprint(self.material_set, environment)
 
-    def env_maps(self, hdr_path: str) -> Any:
-        # Same-path edits can preserve both size and mtime. A retained IBL
-        # must belong to the decoded source actually requested for this frame.
-        cache_key = hashlib.sha256(Path(hdr_path).read_bytes()).digest()
+    #: Environments retained per shared renderer. Each entry holds prefiltered
+    #: GPU maps, so a long session that sweeps intensities stays bounded.
+    IBL_CACHE_CAPACITY = 4
+
+    def env_maps(self, hdr_path: str, intensity: float = 1.0) -> Any:
+        """The IBL for this HDR file at this intensity, reused when identical.
+
+        Same-path edits can preserve both size and mtime, so the key is the
+        decoded source's content digest. The intensity is part of the IBL the
+        renderer shades with, so it is part of the key too: equal bytes and
+        intensity reuse one IBL, anything else builds a new one.
+        """
+        intensity = _normalized_ibl_intensity(intensity)
+        digest = hashlib.sha256(Path(hdr_path).read_bytes()).digest()
+        cache_key = (digest, intensity)
         env_maps = self._ibl_cache.get(cache_key)
-        if env_maps is None:
-            env_maps = self._f3d.IBL.from_hdr(hdr_path, intensity=1.0)
-            self._ibl_cache[cache_key] = env_maps
+        if env_maps is not None:
+            self._ibl_cache.move_to_end(cache_key)
+            _MAPSCENE_LOG.debug(
+                "ibl reuse path=%s sha256=%s intensity=%r", hdr_path, digest.hex(), intensity,
+            )
+            return env_maps
+        env_maps = self._f3d.IBL.from_hdr(hdr_path, intensity=intensity)
+        # The native IBL stores the intensity as float32.
+        constructed = float(getattr(env_maps, "intensity", intensity))
+        import numpy as np
+
+        if np.float32(constructed) != np.float32(intensity):
+            raise RuntimeError(
+                f"IBL.from_hdr built intensity {constructed!r}, requested {intensity!r}"
+            )
+        self._ibl_cache[cache_key] = env_maps
+        while len(self._ibl_cache) > self.IBL_CACHE_CAPACITY:
+            evicted, _ = self._ibl_cache.popitem(last=False)
+            _MAPSCENE_LOG.debug(
+                "ibl evict sha256=%s intensity=%r", evicted[0].hex(), evicted[1],
+            )
+        _MAPSCENE_LOG.debug(
+            "ibl build path=%s sha256=%s intensity=%r cached=%d",
+            hdr_path, digest.hex(), intensity, len(self._ibl_cache),
+        )
         return env_maps
 
 
 _ACTIVE_TERRAIN_RESOURCES = threading.local()
+_MAPSCENE_LOG = logging.getLogger("forge3d.map_scene")
 
 
 def _terrain_resources_for_recipe(recipe: "SceneRecipe") -> tuple[Any, Any]:
     import forge3d as f3d
 
     holder = getattr(_ACTIVE_TERRAIN_RESOURCES, "holder", None)
+    intensity = _recipe_ibl_intensity(recipe)
     hdr_path, delete_hdr = _native_ibl_path(recipe)
     try:
+        if delete_hdr and _recipe_sky_model(recipe) == "hdri":
+            raise ValueError(
+                "sky model 'hdri' draws the scene's environment map, but no readable HDR was "
+                "found: set LightingPreset.settings['ibl']['path'] (or 'builtin') to an existing "
+                f".hdr/.exr file; requested {_requested_ibl_source(recipe)!r}"
+            )
         if holder:
             resources = holder[0]
         else:
             resources = _TerrainRenderResources(f3d)
             if holder is not None:
                 holder.append(resources)
-        return resources, resources.env_maps(hdr_path)
+        return resources, resources.env_maps(hdr_path, intensity=intensity)
     except BaseException:
         if holder is not None:
             holder.clear()
@@ -2709,6 +2866,40 @@ def _render_terrain_renderer_result_impl(
         metadata=metadata,
         source_map=source_map,
         contributing_tiles=contributing_tiles,
+        terrain_params=params,
+        # Same rule as TerrainProjector: the interactive route and registered
+        # screen grids draw with the shared camera matrices.
+        projection_shared_frame=bool(requested_effects) or _registered_screen_grid(recipe) is not None,
+    )
+
+
+def _replayed_terrain_params(recipe: "SceneRecipe", compiled: "CompiledScenePlan") -> Any | None:
+    """The terrain projection params a native render of ``recipe`` draws with.
+
+    Mirrors `_render_native_offscreen_result` and
+    `_render_terrain_renderer_result_impl` up to `_build_mapscene_terrain_params`:
+    the same terrain samples and no-data floor, the same CHRONOS frame and the
+    same internal render size. Used when a cache replay publishes a frame
+    without drawing it; camera, clip and size equal those of the drawn frame.
+    """
+    if recipe.output is None:
+        return None
+    heightmap = _load_native_heightmap(recipe.terrain)
+    if heightmap is None:
+        return None
+    heightmap, nodata_height_below = _mapscene_nodata_heightmap(heightmap)
+    frame = getattr(compiled, "frame", None)
+    from ._map_scene_rasters import area_majority_layer
+
+    output = recipe.output
+    exact_size = bool(_mapscene_native_effects(recipe)) or area_majority_layer(recipe) is not None
+    render_size = ((int(output.width), int(output.height)) if exact_size
+                   else (max(64, int(output.width)), max(64, int(output.height))))
+    return _build_mapscene_terrain_params(
+        recipe, heightmap, render_size,
+        nodata_height_below=nodata_height_below,
+        chronos_frame_json=frame.to_json() if frame is not None else None,
+        projection_only=True,
     )
 
 
@@ -5666,6 +5857,8 @@ def _render_native_offscreen_result(
             metadata=metadata,
             source_map=result.source_map,
             contributing_tiles=result.contributing_tiles,
+            terrain_params=result.terrain_params,
+            projection_shared_frame=result.projection_shared_frame,
         )
     finally:
         if display_allocation is not None:
@@ -7155,6 +7348,27 @@ class MapScene:
         self.last_bundle_path: str | None = None
         self._categorical_history_frame: Any | None = None
         self._categorical_history_identity: tuple[Any, ...] | None = None
+        #: The `MapSceneFrame` of the most recent successful native render, or
+        #: ``None``. Cleared when a render starts; see `forge3d.map_scene_frame`.
+        self.last_frame: MapSceneFrame | None = None
+        #: The native ``AovFrame`` that produced the last frame's planes, or
+        #: ``None`` when that render requested no AOVs.
+        self.last_aov_frame: Any | None = None
+        #: The exact native ``TerrainRenderParams`` of the last frame.
+        self.last_terrain_params: Any | None = None
+
+    def release_frame(self) -> None:
+        """Release the retained frame: drop `last_frame` and its native sources."""
+        frame = self.last_frame
+        self._clear_frame()
+        if frame is not None:
+            frame.release()
+
+    def _clear_frame(self) -> None:
+        # The scene's references only; a frame a caller holds stays valid.
+        self.last_frame = None
+        self.last_aov_frame = None
+        self.last_terrain_params = None
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": "map_scene", "recipe": self.recipe.to_dict()}
@@ -7483,7 +7697,15 @@ class MapScene:
         For an ordered camera sequence, set ``categorical_history=True`` on
         consecutive renders of the same resident area-majority scene. A
         standalone render clears the sequence's history.
+
+        A successful native render publishes `last_frame` (a `MapSceneFrame`
+        with the beauty, every requested AOV plane and the terrain projection
+        it drew with). The previous frame is dropped before rendering starts,
+        so a failed render leaves ``last_frame`` as ``None``. A cache replay
+        publishes a frame too (``replayed=True``): the replayed image and the
+        projection a native render of this recipe draws with, and no planes.
         """
+        self._clear_frame()
         history = None
         history_identity = None
         if categorical_history:
@@ -7577,15 +7799,22 @@ class MapScene:
             else:
                 # A validated cached terminal frame, a label-only update, or a
                 # conservative fresh path has already produced these PNG bytes.
+                # No native render ran here, but overlays still need this
+                # image's projection: build the replayed frame before writing,
+                # so a failure leaves neither a file nor a frame.
+                backend, metadata, observed_report = getattr(sequence, "_scene_render_records", {}).get(0, (None, {}, None))
+                replayed_backend = backend or "anamnesis-cache"
+                replayed = self._replayed_frame(sequence.frame_blobs[0], compiled, replayed_backend)
                 target_path = Path(str(target))
                 target_path.parent.mkdir(parents=True, exist_ok=True)
                 target_path.write_bytes(sequence.frame_blobs[0])
-                backend, metadata, observed_report = getattr(sequence, "_scene_render_records", {}).get(0, (None, {}, None))
                 report = observed_report or compiled.validation_report
                 self.last_validation_report = report
-                self.last_render_backend = backend or "anamnesis-cache"
+                self.last_render_backend = replayed_backend
                 self.last_render_metadata = metadata
                 self.last_render_path = str(target)
+                self.last_frame, self.last_terrain_params = replayed
+                self.last_aov_frame = None
             self.last_render_metadata = dict(self.last_render_metadata or {})
             self.last_render_metadata.update({
                 "compositing_mode": output.compositing_mode,
@@ -7646,6 +7875,7 @@ class MapScene:
         """
         if (passes is None) != (inputs is None):
             raise ValueError("supply both passes and inputs, or neither for replay")
+        self._clear_frame()
         output = self.recipe.output
         if passes is not None and inputs is not None:
             if not passes:
@@ -7759,6 +7989,57 @@ class MapScene:
             emit_provenance=emit_provenance, provenance_signing_key=provenance_signing_key,
         )
 
+    def _publish_frame(
+        self, rgba: Any, planes: Mapping[str, Any], native_result: _MapSceneNativeRenderResult, backend: str,
+    ) -> None:
+        """Retain this render's `MapSceneFrame` (called only after a successful publish)."""
+        output = self.recipe.output
+        requested = tuple(name for name in (output.aovs if output is not None else ()) if name in FRAME_PLANES)
+        height, width = int(rgba.shape[0]), int(rgba.shape[1])
+        projection = None
+        # Only native TerrainRenderParams can project; a frame drawn from any
+        # other params carries no projection (reading it raises explicitly).
+        if callable(getattr(native_result.terrain_params, "project_terrain_points", None)):
+            projection = TerrainFrameProjection(
+                native_result.terrain_params, width=width, height=height,
+                shared_frame=native_result.projection_shared_frame,
+            )
+        self.last_frame = MapSceneFrame(
+            beauty=rgba,
+            planes={name: planes[name] for name in requested},
+            requested=requested,
+            projection=projection,
+            backend=backend,
+        )
+        self.last_aov_frame = native_result.aov_frame
+        self.last_terrain_params = native_result.terrain_params
+
+    def _replayed_frame(
+        self, png_bytes: bytes, compiled: CompiledScenePlan, backend: str,
+    ) -> tuple[MapSceneFrame, Any | None]:
+        """The frame of a cache replay and its params: the published bytes and their projection.
+
+        The projection is rebuilt exactly as a native render of this recipe
+        builds it (same terrain samples, no-data floor, CHRONOS frame and
+        internal render size), so it maps points onto the replayed pixels. A
+        cacheable render requests no AOVs, so the frame has no planes.
+        """
+        from ._png import decode_png
+
+        rgba = decode_png(bytes(png_bytes))  # always (H, W, 4) uint8
+        params = _replayed_terrain_params(self.recipe, compiled)
+        projection = None
+        if callable(getattr(params, "project_terrain_points", None)):
+            projection = TerrainFrameProjection(
+                params, width=int(rgba.shape[1]), height=int(rgba.shape[0]),
+                shared_frame=bool(_mapscene_native_effects(self.recipe))
+                or _registered_screen_grid(self.recipe) is not None,
+            )
+        frame = MapSceneFrame(
+            beauty=rgba, planes={}, requested=(), projection=projection, backend=str(backend), replayed=True,
+        )
+        return frame, (params if projection is not None else None)
+
     def _finalize_native_result(
         self, target: str, compiled: CompiledScenePlan, native_result: _MapSceneNativeRenderResult,
         *, emit_provenance: bool = False, provenance_signing_key: bytes | None = None,
@@ -7776,12 +8057,16 @@ class MapScene:
         native_metadata = dict(native_result.metadata)
         aov_frame = native_result.aov_frame
         hdr_frame = native_result.hdr_frame
+        # Read and check every requested plane before any file is written: a
+        # requested plane the native frame lacks fails here, publishing nothing.
+        aov_exports, frame_planes = _mapscene_frame_planes(self.recipe, rgba, aov_frame)
         aov_paths = _write_mapscene_aovs(
             target_path,
             self.recipe,
             rgba,
             aov_frame=aov_frame,
             require_native=backend == "gpu_terrain",
+            arrays=aov_exports,
         )
         output_format = str(output.format if output is not None else "png").lower()
         bit_depth = int(output.bit_depth if output is not None else 8)
@@ -7996,7 +8281,10 @@ class MapScene:
         if self.recipe.map_furniture is not None:
             report = self._report_with_feature(report, "mapscene.furniture_composite", "supported")
         render_feature = f"mapscene.render_{output_format}"
-        return self._report_with_feature(report, render_feature, "supported")
+        report = self._report_with_feature(report, render_feature, "supported")
+        # Last step: the frame describes a render whose outputs all published.
+        self._publish_frame(rgba, frame_planes, native_result, backend)
+        return report
 
     def _bundle_path(self, path: str | Path) -> Path:
         bundle_path = Path(path)

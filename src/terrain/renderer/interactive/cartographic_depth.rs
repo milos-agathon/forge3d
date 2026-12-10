@@ -125,7 +125,7 @@ impl CartographyDepth {
         materials: &PreparedMaterials,
         ibl: &wgpu::BindGroup,
         media_environment_radiance: [f32; 3],
-        media_environment: Option<&crate::formats::hdr::HdrImage>,
+        media_environment: Option<crate::terrain::renderer::atmosphere::SkyEnvironment>,
         media_environment_intensity: f32,
         curve: &wgpu::TextureView,
         targets: &mut RenderTargets,

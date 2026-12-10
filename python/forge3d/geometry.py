@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -306,6 +306,7 @@ def instance_mesh_gpu_render(
     certificate: bool | str = False,
     cache: str | None = None,
     pbr: Dict[str, Any] | None = None,
+    camera: Dict[str, Any] | None = None,
 ) -> np.ndarray:
     """Render an instanced mesh via the native GPU instancing path, returning an RGBA8 image.
 
@@ -322,6 +323,22 @@ def instance_mesh_gpu_render(
         environment (constant linear RGB radiance), and sun_color (RGB).
         Uses precomputed IBL and requires enable-pbr/enable-tbn. The default
         remains legacy lighting. This entry point has no shadow-caster pass.
+    camera : dict, optional
+        An orbit camera ``{"eye": (x, y, z), "target": (x, y, z),
+        "up": (x, y, z), "fov_deg": 45.0, "aspect": width / height,
+        "near": 0.1, "far": 100.0}`` in the transforms' world units. Only
+        ``eye`` is required; an omitted key or ``None`` takes the default
+        shown (``aspect`` defaults to ``width / height``). The view is
+        right-handed look-at, ``fov_deg`` is the vertical field of view in
+        degrees and the projection uses the wgpu depth range, as for every
+        engine camera. Pixel (0, 0) is the image's top-left corner. Pass the
+        terrain's own ``near``/``far`` (metres) when compositing over a still.
+        Omitting ``camera`` keeps the renderer's original fixed view (eye
+        (3, 2, 3) looking at the origin, +Y up, 45 degrees, 0.1..100).
+        The camera is validated before anything is drawn: non-finite values,
+        eye equal to target, a zero or view-parallel ``up``, ``fov_deg``
+        outside [0.01, 179], a non-positive ``aspect`` or ``near``, ``near >=
+        far`` and unknown keys raise ``ValueError``.
 
     Returns
     -------
@@ -346,9 +363,108 @@ def instance_mesh_gpu_render(
     arr = np.asarray(transforms, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[1] != 16:
         raise ValueError("transforms must have shape (N,16) row-major 4x4")
+    native_camera = None if camera is None else mesh_camera_payload(camera, int(width), int(height))
     payload = _mesh_to_py(mesh)
     options = {} if pbr is None else {"pbr": pbr}
+    if native_camera is not None:
+        options["camera"] = native_camera
     return fn(int(width), int(height), payload, arr, certificate=certificate, **options)
+
+
+#: Keys `instance_mesh_gpu_render(camera=...)` accepts.
+MESH_CAMERA_KEYS = ("eye", "target", "up", "fov_deg", "aspect", "near", "far")
+#: The renderer's original fixed camera; also the default of each omitted key
+#: (``aspect`` defaults to the output's ``width / height``).
+MESH_CAMERA_DEFAULTS: Dict[str, Any] = {
+    "eye": (3.0, 2.0, 3.0),
+    "target": (0.0, 0.0, 0.0),
+    "up": (0.0, 1.0, 0.0),
+    "fov_deg": 45.0,
+    "near": 0.1,
+    "far": 100.0,
+}
+
+
+def mesh_camera_payload(camera: Any, width: int, height: int) -> Dict[str, Any]:
+    """Validate an `instance_mesh_gpu_render` camera and resolve its defaults.
+
+    Returns the complete camera the native pass draws with (every key of
+    `MESH_CAMERA_KEYS`, as Python floats). Raises ``ValueError`` for anything
+    the renderer would refuse, so a bad camera never reaches the GPU. The
+    native entry point repeats these checks for direct callers.
+    """
+    if not isinstance(camera, Mapping):
+        raise ValueError("camera must be a mapping with at least an 'eye' position")
+    unknown = sorted(str(key) for key in camera if key not in MESH_CAMERA_KEYS)
+    if unknown:
+        raise ValueError(
+            f"unknown camera key(s) {unknown}; expected a subset of {list(MESH_CAMERA_KEYS)}"
+        )
+    if camera.get("eye") is None:
+        raise ValueError("camera must include an 'eye' position")
+    if int(width) <= 0 or int(height) <= 0:
+        raise ValueError("width and height must be positive")
+
+    def vector(key: str) -> Tuple[float, float, float]:
+        raw = camera.get(key)
+        value = MESH_CAMERA_DEFAULTS[key] if raw is None else raw
+        try:
+            array = np.asarray(value, dtype=np.float64)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"camera '{key}' must be three numbers") from error
+        if array.shape != (3,) or not np.all(np.isfinite(array)):
+            raise ValueError(f"camera '{key}' must be a finite 3D vector")
+        return (float(array[0]), float(array[1]), float(array[2]))
+
+    def scalar(key: str, default: float) -> float:
+        raw = camera.get(key)
+        if raw is None:
+            return float(default)
+        if isinstance(raw, (bool, np.bool_)):
+            raise ValueError(f"camera '{key}' must be a number")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"camera '{key}' must be a number") from error
+        if not np.isfinite(value):
+            raise ValueError(f"camera '{key}' must be finite")
+        return value
+
+    eye, target, up = vector("eye"), vector("target"), vector("up")
+    fov_deg = scalar("fov_deg", MESH_CAMERA_DEFAULTS["fov_deg"])
+    aspect = scalar("aspect", float(width) / float(height))
+    near = scalar("near", MESH_CAMERA_DEFAULTS["near"])
+    far = scalar("far", MESH_CAMERA_DEFAULTS["far"])
+    if not 0.01 <= fov_deg <= 179.0:
+        raise ValueError(f"camera 'fov_deg' must be in [0.01, 179] degrees, got {fov_deg}")
+    if aspect <= 0.0:
+        raise ValueError(f"camera 'aspect' must be positive, got {aspect}")
+    if near <= 0.0:
+        raise ValueError(f"camera 'near' must be positive, got {near}")
+    if near >= far:
+        raise ValueError(f"camera 'near' ({near}) must be less than 'far' ({far})")
+    # Degeneracy is judged at float32, the precision the native pass draws in.
+    eye32, target32, up32 = (
+        np.asarray(value, dtype=np.float32).astype(np.float64) for value in (eye, target, up)
+    )
+    forward = target32 - eye32
+    forward_length = float(np.linalg.norm(forward))
+    if not forward_length > float(np.finfo(np.float32).eps) * max(1.0, float(np.linalg.norm(eye32))):
+        raise ValueError("camera 'eye' and 'target' must be distinct")
+    up_length = float(np.linalg.norm(up32))
+    if not up_length > 0.0:
+        raise ValueError("camera 'up' must be a nonzero vector")
+    if not float(np.linalg.norm(np.cross(forward / forward_length, up32 / up_length))) > 1e-4:
+        raise ValueError("camera 'up' must not be parallel to the view direction (eye -> target)")
+    return {
+        "eye": eye,
+        "target": target,
+        "up": up,
+        "fov_deg": fov_deg,
+        "aspect": aspect,
+        "near": near,
+        "far": far,
+    }
 
 
 def generate_thick_polyline(

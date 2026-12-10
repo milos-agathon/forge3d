@@ -17,17 +17,58 @@ from typing import Any, Optional
 NATIVE_IMPORT_ERROR: Optional[BaseException] = None
 
 
+#: Native contracts this Python package calls into. An extension that does
+#: not export every one in ``_forge3d.__contracts__`` was built from another
+#: source and is refused at import (see `NativeExtensionMismatch`).
+REQUIRED_NATIVE_CONTRACTS = ("mesh-gpu-camera/1", "sky-hdri/1", "ibl-intensity/1")
+
+
+class NativeExtensionMismatch(ImportError):
+    """The installed ``forge3d._forge3d`` does not match this Python package.
+
+    Raised by ``import forge3d`` when the extension imports but reports a
+    different version or lacks a required native contract: a stale or foreign
+    binary would otherwise fail later, mid-render, with an unrelated error.
+    A missing extension is not a mismatch; it leaves `NATIVE_AVAILABLE` false.
+    """
+
+
+def _package_version() -> Optional[str]:
+    package = sys.modules.get(__package__ or "forge3d")
+    return getattr(package, "__version__", None)
+
+
+def _check_native_identity(module: ModuleType) -> None:
+    native_version = getattr(module, "__version__", None)
+    contracts = tuple(getattr(module, "__contracts__", ()) or ())
+    missing = [name for name in REQUIRED_NATIVE_CONTRACTS if name not in contracts]
+    package_version = _package_version()
+    version_mismatch = (
+        package_version is not None and native_version is not None and native_version != package_version
+    )
+    if not missing and not version_mismatch:
+        return
+    raise NativeExtensionMismatch(
+        f"forge3d {package_version or '(unknown version)'} refuses the native extension "
+        f"{getattr(module, '__file__', '?')}: it reports version {native_version!r} and contracts "
+        f"{list(contracts)}; missing {missing or 'none'}. Reinstall the forge3d wheel so the "
+        "Python package and its _forge3d extension come from the same build."
+    )
+
+
 def _load_native() -> Optional[ModuleType]:
     global NATIVE_IMPORT_ERROR
     try:
         module = importlib.import_module("forge3d._forge3d")
-        sys.modules["python.forge3d._forge3d"] = module
-        NATIVE_IMPORT_ERROR = None
-        return module
     except Exception as exc:
         sys.modules.pop("python.forge3d._forge3d", None)
         NATIVE_IMPORT_ERROR = exc
         return None
+    # Outside the try: a mismatched binary must not degrade to "no native".
+    _check_native_identity(module)
+    sys.modules["python.forge3d._forge3d"] = module
+    NATIVE_IMPORT_ERROR = None
+    return module
 
 
 NATIVE_MODULE: Optional[ModuleType] = _load_native()
