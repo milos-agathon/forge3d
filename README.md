@@ -27,39 +27,43 @@
 
 ---
 
-## Install
+<a id="install"></a>
+<a id="sixty-seconds-to-a-render"></a>
+
+## Render Mount Rainier
+
+Install Forge3D with the downloader for the sample elevation data.
 
 ```bash
-pip install forge3d
+pip install "forge3d[datasets]"
 ```
-
-<details>
-<summary>Optional extras</summary>
-
-```bash
-pip install "forge3d[jupyter]"   # notebook widget support
-pip install "forge3d[datasets]"  # on-demand sample datasets
-pip install "forge3d[all]"       # everything
-```
-
-</details>
-
-## Sixty seconds to a render
 
 ```python
 import forge3d as f3d
 
 dem_path = f3d.fetch_dem("rainier")
 
-with f3d.open_viewer_async(terrain_path=dem_path, width=1440, height=900) as viewer:
+with f3d.open_viewer_async(
+    terrain_path=dem_path,
+    width=1440, height=900,
+) as viewer:
     viewer.set_z_scale(1.5)
-    viewer.set_orbit_camera(phi_deg=28, theta_deg=55, radius=48000, fov_deg=42)
-    viewer.set_sun(azimuth_deg=302, elevation_deg=24)
-    viewer.snapshot("rainier.png", width=1920, height=1080)
+    viewer.set_orbit_camera(
+        phi_deg=28, theta_deg=55,
+        radius=48000, fov_deg=42,
+    )
+    viewer.set_sun(
+        azimuth_deg=302,
+        elevation_deg=24,
+    )
+    viewer.snapshot(
+        "rainier.png",
+        width=1920, height=1080,
+    )
 ```
 
-`fetch_dem` pulls the elevation model, the viewer opens a real window you can orbit,
-and `snapshot` writes the frame at whatever resolution you ask for.
+The viewer opens Mount Rainier and saves a 1920 × 1080 image to `rainier.png`.
+For your own GeoTIFF, install `forge3d` and set `dem_path` to your file.
 
 ## Population and thematic rasters
 
