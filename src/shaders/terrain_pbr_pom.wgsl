@@ -2005,6 +2005,13 @@ fn calculate_shadow_terrain(world_pos: vec3<f32>, normal: vec3<f32>, view_depth:
     if (csm_uniforms.cascade_count == 0u) {
         return 1.0;
     }
+    // The caster is a flat metre slab of a terrain_span heightmap. The ORBIS
+    // globe draws a curved east/north/up surface addressed by global
+    // equirectangular UVs, so no receiver position there lands on that slab:
+    // the globe stays unshadowed rather than reading the slab as an occluder.
+    if (orbis_globe_active()) {
+        return 1.0;
+    }
 
     // Select appropriate cascade
     let cascade_idx = select_cascade_terrain(view_depth);

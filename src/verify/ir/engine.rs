@@ -12,7 +12,7 @@ pub(super) const PINNED_HYBRID_KERNEL_SOURCE_HASH: u64 = 0xece2_afd3_2723_a3f7;
 // Combined NEPHELE directional transport with the approved 1.46 terrain
 // source (deferred VT provenance inert; full-tile screen UVs bounded [0,2]).
 // The per-axis DEM mesh source update was owner-approved on 2026-11-21.
-pub(super) const PINNED_TERRAIN_SOURCE_HASH: u64 = 0x59c3_1a88_a636_2272;
+pub(super) const PINNED_TERRAIN_SOURCE_HASH: u64 = 0xa18a_aa01_3eec_98ea;
 
 #[derive(Clone, Copy)]
 pub(super) enum FunctionRef {
