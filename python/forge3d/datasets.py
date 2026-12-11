@@ -40,105 +40,76 @@ _DEFAULT_DATASET_BASE_URL = (
 class _RemoteDataset:
     """Metadata for a larger dataset that may be resolved locally or downloaded."""
 
-    name: str
     kind: str
-    filename: str
     description: str
     relative_url: str
     known_hash: str
-    local_path: Optional[str] = None
+
+    @property
+    def filename(self) -> str:
+        return Path(self.relative_url).name
 
 
 _REMOTE_DATASETS: Dict[str, _RemoteDataset] = {
     "rainier": _RemoteDataset(
-        name="rainier",
         kind="dem",
-        filename="dem_rainier.tif",
         description="Mount Rainier DEM used in viewer tutorials and gallery scenes.",
         relative_url="tif/dem_rainier.tif",
         known_hash="sha256:875b243474b151175f76037acd60c2149ac2e46fba9ba2bbce0c9a6998015dd3",
-        local_path="assets/tif/dem_rainier.tif",
     ),
     "fuji": _RemoteDataset(
-        name="fuji",
         kind="dem",
-        filename="Mount_Fuji_30m.tif",
         description="Mount Fuji DEM used in labels and buildings examples.",
         relative_url="tif/Mount_Fuji_30m.tif",
         known_hash="sha256:cff39b4e02d7ba13c48f3d8b1a4080d40ada753ade62fa951459fe4e01e98b48",
-        local_path="assets/tif/Mount_Fuji_30m.tif",
     ),
     "swiss": _RemoteDataset(
-        name="swiss",
         kind="dem",
-        filename="switzerland_dem.tif",
         description="Swiss Alps DEM used in overlay and legend examples.",
         relative_url="tif/switzerland_dem.tif",
         known_hash="sha256:d09d229fa265749720a6b4bd40c440799f43286bf2d401d732ea77f89d0bd478",
-        local_path="assets/tif/switzerland_dem.tif",
     ),
     "luxembourg": _RemoteDataset(
-        name="luxembourg",
         kind="dem",
-        filename="luxembourg_dem.tif",
         description="Luxembourg DEM used with the rail overlay gallery example.",
         relative_url="tif/luxembourg_dem.tif",
         known_hash="sha256:c332f7abb41a911449596f86277e05ef340cef37620115c1c78a56af35cc83e8",
-        local_path="assets/tif/luxembourg_dem.tif",
     ),
     "swiss-land-cover": _RemoteDataset(
-        name="swiss-land-cover",
         kind="overlay",
-        filename="switzerland_land_cover.tif",
         description="Swiss land-cover raster used as a draped terrain overlay.",
         relative_url="tif/switzerland_land_cover.tif",
         known_hash="sha256:6b254585be4982ed9e8da63b8536ecc2f5fa4c64c6545db06c73eb1fe39a8f7f",
-        local_path="assets/tif/switzerland_land_cover.tif",
     ),
     "luxembourg-rail": _RemoteDataset(
-        name="luxembourg-rail",
         kind="vector",
-        filename="luxembourg_rail.gpkg",
         description="Rail network overlay used in the Luxembourg gallery scene.",
         relative_url="gpkg/luxembourg_rail.gpkg",
         known_hash="sha256:980dc1659c712c67a80c9b57acf31eb3b26b14213f69a5c6c7f7ffb84385e1ec",
-        local_path="assets/gpkg/luxembourg_rail.gpkg",
     ),
     "mount-fuji-places": _RemoteDataset(
-        name="mount-fuji-places",
         kind="vector",
-        filename="Mount_Fuji_places.gpkg",
         description="Sample placenames around Mount Fuji for labels and callouts.",
         relative_url="gpkg/Mount_Fuji_places.gpkg",
         known_hash="sha256:9e46ad2e55ba9b945b3dc5c29ad29e80d881a32d4a90ecf8a2637f864567a530",
-        local_path="assets/gpkg/Mount_Fuji_places.gpkg",
     ),
     "sample-buildings": _RemoteDataset(
-        name="sample-buildings",
         kind="cityjson",
-        filename="sample_buildings.city.json",
         description="Small CityJSON building set for tutorial and test scenes.",
         relative_url="geojson/sample_buildings.city.json",
         known_hash="sha256:378a25afdd4932de4038b310216078181fb7eb9b19bb0f658045893371ba91c7",
-        local_path="assets/geojson/sample_buildings.city.json",
     ),
     "mount-fuji-buildings": _RemoteDataset(
-        name="mount-fuji-buildings",
         kind="geojson",
-        filename="mount_fuji_buildings.geojson",
         description="GeoJSON building footprints used in the Mount Fuji buildings demo.",
         relative_url="geojson/mount_fuji_buildings.geojson",
         known_hash="sha256:19a124e80b12c7cd7181020d70e1b2e2004acc7a8b8a72b3463a701575c07f6e",
-        local_path="assets/geojson/mount_fuji_buildings.geojson",
     ),
     "mt-st-helens": _RemoteDataset(
-        name="mt-st-helens",
         kind="copc",
-        filename="MtStHelens.laz",
         description="LAZ point cloud used in the point cloud tutorial and gallery entry.",
         relative_url="lidar/MtStHelens.laz",
         known_hash="sha256:4474530433fda8c40fbb621ed4dd78b02c9c90cbe4ef33588a73883663d5bd57",
-        local_path="assets/lidar/MtStHelens.laz",
     ),
 }
 
@@ -161,10 +132,7 @@ def _dataset_base_url(base_url: Optional[str]) -> str:
 
 
 def _local_dataset_path(meta: _RemoteDataset) -> Optional[Path]:
-    if meta.local_path is None:
-        return None
-
-    local_rel_path = Path(meta.local_path)
+    local_rel_path = Path("assets") / meta.relative_url
     roots: list[Path] = []
     env_root = os.environ.get("FORGE3D_REPO_ROOT")
     if env_root:
