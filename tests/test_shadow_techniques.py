@@ -86,6 +86,13 @@ def test_mapscene_shadows_darken_terrain_behind_a_cliff(tmp_path):
     dem[:, 64:] = 800.0
     source = tmp_path / "step.npy"
     np.save(source, dem)
+    # Compass azimuth 135 (south-east, the high side is sunward), elevation 30.
+    azimuth, elevation = math.radians(135.0), math.radians(30.0)
+    sun_direction = (
+        math.cos(elevation) * math.sin(azimuth),
+        math.sin(elevation),
+        math.cos(elevation) * math.cos(azimuth),
+    )
 
     def render(enabled: bool) -> np.ndarray:
         scene = f3d.MapScene(
@@ -95,6 +102,9 @@ def test_mapscene_shadows_darken_terrain_behind_a_cliff(tmp_path):
                 metadata={"bounds": [0.0, 0.0, 2000.0, 2000.0]},
             ),
             lighting=f3d.LightingPreset(
+                # MapScene takes the sun from sun_direction; a settings["sun"]
+                # mapping only contributes its colour.
+                sun_direction=sun_direction,
                 settings={
                     "renderer_config": {
                         "shadows": {
@@ -104,13 +114,8 @@ def test_mapscene_shadows_darken_terrain_behind_a_cliff(tmp_path):
                             "cascades": 3,
                         }
                     },
-                    "sun": {
-                        "azimuth_deg": 135.0,
-                        "elevation_deg": 30.0,
-                        "intensity": 5.0,
-                    },
                     "exaggeration": 1.0,
-                }
+                },
             ),
             output=f3d.OutputSpec(256, 256),
         )
