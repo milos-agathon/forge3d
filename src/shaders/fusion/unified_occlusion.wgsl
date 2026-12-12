@@ -45,10 +45,23 @@ const FUSION_HIT_LIDAR: u32 = 5u;
 // Page table: 4 header words, then (slot, requests, touched, reserved).
 const FUSION_PAGE_HEADER: u32 = 4u;
 const FUSION_PAGE_STRIDE: u32 = 4u;
-// Hit colours travel in HybridHitResult._pad as 16-bit fixed point.
+// Hit colours travel in HybridHitResult._pad as three 21-bit fixed-point
+// channels over [0, FUSION_COLOR_SCALE], always sRGB-encoded (splat SH
+// colours are display-referred already; LiDAR's linear colour is encoded at
+// pack time). A step is 3.8e-6 in sRGB, so even sRGB byte 1 decodes within
+// 0.05 % of its linear value, identically for both representations.
 const FUSION_COLOR_SCALE: f32 = 8.0;
+const FUSION_COLOR_LEVELS: f32 = 2097151.0;   // 2^21 - 1
+const FUSION_COLOR_MASK: u32 = 0x1fffffu;
 // Grazing secondary rays skip at most 1 / this many bias lengths.
 const FUSION_BIAS_MIN_COSINE: f32 = 0.25;
+// fusion.surface.z: how the display-referred splat SH colour is shaded
+// (SplatColorMode in src/splat/fusion.rs).
+const FUSION_SPLAT_COLOR_LEGACY: u32 = 0u;
+const FUSION_SPLAT_COLOR_ALBEDO: u32 = 1u;
+const FUSION_SPLAT_COLOR_CAPTURED: u32 = 2u;
+// Largest display value the captured mode inverts (CAPTURED_DISPLAY_MAX).
+const FUSION_CAPTURED_DISPLAY_MAX: f32 = 0.999;
 
 struct FusionNode {
     aabb_min: vec3<f32>,
@@ -81,7 +94,7 @@ struct FusionUniforms {
     pools: vec4<u32>,     // splat_slots, point_slots, prims_per_slot, flags
     optics: vec4<f32>,    // kappa, lidar_opacity, transmittance_epsilon, ibl_occlusion_distance
     sampling: vec4<f32>,  // cos(sun radius), restir defensive floor, accept threshold, ray epsilon
-    surface: vec4<f32>,   // self-shadow bias: splat sigmas, LiDAR radii, -, -
+    surface: vec4<f32>,   // splat self-bias sigmas, LiDAR self-bias radii, splat colour mode, captured strength
     shading: ShadingParamsGPU,
 }
 
@@ -185,18 +198,28 @@ fn fusion_page_slot(page: u32) -> u32 {
     return slot;
 }
 
+// 63 bits: r in x[0..21), g in x[21..32) + y[0..10), b in y[10..31).
 fn fusion_pack_color(color: vec3<f32>) -> vec2<u32> {
     let unit = clamp(color / FUSION_COLOR_SCALE, vec3<f32>(0.0), vec3<f32>(1.0));
-    let q = vec3<u32>(unit * 65535.0 + vec3<f32>(0.5));
-    return vec2<u32>(q.x | (q.y << 16u), q.z);
+    let q = vec3<u32>(unit * FUSION_COLOR_LEVELS + vec3<f32>(0.5));
+    return vec2<u32>(q.x | (q.y << 21u), (q.y >> 11u) | (q.z << 10u));
 }
 
 fn fusion_unpack_color(packed: vec2<u32>) -> vec3<f32> {
     return vec3<f32>(
-        f32(packed.x & 0xffffu),
-        f32(packed.x >> 16u),
-        f32(packed.y & 0xffffu),
-    ) * (FUSION_COLOR_SCALE / 65535.0);
+        f32(packed.x & FUSION_COLOR_MASK),
+        f32((packed.x >> 21u) | ((packed.y & 0x3ffu) << 11u)),
+        f32((packed.y >> 10u) & FUSION_COLOR_MASK),
+    ) * (FUSION_COLOR_SCALE / FUSION_COLOR_LEVELS);
+}
+
+// sRGB OETF per channel (linear -> encoded), the inverse of
+// fusion_srgb_to_linear, clamped at 0.
+fn fusion_linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let l = max(c, vec3<f32>(0.0));
+    let lo = l * 12.92;
+    let hi = 1.055 * pow(l, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, lo, l <= vec3<f32>(0.0031308));
 }
 
 fn fusion_is_self(kind: u32, id: u32) -> bool {
@@ -384,7 +407,9 @@ fn fusion_point_page_closest(
             (*best).material_id = id;
             (*best).hit_type = FUSION_HIT_LIDAR;
             fusion_hit_bias = fusion.surface.y * point.pos_radius.w;
-            (*best)._pad = fusion_pack_color(point.color);
+            // Pack in the sRGB domain, like splat colours: a linear pack
+            // loses ~20 % at sRGB byte 1 (get_surface_properties decodes).
+            (*best)._pad = fusion_pack_color(fusion_linear_to_srgb(point.color));
         }
     }
 }
@@ -658,11 +683,82 @@ fn intersect_hybrid(ray: Ray) -> HybridHitResult {
     return best;
 }
 
+fn fusion_splat_color_mode() -> u32 {
+    return u32(fusion.surface.z + 0.5);
+}
+
+// sRGB EOTF per channel (encoded -> linear), extended monotonically above 1
+// and clamped at 0; mirrors srgb_to_linear in src/splat/fusion.rs and the
+// LiDAR host decode srgb_byte_to_linear.
+fn fusion_srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let e = max(c, vec3<f32>(0.0));
+    let lo = e / 12.92;
+    let hi = pow((e + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, e <= vec3<f32>(0.04045));
+}
+
+// Splat hits carry the display-referred (sRGB-encoded) SH colour; LiDAR hits
+// carry their host-decoded linear colour re-encoded to sRGB at pack time.
+// Both decode here, after the pack, so the same sRGB input reaches shading
+// as the same linear albedo.
 fn get_surface_properties(hit: HybridHitResult) -> vec3f {
-    if (hit.hit_type == FUSION_HIT_SPLAT || hit.hit_type == FUSION_HIT_LIDAR) {
-        return fusion_unpack_color(hit._pad);
+    if (hit.hit_type == FUSION_HIT_SPLAT) {
+        let display = fusion_unpack_color(hit._pad);
+        let mode = fusion_splat_color_mode();
+        if (mode == FUSION_SPLAT_COLOR_ALBEDO) {
+            return fusion_srgb_to_linear(display);
+        }
+        if (mode == FUSION_SPLAT_COLOR_CAPTURED) {
+            return fusion_srgb_to_linear(display) * (1.0 - fusion.surface.w);
+        }
+        return display;
+    }
+    if (hit.hit_type == FUSION_HIT_LIDAR) {
+        return fusion_srgb_to_linear(fusion_unpack_color(hit._pad));
     }
     return get_surface_properties_base(hit);
+}
+
+// True when the hit emits its captured appearance (captured mode, strength
+// > 0, splat hit). Every other hit adds nothing, so the beauty statement of
+// the other modes stays the base kernel's.
+fn fusion_splat_emissive(hit: HybridHitResult) -> bool {
+    return hit.hit != 0u && hit.hit_type == FUSION_HIT_SPLAT
+        && fusion_splat_color_mode() == FUSION_SPLAT_COLOR_CAPTURED
+        && fusion.surface.w > 0.0;
+}
+
+// Sun response of a hit. A captured splat's whole lit response (diffuse AND
+// specular lobes) is weighted 1 - strength: scaling only the albedo would
+// leave the specular lobes of non-Lambert BRDFs lighting an "unlit" splat.
+// Every other hit is fusion_surface_response unchanged.
+fn fusion_lit_response(
+    hit: HybridHitResult,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    albedo: vec3<f32>,
+) -> vec3<f32> {
+    if (fusion_splat_emissive(hit)) {
+        let lit = 1.0 - fusion.surface.w;
+        if (lit <= 0.0) { return vec3<f32>(0.0); }
+        let full = fusion_srgb_to_linear(fusion_unpack_color(hit._pad));
+        return fusion_surface_response(n, v, l, full) * lit;
+    }
+    return fusion_surface_response(n, v, l, albedo);
+}
+
+// Unlit captured appearance: the radiance the fused display transform
+// (exposure, then Reinhard x / (1 + x), then 8-bit quantisation; no sRGB
+// encode) maps back to the splat's captured display value d, i.e.
+// d / (1 - d) / exposure, weighted by the captured strength. The host only
+// admits exposures in CAPTURED_EXPOSURE_RANGE (src/splat/fusion.rs), where
+// this radiance and its square stay normal, finite f32 values, so the
+// division is exact as written: no clamp.
+fn fusion_splat_emission(hit: HybridHitResult, exposure: f32) -> vec3<f32> {
+    let d = clamp(fusion_unpack_color(hit._pad), vec3<f32>(0.0),
+        vec3<f32>(FUSION_CAPTURED_DISPLAY_MAX));
+    return fusion.surface.w * d / (vec3<f32>(1.0) - d) / exposure;
 }
 
 fn intersect_shadow_ray(ray: Ray, max_distance: f32) -> bool {
@@ -798,7 +894,7 @@ fn fusion_write_aovs(coord: vec2<i32>, hit: HybridHitResult, albedo: vec3<f32>, 
         let sray = Ray(hit.point + hit.normal * eps, eps, wi, 1e30);
         parts = fusion_shadow_parts(sray, 1e30, true);
         let view = normalize(uniforms.cam_origin - hit.point);
-        direct = fusion_surface_response(hit.normal, view, wi, albedo)
+        direct = fusion_lit_response(hit, hit.normal, view, wi, albedo)
             * lighting.light_color * terrain_sun_transmit(wi.y) * max(ndotl, 0.0)
             * parts.x * parts.y * parts.z * fusion_media_transmittance(sray);
     }

@@ -89,6 +89,145 @@ impl Default for ShadingParams {
     }
 }
 
+/// How the display-referred SH colour of a Gaussian splat reaches shading.
+///
+/// 3DGS training fits `0.5 + SH(dir)` to display-referred sRGB photographs,
+/// so the evaluated colour is an sRGB-encoded value with the capture
+/// lighting baked in. LiDAR colours are sRGB bytes decoded to linear on the
+/// host; this mode decides what the fused kernel does with the splat colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplatColorMode {
+    /// The sRGB-encoded SH colour is used as linear albedo without a decode
+    /// (the default before 2026-12-11; brighter than the LiDAR path for the
+    /// same sRGB value: 0.5 shades as 0.5 instead of 0.214).
+    Legacy,
+    /// The SH colour is decoded with the sRGB EOTF and lit like every other
+    /// surface, so a splat and a LiDAR return of the same sRGB colour agree.
+    /// The default.
+    #[default]
+    Albedo,
+    /// The SH colour is shown as captured: an unlit emitter whose radiance
+    /// is the inverse of the fused display transform (exposure + Reinhard),
+    /// so the beauty reproduces the capture's sRGB value. `strength` in
+    /// `[0, 1]` blends from the lit decoded albedo (0) to the captured
+    /// appearance (1).
+    Captured,
+}
+
+impl SplatColorMode {
+    /// Index written to `FusionUniforms.surface.z` (read by the kernel).
+    pub fn gpu_index(self) -> f32 {
+        match self {
+            Self::Legacy => 0.0,
+            Self::Albedo => 1.0,
+            Self::Captured => 2.0,
+        }
+    }
+
+    /// Parse the public name (`"legacy"`, `"albedo"`, `"captured"`).
+    pub fn from_name(name: &str) -> Result<Self, RenderError> {
+        match name {
+            "legacy" => Ok(Self::Legacy),
+            "albedo" => Ok(Self::Albedo),
+            "captured" => Ok(Self::Captured),
+            other => Err(RenderError::Render(format!(
+                "unknown splat_color {other:?}; expected 'legacy', 'albedo' or 'captured'"
+            ))),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Albedo => "albedo",
+            Self::Captured => "captured",
+        }
+    }
+}
+
+/// Largest display value the captured mode inverts; the Reinhard inverse
+/// `d / (1 - d)` diverges at 1. 0.999 still quantises to byte 255.
+pub const CAPTURED_DISPLAY_MAX: f32 = 0.999;
+
+/// Camera exposures `[min, max]` at which captured splats (strength > 0)
+/// render exactly. The emitter radiance is `d / (1 - d) / exposure` with
+/// `d <= 0.999`, so up to `999 / exposure`:
+/// * min: the per-pixel variance accumulates the squared radiance over the
+///   frames; at `1e-11` that stays finite in f32 even for `u32::MAX` frames
+///   (measured: 6.6e37 after 2 frames at 1e-17, so it overflows by 1e-18).
+/// * max: the smallest display value that rounds to a non-zero byte
+///   (0.5 / 255) must give a normal f32 radiance, or GPUs flush it to zero
+///   (measured: byte 1 survives at 1e34 and is lost at 1e36).
+pub const CAPTURED_EXPOSURE_RANGE: (f32, f32) = (1e-11, 1e30);
+
+/// Refuse a camera exposure captured splats cannot represent in f32.
+pub fn check_captured_exposure(params: &FusionParams, exposure: f32) -> Result<(), RenderError> {
+    let (lo, hi) = CAPTURED_EXPOSURE_RANGE;
+    if params.splat_color == SplatColorMode::Captured
+        && params.splat_captured_strength > 0.0
+        && !(lo..=hi).contains(&exposure)
+    {
+        return Err(RenderError::Render(format!(
+            "splat_color 'captured' needs an exposure in [{lo:e}, {hi:e}], got {exposure:e}: \
+             outside it the captured radiance d / (1 - d) / exposure overflows or flushes \
+             to zero in f32"
+        )));
+    }
+    Ok(())
+}
+
+/// sRGB EOTF (encoded -> linear) of one channel, extended monotonically
+/// above 1 (SH colours may exceed 1) and clamped at 0. The kernel's
+/// `fusion_srgb_to_linear` is this function; the LiDAR host path applies the
+/// same curve to bytes (`srgb_byte_to_linear`).
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.max(0.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// sRGB OETF (linear -> encoded) of one channel, clamped at 0; the inverse
+/// of [`srgb_to_linear`] (the kernel's `fusion_linear_to_srgb`).
+pub fn linear_to_srgb(l: f32) -> f32 {
+    let l = l.max(0.0);
+    if l <= 0.003_130_8 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Range and levels of the hit-colour pack (`FUSION_COLOR_SCALE`,
+/// `FUSION_COLOR_LEVELS` in unified_occlusion.wgsl): three 21-bit channels.
+pub const HIT_COLOR_SCALE: f32 = 8.0;
+pub const HIT_COLOR_LEVELS: f32 = 2_097_151.0;
+
+/// CPU mirror of `fusion_pack_color` then `fusion_unpack_color` for one
+/// channel: the value shading sees after the hit record round trip.
+pub fn hit_color_round_trip(encoded: f32) -> f32 {
+    let unit = (encoded / HIT_COLOR_SCALE).clamp(0.0, 1.0);
+    let q = (unit * HIT_COLOR_LEVELS + 0.5).floor();
+    q * (HIT_COLOR_SCALE / HIT_COLOR_LEVELS)
+}
+
+/// CPU mirror of the kernel's splat colour resolution: the albedo the
+/// surface is lit with and the radiance it emits, for one channel of the
+/// evaluated SH colour `display` (sRGB-encoded) at camera `exposure`.
+pub fn splat_shading(mode: SplatColorMode, strength: f32, display: f32, exposure: f32) -> (f32, f32) {
+    match mode {
+        SplatColorMode::Legacy => (display, 0.0),
+        SplatColorMode::Albedo => (srgb_to_linear(display), 0.0),
+        SplatColorMode::Captured => {
+            let d = display.clamp(0.0, CAPTURED_DISPLAY_MAX);
+            let emitted = d / (1.0 - d) / exposure;
+            ((1.0 - strength) * srgb_to_linear(display), strength * emitted)
+        }
+    }
+}
+
 /// Exponential height fog following the `VolumetricParams` convention.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MediaParams {
@@ -140,6 +279,11 @@ pub struct FusionParams {
     /// of the per-cell bilinear-patch normal (removes cell-edge streaks on
     /// steep slopes; intersection stays the exact patch).
     pub terrain_smooth_normals: bool,
+    /// What the splat SH colour means to shading (see [`SplatColorMode`]).
+    pub splat_color: SplatColorMode,
+    /// Captured-appearance weight in `[0, 1]` (used by
+    /// [`SplatColorMode::Captured`] only).
+    pub splat_captured_strength: f32,
     pub shading: ShadingParams,
     pub media: MediaParams,
     pub page_capacity: u32,
@@ -163,6 +307,8 @@ impl Default for FusionParams {
             lidar_self_bias_radii: 1.0,
             terrain_smooth_normals: true,
             lidar_surfels: true,
+            splat_color: SplatColorMode::Albedo,
+            splat_captured_strength: 1.0,
             shading: ShadingParams::default(),
             media: MediaParams::default(),
             page_capacity: DEFAULT_PAGE_CAPACITY,
@@ -218,6 +364,19 @@ impl FusionParams {
         {
             return fail("self-shadow bias factors must be finite and >= 0".into());
         }
+        if !(0.0..=1.0).contains(&self.splat_captured_strength) {
+            return fail(format!(
+                "splat captured strength must be in [0, 1], got {}",
+                self.splat_captured_strength
+            ));
+        }
+        if self.splat_color != SplatColorMode::Captured && self.splat_captured_strength != 1.0 {
+            return fail(format!(
+                "splat captured strength {} only applies to splat_color 'captured', not {:?}",
+                self.splat_captured_strength,
+                self.splat_color.name()
+            ));
+        }
         if self.shading.brdf > 12 {
             return fail(format!("unknown BRDF model index {}", self.shading.brdf));
         }
@@ -248,7 +407,8 @@ pub struct FusionUniforms {
     pub optics: [f32; 4],
     /// cos(sun angular radius), restir_defensive, accept_threshold, ray_epsilon.
     pub sampling: [f32; 4],
-    /// splat self-bias (sigmas), LiDAR self-bias (radii), unused, unused.
+    /// splat self-bias (sigmas), LiDAR self-bias (radii), splat colour mode
+    /// ([`SplatColorMode::gpu_index`]), captured strength.
     pub surface: [f32; 4],
     pub shading: ShadingParams,
 }
@@ -577,8 +737,8 @@ impl FusedGpu {
             surface: [
                 params.splat_self_bias_sigmas,
                 params.lidar_self_bias_radii,
-                0.0,
-                0.0,
+                params.splat_color.gpu_index(),
+                params.splat_captured_strength,
             ],
             shading: params.shading,
         };
@@ -994,5 +1154,127 @@ mod tests {
             ..FusionParams::default()
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn splat_colour_modes_validate_their_strength() {
+        let captured = |strength: f32| FusionParams {
+            splat_color: SplatColorMode::Captured,
+            splat_captured_strength: strength,
+            ..FusionParams::default()
+        };
+        assert!(captured(0.0).validate().is_ok());
+        assert!(captured(1.0).validate().is_ok());
+        assert!(captured(-0.1).validate().is_err());
+        assert!(captured(1.5).validate().is_err());
+        assert!(captured(f32::NAN).validate().is_err());
+        let stray = FusionParams {
+            splat_color: SplatColorMode::Albedo,
+            splat_captured_strength: 0.5,
+            ..FusionParams::default()
+        };
+        assert!(format!("{}", stray.validate().unwrap_err()).contains("only applies"));
+        assert_eq!(SplatColorMode::default(), SplatColorMode::Albedo);
+        assert_eq!(FusionParams::default().splat_color, SplatColorMode::Albedo);
+        for mode in [SplatColorMode::Legacy, SplatColorMode::Albedo, SplatColorMode::Captured] {
+            assert_eq!(SplatColorMode::from_name(mode.name()).unwrap(), mode);
+        }
+        assert!(SplatColorMode::from_name("linear").is_err());
+    }
+
+    #[test]
+    fn srgb_decode_matches_the_lidar_byte_path() {
+        for byte in 0..=255u8 {
+            let c = f32::from(byte) / 255.0;
+            assert_eq!(srgb_to_linear(c), super::super::stream::srgb_byte_to_linear(byte));
+        }
+        // The ticket's worked examples: 0.5 -> 0.214, 0.2 -> 0.033.
+        assert!((srgb_to_linear(0.5) - 0.214).abs() < 1e-3);
+        assert!((srgb_to_linear(0.2) - 0.0331).abs() < 1e-3);
+        assert!(srgb_to_linear(1.2) > 1.0 && srgb_to_linear(-0.5) == 0.0);
+    }
+
+    /// Splat and LiDAR colours of the same sRGB byte reach shading as the
+    /// same linear albedo, down to byte 1 (a linear 16-bit pack was 20 % off
+    /// there), because both are packed sRGB-encoded at 21 bits.
+    #[test]
+    fn splat_and_lidar_hit_colours_agree_down_to_black() {
+        const SH_C0: f32 = 0.282_094_8;
+        for byte in 0..=255u8 {
+            let want = super::super::stream::srgb_byte_to_linear(byte);
+            // Splat: the SH DC that evaluates to byte / 255, as the kernel does.
+            let dc = (f32::from(byte) / 255.0 - 0.5) / SH_C0;
+            let display = (SH_C0 * dc + 0.5).max(0.0);
+            let splat = srgb_to_linear(hit_color_round_trip(display));
+            // LiDAR: host decode, kernel re-encode, pack, decode.
+            let lidar = srgb_to_linear(hit_color_round_trip(linear_to_srgb(want)));
+            let tolerance = 1e-3 * want + 1e-7;
+            assert!((splat - want).abs() <= tolerance, "splat byte {byte}: {splat} vs {want}");
+            assert!((lidar - want).abs() <= tolerance, "LiDAR byte {byte}: {lidar} vs {want}");
+            assert!((splat - lidar).abs() <= tolerance, "byte {byte}: {splat} vs {lidar}");
+        }
+        // The former linear 16-bit pack: byte 1 came back 20 % low.
+        let old = |linear: f32| ((linear / 8.0) * 65535.0 + 0.5).floor() * (8.0 / 65535.0);
+        let one = super::super::stream::srgb_byte_to_linear(1);
+        assert!((old(one) / one - 0.8).abs() < 0.01);
+    }
+
+    #[test]
+    fn captured_exposure_range_keeps_the_emitter_representable() {
+        let (lo, hi) = CAPTURED_EXPOSURE_RANGE;
+        // Largest emitter at the lowest exposure: its square over u32::MAX
+        // frames stays below f32::MAX.
+        let biggest = f64::from(CAPTURED_DISPLAY_MAX / (1.0 - CAPTURED_DISPLAY_MAX)) / f64::from(lo);
+        assert!(biggest * biggest * f64::from(u32::MAX) < f64::from(f32::MAX));
+        // Smallest visible emitter at the highest exposure stays normal.
+        let d = 0.5_f32 / 255.0;
+        assert!(d / (1.0 - d) / hi >= f32::MIN_POSITIVE);
+        // The CPU mirror inverts exactly across the range.
+        let mut exposure = lo;
+        while exposure <= hi {
+            for byte in [1u8, 2, 3, 40, 128, 200, 254, 255] {
+                let shown_in = f32::from(byte) / 255.0;
+                let (_, emitted) = splat_shading(SplatColorMode::Captured, 1.0, shown_in, exposure);
+                let exposed = emitted * exposure;
+                let shown = exposed / (1.0 + exposed);
+                assert_eq!((shown.clamp(0.0, 1.0) * 255.0 + 0.5) as u8, byte, "exposure {exposure:e}");
+            }
+            exposure *= 10.0;
+        }
+        let captured = FusionParams {
+            splat_color: SplatColorMode::Captured,
+            ..FusionParams::default()
+        };
+        assert!(check_captured_exposure(&captured, lo).is_ok());
+        assert!(check_captured_exposure(&captured, hi).is_ok());
+        for bad in [1e-21, 9e-12, 2e30, f32::MAX] {
+            let message = format!("{}", check_captured_exposure(&captured, bad).unwrap_err());
+            assert!(message.contains("needs an exposure"), "{message}");
+        }
+        // Strength 0 and the other modes never divide by the exposure.
+        let zero = FusionParams {
+            splat_captured_strength: 0.0,
+            ..captured.clone()
+        };
+        assert!(check_captured_exposure(&zero, 1e-21).is_ok());
+        assert!(check_captured_exposure(&FusionParams::default(), 1e-21).is_ok());
+    }
+
+    #[test]
+    fn captured_emission_inverts_the_display_transform() {
+        for exposure in [0.5_f32, 1.0, 2.5] {
+            for byte in [0u8, 1, 20, 64, 128, 200, 254, 255] {
+                let d = f32::from(byte) / 255.0;
+                let (albedo, emitted) = splat_shading(SplatColorMode::Captured, 1.0, d, exposure);
+                assert_eq!(albedo, 0.0);
+                let exposed = emitted * exposure;
+                let shown = exposed / (1.0 + exposed);
+                assert_eq!((shown.clamp(0.0, 1.0) * 255.0 + 0.5) as u8, byte);
+            }
+        }
+        let (albedo, emitted) = splat_shading(SplatColorMode::Captured, 0.25, 0.5, 1.0);
+        assert!((albedo - 0.75 * srgb_to_linear(0.5)).abs() < 1e-7);
+        assert!((emitted - 0.25).abs() < 1e-7);
+        assert_eq!(splat_shading(SplatColorMode::Legacy, 1.0, 0.5, 1.0), (0.5, 0.0));
     }
 }

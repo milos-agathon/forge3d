@@ -22,6 +22,9 @@ class SplatFusionUnavailable(RuntimeError): ...
 
 def splat_fusion_available() -> bool: ...
 
+SPLAT_COLOR_MODES: Tuple[str, str, str]
+CAPTURED_EXPOSURE_RANGE: Tuple[float, float]
+
 class GaussianSplatCloud:
     @staticmethod
     def from_arrays(
@@ -58,6 +61,9 @@ class GaussianSplatCloud:
         scale: float,
         rotation: Tuple[float, float, float, float],
         translation: Tuple[float, float, float],
+    ) -> "GaussianSplatCloud": ...
+    def with_appearance(
+        self, opacity_scale: float = ..., point_scale: float = ...
     ) -> "GaussianSplatCloud": ...
     def save(self, path: str) -> None: ...
     def write_page_store(self, path: str, page_capacity: int = ...) -> Dict[str, int]: ...
@@ -181,6 +187,8 @@ def render_fused(
     lidar_self_bias_radii: float = ...,
     terrain_smooth_normals: bool = ...,
     lidar_surfels: bool = ...,
+    splat_color: Literal["legacy", "albedo", "captured"] = ...,
+    splat_captured_strength: float = ...,
     tile: Optional[Tuple[int, int]] = ...,
     brdf: str = ...,
     roughness: float = ...,
@@ -229,6 +237,8 @@ def render_fused(
     lidar_self_bias_radii: float = ...,
     terrain_smooth_normals: bool = ...,
     lidar_surfels: bool = ...,
+    splat_color: Literal["legacy", "albedo", "captured"] = ...,
+    splat_captured_strength: float = ...,
     tile: Optional[Tuple[int, int]] = ...,
     brdf: str = ...,
     roughness: float = ...,
@@ -280,6 +290,8 @@ def render_fused_sequence(
     lidar_self_bias_radii: float = ...,
     terrain_smooth_normals: bool = ...,
     lidar_surfels: bool = ...,
+    splat_color: Literal["legacy", "albedo", "captured"] = ...,
+    splat_captured_strength: float = ...,
     tile: Optional[Tuple[int, int]] = ...,
     brdf: str = ...,
     roughness: float = ...,
