@@ -338,7 +338,7 @@ impl TerrainScene {
                 },
                 wgpu::BindGroupEntry {
                     binding: 14,
-                    resource: wgpu::BindingResource::Sampler(&self.csm_renderer.shadow_sampler),
+                    resource: wgpu::BindingResource::Sampler(&self.noop_shadow.shadow_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 15,

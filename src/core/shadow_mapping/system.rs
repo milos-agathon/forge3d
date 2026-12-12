@@ -215,7 +215,8 @@ impl ShadowMapping {
                 technique_params: [0.0; 4],
                 technique_reserved: [0.0; 4],
                 cascade_blend_range: 0.1,
-                _padding2: [0.0; 27],
+                terrain_span: 0.0,
+                _padding2: [0.0; 26],
             };
 
             queue.write_buffer(uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));

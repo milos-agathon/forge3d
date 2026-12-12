@@ -919,7 +919,7 @@ impl TerrainScene {
         let (certificate_capture, _allocation_scope) =
             self.begin_certificate_capture("terrain.render_internal_with_aov");
         let decoded = params.decoded();
-        self.ensure_shadow_atlas(&decoded.shadow)?;
+        let shadows_enabled = self.ensure_shadow_atlas(&decoded.shadow)?.is_some();
         let media_graph = self.realtime_media_graph_config(params.size_px)?;
         let media_enabled = media_graph.enabled;
         if acceptance_no_medium_presentation && media_enabled {
@@ -947,6 +947,7 @@ impl TerrainScene {
                 .unwrap_or(u64::MAX)
                 .to_le_bytes(),
         );
+        let shadow_maps = self.shadow_inputs().shadow_maps;
         let graph_bundle = super::render_graph::build_terrain_render_graph(
             params.size_px.0,
             params.size_px.1,
@@ -954,8 +955,8 @@ impl TerrainScene {
             params.size_px.1,
             height_width as u32,
             height_height as u32,
-            self.csm_renderer.allocation_size,
-            self.csm_renderer.allocation_layers,
+            shadow_maps.width(),
+            shadow_maps.depth_or_array_layers(),
             super::draw::terrain_internal_color_format(presentation_enabled, self.color_format),
             true,
             media_graph,
@@ -1226,7 +1227,11 @@ impl TerrainScene {
             })?;
         }
         let shadow_setup = graph.execute_with_barriers("terrain.shadow", |_barriers| {
-            let shadow_scope = ts_begin(&mut timing, &mut encoder, "terrain.shadow");
+            let shadow_scope = if shadows_enabled {
+                ts_begin(&mut timing, &mut encoder, "terrain.shadow")
+            } else {
+                None
+            };
             let setup = self.prepare_shadow_setup(
                 &mut encoder,
                 params,

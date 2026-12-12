@@ -332,6 +332,7 @@ def test_m06_acceptance_keeps_only_unique_physical_coverage() -> None:
         assert f"'{redundant}'" not in acceptance
 
     for physical in (
+        "tests/test_shadow_techniques.py::test_deterministic_dx12_shadow_reactivation",
         "tests/test_shadow_techniques.py::TestEvsmExposureParity::test_evsm_is_not_black",
         "tests/test_shadow_techniques.py::TestEvsmExposureParity::test_evsm_banding_is_bounded_in_raw_visibility",
         "tests/test_picking_ipc.py",

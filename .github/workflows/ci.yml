@@ -2146,6 +2146,7 @@ jobs:
           New-Item -ItemType Directory -Force $hdriDir | Out-Null
           python -c "from pathlib import Path; from tests.test_terrain_viewer_pbr import write_asymmetric_test_hdr; write_asymmetric_test_hdr(Path('assets/hdri/brown_photostudio_02_4k.hdr'))"
           $tests = @(
+            'tests/test_shadow_techniques.py::test_deterministic_dx12_shadow_reactivation',
             'tests/test_shadow_techniques.py::TestEvsmExposureParity::test_evsm_is_not_black',
             'tests/test_shadow_techniques.py::TestEvsmExposureParity::test_evsm_banding_is_bounded_in_raw_visibility',
             'tests/test_picking_ipc.py',

@@ -81,12 +81,13 @@ pub struct TerrainScene {
     pub(super) light_buffer: Arc<Mutex<LightBuffer>>,
     pub(super) light_override: Mutex<Option<Vec<Light>>>,
     pub(super) noop_shadow: NoopShadow,
-    pub(in crate::terrain) csm_renderer: crate::shadows::CsmRenderer,
+    pub(super) shadow_debug_mode: u32,
+    pub(super) csm_renderer: Option<crate::shadows::CsmRenderer>,
     pub(super) shadow_depth_pipeline: wgpu::RenderPipeline,
     pub(super) shadow_depth_bind_group_layout: wgpu::BindGroupLayout,
     pub(super) shadow_bind_group_layout: wgpu::BindGroupLayout,
     pub(super) shadow_pcss_radius: f32,
-    pub(super) shadow_technique: u32,
+    pub(super) shadow_caster_key: u64,
     pub(super) moment_pass: Option<crate::shadows::MomentGenerationPass>,
     pub(super) moment_blur_pass: Option<crate::shadows::ShadowBlurPass>,
     pub(super) fog_bind_group_layout: wgpu::BindGroupLayout,
@@ -319,14 +320,32 @@ pub(super) struct OfflineComputeResources {
 }
 
 pub(super) struct NoopShadow {
-    pub(super) _csm_uniform_buffer: TrackedBuffer,
-    pub(super) _shadow_maps_texture: TrackedTexture,
-    pub(super) _shadow_maps_view: wgpu::TextureView,
-    pub(super) _shadow_sampler: wgpu::Sampler,
+    pub(super) uniforms: crate::shadows::CsmUniforms,
+    pub(super) uniform_buffer: TrackedBuffer,
+    pub(super) shadow_maps_texture: Arc<TrackedTexture>,
+    pub(super) shadow_maps_view: wgpu::TextureView,
+    pub(super) shadow_sampler: wgpu::Sampler,
     pub(super) _moment_maps_texture: TrackedTexture,
     pub(super) moment_maps_view: wgpu::TextureView,
     pub(super) moment_sampler: wgpu::Sampler,
     pub(super) bind_group: wgpu::BindGroup,
+}
+
+impl TerrainScene {
+    pub(in crate::terrain) fn shadow_inputs(&self) -> super::media::ShadowInputs<'_> {
+        match self.csm_renderer.as_ref() {
+            Some(csm) => super::media::ShadowInputs {
+                caster_key: self.shadow_caster_key,
+                ..csm.into()
+            },
+            None => super::media::ShadowInputs {
+                caster_key: 0,
+                shadow_maps: &self.noop_shadow.shadow_maps_texture,
+                uniforms: &self.noop_shadow.uniforms,
+                uniform_buffer: &self.noop_shadow.uniform_buffer,
+            },
+        }
+    }
 }
 
 pub(super) struct OverlayBinding {

@@ -101,7 +101,8 @@ impl TerrainScene {
             self.begin_certificate_capture("terrain.render_internal");
         let mut timing = self.take_render_timing();
         let decoded = params.decoded();
-        self.ensure_shadow_atlas(&decoded.shadow)?;
+        let shadow_technique = self.ensure_shadow_atlas(&decoded.shadow)?;
+        let shadows_enabled = shadow_technique.is_some();
         let media_graph = self.realtime_media_graph_config(params.size_px)?;
         let media_enabled = media_graph.enabled;
         // ANAMNESIS stores the legacy LDR forward/resolve blobs. Media owns
@@ -221,6 +222,7 @@ impl TerrainScene {
         }
         let shader = self.forward_shader_for_draw(
             params,
+            shadow_technique,
             &height_inputs.heightmap_texture,
             &materials.overlay_binding.uniform,
         );
@@ -258,18 +260,15 @@ impl TerrainScene {
         resolve_declaration.extend_from_slice(&render_targets.internal_width.to_le_bytes());
         resolve_declaration.extend_from_slice(&render_targets.internal_height.to_le_bytes());
         resolve_declaration.extend_from_slice(&params.render_scale.to_bits().to_le_bytes());
-        let shadow_width = self.csm_renderer.allocation_size;
-        let shadow_layers = decoded
-            .shadow
-            .cascades
-            .max(1)
-            .min(self.csm_renderer.allocation_layers);
+        let shadow_maps = self.shadow_inputs().shadow_maps;
+        let shadow_width = shadow_maps.width();
+        let shadow_layers = shadow_maps.depth_or_array_layers();
         let mut shadow_declaration = cache
             .map(|options| options.shadow_bytes.clone())
             .unwrap_or_else(|| declaration_uniforms.clone());
         shadow_declaration.extend_from_slice(&shadow_width.to_le_bytes());
         shadow_declaration.extend_from_slice(&shadow_layers.to_le_bytes());
-        shadow_declaration.push(u8::from(decoded.shadow.enabled));
+        shadow_declaration.push(u8::from(shadows_enabled));
         shadow_declaration
             .extend_from_slice(&(decoded.shadow.technique.len() as u32).to_le_bytes());
         shadow_declaration.extend_from_slice(decoded.shadow.technique.as_bytes());
@@ -305,7 +304,7 @@ impl TerrainScene {
             .begin_execution(self.device.clone(), self.queue.clone());
         execution.bind_texture(handles.height, height_inputs.heightmap_texture.clone())?;
         execution.bind_buffer(handles.prepared, uniform_buffer.clone())?;
-        execution.bind_texture(handles.shadow, self.csm_renderer.shadow_maps.clone())?;
+        execution.bind_texture(handles.shadow, shadow_maps.clone())?;
         execution.bind_texture(handles.beauty, render_targets.internal_texture.clone())?;
         execution.bind_texture(handles.resolved, render_targets.resolved_texture.clone())?;
         if let Some(media_handles) = handles.media {
@@ -381,7 +380,11 @@ impl TerrainScene {
                     }
                     ("terrain.shadow", GraphPassAction::Execute { .. }) => {
                         let setup = execution.run_pass("terrain.shadow", |context| {
-                            let scope = ts_begin(&mut timing, context.encoder(), "terrain.shadow");
+                            let scope = if shadows_enabled {
+                                ts_begin(&mut timing, context.encoder(), "terrain.shadow")
+                            } else {
+                                None
+                            };
                             let setup = self.prepare_shadow_setup(
                                 context.encoder(),
                                 params,
