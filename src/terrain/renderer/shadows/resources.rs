@@ -51,7 +51,8 @@ impl TerrainScene {
             &wgpu::util::BufferInitDescriptor {
                 label: Some("terrain.noop_shadow.csm_uniforms"),
                 contents: bytemuck::bytes_of(&csm_uniforms),
-                usage: wgpu::BufferUsages::STORAGE,
+                // Terrain reads storage, NEPHELE reads the same prefix as a uniform.
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::UNIFORM,
             },
         )?;
 
@@ -201,10 +202,11 @@ impl TerrainScene {
         });
 
         Ok(NoopShadow {
-            _csm_uniform_buffer: csm_uniform_buffer,
-            _shadow_maps_texture: shadow_maps_texture,
-            _shadow_maps_view: shadow_maps_view,
-            _shadow_sampler: shadow_sampler,
+            uniforms: csm_uniforms,
+            uniform_buffer: csm_uniform_buffer,
+            shadow_maps_texture: Arc::new(shadow_maps_texture),
+            shadow_maps_view,
+            shadow_sampler,
             _moment_maps_texture: moment_maps_texture,
             moment_maps_view,
             moment_sampler,

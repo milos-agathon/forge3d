@@ -8549,12 +8549,12 @@
     }
   },
   "terrain_shadow_relief_lut": {
-    "branch_commit": "98040910",
-    "review": "2026-11-20: shadow-only split of studio_branch_relief_lut for PR 4. The viewer.rs LUT and render-frame cast sites belong to the viewer PR and are intentionally omitted here. The two remaining files narrow bounded cascade-index ratios and the SHADOW_GRID_RES u32 constant; no absolute world coordinate is narrowed, and Anchor remains the sole production world-position narrowing owner.",
+    "branch_commit": "526a6ac2",
+    "review": "2026-12-12: Only src/terrain/renderer/shadows/render.rs changes the inventory. The single SHADOW_GRID_RES cast becomes two u32-to-f32 casts for the caster grid width and height (grid_size.0 and grid_size.1). These are grid dimensions from the visible mesh, including rectangular DEMs, or the fixed screen grid. Lazy atlas allocation also changes two existing shadow-map size expressions to use the local csm reference. Cascade arithmetic is unchanged. No absolute world coordinate is narrowed.",
     "base_count": 1966,
     "base_digest": "dcfac38dbf42db4b4ee7e1d36777ab8e9f43c6694f113cbbcd043517b88ebf8c",
     "result_count": 1967,
-    "result_digest": "7b360edb8690c1d699ce5c11791b19a6315f717dde3e935294b64aa6306d62aa",
+    "result_digest": "da836da79e44a8ba5dcfb3ce5102977b3ead31c5eb13a6847125dbe08afb702c",
     "files": {
       "src/terrain/renderer/shadows/render.rs": {
         "base": [
@@ -8621,14 +8621,14 @@
                         "<module>",
                         "as_f32",
                         3,
-                        "let texel_size = (light_max.x - light_min.x) / self.csm_renderer.config.shadow_map_size as f32"
+                        "let texel_size = (light_max.x - light_min.x) / csm.config.shadow_map_size as f32"
               ],
               [
                         "src/terrain/renderer/shadows/render.rs",
                         "<module>",
                         "as_f32",
                         4,
-                        "self.csm_renderer.uniforms.shadow_map_size = self.csm_renderer.config.shadow_map_size as f32"
+                        "csm.uniforms.shadow_map_size = csm.config.shadow_map_size as f32"
               ],
               [
                         "src/terrain/renderer/shadows/render.rs",

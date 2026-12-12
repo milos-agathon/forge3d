@@ -212,10 +212,7 @@ pub(super) fn parse_shadow_settings(shadows: &Bound<'_, PyAny>) -> PyResult<Shad
     )?;
     Ok(ShadowSettingsNative {
         enabled: shadows.getattr("enabled")?.extract().unwrap_or(true),
-        technique: shadows
-            .getattr("technique")?
-            .extract::<String>()
-            .unwrap_or_else(|_| "PCSS".to_string()),
+        technique: shadows.getattr("technique")?.extract::<String>()?,
         resolution,
         cascades,
         max_distance: shadows.getattr("max_distance")?.extract().unwrap_or(3000.0),

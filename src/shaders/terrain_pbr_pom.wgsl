@@ -1978,16 +1978,9 @@ fn normalize_for_shadow(world_pos: vec3<f32>, tex_coord: vec2<f32>) -> vec3<f32>
     // Apply height curve (must match shadow depth shader)
     let h_curved = det_barrier(apply_height_curve01(h_norm));
 
-    // Mesh shadow slab: metre relief centred on zero, matching
-    // terrain_shadow_depth.wgsl (never the 1-metre z_scale compression the
-    // mesh clip position uses — sun rays exit it after metres of travel).
+    // Screen mode uses the same centred metre relief as the Z-up caster.
     let shadow_z = det_barrier((h_curved - 0.5) * h_range) * h_exag;
-    let shadow_height = det_fma(h_curved, h_max - h_min, h_min) * h_exag;
-    return select(
-        vec3<f32>(world_xy.x, world_xy.y, shadow_z),
-        vec3<f32>(world_xy.x, shadow_height, world_xy.y),
-        camera_mode == 2u,
-    );
+    return vec3<f32>(world_xy.x, world_xy.y, shadow_z);
 }
 
 /// The direct-sun factor production shading applies for this visibility.
@@ -1999,17 +1992,16 @@ fn direct_shadow_factor(shadow_visibility: f32) -> f32 {
     return max(det_mix(SHADOW_MIN, 1.0, shadow_visibility), 0.30);
 }
 
+// The flat caster cannot represent ORBIS's curved, globally addressed surface.
+// The renderer binds NoopShadow there. Keep all diagnostics on the same rule,
+// including compile-time cascade overlays that bypass the runtime debug flag.
+fn terrain_shadow_active() -> bool {
+    return csm_uniforms.cascade_count != 0u && !orbis_globe_active();
+}
+
 /// Calculate shadow visibility for terrain
 fn calculate_shadow_terrain(world_pos: vec3<f32>, normal: vec3<f32>, view_depth: f32, tex_coord: vec2<f32>) -> f32 {
-    // P0 early-out: when there are no active cascades, terrain is fully lit
-    if (csm_uniforms.cascade_count == 0u) {
-        return 1.0;
-    }
-    // The caster is a flat metre slab of a terrain_span heightmap. The ORBIS
-    // globe draws a curved east/north/up surface addressed by global
-    // equirectangular UVs, so no receiver position there lands on that slab:
-    // the globe stays unshadowed rather than reading the slab as an occluder.
-    if (orbis_globe_active()) {
+    if (!terrain_shadow_active()) {
         return 1.0;
     }
 
@@ -2058,15 +2050,14 @@ fn get_cascade_debug_color(cascade_idx: u32) -> vec3<f32> {
 }
 
 /// Debug: Calculate shadow with debug info
-/// Returns (shadow_visibility, cascade_debug_color)
+/// Returns (cascade_debug_color, shadow_visibility)
 fn debug_shadow_with_vis(
     world_pos: vec3<f32>,
     normal: vec3<f32>,
     view_depth: f32,
     tex_coord: vec2<f32>
 ) -> vec4<f32> {
-    // P0 early-out: NoopShadow sentinel via cascade_count == 0 → fully lit, cascade 0 color
-    if (csm_uniforms.cascade_count == 0u) {
+    if (!terrain_shadow_active()) {
         let cascade_color = get_cascade_debug_color(0u);
         return vec4<f32>(cascade_color, 1.0);
     }
@@ -6256,7 +6247,7 @@ fn shade_main(input : VertexOutput) -> FragmentOutput {
     // Activated by compile-time DEBUG_SHADOW_CASCADES or runtime csm_uniforms.debug_mode == 1
     // ──────────────────────────────────────────────────────────────────────────
     let csm_debug_mode = csm_uniforms.debug_mode;
-    if (TERRAIN_USE_SHADOWS && (DEBUG_SHADOW_CASCADES || csm_debug_mode == SHADOW_DEBUG_CASCADES)) {
+    if (TERRAIN_USE_SHADOWS && terrain_shadow_active() && (DEBUG_SHADOW_CASCADES || csm_debug_mode == SHADOW_DEBUG_CASCADES)) {
         // Calculate view depth for cascade selection
         let view_pos_dbg = det_mat4_mul_vec4(u_terrain.view, vec4<f32>(input.world_position, 1.0));
         let view_depth_dbg = -view_pos_dbg.z;

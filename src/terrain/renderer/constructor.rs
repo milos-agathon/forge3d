@@ -557,20 +557,6 @@ impl TerrainScene {
             Self::create_noop_shadow(device.as_ref(), queue.as_ref(), &shadow_bind_group_layout)?;
 
         let shadow_debug_mode = crate::core::shadows::parse_shadow_debug_env();
-        let csm_config = crate::shadows::CsmConfig {
-            cascade_count: 4,
-            shadow_map_size: 2048,
-            max_shadow_distance: 3000.0,
-            pcf_kernel_size: 3,
-            depth_bias: 0.0005,
-            slope_bias: 0.001,
-            peter_panning_offset: 0.0002,
-            enable_evsm: true,
-            stabilize_cascades: true,
-            cascade_blend_range: 0.1,
-            debug_mode: shadow_debug_mode,
-            ..Default::default()
-        };
         if shadow_debug_mode > 0 {
             log::info!(
                 target: "terrain.shadow",
@@ -578,7 +564,6 @@ impl TerrainScene {
                 shadow_debug_mode
             );
         }
-        let csm_renderer = crate::shadows::CsmRenderer::new(device.as_ref(), csm_config)?;
 
         let shadow_depth_bind_group_layout =
             Self::create_shadow_depth_bind_group_layout(device.as_ref());
@@ -808,12 +793,13 @@ impl TerrainScene {
             light_buffer: Arc::new(Mutex::new(light_buffer)),
             light_override: Mutex::new(None),
             noop_shadow,
-            csm_renderer,
+            shadow_debug_mode,
+            csm_renderer: None,
             shadow_depth_pipeline,
             shadow_depth_bind_group_layout,
             shadow_bind_group_layout,
             shadow_pcss_radius: 0.0,
-            shadow_technique: 1,
+            shadow_caster_key: 0,
             moment_pass: None,
             moment_blur_pass: None,
             fog_bind_group_layout,

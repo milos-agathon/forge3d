@@ -68,6 +68,7 @@ impl FroxelState {
         let fog = &self.resources;
         let decoded = params.decoded();
         let vol = &decoded.volumetrics;
+        let active = scene.csm_renderer.as_ref().filter(|_| vol.use_shadows);
         let (eye, view, proj) = camera_matrices;
         let inv_proj = proj.inverse();
         let near_h = inv_proj * glam::Vec4::new(0.0, 0.0, 0.0, 1.0);
@@ -109,7 +110,7 @@ impl FroxelState {
                 },
             ambient_color: decoded.fog.inscatter.map(|value| value * vol.scattering),
             temporal_alpha: 0.0,
-            use_shadows: u32::from(vol.use_shadows && decoded.shadow.enabled),
+            use_shadows: u32::from(active.is_some()),
             frame_index,
             _pad0: vol.base_height.to_bits(),
             ..Zeroable::zeroed()
@@ -120,7 +121,7 @@ impl FroxelState {
         scene
             .queue
             .write_buffer(&fog.fog_params, 0, bytemuck::bytes_of(&uniforms));
-        let source_csm = &scene.csm_renderer.uniforms;
+        let source_csm = active.map_or(&scene.noop_shadow.uniforms, |csm| &csm.uniforms);
         let mut csm = Vec::with_capacity(108);
         csm.extend(source_csm.light_direction);
         csm.extend(source_csm.light_view);
@@ -168,18 +169,19 @@ impl FroxelState {
                 },
             ],
         });
-        let shadow = scene.csm_renderer.shadow_texture_view();
+        let shadow = active.map(|csm| csm.shadow_texture_view());
+        let shadow_view = shadow.as_ref().unwrap_or(&scene.noop_shadow.shadow_maps_view);
         let bg1 = scene.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("concordia.froxel.shadows"),
             layout: &fog.fog_bgl1,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&shadow),
+                    resource: wgpu::BindingResource::TextureView(shadow_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&scene.csm_renderer.shadow_sampler),
+                    resource: wgpu::BindingResource::Sampler(&scene.noop_shadow.shadow_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,

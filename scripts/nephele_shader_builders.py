@@ -60,7 +60,8 @@ def execute_builders(root: Path, balanced, assignment) -> dict[str, list[str]]:
     def constant(path, name):
         source=read(path)
         value=assignment(source,name,len(source))
-        if value is None: raise ValueError(f'missing builder constant {path}::{name}')
+        if value is None:
+            raise ValueError(f'missing builder constant {path}::{name}')
         return absolute_includes(value,path)
     def included(path):
         return 'include_str!(' + json.dumps((root / path).as_posix()) + ')'
@@ -112,7 +113,9 @@ mod point {
   use crate::core::error::RenderError;
   pub struct PointRenderer; impl PointRenderer { POINT_FUNCTION }
 }
+#[path = SHADOW_TYPES] mod shadow;
 mod terrain_forward {
+  use super::shadow::ShadowTechnique;
   type Result<T> = anyhow::Result<T>;
   mod wgpu { pub struct Device(pub bool); }
   struct TerrainScene;
@@ -122,14 +125,18 @@ mod terrain_forward {
     FORWARD_PREPROCESS
   }
   #[derive(PartialEq, Eq)]
-  enum ForwardShader { General, LocalPcf }
+  enum ForwardShader { General, Local(Option<ShadowTechnique>) }
   impl ForwardShader { FORWARD_SPECIALIZE }
   pub fn sources() -> Vec<(String, String)> {
     let mut sources = Vec::new();
     for bindless in [false, true] {
       let source = TerrainScene::preprocess_terrain_shader(&wgpu::Device(bindless), false);
-      for (label, variant) in [("general", ForwardShader::General), ("local-pcf", ForwardShader::LocalPcf)] {
-        sources.push((format!("terrain-forward-{bindless}-{label}"), variant.specialize(source.clone()).unwrap()));
+      sources.push((format!("terrain-forward-{bindless}-general"), ForwardShader::General.specialize(source.clone()).unwrap()));
+      use ShadowTechnique::*;
+      for filter in [None, Some(Hard), Some(PCF), Some(PCSS), Some(VSM), Some(EVSM), Some(MSM)] {
+        let label = filter.map_or("off".to_owned(), |f| format!("{f:?}"));
+        let local = ForwardShader::Local(filter).specialize(source.clone()).unwrap();
+        sources.push((format!("terrain-forward-{bindless}-{label}"), local));
       }
     }
     sources
@@ -189,6 +196,7 @@ fn main() {
 '''
     substitutions = dict(SHADER_SOURCES=json.dumps((root/'src/shader_sources.rs').as_posix()),
                          INTERACTIVE=json.dumps((root/'src/terrain/renderer/interactive/shaders.rs').as_posix()),
+                         SHADOW_TYPES=json.dumps((root/'src/lighting/shadow.rs').as_posix()),
                          FORWARD_PREPROCESS=forward_preprocess, FORWARD_SPECIALIZE=forward_specialize,
                          RECONSTRUCTION=reconstruction, HZB_FUNCTION=hzb, SSAO_FUNCTIONS=ssao,
                          FILTER_PREFIX=filter_prefix, TAA_FUNCTION=taa, POINT_FUNCTION=point, OVERLAY_FUNCTION=overlay,
@@ -224,7 +232,7 @@ fn main() {
     return {name:[sources[k] for k in keys] for name,keys in {
         'terrain_source': ['terrain-false','terrain-true'],
         'forward_terrain_source': [f'terrain-forward-{atlas}-{variant}' for atlas in ('false', 'true')
-                                   for variant in ('general', 'local-pcf')],
+                                   for variant in ('general', 'off', 'Hard', 'PCF', 'PCSS', 'VSM', 'EVSM', 'MSM')],
         'scatter_source':['scatter'],
         'atmosphere_source':['atmosphere'], 'concordia_height_ao':['height-ao'],
         'shared_contacts_source':['contacts'], 'concordia_gtao_source':['gtao'],
@@ -301,7 +309,8 @@ def builder_variants(expr, path, text, before, assignment, sources, balanced, sp
         return sources['hybrid_categorical_terrain']
     if re.fullmatch(r'[A-Za-z_]\w*',bare):
         value=assignment(text,bare,before)
-        if value is not None: bare=value.strip()
+        if value is not None:
+            bare = value.strip()
     if (path.as_posix().endswith('/src/terrain/renderer/pipeline_cache.rs')
             and re.fullmatch(
                 r'forward_shader\.specialize\(\s*Self::preprocess_terrain_shader\(device,\s*false\)\s*\)\s*\?',
@@ -324,9 +333,11 @@ def builder_variants(expr, path, text, before, assignment, sources, balanced, sp
             'shared_depth_source':'src/vector/point/renderer/shared.rs',
             'terrain_pbr_shader_source':'src/viewer/terrain/scene/pbr_compute.rs',
         }
-        if not path.as_posix().endswith('/'+owners[factory[1]]): return []
+        if not path.as_posix().endswith('/' + owners[factory[1]]):
+            return []
         # Only terrain_source accepts an input, and both boolean values run.
-        if factory[1]!='terrain_source' and factory[2].strip(): return []
+        if factory[1] != 'terrain_source' and factory[2].strip():
+            return []
         return sources[factory[1]]
     if path.as_posix().endswith('/src/core/screen_space_effects/hzb.rs') and re.fullmatch(r'if\s+linear\s*\{\s*linear_depth_source\(\)\s*\}\s*else\s*\{\s*HZB_BUILD_SOURCE\.to_owned\(\)\s*\}',bare,re.S):
         return sources['hzb_sources']

@@ -774,6 +774,16 @@ def test_f_nvidia_visual_acceptance_is_physical_and_fail_closed():
         not in visual_runner
     )
     assert "test_nvidia_vulkan_recipe_pixel_golden_render_and_match" in visual_runner
+    from scripts.run_nvidia_visual_acceptance import VISUAL_TESTS
+
+    assert "tests/test_terrain_shadow_inactive.py" in VISUAL_TESTS
+    for shadow_test in (
+        "test_mapscene_shadows_darken_terrain_behind_a_cliff",
+        "test_a_saddle_cell_caster_matches_the_visible_mesh",
+        "test_screen_mode_shadow_follows_an_off_centre_cliff",
+        "test_plain_mesh_caster_uses_the_visible_grid",
+    ):
+        assert f"tests/test_shadow_techniques.py::{shadow_test}" in VISUAL_TESTS
     recipe_source = (ROOT / "tests/test_recipe_goldens.py").read_text(encoding="utf-8")
     certificate_test = recipe_source.split(
         "def test_recipe_goldens_render_and_match", 1

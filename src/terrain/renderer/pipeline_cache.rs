@@ -1,4 +1,5 @@
 use super::*;
+use crate::lighting::types::ShadowTechnique;
 use crate::terrain::renderer::core::TERRAIN_DEPTH_FORMAT;
 
 pub(super) fn needs_fxc_specialization(adapter: &wgpu::Adapter) -> bool {
@@ -8,14 +9,21 @@ pub(super) fn needs_fxc_specialization(adapter: &wgpu::Adapter) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::terrain::renderer) enum ForwardShader {
     General,
-    LocalPcf,
+    Local(Option<ShadowTechnique>),
 }
 
 impl ForwardShader {
     pub(in crate::terrain::renderer) fn label(self) -> &'static str {
         match self {
             Self::General => "terrain_pbr_pom.shader",
-            Self::LocalPcf => "terrain_pbr_pom.local_pcf.shader",
+            Self::Local(None) => "terrain_pbr_pom.local_unshadowed.shader",
+            Self::Local(Some(ShadowTechnique::Hard)) => "terrain_pbr_pom.local_hard.shader",
+            Self::Local(Some(ShadowTechnique::PCF)) => "terrain_pbr_pom.local_pcf.shader",
+            Self::Local(Some(ShadowTechnique::PCSS)) => "terrain_pbr_pom.local_pcss.shader",
+            Self::Local(Some(ShadowTechnique::VSM)) => "terrain_pbr_pom.local_vsm.shader",
+            Self::Local(Some(ShadowTechnique::EVSM)) => "terrain_pbr_pom.local_evsm.shader",
+            Self::Local(Some(ShadowTechnique::MSM)) => "terrain_pbr_pom.local_msm.shader",
+            Self::Local(Some(ShadowTechnique::CSM)) => unreachable!("CSM is not a terrain filter"),
         }
     }
 
@@ -23,7 +31,14 @@ impl ForwardShader {
     // fragment. Specialize only facts established by the textures and uniforms
     // for this draw. All arithmetic and texture sampling come from the usual source.
     fn specialize(self, mut source: String) -> Result<String> {
-        if self == Self::LocalPcf {
+        if let Self::Local(technique) = self {
+            let dispatch;
+            let shadow = if let Some(filter) = technique {
+                dispatch = format!("let technique = {}u;", filter.as_u32());
+                ("let technique = csm_uniforms.technique;", dispatch.as_str())
+            } else {
+                ("return csm_uniforms.cascade_count != 0u && !orbis_globe_active();", "return false;")
+            };
             for (expression, constant) in [
                 ("height_pages.header.enabled", "0u"),
                 ("textureNumLevels(height_tex)", "1u"),
@@ -34,7 +49,7 @@ impl ForwardShader {
                 ("water_reflection_uniforms.optics.x > 0.5", "false"),
                 ("u32(u_overlay.params1.y + 0.5)", "0u"),
                 ("terrain_vt_uniforms.config0.x > 0u", "false"),
-                ("let technique = csm_uniforms.technique;", "let technique = 1u;"),
+                shadow,
                 ("density_raw > 0.0 && fog_uniforms.media_params.x < 0.5", "false"),
                 ("fog_uniforms.sky_params0.x > 0.5", "false"),
                 ("u_overlay.params4.x > 0.5", "false"),
@@ -226,6 +241,7 @@ impl TerrainScene {
     pub(in crate::terrain::renderer) fn forward_shader_for_draw(
         &self,
         params: &crate::terrain::render_params::TerrainRenderParams,
+        shadow_technique: Option<ShadowTechnique>,
         heightmap: &wgpu::Texture,
         overlay: &OverlayUniforms,
     ) -> ForwardShader {
@@ -241,12 +257,11 @@ impl TerrainScene {
             && overlay.params4[0] <= 0.5
             && !params.water_optics.physical
             && !decoded.vt.enabled
-            && self.shadow_technique == crate::lighting::types::ShadowTechnique::PCF.as_u32()
             && decoded.fog.density <= 0.0
             && !decoded.sky.enabled
             && !decoded.reflection_probes.enabled
         {
-            ForwardShader::LocalPcf
+            ForwardShader::Local(shadow_technique)
         } else {
             ForwardShader::General
         }
@@ -1074,20 +1089,30 @@ impl TerrainScene {
 
 #[cfg(test)]
 mod forward_shader_tests {
-    use super::ForwardShader;
+    use super::{ForwardShader, ShadowTechnique};
 
     #[test]
-    fn local_pcf_validates_for_both_material_atlases() {
+    fn local_shadow_variants_validate_for_both_material_atlases() {
+        use ShadowTechnique::*;
         for source in [crate::shader_sources::terrain(), crate::shader_sources::terrain_bindless()] {
             assert_eq!(ForwardShader::General.specialize(source.clone()).unwrap(), source);
-            let local = ForwardShader::LocalPcf.specialize(source).unwrap();
-            let module = naga::front::wgsl::parse_str(&local).expect("local terrain WGSL");
-            naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::all(),
-            )
-            .validate(&module)
-            .expect("valid local terrain pipeline");
+            for filter in [None, Some(Hard), Some(PCF), Some(PCSS), Some(VSM), Some(EVSM), Some(MSM)] {
+                let shader = ForwardShader::Local(filter);
+                let local = shader.specialize(source.clone()).unwrap();
+                if let Some(filter) = filter {
+                    assert!(local.contains(&format!("let technique = {}u;", filter.as_u32())));
+                    assert!(!local.contains("let technique = csm_uniforms.technique;"));
+                } else {
+                    assert!(!local.contains("return csm_uniforms.cascade_count != 0u && !orbis_globe_active();"));
+                }
+                let module = naga::front::wgsl::parse_str(&local).expect("local terrain WGSL");
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .validate(&module)
+                .expect("valid local terrain pipeline");
+            }
         }
     }
 }

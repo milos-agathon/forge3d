@@ -5,8 +5,11 @@ different techniques (including VSM/EVSM/MSM) produce visually different outputs
 """
 
 import hashlib
+import json
 import math
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -54,8 +57,20 @@ def test_shadow_slab_matches_between_depth_caster_and_fragment_lookup():
     assert "let world_z = height_curved * z_scale;" not in depth
     assert "let shadow_z = h_curved * h_exag;" not in pbr
 
-    assert "det_mix(height_min, height_max, height_curved) * z_scale" in depth
-    assert "det_fma(h_curved, h_max - h_min, h_min) * h_exag" in pbr
+    assert "let world_height = det_mix(height_min, height_max, height_curved) * z_scale;" in depth
+    assert (
+        "vec3<f32>(world_xy.x, world_height, world_xy.y), u_shadow.grid_params.y != 0.0,"
+        in " ".join(depth.split())
+    )
+    # The mesh branch returns before the screen-space height reconstruction.
+    # Y-up must select the interpolated world position with absolute elevation.
+    receiver = pbr.split("fn normalize_for_shadow(", 1)[1].split("\n}", 1)[0]
+    mesh = receiver.split("if (camera_mode != 0u) {", 1)[1].split("}", 1)[0]
+    assert (
+        "return select( vec3<f32>(world_pos.x, world_pos.y, world_pos.z - "
+        "det_barrier(h_center * h_exag)), world_pos, camera_mode == 2u, );"
+        in " ".join(mesh.split())
+    )
 
 
 def test_stylized_direct_diffuse_reads_raw_csm_visibility():
@@ -193,6 +208,7 @@ def test_shadow_replacements_release_dependents_before_tracked_owners():
     )[0]
     staged = replace.index("let replacement =")
     owner = replace.index("self.csm_renderer = replacement")
+    assert staged < replace.index("media.invalidate_shadow_inputs()") < owner
     assert staged < replace.index("self.moment_pass = None") < owner
     assert staged < replace.index("self.moment_blur_pass = None") < owner
 
@@ -820,14 +836,14 @@ class TestEvsmExposureParity:
         lum = {"pcf": sequence[0], "evsm": sequence[1]}
 
         means = {}
-        for tech, l in lum.items():
-            terrain = l < 0.97  # exclude the white background
+        for tech, luminance in lum.items():
+            terrain = luminance < 0.97  # exclude the white background
             terrain_pixels = int(terrain.sum())
             assert 0 < terrain_pixels < terrain.size, (
                 f"{tech}: terrain mask must exclude the white background; "
                 f"selected {terrain_pixels}/{terrain.size} pixels"
             )
-            means[tech] = float(l[terrain].mean())
+            means[tech] = float(luminance[terrain].mean())
 
         # EVSM must not be globally darker than PCF by more than 20%.
         assert means["evsm"] >= means["pcf"] * 0.8, (
@@ -967,6 +983,42 @@ def _native_terrain_gpu_available() -> bool:
         return terrain_rendering_available()
     except Exception:
         return False
+
+
+@pytest.mark.offscreen
+@pytest.mark.skipif(sys.platform != "win32", reason="DX12 requires Windows")
+def test_deterministic_dx12_shadow_reactivation(tmp_path):
+    from _terrain_runtime import _running_on_unsupported_hosted_windows_ci
+
+    required = os.environ.get("RUN_M06_VIEWER_CI") == "1"
+    if not required and _running_on_unsupported_hosted_windows_ci():
+        pytest.skip("hosted Windows runner without physical DX12")
+    # Both backend and determinism are process-wide choices made at startup.
+    env = dict(
+        os.environ,
+        WGPU_BACKEND="dx12",
+        WGPU_BACKENDS="dx12",
+        FORGE3D_DETERMINISTIC="1",
+        FORGE3D_NO_BOOTSTRAP="1",
+    )
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from pathlib import Path; "
+            "from _terrain_runtime import check_dx12_shadow_reactivation; "
+            "check_dx12_shadow_reactivation(Path(sys.argv[1]))",
+            str(tmp_path),
+        ],
+        cwd=Path(__file__).parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=360,
+    )
+    if child.returncode == 77 and not required:
+        pytest.skip(f"physical DX12 adapter unavailable: {child.stdout}")
+    assert child.returncode == 0, child.stdout + child.stderr
 
 
 def _native_pyramid_heightmap(size: int = 128) -> np.ndarray:
@@ -1468,10 +1520,9 @@ def test_screen_mode_shadow_follows_an_off_centre_cliff(tmp_path):
 def test_plain_mesh_caster_uses_the_visible_grid(tmp_path):
     """Plain mesh mode must not cast shadows from texels it never draws.
 
-    The visible grid is 512 across while the caster was 1024. A ridge in a
-    single odd column of a 1024-column DEM is skipped by the 512 mesh (which
-    samples even columns) but was sampled by the caster, so the frame shadowed
-    itself from geometry it did not contain.
+    The 512-wide visible grid samples even columns of a 1023-column DEM.
+    The old 1024-wide caster also saw the ridge in column 511, so the frame
+    shadowed itself from geometry it did not contain.
     """
     import forge3d as f3d
     from forge3d import terrain_demo as td
@@ -1521,13 +1572,33 @@ def test_plain_mesh_caster_uses_the_visible_grid(tmp_path):
             heightmap=dem,
             target=None,
         )
-        return np.asarray(frame.to_numpy())[..., :3].astype(np.float64)
+        report = json.loads(f3d.render_execution_report())
+        shaders = report["engine"]["wgsl_module_hashes"]
+        assert ("terrain.shadow_depth.shader" in shaders) == enabled
+        assert not any(d["name"] == "orbis_terrain_shadows" for d in report["degradations"])
+        return frame.to_numpy()
 
     without = render(False)
     with_shadow = render(True)
-    changed = np.abs(without - with_shadow).sum(axis=2) > 8
-    assert changed.mean() < 0.01, (
-        f"the caster sampled a ridge the visible mesh skips ({changed.mean():.1%} of the frame)"
+    np.testing.assert_array_equal(
+        with_shadow, without, err_msg="the caster sampled a ridge the visible mesh skips"
+    )
+
+
+def test_globe_guard_precedes_all_terrain_cascade_lookups():
+    """NoopShadow turns off runtime debug. The compiled overlay must also be safe."""
+    pbr = (
+        Path(__file__).parent.parent / "src" / "shaders" / "terrain_pbr_pom.wgsl"
+    ).read_text(encoding="utf-8")
+    guard = pbr.split("fn terrain_shadow_active()", 1)[1].split("\n}", 1)[0]
+    assert "return csm_uniforms.cascade_count != 0u && !orbis_globe_active();" in guard
+    for helper in ("calculate_shadow_terrain", "debug_shadow_with_vis"):
+        body = pbr.split(f"fn {helper}(", 1)[1].split("\n}", 1)[0]
+        assert body.index("if (!terrain_shadow_active())") < body.index("select_cascade_terrain(")
+    assert (
+        "if (TERRAIN_USE_SHADOWS && terrain_shadow_active() && "
+        "(DEBUG_SHADOW_CASCADES || csm_debug_mode == SHADOW_DEBUG_CASCADES)) {"
+        in " ".join(pbr.split())
     )
 
 

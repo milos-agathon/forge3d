@@ -734,14 +734,10 @@ def _undo_splat_env_map_transition(sites):
 
 
 def _undo_studio_branch_transition(sites):
-    """Restore the two shadow files to their main-side inventory.
+    """Restore the shadow caster's main-side inventory.
 
-    This branch rewrote the shadow-setup cascade loop and the per-cascade
-    terrain parameters. Every added site narrows a bounded operand — the
-    cascade-index ratio and the ``SHADOW_GRID_RES`` u32 constant — none
-    narrows an absolute world coordinate, and Anchor stays the sole
-    production world-position narrowing owner. Reviewed and recorded
-    2026-11-13 (see the ``terrain_shadow_relief_lut`` ledger record).
+    The two grid dimension casts replace one fixed resolution cast in
+    render.rs. The cascade split arithmetic is unchanged.
     """
     files = _ledger_data()["terrain_shadow_relief_lut"]["files"]
     by_file = {}
@@ -1457,9 +1453,17 @@ def test_terrain_shadow_relief_lut_is_reviewed_inventory_transition():
     assert (record["base_count"], record["base_digest"]) == (
         resurgam["result_count"], resurgam["result_digest"],
     )
-    # Every added site is in the two shadow files, and none narrows a world
-    # coordinate or touches the Anchor.
+    # The lazy atlas binds the active renderer locally. Two existing
+    # dimension casts change spelling only. Only grid dimensions add a cast.
     for rel, change in files.items():
+        expected = [
+            [*site[:4], site[4].replace("self.csm_renderer.", "csm.")]
+            for site in change["base"][:-1]
+        ]
+        assert expected == change["result"][:-2]
+        assert "SHADOW_GRID_RES as f32" in change["base"][-1][4]
+        assert "grid_size.0 as f32" in change["result"][-2][4]
+        assert "grid_size.1 as f32" in change["result"][-1][4]
         for site in change["result"]:
             assert site[0] == rel
             assert site[0] != SANCTIONED

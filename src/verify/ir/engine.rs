@@ -12,7 +12,7 @@ pub(super) const PINNED_HYBRID_KERNEL_SOURCE_HASH: u64 = 0xece2_afd3_2723_a3f7;
 // Combined NEPHELE directional transport with the approved 1.46 terrain
 // source (deferred VT provenance inert; full-tile screen UVs bounded [0,2]).
 // The per-axis DEM mesh source update was owner-approved on 2026-11-21.
-pub(super) const PINNED_TERRAIN_SOURCE_HASH: u64 = 0xa18a_aa01_3eec_98ea;
+pub(super) const PINNED_TERRAIN_SOURCE_HASH: u64 = 0x2a59_78ea_07b2_13f9;
 
 #[derive(Clone, Copy)]
 pub(super) enum FunctionRef {
@@ -1738,6 +1738,8 @@ impl Evaluator<'_> {
                     // profile. They are bound to the byte-exact assembled source;
                     // any helper-body edit disables every summary and is analyzed
                     // through IR instead.
+                    // Leave normalize_for_shadow to IR. Its signed metre
+                    // coordinates depend on the mesh position or screen span.
                     "calculate_normal_lod_aware"
                     | "calculate_normal"
                     | "calculate_normal_ddxddy"
@@ -1773,8 +1775,6 @@ impl Evaluator<'_> {
                     | "procedural_albedo_noise"
                     | "fresnel_schlick_roughness"
                     | "compute_triplanar_weights"
-                    | "normalize_for_shadow"
-                    | "select_cascade_terrain"
                     | "chebyshev_upper_bound_visibility"
                     | "reduce_light_leak_terrain"
                     | "sample_shadow_evsm_terrain"

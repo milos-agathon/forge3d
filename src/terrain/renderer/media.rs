@@ -559,6 +559,26 @@ struct TerminationReadback {
     allocation: ResourceHandle,
 }
 
+/// Keep the depth atlas, CPU parameters and uploaded buffer from one source.
+/// A disabled frame uses the same zero-cascade data in graphics and compute.
+pub(super) struct ShadowInputs<'a> {
+    pub(super) caster_key: u64,
+    pub(super) shadow_maps: &'a Arc<TrackedTexture>,
+    pub(super) uniforms: &'a crate::shadows::CsmUniforms,
+    pub(super) uniform_buffer: &'a TrackedBuffer,
+}
+
+impl<'a> From<&'a crate::shadows::CsmRenderer> for ShadowInputs<'a> {
+    fn from(csm: &'a crate::shadows::CsmRenderer) -> Self {
+        Self {
+            caster_key: 0,
+            shadow_maps: &csm.shadow_maps,
+            uniforms: &csm.uniforms,
+            uniform_buffer: &csm.uniform_buffer,
+        }
+    }
+}
+
 struct InjectBindGroups {
     key: (
         wgpu::Id<wgpu::Texture>,
@@ -1022,7 +1042,7 @@ impl ViewerMediaPass {
             device,
             queue,
             encoder,
-            csm,
+            csm.into(),
             uniforms,
             history_key,
         )?;
@@ -2371,28 +2391,39 @@ impl TerrainMediaResources {
         uniforms
     }
 
+    pub(super) fn invalidate_shadow_inputs(&mut self) {
+        // The inject group owns the old depth view and uniform buffer.
+        // Integration history contains the lighting produced by that pair.
+        self.inject_bind_groups = None;
+        self.history_key = None;
+        self.pending_history = None;
+        self.pending_graph_key = None;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_and_encode_inject(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        csm: &crate::shadows::CsmRenderer,
+        csm: ShadowInputs,
         mut uniforms: MediaUniforms,
-        history_key: MediaHistoryKey,
+        mut history_key: MediaHistoryKey,
     ) -> crate::core::error::RenderResult<HistoryDecision> {
         self.termination_readback = None;
+        // Changes to the kernel, splits or bias can reuse the same allocation.
+        // The caster can change without changing the CSM uniforms. Both
+        // inputs must participate in the temporal and graph identities.
+        let shadow_key = stable_words_hash(
+            bytemuck::cast_slice::<_, u32>(std::slice::from_ref(csm.uniforms))
+                .iter().copied().map(u64::from).chain([csm.caster_key]),
+        );
+        history_key.lighting = stable_words_hash([history_key.lighting, shadow_key]);
         let decision = history_decision(self.history_key, history_key);
         uniforms.viewport[2] = u32::from(decision == HistoryDecision::Accept);
         let terrain_identity = match self.terrain_trace.as_ref() {
-            Some(trace) => trace.terrain_identity,
-            // Without a production trace, identify the viewer depth revision,
-            // camera and lighting, plus the exact shadow uniforms it consumes.
-            None => stable_words_hash(
-                [history_key.scene_depth, history_key.camera, history_key.lighting].into_iter()
-                    .chain(bytemuck::cast_slice::<_, u32>(std::slice::from_ref(&csm.uniforms))
-                        .iter().map(|word| u64::from(*word))),
-            ),
+            Some(trace) => stable_words_hash([trace.terrain_identity, shadow_key]),
+            None => stable_words_hash([history_key.scene_depth, history_key.camera, history_key.lighting]),
         };
         self.pending_graph_key = Some(self.graph_frame_key(&uniforms, terrain_identity)?);
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
@@ -2422,11 +2453,6 @@ impl TerrainMediaResources {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let world_medium = self.world_medium.create_view(&wgpu::TextureViewDescriptor::default());
         let world_sun = self.world_sun.create_view(&wgpu::TextureViewDescriptor::default());
-        let terrain_shadow_maps = csm.shadow_maps.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("nephele.media.terrain-shadow-maps"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
 
         let trace = self.terrain_trace.as_ref().ok_or_else(|| {
             crate::core::error::RenderError::render(
@@ -2469,6 +2495,11 @@ impl TerrainMediaResources {
             .as_ref()
             .is_none_or(|cached| cached.key != binding_key)
         {
+            let terrain_shadow_maps = csm.shadow_maps.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("nephele.media.terrain-shadow-maps"),
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
             let single_group0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nephele.media.inject.single.group0"),
                 layout: &self.pipelines.inject_single.get_bind_group_layout(0),
@@ -2477,7 +2508,7 @@ impl TerrainMediaResources {
                     texture_entry(1, &extinction),
                     texture_entry(2, &blue_noise),
                     texture_entry(3, &terrain_shadow_maps),
-                    buffer_entry(4, &csm.uniform_buffer),
+                    buffer_entry(4, csm.uniform_buffer),
                     texture_entry(5, &light_transmittance),
                     texture_entry(6, &radiance_provider),
                     buffer_entry(7, &trace.sun_hits),
@@ -3848,7 +3879,7 @@ impl crate::terrain::renderer::TerrainScene {
                 self.device.as_ref(),
                 self.queue.as_ref(),
                 encoder,
-                &self.csm_renderer,
+                self.shadow_inputs(),
                 uniforms,
                 history_key,
             )
@@ -3987,7 +4018,7 @@ impl crate::terrain::renderer::TerrainScene {
 
 /// FNV-1a over explicitly ordered little-endian u64 words. No toolchain or
 /// process-dependent hashing, and no commutative XOR of independent identities.
-fn stable_words_hash(words: impl IntoIterator<Item = u64>) -> u64 {
+pub(super) fn stable_words_hash(words: impl IntoIterator<Item = u64>) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in words.into_iter().flat_map(u64::to_le_bytes) {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);

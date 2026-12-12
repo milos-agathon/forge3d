@@ -73,7 +73,7 @@ impl TerrainScene {
         {
             return Err(anyhow!("height AO has no curved-height binding; nonlinear height curves cannot join the shared raw-DEM horizon pass"));
         }
-        self.ensure_shadow_atlas(&decoded.shadow)?;
+        let shadows_enabled = self.ensure_shadow_atlas(&decoded.shadow)?.is_some();
         self.prepare_frame_lighting(decoded)?;
         use sha2::Digest;
         let mut radiance = sha2::Sha256::new();
@@ -668,7 +668,7 @@ impl TerrainScene {
             .height_ao_size
             .lock()
             .map_err(|_| anyhow!("height AO size mutex poisoned"))?;
-        let shadow_extent = texture_extent(&self.csm_renderer.shadow_maps);
+        let shadow_extent = texture_extent(self.shadow_inputs().shadow_maps);
         let sun_vis_size = *self
             .sun_vis_size
             .lock()
@@ -678,8 +678,8 @@ impl TerrainScene {
             "cartography_depth":state.cartography_depth.as_ref().map(|depth|texture_extent(&depth.linear)),
             "height_visibility":if decoded.height_ao.enabled {Some([height_ao_size.0,height_ao_size.1])} else {None},
             "sun_visibility":if sun_visibility {Some([sun_vis_size.0,sun_vis_size.1])} else {None},
-            "shadow_depth":if decoded.shadow.enabled {Some(shadow_extent)} else {None},
-            "shadow_moments":if decoded.shadow.enabled {self.csm_renderer.evsm_maps.as_ref().map(|t|texture_extent(t))} else {None},
+            "shadow_depth":if shadows_enabled {Some(shadow_extent)} else {None},
+            "shadow_moments":self.csm_renderer.as_ref().and_then(|csm|csm.evsm_maps.as_ref()).map(|t|texture_extent(t)),
             "cloud_field":if cloud_enabled {Some(cloud_size)} else {None},
             "depth_pyramid_mips":if settings.ssao_enabled || settings.ssgi_enabled || settings.ssr_enabled {
                 state.effects.hzb.as_ref().map(|p|(0..p.tex.mip_level_count()).map(|level|
@@ -735,7 +735,7 @@ impl TerrainScene {
                 serde_json::json!({"input":[height_inputs.width,height_inputs.height],"output":null})
             } else if *label=="concordia.shadows" {
                 serde_json::json!({"input":[height_inputs.width,height_inputs.height],
-                    "output":if decoded.shadow.enabled {Some([shadow_extent[0],shadow_extent[1]])} else {None}})
+                    "output":if shadows_enabled {Some([shadow_extent[0],shadow_extent[1]])} else {None}})
             } else if *label=="concordia.geometry" {
                 serde_json::json!({"input":[height_inputs.width,height_inputs.height],"output":[width,height]})
             } else { serde_json::json!({"input":[width,height],"output":[width,height]}) })).collect::<serde_json::Map<_,_>>(),

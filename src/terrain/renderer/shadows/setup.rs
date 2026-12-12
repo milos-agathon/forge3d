@@ -1,4 +1,5 @@
 use super::*;
+use crate::lighting::types::ShadowTechnique;
 
 fn terrain_shadow_uniform_params(
     settings: &crate::terrain::render_params::ShadowSettingsNative,
@@ -24,25 +25,29 @@ pub(in crate::terrain::renderer) struct ShadowSetup {
 }
 
 impl TerrainScene {
-    pub(in crate::terrain::renderer) fn generate_shadow_moments(
+    fn generate_shadow_moments(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
+        technique: ShadowTechnique,
     ) -> Result<()> {
         let Some(moment_pass) = self.moment_pass.as_mut() else {
             return Ok(());
         };
-        let Some(moment_texture) = self.csm_renderer.evsm_maps.as_ref() else {
+        let csm = self
+            .csm_renderer
+            .as_ref()
+            .ok_or_else(|| anyhow!("shadow moments require an active atlas"))?;
+        let Some(moment_texture) = csm.evsm_maps.as_ref() else {
             return Ok(());
         };
 
-        let technique = crate::lighting::types::ShadowTechnique::from_u32(self.shadow_technique);
-        let cascade_count = self.csm_renderer.config.cascade_count;
-        let shadow_map_size = self.csm_renderer.config.shadow_map_size;
-        let positive_exponent = self.csm_renderer.uniforms.evsm_positive_exp;
-        let negative_exponent = self.csm_renderer.uniforms.evsm_negative_exp;
+        let cascade_count = csm.config.cascade_count;
+        let shadow_map_size = csm.config.shadow_map_size;
+        let positive_exponent = csm.uniforms.evsm_positive_exp;
+        let negative_exponent = csm.uniforms.evsm_negative_exp;
         moment_pass.prepare_textures_checked(
             &self.device,
-            self.csm_renderer.shadow_maps.as_ref(),
+            csm.shadow_maps.as_ref(),
             moment_texture,
         )?;
         moment_pass.execute_checked(
@@ -70,7 +75,7 @@ impl TerrainScene {
         log::debug!(
             target: "terrain.shadow",
             "Executed moment generation pass for technique {} with {} cascades",
-            self.shadow_technique,
+            technique.as_u32(),
             cascade_count
         );
         Ok(())
@@ -79,44 +84,56 @@ impl TerrainScene {
     pub(in crate::terrain::renderer) fn ensure_shadow_atlas(
         &mut self,
         settings: &crate::terrain::render_params::ShadowSettingsNative,
-    ) -> Result<()> {
-        let requires_moments = matches!(
-            settings.technique.to_uppercase().as_str(),
-            "VSM" | "EVSM" | "MSM"
-        );
-        crate::shadows::validate_shadow_device_limits(
-            &self.device,
-            settings.resolution,
-            settings.cascades,
-        )?;
-        let requested_bytes = crate::shadows::shadow_allocation_bytes(
-            settings.resolution,
-            settings.cascades,
-            requires_moments,
-        )?;
-        if requested_bytes > crate::shadows::MAX_SHADOW_ALLOCATION_BYTES {
-            return Err(crate::core::error::RenderError::budget(format!(
-                "shadow resources require {:.1} MiB, exceeding the 512 MiB terrain shadow budget",
-                requested_bytes as f64 / (1024.0 * 1024.0)
-            ))
-            .into());
+    ) -> Result<Option<ShadowTechnique>> {
+        // Match the ORBIS flag in the overlay uniform. Flat clipmaps still cast.
+        let technique = if settings.enabled && self.orbis_render_frame_latitude().is_none() {
+            Some(
+                ShadowTechnique::from_name(&settings.technique)
+                    .filter(|technique| *technique != ShadowTechnique::CSM)
+                    .ok_or_else(|| anyhow!("Unsupported terrain shadow technique: {}", settings.technique))?,
+            )
+        } else {
+            None
+        };
+        let replacement = if let Some(filter) = technique {
+            let requires_moments = filter.requires_moments();
+            if self.csm_renderer.as_ref().is_some_and(|csm| {
+                csm.allocation_size == settings.resolution
+                    && csm.allocation_layers == settings.cascades
+                    && csm.evsm_maps.is_some() == requires_moments
+            }) {
+                return Ok(technique);
+            }
+            // CsmRenderer::new checks device limits and the complete depth,
+            // moment and blur budget before allocating any resources.
+            let config = crate::shadows::CsmConfig {
+                shadow_map_size: settings.resolution,
+                cascade_count: settings.cascades,
+                enable_evsm: requires_moments,
+                debug_mode: self.shadow_debug_mode,
+                cascade_blend_range: 0.1,
+                ..Default::default()
+            };
+            Some(crate::shadows::CsmRenderer::new(&self.device, config)?)
+        } else if self.csm_renderer.is_some() {
+            None
+        } else {
+            return Ok(None);
+        };
+
+        // Release cached views and bind groups before dropping the tracked
+        // atlas, including when a frame disables shadows without drawing media.
+        if let Some(media) = self
+            .media_resources
+            .get_mut()
+            .map_err(|_| anyhow!("media_resources mutex poisoned"))?
+        {
+            media.invalidate_shadow_inputs();
         }
-        let atlas_mismatch = self.csm_renderer.allocation_size != settings.resolution
-            || self.csm_renderer.allocation_layers != settings.cascades
-            || self.csm_renderer.evsm_maps.is_some() != requires_moments;
-        if atlas_mismatch {
-            let mut replacement_config = self.csm_renderer.config.clone();
-            replacement_config.shadow_map_size = settings.resolution;
-            replacement_config.cascade_count = settings.cascades;
-            replacement_config.enable_evsm = requires_moments;
-            let replacement = crate::shadows::CsmRenderer::new(&self.device, replacement_config)?;
-            // Moment passes may retain bind groups/views into the current CSM
-            // atlas. Drop those dependents before replacing the tracked owner.
-            self.moment_pass = None;
-            self.moment_blur_pass = None;
-            self.csm_renderer = replacement;
-        }
-        Ok(())
+        self.moment_pass = None;
+        self.moment_blur_pass = None;
+        self.csm_renderer = replacement;
+        Ok(technique)
     }
 
     pub(in crate::terrain::renderer) fn prepare_shadow_setup(
@@ -208,29 +225,32 @@ impl TerrainScene {
         let height_max = decoded.clamp.height_range.1;
 
         let shadow_settings = &decoded.shadow;
-        self.shadow_pcss_radius = shadow_settings.pcss_light_radius.max(0.0);
-        use crate::lighting::types::ShadowTechnique;
-        let technique_enum = match shadow_settings.technique.to_uppercase().as_str() {
-            "HARD" => ShadowTechnique::Hard,
-            "PCF" => ShadowTechnique::PCF,
-            "PCSS" => ShadowTechnique::PCSS,
-            "VSM" => ShadowTechnique::VSM,
-            "EVSM" => ShadowTechnique::EVSM,
-            "MSM" => ShadowTechnique::MSM,
-            _ => {
-                log::warn!(
-                    target: "terrain.shadow",
-                    "Unknown shadow technique '{}', defaulting to PCF",
-                    shadow_settings.technique
-                );
-                ShadowTechnique::PCF
-            }
+        let mut setup = ShadowSetup {
+            eye: if shared_frame {
+                super::super::interactive::camera_matrices(params).0
+            } else {
+                eye
+            },
+            view_matrix,
+            proj_matrix,
+            height_exag,
+            height_min,
+            shadow_bind_group: None,
         };
-        let requires_moments = matches!(
-            technique_enum,
-            ShadowTechnique::VSM | ShadowTechnique::EVSM | ShadowTechnique::MSM
-        );
-        self.ensure_shadow_atlas(shadow_settings)?;
+        // The graph still needs the camera and height state. None selects
+        // NoopShadow (zero cascades, debug off) for every consuming pass.
+        let Some(technique_enum) = self.ensure_shadow_atlas(shadow_settings)? else {
+            if shadow_settings.enabled {
+                crate::core::degradation::record_degradation(
+                    "rendering_fallback",
+                    "orbis_terrain_shadows",
+                    "Flat terrain shadow maps are unsupported on the ORBIS globe. Terrain cast shadows are disabled.",
+                );
+            }
+            return Ok(setup);
+        };
+        self.shadow_pcss_radius = shadow_settings.pcss_light_radius.max(0.0);
+        let requires_moments = technique_enum.requires_moments();
         let cascade_count = shadow_settings.cascades;
         let shadow_far = params
             .clip
@@ -261,18 +281,19 @@ impl TerrainScene {
             *cascade_splits.last_mut().unwrap() = shadow_far;
         }
 
-        self.csm_renderer.config.cascade_count = cascade_count;
-        self.csm_renderer.config.cascade_splits = cascade_splits.clone();
-        self.csm_renderer.config.shadow_map_size = shadow_settings.resolution;
-        self.csm_renderer.config.max_shadow_distance = shadow_far;
-        self.csm_renderer.config.depth_bias = shadow_settings.depth_bias;
-        self.csm_renderer.config.slope_bias = shadow_settings.slope_scale_bias;
-        self.csm_renderer.config.peter_panning_offset = shadow_settings.normal_bias;
-        self.csm_renderer.config.pcf_kernel_size =
-            if self.shadow_pcss_radius > 0.0 { 3 } else { 1 };
+        let csm = self
+            .csm_renderer
+            .as_mut()
+            .ok_or_else(|| anyhow!("terrain shadow setup requires an active atlas"))?;
+        csm.config.cascade_count = cascade_count;
+        csm.config.cascade_splits = cascade_splits.clone();
+        csm.config.shadow_map_size = shadow_settings.resolution;
+        csm.config.max_shadow_distance = shadow_far;
+        csm.config.depth_bias = shadow_settings.depth_bias;
+        csm.config.slope_bias = shadow_settings.slope_scale_bias;
+        csm.config.peter_panning_offset = shadow_settings.normal_bias;
 
-        self.csm_renderer.uniforms.technique = technique_enum.as_u32();
-        self.shadow_technique = technique_enum.as_u32();
+        csm.uniforms.technique = technique_enum.as_u32();
 
         let requires_moment_blur = crate::shadows::requires_moment_blur(technique_enum);
         if requires_moments && self.moment_pass.is_none() {
@@ -293,14 +314,14 @@ impl TerrainScene {
             self.moment_pass = None;
             log::info!(target: "terrain.shadow", "Removed moment generation pass");
         }
-        self.csm_renderer.config.pcf_kernel_size = match technique_enum {
+        csm.config.pcf_kernel_size = match technique_enum {
             ShadowTechnique::Hard => 1,
             ShadowTechnique::PCSS => 5,
             _ => 3,
         };
         let (technique_params, technique_reserved) = terrain_shadow_uniform_params(shadow_settings);
-        self.csm_renderer.uniforms.technique_params = technique_params;
-        self.csm_renderer.uniforms.technique_reserved = technique_reserved;
+        csm.uniforms.technique_params = technique_params;
+        csm.uniforms.technique_reserved = technique_reserved;
 
         log::info!(
             target: "terrain.shadow",
@@ -328,53 +349,35 @@ impl TerrainScene {
             0.0,
         ];
 
-        let shadow_bind_group = if shadow_settings.enabled {
-            let bind_group = self.render_shadow_depth_passes(
-                encoder,
-                heightmap_view,
-                height_curve_view,
-                heightmap_width,
-                heightmap_height,
-                // Every mesh mode casts from the grid it draws: `:dem` uses
-                // the DEM dimensions, plain `mesh:zup`/`mesh` its 512-grid.
-                // A 1024 caster over a 512 mesh sampled texels the visible
-                // triangles never touch (a ridge in the skipped column cast a
-                // shadow from geometry the frame did not draw).
-                is_mesh_camera_mode(&params.camera_mode).then(|| {
-                    terrain_grid_size(&params.camera_mode, (heightmap_width, heightmap_height))
-                }),
-                terrain_spacing,
-                height_exag,
-                height_min,
-                height_max,
-                view_matrix,
-                proj_matrix,
-                sun_direction,
-                params.clip.0,
-                shadow_far,
-                height_curve,
-                is_yup_camera_mode(&params.camera_mode),
-            )?;
-
-            self.generate_shadow_moments(encoder)?;
-
-            Some(bind_group)
-        } else {
-            None
-        };
-
-        Ok(ShadowSetup {
-            eye: if shared_frame {
-                super::super::interactive::camera_matrices(params).0
-            } else {
-                eye
-            },
-            view_matrix,
-            proj_matrix,
+        setup.shadow_bind_group = Some(self.render_shadow_depth_passes(
+            encoder,
+            heightmap_view,
+            height_curve_view,
+            heightmap_width,
+            heightmap_height,
+            // Every mesh mode casts from the grid it draws: `:dem` uses
+            // the DEM dimensions, plain `mesh:zup`/`mesh` its 512-grid.
+            // A 1024 caster over a 512 mesh sampled texels the visible
+            // triangles never touch (a ridge in the skipped column cast a
+            // shadow from geometry the frame did not draw).
+            is_mesh_camera_mode(&params.camera_mode).then(|| {
+                terrain_grid_size(&params.camera_mode, (heightmap_width, heightmap_height))
+            }),
+            terrain_spacing,
             height_exag,
             height_min,
-            shadow_bind_group,
-        })
+            height_max,
+            view_matrix,
+            proj_matrix,
+            sun_direction,
+            params.clip.0,
+            shadow_far,
+            height_curve,
+            params.height_curve_lut.as_deref().map(Vec::as_slice),
+            is_yup_camera_mode(&params.camera_mode),
+        )?);
+        self.generate_shadow_moments(encoder, technique_enum)?;
+        Ok(setup)
     }
 }
 

@@ -5,7 +5,11 @@ impl TerrainScene {
     pub(super) fn create_shadow_bind_group(&self) -> Result<wgpu::BindGroup> {
         use crate::core::shadow_mapping::CsmUniforms;
 
-        let csm = &self.csm_renderer.uniforms;
+        let renderer = self
+            .csm_renderer
+            .as_ref()
+            .ok_or_else(|| anyhow!("terrain shadow binding requires an active atlas"))?;
+        let csm = &renderer.uniforms;
         let terrain_csm_uniforms = CsmUniforms {
             light_direction: csm.light_direction,
             light_view: csm.light_view,
@@ -22,7 +26,7 @@ impl TerrainScene {
             peter_panning_offset: csm.peter_panning_offset,
             enable_unclipped_depth: csm.enable_unclipped_depth,
             depth_clip_factor: csm.depth_clip_factor,
-            technique: self.shadow_technique,
+            technique: csm.technique,
             technique_flags: csm.technique_flags,
             _padding1: [0.0; 3],
             technique_params: csm.technique_params,
@@ -43,8 +47,8 @@ impl TerrainScene {
             },
         )?;
 
-        let shadow_texture_view = self.csm_renderer.shadow_texture_view();
-        let moment_texture_view = self.csm_renderer.moment_texture_view();
+        let shadow_texture_view = renderer.shadow_texture_view();
+        let moment_texture_view = renderer.moment_texture_view();
         let moment_view_ref = moment_texture_view
             .as_ref()
             .unwrap_or(&self.noop_shadow.moment_maps_view);
@@ -63,7 +67,7 @@ impl TerrainScene {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.csm_renderer.shadow_sampler),
+                    resource: wgpu::BindingResource::Sampler(&renderer.shadow_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,

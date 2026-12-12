@@ -20,6 +20,7 @@ impl TerrainScene {
         near_plane: f32,
         far_plane: f32,
         height_curve: [f32; 4],
+        height_curve_lut: Option<&[f32]>,
         y_up: bool,
     ) -> Result<wgpu::BindGroup> {
         let light_dir = sun_direction.normalize();
@@ -91,15 +92,17 @@ impl TerrainScene {
             proj_far,
         );
 
-        let mut cascade_count = self
+        let csm = self
             .csm_renderer
+            .as_mut()
+            .ok_or_else(|| anyhow!("terrain shadow depth requires an active atlas"))?;
+        let mut cascade_count = csm
             .config
             .cascade_count
             .max(1)
-            .min(self.csm_renderer.shadow_map_views.len() as u32);
-        let splits = if self.csm_renderer.config.cascade_splits.len() >= cascade_count as usize + 1
-        {
-            self.csm_renderer.config.cascade_splits.clone()
+            .min(csm.shadow_map_views.len() as u32);
+        let splits = if csm.config.cascade_splits.len() >= cascade_count as usize + 1 {
+            csm.config.cascade_splits.clone()
         } else {
             let mut fallback = Vec::with_capacity(cascade_count as usize + 1);
             fallback.push(near_plane);
@@ -114,38 +117,33 @@ impl TerrainScene {
         }
 
         let light_view_proj = light_proj * light_view;
-        let texel_size =
-            (light_max.x - light_min.x) / self.csm_renderer.config.shadow_map_size as f32;
+        let texel_size = (light_max.x - light_min.x) / csm.config.shadow_map_size as f32;
 
-        self.csm_renderer.uniforms.light_direction = [light_dir.x, light_dir.y, light_dir.z, 0.0];
+        csm.uniforms.light_direction = [light_dir.x, light_dir.y, light_dir.z, 0.0];
         // Screen mode packs a unit spacing into u_terrain, but the caster and
         // its ortho camera work in metres. Publish the span the caster used so
         // the receiver's shadow lookup covers the same ground.
-        self.csm_renderer.uniforms.terrain_span = terrain_spacing;
-        self.csm_renderer.uniforms.light_view = light_view.to_cols_array();
-        self.csm_renderer.uniforms.cascade_count = cascade_count;
-        self.csm_renderer.uniforms.pcf_kernel_size = self.csm_renderer.config.pcf_kernel_size;
-        self.csm_renderer.uniforms.depth_bias = self.csm_renderer.config.depth_bias;
-        self.csm_renderer.uniforms.slope_bias = self.csm_renderer.config.slope_bias;
-        self.csm_renderer.uniforms.shadow_map_size =
-            self.csm_renderer.config.shadow_map_size as f32;
-        self.csm_renderer.uniforms.peter_panning_offset =
-            self.csm_renderer.config.peter_panning_offset;
-        self.csm_renderer.uniforms.debug_mode = self.csm_renderer.config.debug_mode;
+        csm.uniforms.terrain_span = terrain_spacing;
+        csm.uniforms.light_view = light_view.to_cols_array();
+        csm.uniforms.cascade_count = cascade_count;
+        csm.uniforms.pcf_kernel_size = csm.config.pcf_kernel_size;
+        csm.uniforms.depth_bias = csm.config.depth_bias;
+        csm.uniforms.slope_bias = csm.config.slope_bias;
+        csm.uniforms.shadow_map_size = csm.config.shadow_map_size as f32;
+        csm.uniforms.peter_panning_offset = csm.config.peter_panning_offset;
+        csm.uniforms.debug_mode = csm.config.debug_mode;
 
         for cascade_idx in 0..cascade_count as usize {
             let near_d = splits.get(cascade_idx).copied().unwrap_or(near_plane);
             let far_d = splits.get(cascade_idx + 1).copied().unwrap_or(far_plane);
-            self.csm_renderer.uniforms.cascades[cascade_idx].light_projection =
-                light_proj.to_cols_array();
-            self.csm_renderer.uniforms.cascades[cascade_idx].light_view_proj =
-                light_view_proj.to_cols_array_2d();
-            self.csm_renderer.uniforms.cascades[cascade_idx].near_distance = near_d;
-            self.csm_renderer.uniforms.cascades[cascade_idx].far_distance = far_d;
-            self.csm_renderer.uniforms.cascades[cascade_idx].texel_size = texel_size;
-            self.csm_renderer.uniforms.cascades[cascade_idx]._padding = 0.0;
+            csm.uniforms.cascades[cascade_idx].light_projection = light_proj.to_cols_array();
+            csm.uniforms.cascades[cascade_idx].light_view_proj = light_view_proj.to_cols_array_2d();
+            csm.uniforms.cascades[cascade_idx].near_distance = near_d;
+            csm.uniforms.cascades[cascade_idx].far_distance = far_d;
+            csm.uniforms.cascades[cascade_idx].texel_size = texel_size;
+            csm.uniforms.cascades[cascade_idx]._padding = 0.0;
         }
-        self.csm_renderer.upload_uniforms(&self.queue);
+        csm.upload_uniforms(&self.queue);
 
         const SHADOW_GRID_RES: u32 = 1024;
         // `dem_grid` is the visible mesh's grid for every mesh mode. Screen
@@ -200,15 +198,14 @@ impl TerrainScene {
         };
 
         for cascade_idx in 0..cascade_count {
-            let cascade = &self.csm_renderer.uniforms.cascades[cascade_idx as usize];
+            let cascade = &csm.uniforms.cascades[cascade_idx as usize];
             let stored_light_view_proj = cascade.light_view_proj;
             let shadow_uniforms = ShadowPassUniforms {
                 // The depth geometry is centred on zero in shader code now;
                 // no frame translation belongs on the projection.
                 light_view_proj: stored_light_view_proj,
                 terrain_params: [terrain_spacing, height_exag, height_min, height_max],
-                // x/y are the caster grid, z is the second dimension (the DEM
-                // is not square), w is the vertical axis flag.
+                // x/z carry the grid width and height, y selects Y-up.
                 grid_params: [
                     grid_size.0 as f32,
                     if y_up { 1.0 } else { 0.0 },
@@ -217,6 +214,19 @@ impl TerrainScene {
                 ],
                 height_curve,
             };
+            if cascade_idx == 0 {
+                // All cascades draw the same geometry. Hash the exact inputs used
+                // by the depth pass, including LUT contents across texture uploads.
+                let lut = height_curve_lut.filter(|_| height_curve[0] == 3.0).unwrap_or_default();
+                self.shadow_caster_key = media::stable_words_hash(
+                    shadow_uniforms.terrain_params.into_iter()
+                        .chain(shadow_uniforms.grid_params)
+                        .chain(shadow_uniforms.height_curve)
+                        .chain(lut.iter().copied())
+                        .map(|value| u64::from(value.to_bits()))
+                        .chain(self.concordia_geometry_signature.iter().flatten().copied().map(u64::from)),
+                );
+            }
             let shadow_uniform_buffer = tracked_create_buffer_init(
                 self.device.as_ref(),
                 &wgpu::util::BufferInitDescriptor {
@@ -257,7 +267,7 @@ impl TerrainScene {
                 label: Some(&format!("terrain.shadow.cascade_{}.pass", cascade_idx)),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.csm_renderer.shadow_map_views[cascade_idx as usize],
+                    view: &csm.shadow_map_views[cascade_idx as usize],
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
