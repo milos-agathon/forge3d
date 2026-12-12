@@ -1,5 +1,5 @@
-use crate::core::gpu_types::{QueueUpload as _, RenderPassExt as _, DeviceSetup as _};
 use super::*;
+use crate::core::gpu_types::RenderPassExt as _;
 use crate::core::{color_composite::LinearPremultiplied, overlays::OverlayRenderer};
 use numpy::PyUntypedArrayMethods;
 
@@ -125,13 +125,16 @@ pub(super) fn prepare(
             RgbaInput::Byte(rgba) if !linear_light => upload_image(target, rgba.as_slice()?, 4)?,
             source => {
                 let premultiplied: Vec<_> = match source {
-                    RgbaInput::Float(pixels) => crate::util::map_collect(pixels.chunks_exact(4), |p| {
-                        LinearPremultiplied([p[0], p[1], p[2], p[3]]).rgba16f_bits()
-                    }),
-                    RgbaInput::Byte(rgba) => crate::util::map_collect(
-                        rgba.as_slice()?.chunks_exact(4),
-                        |p| LinearPremultiplied::from_srgb8(p).rgba16f_bits(),
-                    ),
+                    RgbaInput::Float(pixels) => {
+                        crate::util::map_collect(pixels.chunks_exact(4), |p| {
+                            LinearPremultiplied([p[0], p[1], p[2], p[3]]).rgba16f_bits()
+                        })
+                    }
+                    RgbaInput::Byte(rgba) => {
+                        crate::util::map_collect(rgba.as_slice()?.chunks_exact(4), |p| {
+                            LinearPremultiplied::from_srgb8(p).rgba16f_bits()
+                        })
+                    }
                 };
                 upload_image(target, bytemuck::cast_slice(&premultiplied), 8)?
             }
@@ -187,9 +190,14 @@ fn upload(
     data: &[u8],
     bytes: u32,
 ) -> Result<TrackedTexture> {
-    let texture =
-        scene.device.tracked_sampled_upload("concordia.cartography.input", [width, height], format)?;
-    scene.queue.write_image_2d(&texture, data, width * bytes, width, height);
+    let texture = scene.device.tracked_sampled_upload(
+        "concordia.cartography.input",
+        [width, height],
+        format,
+    )?;
+    scene
+        .queue
+        .write_image_2d(&texture, data, width * bytes, width, height);
     Ok(texture)
 }
 

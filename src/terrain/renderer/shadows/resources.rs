@@ -1,7 +1,7 @@
-use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _, labeled_encoder};
-use crate::core::gpu_types::descriptor::single_mip_array_view;
 use super::*;
-use crate::core::resource_tracker::StorageBufferUsage;
+use crate::core::gpu_types::descriptor::single_mip_array_view;
+use crate::core::gpu_types::{labeled_encoder, DeviceSetup as _, RenderPassExt as _};
+use crate::core::resource_tracker::tracked_create_buffer_init;
 
 impl TerrainScene {
     pub(in crate::terrain::renderer) fn create_noop_shadow(
@@ -9,7 +9,7 @@ impl TerrainScene {
         queue: &wgpu::Queue,
         shadow_bind_group_layout: &wgpu::BindGroupLayout,
     ) -> Result<NoopShadow> {
-        use crate::core::gpu_types::{descriptor, binding};
+        use crate::core::gpu_types::{binding, descriptor};
         use crate::core::shadow_mapping::{CsmCascadeData, CsmUniforms};
 
         // `CsmUniforms` stores `light_projection`/`light_view` as flat
@@ -46,40 +46,50 @@ impl TerrainScene {
             technique_params: [0.0; 4],
             technique_reserved: [0.0; 4],
             cascade_blend_range: 0.0,
-            _padding2: [0.0; 27],
+            terrain_span: 0.0,
+            _padding2: [0.0; 26],
         };
-        let csm_uniform_buffer = StorageBufferUsage::NO_COPY.initialize(
+        let csm_uniform_buffer = tracked_create_buffer_init(
             device,
-            "terrain.noop_shadow.csm_uniforms",
-            bytemuck::bytes_of(&csm_uniforms),
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("terrain.noop_shadow.csm_uniforms"),
+                contents: bytemuck::bytes_of(&csm_uniforms),
+                // Terrain reads storage, NEPHELE reads the same prefix as a uniform.
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::UNIFORM,
+            },
         )?;
 
         let shadow_maps_texture = device.tracked_sampled_target(
-            "terrain.noop_shadow.maps", [1, 1], wgpu::TextureFormat::Depth32Float,
+            "terrain.noop_shadow.maps",
+            [1, 1],
+            wgpu::TextureFormat::Depth32Float,
         )?;
         let shadow_clear_view = shadow_maps_texture.create_view(&descriptor::depth_layer(
-            "terrain.noop_shadow.maps.clear_view", 0,
+            "terrain.noop_shadow.maps.clear_view",
+            0,
         ));
 
         let mut encoder = labeled_encoder(device, "terrain.noop_shadow.clear_encoder");
         {
             let _clear_pass = encoder.depth_pass(
-                "terrain.noop_shadow.depth_clear", &shadow_clear_view,
+                "terrain.noop_shadow.depth_clear",
+                &shadow_clear_view,
                 wgpu::LoadOp::Clear(1.0),
             );
         }
         queue.submit(Some(encoder.finish()));
 
-        let shadow_maps_view = shadow_maps_texture.create_view(&descriptor::depth_array(
-            "terrain.noop_shadow.maps.view", 1,
-        ));
+        let shadow_maps_view = shadow_maps_texture
+            .create_view(&descriptor::depth_array("terrain.noop_shadow.maps.view", 1));
 
         let shadow_sampler =
             device.create_sampler(&descriptor::shadow_sampler("terrain.noop_shadow.sampler"));
 
         let moment_maps_format = wgpu::TextureFormat::Rgba16Float;
         let moment_maps_texture = device.tracked_sampled_texture(
-            "terrain.noop_shadow.moments", [1, 1], moment_maps_format,
+            "terrain.noop_shadow.moments",
+            [1, 1],
+            moment_maps_format,
         )?;
         debug_assert_eq!(moment_maps_format, wgpu::TextureFormat::Rgba16Float);
         let moment_maps_view = moment_maps_texture.create_view(&single_mip_array_view(
@@ -105,14 +115,17 @@ impl TerrainScene {
         debug_assert_eq!(entries.len(), 5);
 
         let bind_group = device.bind_group(
-            "terrain.noop_shadow.bind_group", shadow_bind_group_layout, &entries,
+            "terrain.noop_shadow.bind_group",
+            shadow_bind_group_layout,
+            &entries,
         );
 
         Ok(NoopShadow {
-            _csm_uniform_buffer: csm_uniform_buffer,
-            _shadow_maps_texture: shadow_maps_texture,
-            _shadow_maps_view: shadow_maps_view,
-            _shadow_sampler: shadow_sampler,
+            uniforms: csm_uniforms,
+            uniform_buffer: csm_uniform_buffer,
+            shadow_maps_texture: Arc::new(shadow_maps_texture),
+            shadow_maps_view,
+            shadow_sampler,
             _moment_maps_texture: moment_maps_texture,
             moment_maps_view,
             moment_sampler,

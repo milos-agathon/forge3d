@@ -266,7 +266,7 @@ def test_extreme_altitude_rejects_without_mutating_scene():
     [
         (np.zeros((4, 8), np.uint8), TypeError, "uint8 numpy array"),
         (np.zeros((4, 8, 3), np.float32), TypeError, "uint8 numpy array"),
-        (np.zeros((4, 6, 3), np.uint8), ValueError, "width == 2 \* height"),
+        (np.zeros((4, 6, 3), np.uint8), ValueError, r"width == 2 \* height"),
         (np.zeros((4, 8, 2), np.uint8), ValueError, "channels"),
     ],
 )
@@ -434,6 +434,82 @@ def test_fly_to_and_custom_descent_render_real_frames():
     assert first.to_numpy().shape == (192, 256, 4)
     assert scene.rendered_waypoint_count == 1
     assert scene.current_position == (RAINIER_LON, RAINIER_LAT, 10_000.0)
+
+
+@pytest.mark.offscreen
+@pytest.mark.parametrize("debug_mode", [31, 0], ids=["visibility", "shaded"])
+def test_globe_excludes_flat_shadows_and_cascade_overlay(monkeypatch, debug_mode):
+    """A requested flat CSM must leave both the globe and its diagnostics unshadowed."""
+    _require_orbis_acceptance()
+    from forge3d.terrain_params import make_terrain_params_config
+
+    def render(enabled, cascades):
+        # The renderer reads the cascade debug setting at construction time.
+        monkeypatch.setenv("FORGE3D_TERRAIN_SHADOW_DEBUG", "cascades" if cascades else "0")
+        config = make_terrain_params_config(
+            size_px=(256, 192),
+            render_scale=1.0,
+            terrain_span=1000.0,
+            msaa_samples=1,
+            z_scale=1.0,
+            exposure=1.0,
+            domain=(0.0, 5000.0),
+            debug_mode=debug_mode,
+        )
+        config.shadows.enabled = enabled
+        scene = f3d.GlobeScene(
+            RAINIER, RAINIER_LON, RAINIER_LAT, "Mount Rainier",
+            params=f3d.TerrainRenderParams(config),
+        )
+        # Each fly_to advances streaming by one bounded step. Compare only
+        # settled frames, after a whole step with no new height page uploads.
+        previous_updates = None
+        for _ in range(240):
+            frame = scene.fly_to(RAINIER_LON, RAINIER_LAT, 1_000.0)
+            stats = scene.streaming_stats()
+            required = stats["required_leaf_tiles"]
+            ready = (
+                stats["converged"]
+                and stats["loader_pending"] == stats["pending_ring_tiles"] == 0
+                and required > 0
+                and stats["loaded_ring_tiles"] == required
+                and stats["resident_fine_tiles"] >= required
+            )
+            if ready and previous_updates == stats["page_table_updates"]:
+                residency = (
+                    stats["effective_target_lod"],
+                    required,
+                    stats["resident_fine_tiles"],
+                    stats["resident_ancestor_tiles"],
+                )
+                return frame.to_numpy(), json.loads(f3d.render_execution_report()), residency
+            previous_updates = stats["page_table_updates"] if ready else None
+        pytest.fail(f"Rainier fine tiles did not settle ({enabled=}, {cascades=}): {stats}")
+
+    reference, disabled, reference_tiles = render(False, False)
+    normal, requested, normal_tiles = render(True, False)
+    cascade, diagnostic, cascade_tiles = render(True, True)
+    assert normal_tiles == cascade_tiles == reference_tiles
+    if debug_mode == 31:
+        # Only the small area outside the terrain may be non-white.
+        assert np.all(reference[..., :3] == 255, axis=2).mean() > 0.98
+    else:
+        _assert_orbis_ground_content(reference, "shadows disabled")
+    np.testing.assert_array_equal(normal, reference)
+    np.testing.assert_array_equal(cascade, reference)
+
+    for report, enabled in ((disabled, False), (requested, True), (diagnostic, True)):
+        shaders = report["engine"]["wgsl_module_hashes"]
+        assert "terrain_pbr_pom.clipmap.shader" in shaders
+        assert "terrain.shadow_depth.shader" not in shaders
+        assert "terrain.shadow" not in {entry["label"] for entry in report["passes"]}
+        fallbacks = [
+            item for item in report["degradations"] if item["name"] == "orbis_terrain_shadows"
+        ]
+        assert len(fallbacks) == int(enabled)
+        if enabled:
+            assert fallbacks[0]["kind"] == "rendering_fallback"
+            assert "ORBIS" in fallbacks[0]["consequence"]
 
 
 @pytest.mark.offscreen

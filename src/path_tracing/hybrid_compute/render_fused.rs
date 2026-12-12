@@ -37,10 +37,15 @@ use crate::path_tracing::lighting::{GpuAreaLight, GpuDirectionalLight};
 use crate::path_tracing::restir::{
     create_reservoir_buffer, create_restir_gbuffer, create_restir_gbuffer_pos, Reservoir,
 };
-use crate::splat::{bvh::Aabb, fusion::{FusedGpu, FusedScene, PagingPolicy, PagingStats}};
+use crate::splat::bvh::Aabb;
+use crate::splat::fusion::{FusedGpu, FusedScene, PagingPolicy, PagingStats, SplatColorMode};
 use crate::splat::num::f32_from_u32;
 use crate::viewer::viewer_types::SkyUniforms;
 use wgpu::{Buffer, BufferSlice, Device};
+
+/// `hit_kind` code of a splat hit (`FUSION_HIT_SPLAT` in
+/// unified_occlusion.wgsl, `HIT_SPLAT` in forge3d.splat).
+const HIT_KIND_SPLAT: u8 = 4;
 
 /// Terrain heightfield input of a fused render.
 #[derive(Clone, Debug, PartialEq)]
@@ -226,6 +231,9 @@ fn validate(desc: &FusedRenderDesc) -> Result<(), RenderError> {
             )),
         !(desc.exposure.is_finite() && desc.exposure > 0.0) =>
             fail("exposure must be finite and > 0".into()),
+    }
+    crate::splat::fusion::check_captured_exposure(desc.scene.params(), desc.exposure)?;
+    return_if! {
         !(desc.sun_azimuth_deg.is_finite() && desc.sun_elevation_deg.is_finite()) =>
             fail("sun azimuth/elevation must be finite".into()),
         !(desc.sun_intensity.is_finite() && desc.sun_intensity >= 0.0)
@@ -907,10 +915,17 @@ impl HybridPathTracer {
             crate::core::certificate::record_pass("hybrid_pt.fused_publish", 0.0, frames);
         }
 
+        // A splat shown fully as captured is unlit (zero lit albedo): it
+        // generates no sun candidate, so only the other hits must have one.
+        let params = desc.scene.params();
+        let unlit_splats = params.splat_color == SplatColorMode::Captured
+            && params.splat_captured_strength >= 1.0;
         let lit_scene = desc.sun_elevation_deg > 0.0
             && desc.sun_intensity > 0.0
             && desc.sun_color.iter().any(|c| *c > 0.0)
-            && hit_kind.iter().any(|kind| *kind != 0);
+            && hit_kind
+                .iter()
+                .any(|kind| *kind != 0 && !(unlit_splats && *kind == HIT_KIND_SPLAT));
         if desc.aovs && lit_scene && frames >= 2 && reservoir_valid_count == 0 {
             return Err(RenderError::Render(
                 "fused render ReSTIR reuse chain produced no valid reservoirs for a sun-lit \

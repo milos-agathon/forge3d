@@ -2,7 +2,7 @@
 
 No GPU objects are constructed. Function bodies and includes come from the
 current tree; substitutions only provide their original module/type context.
-Both values of the terrain/HZB boolean inputs are emitted.
+Both values of the terrain, HZB, overlay and categorical inputs are emitted.
 """
 from __future__ import annotations
 
@@ -40,11 +40,28 @@ def execute_builders(root: Path, balanced, assignment) -> dict[str, list[str]]:
     hzb = function('src/core/screen_space_effects/hzb.rs', 'linear_depth_source')
     taa = function('src/core/taa.rs', 'shared_geometry_source')
     point = function('src/vector/point/renderer/shared.rs', 'shared_depth_source')
-    overlay = function('src/core/overlays.rs', 'shared_depth_source')
+    overlay_path = 'src/core/overlays.rs'
+    overlay = '\n'.join(function(overlay_path, name) for name in ('shared_depth_source', 'overlay_shader_source'))
+    pipeline_path = 'src/terrain/renderer/pipeline_cache.rs'
+    forward_preprocess = '\n'.join(function(pipeline_path, name) for name in (
+        'preprocess_terrain_shader', 'preprocess_terrain_shader_with_orbis',
+    ))
+    forward_specialize = function(pipeline_path, 'specialize')
+    sdf_specializer_path = 'src/path_tracing/hybrid_compute/sdf_scene.rs'
+    sdf_registry = read('src/sdf/mod.rs')
+    sdf_type_start = sdf_registry.index('#[derive(Clone, Debug)]\npub struct SdfScene')
+    sdf_type_end = sdf_registry.index('#[cfg(test)]', sdf_type_start)
+    sdf_types = sdf_registry[sdf_type_start:sdf_type_end]
+    # Reuse the production specializer's six-primitive fixture. Its emitted
+    # scene exercises every primitive helper and the common CSG call graph.
+    sdf_fixture = function(sdf_specializer_path, 'all_six_primitives_generate_valid_wgsl')
+    sdf_fixture = sdf_fixture[sdf_fixture.index('{') + 1:sdf_fixture.index('validate_wgsl(&source);')]
+
     def constant(path, name):
         source=read(path)
         value=assignment(source,name,len(source))
-        if value is None: raise ValueError(f'missing builder constant {path}::{name}')
+        if value is None:
+            raise ValueError(f'missing builder constant {path}::{name}')
         return absolute_includes(value,path)
     def included(path):
         return 'include_str!(' + json.dumps((root / path).as_posix()) + ')'
@@ -53,9 +70,25 @@ def execute_builders(root: Path, balanced, assignment) -> dict[str, list[str]]:
     harness = '''#![allow(dead_code, unexpected_cfgs)]
 #[path = SHADER_SOURCES] mod shader_sources;
 #[path = INTERACTIVE] mod interactive;
+#[path = SDF_SPECIALIZER] mod sdf_scene;
+mod sdf {
+  #[path = SDF_PRIMITIVES] pub mod primitives;
+  #[path = SDF_OPERATIONS] pub mod operations;
+  pub use operations::{CsgOperation, CsgResult, CsgTree};
+  pub use primitives::SdfPrimitive;
+  SDF_TYPES
+}
+fn specialized_sdf_source() -> String {
+  use glam::Vec3;
+  use sdf::SdfSceneBuilder;
+  use sdf_scene::specialize;
+  SDF_FIXTURE
+  source
+}
 mod core {
   pub mod error {
     #[derive(Debug)] pub enum RenderError { Render(String) }
+    impl RenderError { pub fn render(message: String) -> Self { Self::Render(message) } }
     pub type RenderResult<T> = Result<T, RenderError>;
   }
   pub mod screen_space_effects {
@@ -79,6 +112,35 @@ mod core {
 mod point {
   use crate::core::error::RenderError;
   pub struct PointRenderer; impl PointRenderer { POINT_FUNCTION }
+}
+#[path = SHADOW_TYPES] mod shadow;
+mod terrain_forward {
+  use super::shadow::ShadowTechnique;
+  type Result<T> = anyhow::Result<T>;
+  mod wgpu { pub struct Device(pub bool); }
+  struct TerrainScene;
+  impl TerrainScene {
+    // The device only supplies its atlas capability to the production source assembly.
+    fn terrain_atlas_is_bindless(device: &wgpu::Device) -> bool { device.0 }
+    FORWARD_PREPROCESS
+  }
+  #[derive(PartialEq, Eq)]
+  enum ForwardShader { General, Local(Option<ShadowTechnique>) }
+  impl ForwardShader { FORWARD_SPECIALIZE }
+  pub fn sources() -> Vec<(String, String)> {
+    let mut sources = Vec::new();
+    for bindless in [false, true] {
+      let source = TerrainScene::preprocess_terrain_shader(&wgpu::Device(bindless), false);
+      sources.push((format!("terrain-forward-{bindless}-general"), ForwardShader::General.specialize(source.clone()).unwrap()));
+      use ShadowTechnique::*;
+      for filter in [None, Some(Hard), Some(PCF), Some(PCSS), Some(VSM), Some(EVSM), Some(MSM)] {
+        let label = filter.map_or("off".to_owned(), |f| format!("{f:?}"));
+        let local = ForwardShader::Local(filter).specialize(source.clone()).unwrap();
+        sources.push((format!("terrain-forward-{bindless}-{label}"), local));
+      }
+    }
+    sources
+  }
 }
 mod viewer_pbr {
   const TERRAIN_PBR_SHADER: &str = VIEWER_PBR;
@@ -104,7 +166,7 @@ fn main() {
     ("terrain-true", interactive::terrain_source(true).unwrap()),
     ("scatter", interactive::scatter_source().unwrap()),
     ("atmosphere", interactive::atmosphere_source().unwrap()),
-    ("height-ao", interactive::height_ao_source().unwrap()),
+    ("height-ao", shader_sources::concordia_height_ao().unwrap()),
     ("froxels", interactive::froxel_source().unwrap()),
     ("hzb-linear", core::screen_space_effects::hzb::linear_depth_source()),
     ("hzb-legacy", HZB.to_owned()),
@@ -114,76 +176,168 @@ fn main() {
     ("taa", core::taa::TaaRenderer::shared_geometry_source().unwrap()),
     ("points", point::PointRenderer::shared_depth_source().unwrap()),
     ("fog-legacy", FOG.to_owned()),
-    ("overlays", core::overlays::shared_depth_source().unwrap()),
-    ("overlays-legacy", OVERLAY.to_owned()),
   ];
   for (name, source) in records { std::fs::write(out.join(format!("{name}.wgsl")), source).unwrap(); }
+  for (name, source) in terrain_forward::sources() { std::fs::write(out.join(format!("{name}.wgsl")), source).unwrap(); }
   for (name, source) in viewer_pbr::sources() { std::fs::write(out.join(format!("{name}.wgsl")), source).unwrap(); }
+  for shared_depth in [false, true] {
+    for linear_light in [false, true] {
+      let source = core::overlays::overlay_shader_source(shared_depth, linear_light).unwrap();
+      std::fs::write(out.join(format!("overlays-{shared_depth}-{linear_light}.wgsl")), source).unwrap();
+    }
+  }
+  for (name, base) in [("plain", shader_sources::hybrid_kernel()), ("sdf", specialized_sdf_source())] {
+    for unlit in [false, true] {
+      let source = shader_sources::hybrid_categorical_terrain(base.clone(), unlit).unwrap();
+      std::fs::write(out.join(format!("terrain-class-{name}-{unlit}.wgsl")), source).unwrap();
+    }
+  }
 }
 '''
     substitutions = dict(SHADER_SOURCES=json.dumps((root/'src/shader_sources.rs').as_posix()),
                          INTERACTIVE=json.dumps((root/'src/terrain/renderer/interactive/shaders.rs').as_posix()),
+                         SHADOW_TYPES=json.dumps((root/'src/lighting/shadow.rs').as_posix()),
+                         FORWARD_PREPROCESS=forward_preprocess, FORWARD_SPECIALIZE=forward_specialize,
                          RECONSTRUCTION=reconstruction, HZB_FUNCTION=hzb, SSAO_FUNCTIONS=ssao,
                          FILTER_PREFIX=filter_prefix, TAA_FUNCTION=taa, POINT_FUNCTION=point, OVERLAY_FUNCTION=overlay,
                          GTAO=constant('src/core/screen_space_effects.rs','GTAO_SHADER_SRC'),
                          HZB=constant('src/core/screen_space_effects/hzb.rs','HZB_BUILD_SOURCE'),
                          TAA=constant('src/core/taa.rs','TAA_SHADER_SRC'), FOG=included('src/shaders/volumetric.wgsl'),
-                         OVERLAY=included('src/shaders/overlays.wgsl'),
+                         SDF_SPECIALIZER=json.dumps((root/sdf_specializer_path).as_posix()),
+                         SDF_PRIMITIVES=json.dumps((root/'src/sdf/primitives.rs').as_posix()),
+                         SDF_OPERATIONS=json.dumps((root/'src/sdf/operations.rs').as_posix()),
+                         SDF_TYPES=sdf_types, SDF_FIXTURE=sdf_fixture,
                          VIEWER_PBR=constant('src/viewer/terrain/shader_pbr.rs','TERRAIN_PBR_SHADER'),
                          VIEWER_SMOOTH_LINE=constant('src/viewer/terrain/shader_pbr.rs','SMOOTH_NORMALS_LINE'),
                          VIEWER_RIDGE_LINE=constant('src/viewer/terrain/shader_pbr.rs','RIDGE_GAIN_LINE'),
                          VIEWER_FUNCTIONS='\n'.join(function('src/viewer/terrain/shader_pbr.rs', name)
                                                    for name in ('env_flag', 'env_ridge_gain', 'terrain_pbr_shader_source', 'apply_switches')))
     harness = re.sub(r'\b('+'|'.join(substitutions)+r')\b', lambda m: substitutions[m[0]], harness)
-    # Match the repository's already selected anyhow dependency exactly.
+    # The isolated executable uses the same versions as the renderer.
     lock = read('Cargo.lock')
-    version = re.search(r'\[\[package\]\]\nname = "anyhow"\nversion = "([^"]+)"', lock)[1]
+    versions = {name: re.search(r'\[\[package\]\]\nname = "' + name + r'"\nversion = "([^"]+)"', lock)[1]
+                for name in ('anyhow', 'glam', 'bytemuck')}
     with tempfile.TemporaryDirectory(prefix='nephele-builders-') as directory:
         temporary = Path(directory)
         (temporary/'src').mkdir()
         (temporary/'src/main.rs').write_text(harness, encoding='utf-8')
-        (temporary/'Cargo.toml').write_text('[package]\nname="nephele_builder_sources"\nversion="0.0.0"\nedition="2021"\n[dependencies]\nanyhow="='+version+'"\n', encoding='utf-8')
+        manifest = '[package]\nname="nephele_builder_sources"\nversion="0.0.0"\nedition="2021"\n[dependencies]\n'
+        manifest += ''.join(f'{name} = "={versions[name]}"\n' for name in ('anyhow', 'glam'))
+        manifest += f'bytemuck = {{ version = "={versions["bytemuck"]}", features = ["derive"] }}\n'
+        (temporary/'Cargo.toml').write_text(manifest, encoding='utf-8')
         completed = subprocess.run(['cargo','run','--offline','--quiet','--manifest-path',str(temporary/'Cargo.toml'),'--',str(temporary)], cwd=temporary, capture_output=True, text=True)
         if completed.returncode:
             raise ValueError('pure Rust shader builders failed: '+completed.stderr)
         sources={p.stem:p.read_text(encoding='utf-8') for p in temporary.glob('*.wgsl')}
     return {name:[sources[k] for k in keys] for name,keys in {
         'terrain_source': ['terrain-false','terrain-true'],
+        'forward_terrain_source': [f'terrain-forward-{atlas}-{variant}' for atlas in ('false', 'true')
+                                   for variant in ('general', 'off', 'Hard', 'PCF', 'PCSS', 'VSM', 'EVSM', 'MSM')],
         'scatter_source':['scatter'],
-        'atmosphere_source':['atmosphere'], 'height_ao_source':['height-ao'],
+        'atmosphere_source':['atmosphere'], 'concordia_height_ao':['height-ao'],
         'shared_contacts_source':['contacts'], 'concordia_gtao_source':['gtao'],
         'shared_geometry_source':['taa'], 'shared_depth_source':['points'],
         'hzb_sources':['hzb-linear','hzb-legacy'], 'filter_source':['ao-filter'],
         'fog_sources':['froxels','fog-legacy'],
-        'overlay_sources':['overlays','overlays-legacy'],
+        'overlay_sources': ['overlays-true-false', 'overlays-false-false'],
+        'overlay_shader_source': [f'overlays-{depth}-{linear}' for depth in ('false', 'true')
+                                  for linear in ('false', 'true')],
+        'hybrid_categorical_terrain': [f'terrain-class-{base}-{unlit}' for base in ('plain', 'sdf')
+                                       for unlit in ('false', 'true')],
         'terrain_pbr_shader_source': ['viewer-pbr-live', 'viewer-pbr-false-default',
                                       'viewer-pbr-true-default', 'viewer-pbr-false-disabled',
                                       'viewer-pbr-true-disabled'],
     }.items()}
 
 
-def builder_variants(expr, path, text, before, assignment, sources):
+def _traced_categorical_source(text, before, assignment, balanced, split_args) -> bool:
+    """Bind the executed categorical factory to its production tuple consumer."""
+    inner_start = text.rfind("fn render_terrain_reference_inner(", 0, before)
+    dispatch_start = text.rfind("let categorical_dispatch", 0, before)
+    if inner_start < 0 or dispatch_start < inner_start:
+        return False
+
+    def compact(value):
+        return re.sub(r"\s+", "", value or "")
+
+    consumer = text[dispatch_start:before]
+    closure = "letcategorical_dispatch=categorical.zip(categorical_resources.as_ref()).map(|((_,source),resources)|{"
+    constructor = 'create_labeled_shader_module(device,"hybrid-pt-terrain-categorical-kernel",source)'
+    if not compact(consumer).startswith(closure) or re.search(r"\bsource\s*=", consumer):
+        return False
+    call = re.match(r"create_labeled_shader_module\s*\(", text[before:])
+    if not call:
+        return False
+    _, end = balanced(text, before + call.end() - 1)
+    if compact(text[before:end]) != constructor:
+        return False
+
+    categorical_callers = []
+    for caller in re.finditer(r"\.render_terrain_reference_inner\s*\(", text):
+        args, _ = balanced(text, caller.end() - 1)
+        fields = split_args(args)
+        if len(fields) != 4:
+            return False
+        optional = compact(fields[-1])
+        if optional == "Some((albedo,&categorical_source))":
+            categorical_callers.append(caller.start())
+        elif optional != "None":
+            return False
+
+    if len(categorical_callers) != 1:
+        return False
+    caller = categorical_callers[0]
+    start = text.rfind("fn render_terrain_reference_categorical(", 0, caller)
+    if start < 0 or text.rfind("fn ", 0, caller) != start:
+        return False
+    body = text[start:caller]
+    return (
+        compact(assignment(body, "source", len(body))) ==
+        "match&desc.sdf_scene{Some(scene)=>super::sdf_scene::specialize(scene)?,"
+        "None=>crate::shader_sources::hybrid_kernel(),}"
+        and compact(assignment(body, "categorical_source", len(body))) ==
+        "crate::shader_sources::hybrid_categorical_terrain(source.clone(),albedo.unlit)?"
+    )
+
+
+def builder_variants(expr, path, text, before, assignment, sources, balanced, split_args):
     """Resolve pure factories and their executed structural source variants."""
     bare=expr.strip().lstrip('&').strip()
+    if (bare == 'source'
+            and path.as_posix().endswith('/src/path_tracing/hybrid_compute/render_terrain.rs')
+            and _traced_categorical_source(text, before, assignment, balanced, split_args)):
+        return sources['hybrid_categorical_terrain']
     if re.fullmatch(r'[A-Za-z_]\w*',bare):
         value=assignment(text,bare,before)
-        if value is not None: bare=value.strip()
-    factory=re.fullmatch(r'(?:[A-Za-z_]\w*::)*(terrain_source|scatter_source|atmosphere_source|height_ao_source|shared_contacts_source|concordia_gtao_source|shared_geometry_source|shared_depth_source|terrain_pbr_shader_source)\s*\((.*)\)\s*\??',bare,re.S)
+        if value is not None:
+            bare = value.strip()
+    if (path.as_posix().endswith('/src/terrain/renderer/pipeline_cache.rs')
+            and re.fullmatch(
+                r'forward_shader\.specialize\(\s*Self::preprocess_terrain_shader\(device,\s*false\)\s*\)\s*\?',
+                bare,
+            )):
+        return sources['forward_terrain_source']
+    if (path.as_posix().endswith('/src/core/overlays.rs')
+            and re.fullmatch(r'overlay_shader_source\s*\(\s*shared_depth\s*,\s*linear_light\s*\)\s*\?', bare)):
+        return sources['overlay_shader_source']
+    factory=re.fullmatch(r'(?:[A-Za-z_]\w*::)*(terrain_source|scatter_source|atmosphere_source|concordia_height_ao|shared_contacts_source|concordia_gtao_source|shared_geometry_source|shared_depth_source|terrain_pbr_shader_source)\s*\((.*)\)\s*\??',bare,re.S)
     if factory:
         owners = {
             'terrain_source':'src/terrain/renderer/pipeline_cache.rs',
             'scatter_source':'src/render/mesh_instanced.rs',
             'atmosphere_source':'src/terrain/renderer/interactive.rs',
-            'height_ao_source':'src/terrain/renderer/interactive.rs',
+            'concordia_height_ao':'src/terrain/renderer/interactive.rs',
             'shared_contacts_source':'src/core/screen_space_effects/ssao/constructor.rs',
             'concordia_gtao_source':'src/core/screen_space_effects/ssao/constructor.rs',
             'shared_geometry_source':'src/core/taa.rs',
             'shared_depth_source':'src/vector/point/renderer/shared.rs',
             'terrain_pbr_shader_source':'src/viewer/terrain/scene/pbr_compute.rs',
         }
-        if not path.as_posix().endswith('/'+owners[factory[1]]): return []
+        if not path.as_posix().endswith('/' + owners[factory[1]]):
+            return []
         # Only terrain_source accepts an input, and both boolean values run.
-        if factory[1]!='terrain_source' and factory[2].strip(): return []
+        if factory[1] != 'terrain_source' and factory[2].strip():
+            return []
         return sources[factory[1]]
     if path.as_posix().endswith('/src/core/screen_space_effects/hzb.rs') and re.fullmatch(r'if\s+linear\s*\{\s*linear_depth_source\(\)\s*\}\s*else\s*\{\s*HZB_BUILD_SOURCE\.to_owned\(\)\s*\}',bare,re.S):
         return sources['hzb_sources']

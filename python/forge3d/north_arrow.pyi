@@ -1,0 +1,39 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import numpy as np
+
+
+@dataclass
+class NorthArrowConfig:
+    style: Literal["arrow", "compass", "simple"] = ...
+    size: int = ...
+    rotation_deg: float = ...
+    color: tuple[int, int, int, int] = ...
+    background: tuple[int, int, int, int] = ...
+    show_n_label: bool = ...
+    font_size: int = ...
+    border_width: int = ...
+    border_color: tuple[int, int, int, int] = ...
+
+
+class NorthArrow:
+    config: NorthArrowConfig
+
+    def __init__(self, config: NorthArrowConfig | None = ...) -> None: ...
+
+    def render(
+        self,
+        *,
+        certificate: bool | str = ...,
+        cache: str | None = ...,
+    ) -> np.ndarray[Any, Any]: ...
+
+    def render_geometry(
+        self,
+        *,
+        cache: str | os.PathLike[str] | None = ...,
+    ) -> tuple[np.ndarray[Any, Any], str | None, tuple[int, int] | None]: ...

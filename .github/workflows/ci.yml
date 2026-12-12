@@ -361,6 +361,7 @@ jobs:
               - 'tests/test_splat_fusion_occlusion.py'
               - 'tests/test_splat_fusion_occlusion.rs'
               - 'tests/test_splat_api.py'
+              - 'tests/test_splat_colour_encoding.py'
               - 'tests/fixtures/splat_fusion/**'
               - 'tests/golden/splat_fusion/**'
               - 'tests/data/prometheus/**'
@@ -1401,6 +1402,15 @@ jobs:
           python scripts/terrain_ci_probe.py --mode terrain --require-nvidia-vulkan --json "$env:FORGE3D_EXPECTED_ADAPTER_PROBE"
           exit $LASTEXITCODE
 
+      - name: Run approved physical-only Python render cases
+        shell: pwsh
+        env:
+          WGPU_BACKENDS: vulkan
+        run: |
+          $dir = Join-Path $env:FORGE3D_VISUAL_ARTIFACT_DIR "required-physical-python"
+          python -m scripts.ci_required_nvidia_python --artifact-dir "$dir"
+          exit $LASTEXITCODE
+
       # Run before the visual-golden catalog: SUTURA remains executable even
       # when an independently governed pixel golden or certificate is stale.
       - name: Run SUTURA MapScene integrity gate
@@ -1644,7 +1654,7 @@ jobs:
           cargo test --release --features $fusionFeatures --test test_splat_fusion_occlusion -- --test-threads=1 --nocapture *>&1 | Tee-Object -FilePath (Join-Path $fusionDir 'rust-occlusion.log')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $junit = Join-Path $fusionDir 'junit.xml'
-          python -m pytest tests/test_splat_fusion_occlusion.py tests/test_splat_api.py -v --tb=short --capture=tee-sys --junitxml="$junit"
+          python -m pytest tests/test_splat_fusion_occlusion.py tests/test_splat_api.py tests/test_splat_colour_encoding.py -v --tb=short --capture=tee-sys --junitxml="$junit"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/assert_junit_zero_skips.py "$junit"
           exit $LASTEXITCODE
@@ -2136,6 +2146,7 @@ jobs:
           New-Item -ItemType Directory -Force $hdriDir | Out-Null
           python -c "from pathlib import Path; from tests.test_terrain_viewer_pbr import write_asymmetric_test_hdr; write_asymmetric_test_hdr(Path('assets/hdri/brown_photostudio_02_4k.hdr'))"
           $tests = @(
+            'tests/test_shadow_techniques.py::test_deterministic_dx12_shadow_reactivation',
             'tests/test_shadow_techniques.py::TestEvsmExposureParity::test_evsm_is_not_black',
             'tests/test_shadow_techniques.py::TestEvsmExposureParity::test_evsm_banding_is_bounded_in_raw_visibility',
             'tests/test_picking_ipc.py',

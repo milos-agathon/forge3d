@@ -216,3 +216,96 @@ def _terrain_rendering_available_inprocess() -> bool:
         return False
     finally:
         hdr_path.unlink(missing_ok=True)
+
+
+def shadow_transition_scene(tmp_path: Path, shading_model="lambert_physical"):
+    """Small deterministic scene shared by shadow filter and media transitions."""
+    from forge3d.terrain_params import AovSettings
+
+    config = make_terrain_params_config(
+        size_px=(128, 96),
+        render_scale=1.0,
+        terrain_span=60.0,
+        msaa_samples=1,
+        z_scale=1.0,
+        exposure=1.0,
+        domain=(0.0, 20.0),
+        camera_mode="mesh:yup",
+        cam_phi_deg=90.0,
+        cam_theta_deg=28.0,
+        cam_radius=60.0,
+        cam_target=(0.0, 4.0, 0.0),
+        clip=(0.1, 150.0),
+        light_azimuth_deg=45.0,
+        light_elevation_deg=45.0,
+        sun_intensity=4.0,
+        terrain_shading_model=shading_model,
+        albedo_mode="material",
+        colormap_strength=0.0,
+        aov=AovSettings(enabled=True, transmittance=True, in_scatter=True),
+    )
+    renderer = f3d.TerrainRenderer(f3d.Session(window=False))
+    material = f3d.MaterialSet.custom((0.8, 0.8, 0.8), 0.0, 1.0, normal_strength=0.0)
+    hdr = tmp_path / "sky.hdr"
+    hdr.write_bytes(
+        b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x80\x80\x81"
+    )
+    ibl = f3d.IBL.from_hdr(str(hdr), intensity=0.15)
+    return config, renderer, material, ibl
+
+
+def check_dx12_shadow_reactivation(tmp_path: Path):
+    """Run in a fresh DX12 process without probing any other terrain pipeline."""
+    import json
+    from dataclasses import replace
+
+    import pytest
+
+    probe = f3d.device_probe("dx12")
+    print(probe, flush=True)
+    if not _adapter_is_terrain_safe(probe) or probe.get("software_fallback"):
+        raise SystemExit(77)
+    assert probe["backend"].lower() == "dx12"
+
+    config, renderer, material, ibl = shadow_transition_scene(tmp_path, "stylized")
+    dem = np.zeros((64, 64), dtype=np.float32)
+    dem[:, ::8] = 11.0
+    dem[::8, :] = 11.0
+
+    def draw(technique, enabled=True):
+        config.shadows = replace(
+            config.shadows,
+            enabled=enabled,
+            technique=technique,
+            resolution=1024,
+            cascades=1,
+        )
+        frame = renderer.render_terrain_pbr_pom(
+            material, ibl, f3d.TerrainRenderParams(config), dem
+        )
+        report = json.loads(f3d.render_execution_report())
+        modules = report["engine"]["wgsl_module_hashes"]
+        assert ("terrain.shadow_depth.shader" in modules) == enabled
+        variant = technique.lower() if enabled else "unshadowed"
+        assert {k for k in modules if k.startswith("terrain_pbr_pom.")} == {
+            f"terrain_pbr_pom.local_{variant}.shader"
+        }
+        return frame.to_numpy().copy()
+
+    pcf = draw("PCF")
+    disabled = draw("HARD", enabled=False)
+    first = draw("HARD")
+    assert np.any(first != pcf)
+    assert np.any(first != disabled)
+    np.testing.assert_array_equal(draw("HARD"), first)
+    np.testing.assert_array_equal(draw("PCF"), pcf)
+
+    # Bypass the dataclass check to exercise native validation as well.
+    for unsupported in ("CSM", "UNKNOWN"):
+        config.shadows.technique = unsupported
+        with pytest.raises(
+            (ValueError, RuntimeError), match="Unsupported .*shadow technique"
+        ):
+            renderer.render_terrain_pbr_pom(
+                material, ibl, f3d.TerrainRenderParams(config), dem
+            )

@@ -550,7 +550,13 @@ def test_terrain_display_roundtrip_uses_exact_iec_srgb_transfer() -> None:
         ROOT / "src" / "terrain" / "renderer" / "upload.rs"
     ).read_text(encoding="utf-8")
     assert "params.output_srgb_eotf" in upload
-    assert "decoded.sky.enabled && decoded.sky.model == 3" in upload
+    # AETHER (model 3) and the HDRI sky (model 4) both blit linear radiance,
+    # so either one forces the exact IEC sRGB transfer on the terrain.
+    assert "let linear_sky = decoded.sky.enabled" in upload
+    assert (
+        "&& (decoded.sky.model == 3 || decoded.sky.model == super::atmosphere::SKY_MODEL_HDRI);"
+    ) in upload
+    assert "if params.output_srgb_eotf || linear_sky {" in upload
     shader = (ROOT / "src" / "shaders" / "terrain_pbr_pom.wgsl").read_text(
         encoding="utf-8"
     )

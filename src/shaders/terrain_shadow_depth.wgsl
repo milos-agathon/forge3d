@@ -107,8 +107,11 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32) -> VertexOutput {
     let z_scale = u_shadow.terrain_params.y;
     let height_min = u_shadow.terrain_params.z;
     let height_max = u_shadow.terrain_params.w;
-    var grid_res = vec2<u32>(u32(u_shadow.grid_params.x));
-    if (u_shadow.grid_params.x == 0.0) {
+    // x/y are the caster grid the terrain renderer passes (the visible mesh's
+    // own grid in every mesh mode); z carries the second dimension so a
+    // non-square DEM keeps its aspect. A zero grid falls back to the texture.
+    var grid_res = vec2<u32>(u32(u_shadow.grid_params.x), u32(u_shadow.grid_params.z));
+    if (grid_res.x < 2u || grid_res.y < 2u) {
         grid_res = max(textureDimensions(height_tex, 0), vec2<u32>(2u));
     }
     
@@ -125,19 +128,23 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32) -> VertexOutput {
     let quad_x = quad_idx % quads_per_row;
     let quad_y = quad_idx / quads_per_row;
     
-    // Vertex offsets for the two triangles in a quad
-    // Triangle 0: (0,0), (1,0), (0,1)
-    // Triangle 1: (1,0), (1,1), (0,1)
+    // Vertex offsets for the two triangles in a quad.
+    // This triangulation must match the visible mesh in
+    // terrain_pbr_pom.wgsl exactly: (0,0),(1,0),(1,1) and (0,0),(1,1),(0,1).
+    // The mesh and the caster previously split each cell along *opposite*
+    // diagonals, so on a saddle cell the caster sat at the far corner's height
+    // while the drawn surface was at the near corner's — up to the full relief
+    // of false occlusion.
     var dx: u32;
     var dy: u32;
     if (tri_in_quad == 0u) {
-        // First triangle
+        // First triangle: (0,0), (1,0), (1,1)
         if (vertex_in_tri == 0u) { dx = 0u; dy = 0u; }
         else if (vertex_in_tri == 1u) { dx = 1u; dy = 0u; }
-        else { dx = 0u; dy = 1u; }
+        else { dx = 1u; dy = 1u; }
     } else {
-        // Second triangle
-        if (vertex_in_tri == 0u) { dx = 1u; dy = 0u; }
+        // Second triangle: (0,0), (1,1), (0,1)
+        if (vertex_in_tri == 0u) { dx = 0u; dy = 0u; }
         else if (vertex_in_tri == 1u) { dx = 1u; dy = 1u; }
         else { dx = 0u; dy = 1u; }
     }
@@ -157,11 +164,16 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32) -> VertexOutput {
     let world_xy = (uv - vec2<f32>(0.5)) * terrain_span;
     let height_range = max(height_max - height_min, 1e-6);
     let height_normalized = clamp(det_div(h_raw - height_min, height_range), 0.0, 1.0);
-    let height_curved = apply_height_curve(height_normalized);
-    let world_z = height_curved * z_scale;
+    let height_curved = det_barrier(apply_height_curve(height_normalized));
+    // The shadow slab lives in *metre relief*, centred on zero — never the
+    // 1-metre z_scale compression: a sun ray exits a z_scale-thick slab after
+    // a few metres of horizontal travel, so nothing could ever occlude
+    // anything and shadows silently never appeared. The fragment's
+    // normalize_for_shadow reconstructs the identical formula.
+    let world_z = det_barrier((height_curved - 0.5) * height_range) * z_scale;
     let world_height = det_mix(height_min, height_max, height_curved) * z_scale;
     let world_pos = select(
-        vec3<f32>(world_xy, world_z),
+        vec3<f32>(world_xy.x, world_xy.y, world_z),
         vec3<f32>(world_xy.x, world_height, world_xy.y),
         u_shadow.grid_params.y != 0.0,
     );

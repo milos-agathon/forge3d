@@ -595,6 +595,12 @@ owner = "render-quality"
 expiry = "2027-01-17"
 
 [[unproven]]
+path = "src/shaders/sky_hdri.wgsl"
+reason = "sky_hdri.wgsl: equirect texture dimension and sampling relations are not yet modeled; the world-to-environment rows are proven against the terrain IBL lookup in atmosphere.rs unit tests and the cardinal-direction GPU fixture exercises the shipped path"
+owner = "render-quality"
+expiry = "2027-08-06"
+
+[[unproven]]
 path = "src/shaders/soft_light_radius.wgsl"
 reason = "soft_light_radius.wgsl: texture/resource dimension and sampling relations are not yet modeled"
 owner = "render-quality"

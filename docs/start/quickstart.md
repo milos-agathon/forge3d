@@ -76,23 +76,11 @@ with f3d.open_viewer_async(
     viewer.snapshot("mini-dem.png", width=1600, height=900)
 ```
 
-Use `fetch_dem()` when you want a larger sample dataset:
-
-```python
-import forge3d as f3d
-
-dem_path = f3d.fetch_dem("rainier")
-
-with f3d.open_viewer_async(terrain_path=dem_path, width=1440, height=900) as viewer:
-    viewer.set_z_scale(1.5)
-    viewer.set_orbit_camera(phi_deg=28, theta_deg=55, radius=48000, fov_deg=42)
-    viewer.set_sun(azimuth_deg=302, elevation_deg=24)
-    viewer.snapshot("rainier.png", width=1920, height=1080)
-```
+For a real elevation dataset, follow [Render Mount Rainier](https://github.com/milos-agathon/forge3d#render-mount-rainier).
 
 ## First overlay
 
-Raster overlays sit on the same viewer handle:
+Install `forge3d[datasets]` to download the Swiss elevation and land-cover data for this overlay.
 
 ```python
 import forge3d as f3d

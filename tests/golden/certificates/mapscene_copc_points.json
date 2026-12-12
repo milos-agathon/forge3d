@@ -154,7 +154,7 @@
   },
   "degradations": [],
   "engine": {
-    "git_sha": "fd2a491eb330",
+    "git_sha": "150eef8bbf24",
     "version": "1.53.0",
     "wgsl_module_hashes": {
       "ibl.precompute.shader.brdf": "1ae542caaac04a941c211ec924c0072a3110cbff03aff23e140ea9305ba8dc75",
@@ -162,7 +162,7 @@
       "ibl.precompute.shader.prefilter": "7e705dff6742aa1a9ad760a42561d01d66899e27408043c0e62f8c907f9d1694",
       "point_instanced.wgsl": "e8159414ae314a3988323cde19c5f4e0ebbc61f01dead822d25e3b386f438dfc",
       "terrain.shadow_depth.shader": "6648029f1bdab2554965f3c063ec4095aa61465db07159ddf62a5686c02b83e7",
-      "terrain_pbr_pom.shader": "4435e8b0733b27b9d540ea9a4ca84054f781b168feee989a7bf7b5b6a6573e3d",
+      "terrain_pbr_pom.shader": "ac3ed3e14280f21282c7e30ded30cbd63c19c19179f8353ae34dc6797479853e",
       "vf.Vector.OIT.Compose": "934b46d4b65e4911a49ba0b29b6c2deea2662d8eac1db0cab40a78677a88122d",
       "vf.Vector.PointEDL": "7072f56a0ae357ab08cd6b4fc1f82573b3abf01db331b205f82c0596c678f8de"
     }
@@ -170,52 +170,52 @@
   "passes": [
     {
       "draw_calls": 0,
-      "gpu_ms": 13.35807991027832,
+      "gpu_ms": 1.632256031036377,
       "label": "terrain.shadow"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.002047999994829297,
+      "gpu_ms": 0.0010239999974146485,
       "label": "terrain.material_vt"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.002047999994829297,
+      "gpu_ms": 0.0010239999974146485,
       "label": "terrain.height_ao"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.002047999994829297,
+      "gpu_ms": 0.0010239999974146485,
       "label": "terrain.sun_visibility"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.002047999994829297,
+      "gpu_ms": 0.0010239999974146485,
       "label": "terrain.sky"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 1.628159999847412,
+      "gpu_ms": 0.1884160041809082,
       "label": "terrain.main"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.0030720001086592674,
+      "gpu_ms": 0.0010239999974146485,
       "label": "terrain.resolve"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.049152,
+      "gpu_ms": 0.01024,
       "label": "vector.oit"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.019456,
+      "gpu_ms": 0.003072,
       "label": "vector.oit.compose"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.019456,
+      "gpu_ms": 0.003072,
       "label": "vector.edl"
     },
     {
@@ -228,7 +228,7 @@
   "signature": {
     "alg": "ed25519",
     "pubkey": "293714d07f70116c88cea0db72023726047d3de56cb4f3f6964305937952f46e",
-    "sig": "7e03225c747e89e4e86ad0234ed30640cb9cc15771c14e0a1e229ec551247a9e440f457b97dd33a9119cc1dec8a2cfcda162f85c88d32f7422a09008f5be120d",
+    "sig": "25993ba4cc4890d3269cccaf91e25ced5f509c04062366d10d7ab7b7ec1fc2969d42bcd6839159954b7aca4a231c49c134beb3584f080e7ff51bcd4766faa50c",
     "signed_fields": [
       "adapter",
       "allocations",

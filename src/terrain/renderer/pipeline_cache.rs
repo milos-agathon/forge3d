@@ -1,7 +1,7 @@
-use crate::core::gpu_types::DeviceSetup as _;
 use super::aov::AovPipelineKey;
 use super::*;
-use crate::core::gpu_types::descriptor;
+use crate::core::gpu_types::{descriptor, DeviceSetup as _};
+use crate::lighting::types::ShadowTechnique;
 use crate::terrain::renderer::core::TERRAIN_DEPTH_FORMAT;
 use wgpu::{BindGroupLayout, Device};
 
@@ -12,14 +12,21 @@ pub(super) fn needs_fxc_specialization(adapter: &wgpu::Adapter) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::terrain::renderer) enum ForwardShader {
     General,
-    LocalPcf,
+    Local(Option<ShadowTechnique>),
 }
 
 impl ForwardShader {
     pub(in crate::terrain::renderer) fn label(self) -> &'static str {
         match self {
             Self::General => "terrain_pbr_pom.shader",
-            Self::LocalPcf => "terrain_pbr_pom.local_pcf.shader",
+            Self::Local(None) => "terrain_pbr_pom.local_unshadowed.shader",
+            Self::Local(Some(ShadowTechnique::Hard)) => "terrain_pbr_pom.local_hard.shader",
+            Self::Local(Some(ShadowTechnique::PCF)) => "terrain_pbr_pom.local_pcf.shader",
+            Self::Local(Some(ShadowTechnique::PCSS)) => "terrain_pbr_pom.local_pcss.shader",
+            Self::Local(Some(ShadowTechnique::VSM)) => "terrain_pbr_pom.local_vsm.shader",
+            Self::Local(Some(ShadowTechnique::EVSM)) => "terrain_pbr_pom.local_evsm.shader",
+            Self::Local(Some(ShadowTechnique::MSM)) => "terrain_pbr_pom.local_msm.shader",
+            Self::Local(Some(ShadowTechnique::CSM)) => unreachable!("CSM is not a terrain filter"),
         }
     }
 
@@ -27,19 +34,35 @@ impl ForwardShader {
     // fragment. Specialize only facts established by the textures and uniforms
     // for this draw. All arithmetic and texture sampling come from the usual source.
     fn specialize(self, mut source: String) -> Result<String> {
-        if self == Self::LocalPcf {
+        if let Self::Local(technique) = self {
+            let dispatch;
+            let shadow = if let Some(filter) = technique {
+                dispatch = format!("let technique = {}u;", filter.as_u32());
+                ("let technique = csm_uniforms.technique;", dispatch.as_str())
+            } else {
+                (
+                    "return csm_uniforms.cascade_count != 0u && !orbis_globe_active();",
+                    "return false;",
+                )
+            };
             for (expression, constant) in [
                 ("height_pages.header.enabled", "0u"),
                 ("textureNumLevels(height_tex)", "1u"),
-                ("u_overlay.params3.w > ORBIS_GLOBE_FRAME_FLAG_OFFSET * 0.5", "false"),
+                (
+                    "u_overlay.params3.w > ORBIS_GLOBE_FRAME_FLAG_OFFSET * 0.5",
+                    "false",
+                ),
                 ("u_overlay.params7.y > 0.5", "false"),
                 // FXC otherwise traces streamed feedback writes into later fragment derivatives.
                 ("u_overlay.params7.w > 1.5", "false"),
                 ("water_reflection_uniforms.optics.x > 0.5", "false"),
                 ("u32(u_overlay.params1.y + 0.5)", "0u"),
                 ("terrain_vt_uniforms.config0.x > 0u", "false"),
-                ("let technique = csm_uniforms.technique;", "let technique = 1u;"),
-                ("density_raw > 0.0 && fog_uniforms.media_params.x < 0.5", "false"),
+                shadow,
+                (
+                    "density_raw > 0.0 && fog_uniforms.media_params.x < 0.5",
+                    "false",
+                ),
                 ("fog_uniforms.sky_params0.x > 0.5", "false"),
                 ("u_overlay.params4.x > 0.5", "false"),
                 ("reflection_probe_grid.grid_origin,", "vec4<f32>(0.0),"),
@@ -114,7 +137,9 @@ fn terrain_pipeline<'a>(
         fragment: Some(fragment),
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: Some(descriptor::depth_test(
-            TERRAIN_DEPTH_FORMAT, depth_write_enabled, depth_compare,
+            TERRAIN_DEPTH_FORMAT,
+            depth_write_enabled,
+            depth_compare,
         )),
         multisample: wgpu::MultisampleState {
             count: sample_count,
@@ -192,7 +217,9 @@ impl TerrainScene {
                     layout: Some(&pipeline_layout),
                     vertex: descriptor::vertex_stage(&shader, "vs_main", &[]),
                     fragment: Some(descriptor::fragment_stage(
-                        &shader, "fs_main", &[Some(wgpu::ColorTargetState::from(color_format))],
+                        &shader,
+                        "fs_main",
+                        &[Some(wgpu::ColorTargetState::from(color_format))],
                     )),
                     primitive: wgpu::PrimitiveState::default(),
                     depth_stencil,
@@ -295,11 +322,11 @@ impl TerrainScene {
     fn terrain_atlas_is_bindless(device: &wgpu::Device) -> bool {
         let bindless = super::virtual_texture::bindless_bc_supported(device);
         apply_if!(!bindless =>
-            crate::core::degradation::record_degradation(
-                "rendering_fallback",
-                "terrain_vt_bindless_atlas",
-                "adapter lacks descriptor indexing; using the single-atlas compatibility path",
-            ));
+        crate::core::degradation::record_degradation(
+            "rendering_fallback",
+            "terrain_vt_bindless_atlas",
+            "adapter lacks descriptor indexing; using the single-atlas compatibility path",
+        ));
         bindless
     }
 
@@ -319,6 +346,7 @@ impl TerrainScene {
     pub(in crate::terrain::renderer) fn forward_shader_for_draw(
         &self,
         params: &crate::terrain::render_params::TerrainRenderParams,
+        shadow_technique: Option<ShadowTechnique>,
         heightmap: &wgpu::Texture,
         overlay: &OverlayUniforms,
     ) -> ForwardShader {
@@ -334,12 +362,11 @@ impl TerrainScene {
             && overlay.params4[0] <= 0.5
             && !params.water_optics.physical
             && !decoded.vt.enabled
-            && self.shadow_technique == crate::lighting::types::ShadowTechnique::PCF.as_u32()
             && decoded.fog.density <= 0.0
             && !decoded.sky.enabled
             && !decoded.reflection_probes.enabled
         {
-            ForwardShader::LocalPcf
+            ForwardShader::Local(shadow_technique)
         } else {
             ForwardShader::General
         }
@@ -352,27 +379,43 @@ impl TerrainScene {
         sample_count: u32,
         geometry: ForwardGeometry,
     ) -> Result<wgpu::RenderPipeline> {
-        let source = Self::preprocess_terrain_shader(device, false);
-        let (source, shader_label, layout_label, pipeline_label) = match geometry {
-            ForwardGeometry::Grid(shader) => (
-                shader.specialize(source)?,
-                shader.label(),
-                "terrain_pbr_pom.pipeline_layout",
-                "terrain_pbr_pom.pipeline",
-            ),
-            ForwardGeometry::Clipmap => (
-                source,
-                "terrain_pbr_pom.clipmap.shader",
-                "terrain_pbr_pom.clipmap.pipeline_layout",
-                "terrain_pbr_pom.clipmap.pipeline",
-            ),
+        let (shader, layout_label, pipeline_label) = match geometry {
+            ForwardGeometry::Grid(forward_shader) => {
+                let shader_source =
+                    forward_shader.specialize(Self::preprocess_terrain_shader(device, false))?;
+                let shader = crate::core::shader_registry::create_labeled_shader_module(
+                    device,
+                    forward_shader.label(),
+                    &shader_source,
+                );
+                (
+                    shader,
+                    "terrain_pbr_pom.pipeline_layout",
+                    "terrain_pbr_pom.pipeline",
+                )
+            }
+            ForwardGeometry::Clipmap => {
+                let shader_source = Self::preprocess_terrain_shader(device, false);
+                let shader = crate::core::shader_registry::create_labeled_shader_module(
+                    device,
+                    "terrain_pbr_pom.clipmap.shader",
+                    &shader_source,
+                );
+                (
+                    shader,
+                    "terrain_pbr_pom.clipmap.pipeline_layout",
+                    "terrain_pbr_pom.clipmap.pipeline",
+                )
+            }
         };
-        let shader =
-            crate::core::shader_registry::create_labeled_shader_module(device, shader_label, &source);
         let layout =
             device.create_pipeline_layout(&descriptor::pipeline_layout(layout_label, &layouts));
         let buffers = clipmap_vertex_buffers();
-        let vertex = terrain_vertex(&shader, matches!(geometry, ForwardGeometry::Clipmap), &buffers);
+        let vertex = terrain_vertex(
+            &shader,
+            matches!(geometry, ForwardGeometry::Clipmap),
+            &buffers,
+        );
         crate::core::shader_registry::try_create_render_pipeline_scoped(
             device,
             &terrain_pipeline(
@@ -444,10 +487,14 @@ impl TerrainScene {
                         "terrain.visbuffer.write.pipeline",
                         &pipeline_layout,
                         descriptor::vertex_stage(
-                            &shader, "vs_clipmap_main", &clipmap_vertex_buffers(),
+                            &shader,
+                            "vs_clipmap_main",
+                            &clipmap_vertex_buffers(),
                         ),
                         descriptor::fragment_stage(
-                            &shader, "fs_visibility", &[Some(wgpu::TextureFormat::R32Uint.into())],
+                            &shader,
+                            "fs_visibility",
+                            &[Some(wgpu::TextureFormat::R32Uint.into())],
                         ),
                         1,
                         TerrainDepth::Write,
@@ -541,13 +588,19 @@ impl TerrainScene {
         );
         let layout = device.layout_for("nephele.media.tonemap.pipeline_layout", &bind_group_layout);
         let pipeline = descriptor::fullscreen_main(
-            device, "nephele.media.tonemap.pipeline",
-            &layout, &shader,
+            device,
+            "nephele.media.tonemap.pipeline",
+            &layout,
+            &shader,
             color_format,
         );
-        let hdr_sampler = device.create_sampler(&descriptor::labeled_sampler("nephele.media.tonemap.hdr_sampler"));
-        let lut_sampler =
-            device.linear_sampler("nephele.media.tonemap.lut_sampler", wgpu::FilterMode::Nearest);
+        let hdr_sampler = device.create_sampler(&descriptor::labeled_sampler(
+            "nephele.media.tonemap.hdr_sampler",
+        ));
+        let lut_sampler = device.linear_sampler(
+            "nephele.media.tonemap.lut_sampler",
+            wgpu::FilterMode::Nearest,
+        );
         (bind_group_layout, pipeline, hdr_sampler, lut_sampler)
     }
 
@@ -607,9 +660,10 @@ impl TerrainScene {
                 "categorical history requires terrain bind group 7"
             );
             shader_source = crate::shader_sources::with_terrain_categorical_history(shader_source)?;
-            Some(device.bind_group_layout("terrain.categorical_history", &[layout::uint_texture_2d(
-                0, wgpu::ShaderStages::FRAGMENT,
-            )]))
+            Some(device.bind_group_layout(
+                "terrain.categorical_history",
+                &[layout::uint_texture_2d(0, wgpu::ShaderStages::FRAGMENT)],
+            ))
         } else {
             None
         };
@@ -626,9 +680,8 @@ impl TerrainScene {
         } else {
             &layouts
         };
-        let pipeline_layout = device.pipeline_layout(
-            "terrain_pbr_pom.aov.pipeline_layout", layout_entries,
-        );
+        let pipeline_layout =
+            device.pipeline_layout("terrain_pbr_pom.aov.pipeline_layout", layout_entries);
 
         // M1: AOV pipeline with beauty plus only the requested auxiliary
         // targets. `None` preserves WGSL location numbering without allocating,
@@ -679,7 +732,10 @@ impl TerrainScene {
             &source,
         );
         let light = lock_resource(&self.light_buffer, "light buffer mutex poisoned")?;
-        let groups = with_extra_group(self.terrain_layouts(light.bind_group_layout()), frame_layout);
+        let groups = with_extra_group(
+            self.terrain_layouts(light.bind_group_layout()),
+            frame_layout,
+        );
         let layout = device.pipeline_layout("concordia.geometry.layout", &groups);
         let buffers = clipmap_vertex_buffers();
         let clipmap = is_clipmap_camera_mode(&params.camera_mode);
@@ -711,20 +767,46 @@ impl TerrainScene {
 
 #[cfg(test)]
 mod forward_shader_tests {
-    use super::ForwardShader;
+    use super::{ForwardShader, ShadowTechnique};
 
     #[test]
-    fn local_pcf_validates_for_both_material_atlases() {
-        for source in [crate::shader_sources::terrain(), crate::shader_sources::terrain_bindless()] {
-            assert_eq!(ForwardShader::General.specialize(source.clone()).unwrap(), source);
-            let local = ForwardShader::LocalPcf.specialize(source).unwrap();
-            let module = naga::front::wgsl::parse_str(&local).expect("local terrain WGSL");
-            naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::all(),
-            )
-            .validate(&module)
-            .expect("valid local terrain pipeline");
+    fn local_shadow_variants_validate_for_both_material_atlases() {
+        use ShadowTechnique::*;
+        for source in [
+            crate::shader_sources::terrain(),
+            crate::shader_sources::terrain_bindless(),
+        ] {
+            assert_eq!(
+                ForwardShader::General.specialize(source.clone()).unwrap(),
+                source
+            );
+            for filter in [
+                None,
+                Some(Hard),
+                Some(PCF),
+                Some(PCSS),
+                Some(VSM),
+                Some(EVSM),
+                Some(MSM),
+            ] {
+                let shader = ForwardShader::Local(filter);
+                let local = shader.specialize(source.clone()).unwrap();
+                if let Some(filter) = filter {
+                    assert!(local.contains(&format!("let technique = {}u;", filter.as_u32())));
+                    assert!(!local.contains("let technique = csm_uniforms.technique;"));
+                } else {
+                    assert!(!local.contains(
+                        "return csm_uniforms.cascade_count != 0u && !orbis_globe_active();"
+                    ));
+                }
+                let module = naga::front::wgsl::parse_str(&local).expect("local terrain WGSL");
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .validate(&module)
+                .expect("valid local terrain pipeline");
+            }
         }
     }
 }

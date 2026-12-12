@@ -1,12 +1,12 @@
-use crate::core::{error::OrError as _, gpu_types::draw_fullscreen};
-use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _, labeled_encoder};
-use crate::terrain::renderer::bind_groups::TerrainDrawBindings;
 use super::draw::RenderTargets;
 use super::*;
+use crate::core::gpu_types::{labeled_encoder, DeviceSetup as _, RenderPassExt as _};
 use crate::core::resource_tracker::{
-    tracked_uniform_buffer, tracked_texture_2d, tracked_create_texture, TrackedTexture,
+    tracked_create_texture, tracked_texture_2d, tracked_uniform_buffer, TrackedTexture,
 };
+use crate::core::{error::OrError as _, gpu_types::draw_fullscreen};
 use crate::terrain::render_params;
+use crate::terrain::renderer::bind_groups::TerrainDrawBindings;
 
 const TERRAIN_AOV_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const AOV_ALBEDO_BIT: u8 = 1 << 0;
@@ -289,15 +289,21 @@ pub(super) struct TerrainAovTargets {
 
 impl TerrainAovTargets {
     pub(super) fn required_albedo(&self) -> Result<&AovAttachmentTarget> {
-        self.albedo.as_ref().or_failure("offline AOV graph requires the albedo attachment")
+        self.albedo
+            .as_ref()
+            .or_failure("offline AOV graph requires the albedo attachment")
     }
 
     pub(super) fn required_normal(&self) -> Result<&AovAttachmentTarget> {
-        self.normal.as_ref().or_failure("offline AOV graph requires the normal attachment")
+        self.normal
+            .as_ref()
+            .or_failure("offline AOV graph requires the normal attachment")
     }
 
     pub(super) fn required_depth(&self) -> Result<&AovAttachmentTarget> {
-        self.depth.as_ref().or_failure("offline AOV graph requires the depth attachment")
+        self.depth
+            .as_ref()
+            .or_failure("offline AOV graph requires the depth attachment")
     }
 }
 
@@ -337,7 +343,8 @@ impl TerrainScene {
         let size = targets._depth_texture.size();
         let texture = self.device.as_ref().tracked_transfer_texture(
             "terrain.visibility.depth",
-            (size, wgpu::TextureDimension::D2), wgpu::TextureFormat::Depth32Float,
+            (size, wgpu::TextureDimension::D2),
+            wgpu::TextureFormat::Depth32Float,
         )?;
         encoder.copy_texture_to_texture(
             crate::core::gpu_types::descriptor::image_copy_aspect(
@@ -378,14 +385,8 @@ impl TerrainScene {
         use crate::core::gpu_types::extent_2d;
         let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
         apply_if!(sampleable => usage |= wgpu::TextureUsages::TEXTURE_BINDING);
-        let internal_texture = tracked_texture_2d(
-            self.device.as_ref(),
-            label,
-            width,
-            height,
-            format,
-            usage,
-        )?;
+        let internal_texture =
+            tracked_texture_2d(self.device.as_ref(), label, width, height, format, usage)?;
         let internal_view = internal_texture.default_view();
 
         let msaa_texture = option_if!(
@@ -403,9 +404,7 @@ impl TerrainScene {
                 },
             )?,
         );
-        let msaa_view = msaa_texture
-            .as_ref()
-            .map(|texture| texture.default_view());
+        let msaa_view = msaa_texture.as_ref().map(|texture| texture.default_view());
 
         Ok(AovAttachmentTarget {
             internal_texture,
@@ -426,9 +425,16 @@ impl TerrainScene {
     ) -> Result<TerrainAovTargets> {
         let attachment = |bit, label| {
             (output_mask & bit != 0)
-                .then(|| self.create_aov_attachment_target(
-                    label, width, height, sample_count, TERRAIN_AOV_FORMAT, true,
-                ))
+                .then(|| {
+                    self.create_aov_attachment_target(
+                        label,
+                        width,
+                        height,
+                        sample_count,
+                        TERRAIN_AOV_FORMAT,
+                        true,
+                    )
+                })
                 .transpose()
         };
         Ok(TerrainAovTargets {
@@ -439,9 +445,16 @@ impl TerrainScene {
             // accounting is owned by the `TrackedTexture` RAII wrapper (freed when
             // the owning `AovFrame` drops the texture).
             identity: identity_label
-                .map(|label| self.create_aov_attachment_target(
-                    label, width, height, 1, wgpu::TextureFormat::R32Uint, categorical_history,
-                ))
+                .map(|label| {
+                    self.create_aov_attachment_target(
+                        label,
+                        width,
+                        height,
+                        1,
+                        wgpu::TextureFormat::R32Uint,
+                        categorical_history,
+                    )
+                })
                 .transpose()?,
         })
     }
@@ -467,7 +480,8 @@ impl TerrainScene {
                 primary_depth_preinitialized,
             } => {
                 cached_pipeline = lock_scene_resource!(self, aov_pipeline)?;
-                let cached = cached_pipeline.as_ref()
+                let cached = cached_pipeline
+                    .as_ref()
                     .or_failure("terrain AOV pipeline not initialized")?;
                 (&cached.pipeline, history_view, primary_depth_preinitialized)
             }
@@ -477,11 +491,11 @@ impl TerrainScene {
         };
         let history_bind_group = history_view.map(|view| {
             self.device.bind_group(
-                "terrain.categorical_history", &pipeline.get_bind_group_layout(7),
+                "terrain.categorical_history",
+                &pipeline.get_bind_group_layout(7),
                 &[crate::core::gpu_types::binding::texture(0, view)],
             )
         });
-
 
         let light_buffer_guard = self.lock_light_buffer()?;
         let light_bind_group = light_buffer_guard
@@ -502,15 +516,22 @@ impl TerrainScene {
             )
         };
         // Zero is reserved for pixels where the terrain supplied no identity.
-        let identity = aov_targets.identity.as_ref().filter(|_| !offline).map(|id| {
-            color_attachment(
-                &id.internal_view,
-                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-            )
-        });
+        let identity = aov_targets
+            .identity
+            .as_ref()
+            .filter(|_| !offline)
+            .map(|id| {
+                color_attachment(
+                    &id.internal_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                )
+            });
         let attachment_count = 4 + usize::from(identity.is_some());
         let color_attachments = [
-            Some(render_targets.terrain_color_attachment(preserve_background || primary_depth_preinitialized)),
+            Some(
+                render_targets
+                    .terrain_color_attachment(preserve_background || primary_depth_preinitialized),
+            ),
             albedo.map(aov_color_attachment),
             normal.map(aov_color_attachment),
             depth.map(aov_color_attachment),
@@ -588,27 +609,33 @@ impl TerrainScene {
         renormalize_normals: bool,
         label: &str,
     ) -> Result<TrackedTexture> {
-        use crate::core::gpu_types::{color_attachment, binding};
+        use crate::core::gpu_types::{binding, color_attachment};
         return_if!(!needs_scaling => Ok(internal_texture));
 
         let output_texture = self.device.as_ref().tracked_sampled_readback_target(
-            label, [out_width, out_height], TERRAIN_AOV_FORMAT,
+            label,
+            [out_width, out_height],
+            TERRAIN_AOV_FORMAT,
         )?;
         let output_view = output_texture.default_view();
 
         let blit_sampler = self.blit_sampler(sampling, "terrain.aov.blit.sampler");
         let blit_bind_group = self.device.bind_group(
-            "terrain.aov.blit.bind_group", &self.blit_bind_group_layout,
+            "terrain.aov.blit.bind_group",
+            &self.blit_bind_group_layout,
             &binding::texture_sampler(&internal_view, &blit_sampler),
         );
         let blit_pipeline = select_value!(renormalize_normals =>
             &self.normal_blit_pipeline; otherwise &self.aov_blit_pipeline);
 
         {
-            let mut blit_pass = encoder.color_pass("terrain.aov.blit_pass", &[Some(color_attachment(
-                &output_view,
-                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-            ))]);
+            let mut blit_pass = encoder.color_pass(
+                "terrain.aov.blit_pass",
+                &[Some(color_attachment(
+                    &output_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                ))],
+            );
             crate::core::shader_registry::record_shader_use(if renormalize_normals {
                 "terrain.blit.normal.shader"
             } else {
@@ -719,7 +746,7 @@ impl TerrainScene {
         let (certificate_capture, _allocation_scope) =
             self.begin_certificate_capture("terrain.render_internal_with_aov");
         let decoded = params.decoded();
-        self.ensure_shadow_atlas(&decoded.shadow)?;
+        let shadows_enabled = self.ensure_shadow_atlas(&decoded.shadow)?.is_some();
         let media_graph = self.realtime_media_graph_config(params.size_px)?;
         let media_enabled = media_graph.enabled;
         reject_if!(acceptance_no_medium_presentation && media_enabled =>
@@ -741,6 +768,7 @@ impl TerrainScene {
                 .unwrap_or(u64::MAX)
                 .to_le_bytes(),
         );
+        let shadow_maps = self.shadow_inputs().shadow_maps;
         let graph_bundle = super::render_graph::build_terrain_render_graph(
             params.size_px.0,
             params.size_px.1,
@@ -748,8 +776,8 @@ impl TerrainScene {
             params.size_px.1,
             height_width as u32,
             height_height as u32,
-            self.csm_renderer.allocation_size,
-            self.csm_renderer.allocation_layers,
+            shadow_maps.width(),
+            shadow_maps.depth_or_array_layers(),
             super::draw::terrain_internal_color_format(presentation_enabled, self.color_format),
             true,
             media_graph,
@@ -773,13 +801,22 @@ impl TerrainScene {
         let probe_world_span = select_value!(is_mesh_camera_mode(&params.camera_mode) =>
             params.terrain_span.max(1e-3); otherwise 1.0);
         let materials = self.prepare_frame_materials(
-            material_set, env_maps, params, decoded, &height_inputs, probe_world_span,
-            presentation_enabled, None,
+            material_set,
+            env_maps,
+            params,
+            decoded,
+            &height_inputs,
+            probe_world_span,
+            presentation_enabled,
+            None,
         )?;
         if media_enabled {
             self.prepare_realtime_media_terrain_trace(
-                params, &height_inputs.heightmap_data, (height_inputs.width, height_inputs.height),
-                height_inputs.terrain_data_hash, materials.terrain_trace_albedo,
+                params,
+                &height_inputs.heightmap_data,
+                (height_inputs.width, height_inputs.height),
+                height_inputs.terrain_data_hash,
+                materials.terrain_trace_albedo,
             )?;
         }
 
@@ -790,7 +827,11 @@ impl TerrainScene {
             height_inputs.height as f32,
         )?;
         super::runtime_contract::record_observation(
-            "terrain.render_internal_with_aov", &uniforms, &materials, &height_inputs, params,
+            "terrain.render_internal_with_aov",
+            &uniforms,
+            &materials,
+            &height_inputs,
+            params,
         )
         .map_err(anyhow::Error::msg)?;
         let uniform_buffer = tracked_uniform_buffer(
@@ -814,7 +855,10 @@ impl TerrainScene {
         let want_source_id = decoded.aov.enabled && decoded.aov.source_id;
         let want_class_id = materials.has_categorical();
         let history = materials.overlay_binding.lut.as_ref().and_then(|lut| {
-            Some((lut.content_hash, lut.categorical.as_ref()?.history.as_ref()?))
+            Some((
+                lut.content_hash,
+                lut.categorical.as_ref()?.history.as_ref()?,
+            ))
         });
         reject_if!(want_source_id && want_class_id =>
             anyhow!("categorical class IDs and VT source IDs cannot share a frame"));
@@ -860,9 +904,9 @@ impl TerrainScene {
             })
             .transpose()?;
         apply_if!(let Some(label) = identity_label.filter(|_| render_targets.needs_scaling) =>
-            return Err(anyhow!(
-                "{label} capture requires render_scale=1.0 (per-pixel attribution cannot be resampled)"
-            )));
+        return Err(anyhow!(
+            "{label} capture requires render_scale=1.0 (per-pixel attribution cannot be resampled)"
+        )));
         let aov_targets = self.create_aov_render_targets(
             render_targets.internal_width,
             render_targets.internal_height,
@@ -879,9 +923,7 @@ impl TerrainScene {
             })
             .map(|texture| texture.default_view());
         let history_view = history.map(|_| {
-            previous_view.unwrap_or_else(|| {
-                self._categorical_fallback_texture.default_view()
-            })
+            previous_view.unwrap_or_else(|| self._categorical_fallback_texture.default_view())
         });
 
         let mut encoder = labeled_encoder(&self.device, "terrain.encoder.aov");
@@ -897,7 +939,12 @@ impl TerrainScene {
         ts_end(&mut timing, &mut encoder, vt_scope, 0);
 
         let (height_ao_computed, sun_vis_computed) = self.encode_heightfield_lighting(
-            &mut encoder, &mut timing, &height_inputs, &render_targets, params, decoded,
+            &mut encoder,
+            &mut timing,
+            &height_inputs,
+            &render_targets,
+            params,
+            decoded,
         )?;
 
         apply_if!(media_enabled =>
@@ -908,9 +955,22 @@ impl TerrainScene {
                 Ok::<(), crate::core::error::RenderError>(())
             })?);
         let shadow_setup = graph.execute_with_barriers("terrain.shadow", |_barriers| {
-            self.prepare_shadow_setup(
-                &mut encoder, &mut timing, params, decoded, &height_inputs, &height_curve_view,
-            )
+            let shadow_scope = if shadows_enabled {
+                ts_begin(&mut timing, &mut encoder, "terrain.shadow")
+            } else {
+                None
+            };
+            let setup = self.prepare_shadow_setup(
+                &mut encoder,
+                params,
+                decoded,
+                &height_inputs.heightmap_view,
+                &height_curve_view,
+                height_inputs.width,
+                height_inputs.height,
+            )?;
+            ts_end(&mut timing, &mut encoder, shadow_scope, 0);
+            Ok::<_, anyhow::Error>(setup)
         })?;
         let shadow_bind_group = shadow_setup
             .shadow_bind_group
@@ -926,6 +986,8 @@ impl TerrainScene {
         let sky_texture = self.render_sky_texture(
             &mut encoder,
             decoded,
+            crate::terrain::renderer::atmosphere::SkyEnvironment::from_ibl(env_maps),
+            &params.camera_mode,
             camera_view,
             camera_proj,
             camera_eye,
@@ -971,16 +1033,14 @@ impl TerrainScene {
             encoder = labeled_encoder(&self.device, "terrain.encoder.aov.depth-preinitialize");
             {
                 let _pass = encoder.depth_pass(
-                    "terrain.aov.depth-preinitialize", &render_targets.depth_view,
+                    "terrain.aov.depth-preinitialize",
+                    &render_targets.depth_view,
                     wgpu::LoadOp::Clear(1.0),
                 );
             }
             self.queue.submit(Some(encoder.finish()));
             crate::core::gpu::wait_for_device_idle(&self.device);
-            encoder = labeled_encoder(
-                &self.device,
-                "terrain.encoder.aov.background-preinitialize",
-            );
+            encoder = labeled_encoder(&self.device, "terrain.encoder.aov.background-preinitialize");
         }
 
         let uniform_environment_background = sky_texture.is_none()
@@ -996,10 +1056,13 @@ impl TerrainScene {
             self.blit_background_texture(&mut encoder, &render_targets, &sky.view, sky.linear_hdr)?;
             ts_end(&mut timing, &mut encoder, bg_scope, 1);
         } else if media_enabled && !uniform_environment_background {
-            let _pass = encoder.color_pass("terrain.aov.background-preinitialize", &[Some(color_attachment(
-                &render_targets.internal_view,
-                wgpu::LoadOp::Clear(RenderTargets::BACKGROUND_COLOR),
-            ))]);
+            let _pass = encoder.color_pass(
+                "terrain.aov.background-preinitialize",
+                &[Some(color_attachment(
+                    &render_targets.internal_view,
+                    wgpu::LoadOp::Clear(RenderTargets::BACKGROUND_COLOR),
+                ))],
+            );
         }
         if media_enabled {
             self.queue.submit(Some(encoder.finish()));
@@ -1013,7 +1076,10 @@ impl TerrainScene {
                 "terrain.forward_aov" => {
                     graph.execute_with_barriers("terrain.forward_aov", |barriers| {
                         observe_aov_shadow_transition(
-                            &label, barriers, graph_shadow, &mut shadow_transition_observed,
+                            &label,
+                            barriers,
+                            graph_shadow,
+                            &mut shadow_transition_observed,
                         )?;
                         apply_if!(!self.realtime_media_directional_enabled()? =>
                             self.prepare_realtime_media_radiance_provider(
@@ -1057,14 +1123,21 @@ impl TerrainScene {
                 "nephele.media.inject" => {
                     graph.execute_with_barriers("nephele.media.inject", |barriers| {
                         observe_aov_shadow_transition(
-                            &label, barriers, graph_shadow, &mut shadow_transition_observed,
+                            &label,
+                            barriers,
+                            graph_shadow,
+                            &mut shadow_transition_observed,
                         )?;
-                        self.encode_attached_realtime_media_inject_for_terrain(&mut encoder, params, decoded)
+                        self.encode_attached_realtime_media_inject_for_terrain(
+                            &mut encoder,
+                            params,
+                            decoded,
+                        )
                     })?;
                 }
                 stage @ ("nephele.media.integrate"
-                    | "nephele.media.composite"
-                    | "nephele.media.history.commit") => {
+                | "nephele.media.composite"
+                | "nephele.media.history.commit") => {
                     // Integrate reads the authoritative depth without a separate
                     // transition. The compiled dependency guards execution order.
                     graph.execute_with_barriers(stage, |_barriers| {
@@ -1133,7 +1206,8 @@ impl TerrainScene {
             let resolve_scope = ts_begin(&mut timing, &mut encoder, "terrain.resolve");
             let (final_texture, final_width, final_height) = if presentation_enabled {
                 let presentation_input = if media_enabled {
-                    media_tonemap_input.as_ref()
+                    media_tonemap_input
+                        .as_ref()
                         .or_failure("media tonemap input was not materialized")?
                 } else {
                     &render_targets.internal_view
@@ -1156,12 +1230,21 @@ impl TerrainScene {
             }
 
             let mut resolve = |target: Option<AovAttachmentTarget>, normal, label| {
-                target.map(|target| {
-                    self.resolve_aux_output(
-                        &mut encoder, &decoded.sampling, target.internal_texture, target.internal_view,
-                        final_width, final_height, needs_scaling, normal, label,
-                    )
-                }).transpose()
+                target
+                    .map(|target| {
+                        self.resolve_aux_output(
+                            &mut encoder,
+                            &decoded.sampling,
+                            target.internal_texture,
+                            target.internal_view,
+                            final_width,
+                            final_height,
+                            needs_scaling,
+                            normal,
+                            label,
+                        )
+                    })
+                    .transpose()
             };
             let albedo_texture = resolve(aov_targets.albedo, false, "terrain.aov.albedo.resolved")?;
             let normal_texture = resolve(aov_targets.normal, true, "terrain.aov.normal.resolved")?;
@@ -1191,15 +1274,32 @@ impl TerrainScene {
         };
         let mut resolve_media = |texture, label| {
             self.resolve_media_capture_texture(
-                &mut encoder, &decoded.sampling, texture,
-                final_width, final_height, needs_scaling, label,
+                &mut encoder,
+                &decoded.sampling,
+                texture,
+                final_width,
+                final_height,
+                needs_scaling,
+                label,
             )
         };
         let media_aovs = super::media::RealtimeMediaCaptureTextures {
-            transmittance: resolve_media(captured_media_aovs.transmittance, "terrain.aov.transmittance.resolved")?,
-            in_scatter: resolve_media(captured_media_aovs.in_scatter, "terrain.aov.in_scatter.resolved")?,
-            cloud_shadow: resolve_media(captured_media_aovs.cloud_shadow, "terrain.aov.cloud_shadow.resolved")?,
-            optical_depth: resolve_media(captured_media_aovs.optical_depth, "terrain.aov.optical_depth.resolved")?,
+            transmittance: resolve_media(
+                captured_media_aovs.transmittance,
+                "terrain.aov.transmittance.resolved",
+            )?,
+            in_scatter: resolve_media(
+                captured_media_aovs.in_scatter,
+                "terrain.aov.in_scatter.resolved",
+            )?,
+            cloud_shadow: resolve_media(
+                captured_media_aovs.cloud_shadow,
+                "terrain.aov.cloud_shadow.resolved",
+            )?,
+            optical_depth: resolve_media(
+                captured_media_aovs.optical_depth,
+                "terrain.aov.optical_depth.resolved",
+            )?,
         };
         apply_if!(let Some(t) = timing.as_mut() =>
             t.submit(encoder); otherwise self.queue.submit(Some(encoder.finish())));

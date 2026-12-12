@@ -6,6 +6,12 @@ The ordinary Python lane skips the physical tests unless
 identify a non-software NVIDIA discrete GPU on Vulkan and the ORBIS JUnit file
 must contain zero skipped tests.
 
+The [globe shadow fallback](terrain/dem-mesh.md#terrain-shadows-on-the-orbis-globe)
+test waits for matching fine-tile residency at 1,000 m over Rainier. It checks
+the shaded frame and raw visibility with cascade debugging on and off, and
+verifies that only a request for shadows reports `orbis_terrain_shadows`.
+This check runs separately from the fixed 25-frame descent.
+
 The job restores `assets/tif/dem_rainier.tif` from the verified shared LFS
 artifact, renders the complete default descent, and compares the ground frame
 with

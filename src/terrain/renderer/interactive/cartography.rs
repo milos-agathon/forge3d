@@ -1,5 +1,5 @@
-use crate::core::gpu_types::{DeviceSetup as _, layout as gpu_layout};
 use super::*;
+use crate::core::gpu_types::layout as gpu_layout;
 use once_cell::sync::OnceCell;
 
 crate::core::record_with_constructor! {
@@ -105,9 +105,9 @@ impl FloatStack {
         };
         // WebGPU initializes the first sampled accumulation texture to zero.
         let layers = [accumulation()?, accumulation()?];
-        let shader = scene.device.registered_shader(
-            SHADER, crate::shader_sources::CONCORDIA_LABEL_FADE_LINEAR,
-        );
+        let shader = scene
+            .device
+            .registered_shader(SHADER, crate::shader_sources::CONCORDIA_LABEL_FADE_LINEAR);
         Ok(Self {
             extent: [width, height],
             source: OnceCell::new(),
@@ -131,7 +131,9 @@ impl FloatStack {
         let (_, view) = self.source.get_or_try_init(|| -> Result<_> {
             let [width, height] = self.extent;
             let image = scene.device.tracked_sampled_target(
-                "concordia.cartography.source", [width, height], SOURCE_FORMAT,
+                "concordia.cartography.source",
+                [width, height],
+                SOURCE_FORMAT,
             )?;
             let view = image.create_view(&Default::default());
             Ok((image, view))
@@ -192,7 +194,8 @@ impl FloatStack {
         use crate::core::gpu_types::{binding, descriptor};
         let [width, height] = self.extent;
         let params = scene.device.tracked_uniform(
-            "concordia.cartography.params", &[opacity.to_bits(), width, height, 0],
+            "concordia.cartography.params",
+            &[opacity.to_bits(), width, height, 0],
         )?;
         let group = scene.device.bind_group(
             SHADER,
@@ -226,7 +229,11 @@ fn pipeline(
         &[
             sampled(0),
             sampled(1),
-            gpu_layout::uniform_with_size(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferSize::new(16)),
+            gpu_layout::uniform_with_size(
+                2,
+                wgpu::ShaderStages::COMPUTE,
+                wgpu::BufferSize::new(16),
+            ),
             compute::write_only_texture_2d(output_binding, format),
         ],
     );

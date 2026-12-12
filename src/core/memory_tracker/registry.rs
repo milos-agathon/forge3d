@@ -160,7 +160,9 @@ impl ResourceRegistry {
     pub fn free_buffer_allocation(&self, size: u64, is_host_visible: bool) {
         release_count(&self.buffer_count);
         release_bytes(&self.buffer_bytes, size);
-        apply_if!(is_host_visible => release_bytes(&self.host_visible_bytes, size));
+        if is_host_visible {
+            release_bytes(&self.host_visible_bytes, size);
+        }
     }
 
     pub fn track_texture_allocation(&self, width: u32, height: u32, format: TextureFormat) {

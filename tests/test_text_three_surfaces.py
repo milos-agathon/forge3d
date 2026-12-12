@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -185,7 +184,7 @@ def test_scale_bar_and_north_arrow_call_shared_native_text(monkeypatch):
 def test_legend_and_map_plate_title_call_shared_native_text(monkeypatch):
     from forge3d import _map_scene_render
     from forge3d.legend import Legend, LegendConfig
-    from forge3d.map_plate import MapPlate
+    from forge3d.map_plate import MapPlate, MapPlateConfig
 
     calls: list[str] = []
 
@@ -201,7 +200,8 @@ def test_legend_and_map_plate_title_call_shared_native_text(monkeypatch):
         LegendConfig(tick_count=3, title="Elevation", label_suffix=""),
     ).render()
     plate = MapPlate.__new__(MapPlate)
-    plate._title = SimpleNamespace(text="Native title", font_size=18, color=(0, 0, 0, 255))
+    plate.config = MapPlateConfig()
+    plate.add_title("Native title", font_size=18)
     title = plate._render_title()
 
     assert calls == ["0", "5", "10", "Elevation", "Native title"]
@@ -213,7 +213,7 @@ def test_exported_outline_raster_integrates_holes_and_overlap_exactly():
     coverage = forge3d.text.rasterize_svg_path(
         "M0.1 0.2L1.7 0.2L1.7 1.8L0.1 1.8ZM0.3 0.4L0.3 0.6L0.5 0.6L0.5 0.4Z", 3, 3,
     )
-    assert coverage[0, 0] == pytest.approx(0.72 - 0.04, abs=np.finfo(np.float32).eps)
+    assert coverage[0, 0] == pytest.approx(0.72 - 0.04, abs=float(np.finfo(np.float32).eps))
     union = forge3d.text.rasterize_svg_path(
         "M0 0L0.8 0L0.8 1L0 1ZM0.2 0L1 0L1 1L0.2 1Z", 1, 1,
     )

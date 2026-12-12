@@ -40,3 +40,6 @@ scripts/generate_media_blue_noise.py text eol=lf
 assets/media/nephele_blue_noise_provenance.json text eol=lf
 
 scripts/nephele_acceptance.py text eol=lf
+
+# Phase C pinned HDR fixtures are hash-bound bytes.
+tests/fixtures/phase_c/*.hdr binary

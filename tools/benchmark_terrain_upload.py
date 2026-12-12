@@ -33,7 +33,7 @@ def heightmap(size: int, kind: str) -> np.ndarray:
     return np.ascontiguousarray(2000.0 * np.exp(-4.0 * (xx * xx + yy * yy)), dtype=np.float32)
 
 
-def run(output: Path, compare: Path | None) -> None:
+def relight_fixture(output: Path):
     output.mkdir(parents=True, exist_ok=True)
     session = f3d.Session(window=False)
     renderer = f3d.TerrainRenderer(session)
@@ -55,6 +55,11 @@ def run(output: Path, compare: Path | None) -> None:
         detail=DetailSettings(enabled=False), height_ao=HeightAoSettings(enabled=False),
         aov=AovSettings(enabled=True, albedo=True, normal=True, depth=True),
     )
+    return renderer, material, ibl, settings
+
+
+def run(output: Path, compare: Path | None) -> None:
+    renderer, material, ibl, settings = relight_fixture(output)
     params = f3d.TerrainRenderParams(make_terrain_params_config(**settings))
     # Prime pipeline/resource initialization outside the measured native calls.
     renderer.render_with_aov(material, ibl, params, heightmap(32, "smooth"))

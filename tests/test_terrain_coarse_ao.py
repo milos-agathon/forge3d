@@ -23,20 +23,22 @@ def assets(tmp_path_factory):
     return session, f3d.MaterialSet.terrain_default(), f3d.IBL.from_hdr(str(hdr), intensity=1.0), _build_heightmap(64)
 
 
-def params(ao_weight=0.0, debug_mode=0):
+def params(ao_weight=0.0, debug_mode=0, **height_options):
     return f3d.TerrainRenderParams(make_terrain_params_config(
         size_px=(96, 64), render_scale=1.0, terrain_span=2.8,
         z_scale=1.0, exposure=1.0, domain=(0.0, 1.0),
         camera_mode="mesh:zup", msaa_samples=1, ao_weight=ao_weight,
         cam_radius=5.0, cam_theta_deg=63.0, clip=(0.1, 100.0),
         debug_mode=debug_mode, aa_samples=1, aa_seed=77,
-        height_ao=HeightAoSettings(enabled=False),
+        height_ao=HeightAoSettings(enabled=False), **height_options,
     ))
 
 
 def render(renderer, material, ibl, config, heights, entry_point):
     if entry_point == "beauty":
         return renderer.render_terrain_pbr_pom(material, ibl, config, heights)
+    if entry_point == "interactive":
+        return renderer.render_interactive(material, ibl, config, heights, cache=None)
     if entry_point == "aov":
         return renderer.render_with_aov(material, ibl, config, heights)[0]
     return f3d.render_offline(
@@ -88,3 +90,45 @@ def test_coarse_ao_refreshes_after_unused_render(assets, monkeypatch, entry_poin
     assert fresh.tobytes() != fallback.tobytes()
     assert fresh.tobytes() != first.tobytes()
     assert reused.tobytes() == fresh.tobytes()
+
+
+@pytest.mark.parametrize("revision", [None, 1])
+def test_coarse_ao_observes_in_place_edits_and_nodata(assets, revision):
+    session, material, ibl, hill = assets
+    heights = hill.copy()
+    renderer = f3d.TerrainRenderer(session)
+    debug = params(debug_mode=28, terrain_data_revision=revision)
+
+    def image(owner, config):
+        return render(owner, material, ibl, config, heights, "beauty").to_numpy().tobytes()
+
+    original = image(renderer, debug)
+    heights[:] = 1.0 - np.roll(heights, 17, axis=1)
+    valley = image(renderer, debug)
+    assert valley != original
+    assert valley == image(f3d.TerrainRenderer(session), debug)
+
+    masked = params(debug_mode=28, terrain_data_revision=revision, nodata_height_below=0.45)
+    partial = image(renderer, masked)
+    assert partial != valley
+    assert partial == image(f3d.TerrainRenderer(session), masked)
+    assert image(renderer, debug) == valley
+
+
+def test_all_entry_points_reuse_one_tracked_ao_texture(assets, monkeypatch):
+    monkeypatch.delenv("VF_COLOR_DEBUG_MODE", raising=False)
+    session, material, ibl, heights = assets
+    renderer = f3d.TerrainRenderer(session)
+
+    def ao_peak(config, entry_point):
+        render(renderer, material, ibl, config, heights, entry_point).to_numpy()
+        return render_certificate(sign=False)["allocations"]["by_label"].get("terrain.coarse_ao", 0)
+
+    weighted = params(ao_weight=0.7)
+    # Rebuilding a live texture would register its replacement before dropping
+    # the previous texture, doubling the peak under this allocation label.
+    for entry_point in ("beauty", "aov", "interactive", "offline"):
+        assert ao_peak(weighted, entry_point) == heights.nbytes
+    ao_peak(params(), "beauty")
+    assert ao_peak(params(), "beauty") == 0
+    assert ao_peak(weighted, "beauty") == heights.nbytes

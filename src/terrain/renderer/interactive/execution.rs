@@ -1,6 +1,6 @@
-use crate::core::error::{OrError as _, runtime_error};
-use crate::core::gpu_types::{labeled_encoder, DeviceSetup as _};
 use super::*;
+use crate::core::error::runtime_error;
+use crate::core::gpu_types::labeled_encoder;
 use crate::core::resource_tracker::tracked_updatable_uniform_buffer;
 
 #[derive(Clone, Copy)]
@@ -64,14 +64,16 @@ impl TerrainScene {
             self.begin_certificate_capture("terrain.render_interactive");
         let mut timing = self.take_render_timing();
         let mut stages = ExecutedStages::default();
-        reject_if!(decoded.height_ao.enabled
+        if decoded.height_ao.enabled
             && params.height_curve_strength > 0.0
             && matches!(
                 params.height_curve_mode.as_str(),
                 "pow" | "smoothstep" | "lut"
-            ) =>
-            anyhow!("height AO has no curved-height binding; nonlinear height curves cannot join the shared raw-DEM horizon pass"));
-        self.ensure_shadow_atlas(&decoded.shadow)?;
+            )
+        {
+            return Err(anyhow!("height AO has no curved-height binding; nonlinear height curves cannot join the shared raw-DEM horizon pass"));
+        }
+        let shadows_enabled = self.ensure_shadow_atlas(&decoded.shadow)?.is_some();
         self.prepare_frame_lighting(decoded)?;
         use sha2::Digest;
         let mut radiance = sha2::Sha256::new();
@@ -88,7 +90,14 @@ impl TerrainScene {
         let mut height_inputs = self.prepare_height_inputs(heightmap, water_mask, params)?;
         let world_span = params.terrain_span.max(f32::MIN_POSITIVE);
         let materials = self.prepare_frame_materials(
-            material_set, env_maps, params, decoded, &height_inputs, world_span, true, None,
+            material_set,
+            env_maps,
+            params,
+            decoded,
+            &height_inputs,
+            world_span,
+            true,
+            None,
         )?;
         let ibl = self.prepare_ibl_bind_group(env_maps)?;
         let curve = self.prepare_height_curve(params)?;
@@ -185,7 +194,10 @@ impl TerrainScene {
             self,
             vector_batches,
             params,
-            targets.concordia.as_ref().or_failure("CONCORDIA frame state is unavailable")?
+            targets
+                .concordia
+                .as_ref()
+                .or_failure("CONCORDIA frame state is unavailable")?
                 .cartographic_depth_view(),
             targets
                 .concordia
@@ -197,14 +209,20 @@ impl TerrainScene {
             self,
             furniture_batches,
             params,
-            targets.concordia.as_ref().or_failure("CONCORDIA frame state is unavailable")?
+            targets
+                .concordia
+                .as_ref()
+                .or_failure("CONCORDIA frame state is unavailable")?
                 .cartographic_depth_view(),
             None,
         )?;
         let points = super::points::prepare(
             self,
             point_batches,
-            targets.concordia.as_ref().or_failure("CONCORDIA frame state is unavailable")?,
+            targets
+                .concordia
+                .as_ref()
+                .or_failure("CONCORDIA frame state is unavailable")?,
             params,
         )?;
         let mut encoder = labeled_encoder(&self.device, "concordia.interactive.frame");
@@ -219,7 +237,10 @@ impl TerrainScene {
         )?;
         if cloud_enabled {
             let scope = stages.begin(&mut timing, &mut encoder, "concordia.cloud_shadows");
-            targets.concordia.as_ref().or_failure("CONCORDIA frame state is unavailable")?
+            targets
+                .concordia
+                .as_ref()
+                .or_failure("CONCORDIA frame state is unavailable")?
                 .cloud
                 .generate_shadows(&mut encoder);
             stages.end(&mut timing, &mut encoder, scope, 0);
@@ -247,7 +268,9 @@ impl TerrainScene {
         )?;
         stages.end(&mut timing, &mut encoder, shadow_scope, 0);
         let geometry_scope = stages.begin(&mut timing, &mut encoder, "concordia.geometry");
-        let mut cartography = targets.concordia.as_mut()
+        let mut cartography = targets
+            .concordia
+            .as_mut()
             .or_failure("CONCORDIA frame state is unavailable")?
             .cartography_depth
             .take();
@@ -261,7 +284,7 @@ impl TerrainScene {
                 &materials,
                 &ibl,
                 media::ibl_mean_radiance(env_maps),
-                env_maps.hdr_image().map(AsRef::as_ref),
+                crate::terrain::renderer::atmosphere::SkyEnvironment::from_ibl(env_maps),
                 env_maps.intensity.max(0.0),
                 &curve_view,
                 &mut targets,
@@ -273,7 +296,10 @@ impl TerrainScene {
             )?;
             stages.end(&mut timing, &mut encoder, scope, draws);
         }
-        targets.concordia.as_mut().or_failure("CONCORDIA frame state is unavailable")?
+        targets
+            .concordia
+            .as_mut()
+            .or_failure("CONCORDIA frame state is unavailable")?
             .cartography_depth = cartography;
         super::cartographic_depth::clear_shared_geometry(&mut encoder, &targets)?;
         let mut staged_selection = None;
@@ -287,7 +313,7 @@ impl TerrainScene {
             &uniform_buffer,
             &ibl,
             media::ibl_mean_radiance(env_maps),
-            env_maps.hdr_image().map(AsRef::as_ref),
+            crate::terrain::renderer::atmosphere::SkyEnvironment::from_ibl(env_maps),
             env_maps.intensity.max(0.0),
             &curve_view,
             &targets,
@@ -301,10 +327,17 @@ impl TerrainScene {
             exports.visibility.then_some(&mut terrain_depth),
         )?;
         let visibility_depth = terrain_depth
-            .map(|depth| Ok::<_, anyhow::Error>([depth, self.capture_visibility_depth(&mut encoder, &targets)?]))
+            .map(|depth| {
+                Ok::<_, anyhow::Error>([
+                    depth,
+                    self.capture_visibility_depth(&mut encoder, &targets)?,
+                ])
+            })
             .transpose()?;
         stages.end(&mut timing, &mut encoder, geometry_scope, 1);
-        let mut state = targets.concordia.take()
+        let mut state = targets
+            .concordia
+            .take()
             .or_failure("CONCORDIA frame state is unavailable")?;
 
         let settings = &decoded.screen_space;
@@ -345,7 +378,9 @@ impl TerrainScene {
                 "height AO view mutex poisoned",
             )?;
             let horizon = if decoded.height_ao.enabled {
-                horizon.as_ref().unwrap_or(&self.heightfield_resources.height_ao_fallback_view)
+                horizon
+                    .as_ref()
+                    .unwrap_or(&self.heightfield_resources.height_ao_fallback_view)
             } else {
                 &self.heightfield_resources.height_ao_fallback_view
             };
@@ -442,15 +477,31 @@ impl TerrainScene {
         let visibility = visibility_depth
             .map(|depth| {
                 let kind = copy_export_attachment(
-                    &self.device, &mut encoder, &state._surface_kind, "concordia.export.surface_kind",
+                    &self.device,
+                    &mut encoder,
+                    &state._surface_kind,
+                    "concordia.export.surface_kind",
                 )?;
-                Ok::<_, anyhow::Error>(crate::AovFrame::new(
-                    self.device.clone(), self.queue.clone(), None, None, None,
-                    None, None, None, None, None, None, width, height,
+                Ok::<_, anyhow::Error>(
+                    crate::AovFrame::new(
+                        self.device.clone(),
+                        self.queue.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        width,
+                        height,
+                    )
+                    .with_gpu_generation(self.gpu_generation.clone())
+                    .with_visibility_depth(Some(depth))
+                    .with_interactive_surface_kind(kind),
                 )
-                .with_gpu_generation(self.gpu_generation.clone())
-                .with_visibility_depth(Some(depth))
-                .with_interactive_surface_kind(kind))
             })
             .transpose()?;
         // Snapshot the exact pre-tonemap source while it still belongs to this
@@ -465,14 +516,22 @@ impl TerrainScene {
                 "concordia.export.hdr",
             )?;
             Some(
-                crate::HdrFrame::new(self.device.clone(), self.queue.clone(), snapshot, width, height)
-                    .with_gpu_generation(self.gpu_generation.clone()),
+                crate::HdrFrame::new(
+                    self.device.clone(),
+                    self.queue.clone(),
+                    snapshot,
+                    width,
+                    height,
+                )
+                .with_gpu_generation(self.gpu_generation.clone()),
             )
         } else {
             None
         };
         let output = Arc::new(self.device.tracked_storage_target_readback(
-            "concordia.final.color", [width, height], wgpu::TextureFormat::Rgba8Unorm,
+            "concordia.final.color",
+            [width, height],
+            wgpu::TextureFormat::Rgba8Unorm,
         )?);
         let output_view = output.create_view(&Default::default());
         let output_scope = stages.begin(&mut timing, &mut encoder, "concordia.output_transform");
@@ -558,7 +617,7 @@ impl TerrainScene {
         let height_ao_size = self
             .height_ao_output
             .dimensions("height AO size mutex poisoned")?;
-        let shadow_extent = texture_extent(&self.csm_renderer.shadow_maps);
+        let shadow_extent = texture_extent(self.shadow_inputs().shadow_maps);
         let sun_vis_size = self
             .sun_vis_output
             .dimensions("sun visibility size mutex poisoned")?;
@@ -567,8 +626,8 @@ impl TerrainScene {
             "cartography_depth":state.cartography_depth.as_ref().map(|depth|texture_extent(&depth.linear)),
             "height_visibility":if decoded.height_ao.enabled {Some([height_ao_size.0,height_ao_size.1])} else {None},
             "sun_visibility":if sun_visibility {Some([sun_vis_size.0,sun_vis_size.1])} else {None},
-            "shadow_depth":if decoded.shadow.enabled {Some(shadow_extent)} else {None},
-            "shadow_moments":if decoded.shadow.enabled {self.csm_renderer.evsm_maps.as_ref().map(|t|texture_extent(t))} else {None},
+            "shadow_depth":if shadows_enabled {Some(shadow_extent)} else {None},
+            "shadow_moments":self.csm_renderer.as_ref().and_then(|csm|csm.evsm_maps.as_ref()).map(|t|texture_extent(t)),
             "cloud_field":if cloud_enabled {Some(cloud_size)} else {None},
             "depth_pyramid_mips":if settings.ssao_enabled || settings.ssgi_enabled || settings.ssr_enabled {
                 state.effects.hzb.as_ref().map(|p|(0..p.tex.mip_level_count()).map(|level|
@@ -622,7 +681,7 @@ impl TerrainScene {
                 serde_json::json!({"input":[height_inputs.width,height_inputs.height],"output":null})
             } else if *label=="concordia.shadows" {
                 serde_json::json!({"input":[height_inputs.width,height_inputs.height],
-                    "output":if decoded.shadow.enabled {Some([shadow_extent[0],shadow_extent[1]])} else {None}})
+                    "output":if shadows_enabled {Some([shadow_extent[0],shadow_extent[1]])} else {None}})
             } else if *label=="concordia.geometry" {
                 serde_json::json!({"input":[height_inputs.width,height_inputs.height],"output":[width,height]})
             } else { serde_json::json!({"input":[width,height],"output":[width,height]}) })).collect::<serde_json::Map<_,_>>(),
@@ -664,9 +723,15 @@ fn copy_export_attachment(
     label: &str,
 ) -> Result<TrackedTexture> {
     let texture = device.tracked_transfer_texture(
-        label, (source.size(), wgpu::TextureDimension::D2), source.format(),
+        label,
+        (source.size(), wgpu::TextureDimension::D2),
+        source.format(),
     )?;
-    encoder.copy_texture_to_texture(source.as_image_copy(), texture.as_image_copy(), source.size());
+    encoder.copy_texture_to_texture(
+        source.as_image_copy(),
+        texture.as_image_copy(),
+        source.size(),
+    );
     Ok(texture)
 }
 
@@ -706,9 +771,9 @@ impl TerrainRenderer {
                 PyRuntimeError::new_err(format!("CONCORDIA request failed: {error:#}"))
             })?;
         reject_if!(self.scene.offline_session_active().map_err(runtime_error)? =>
-            PyRuntimeError::new_err(
-                "End the offline accumulation session before interactive rendering",
-            ));
+        PyRuntimeError::new_err(
+            "End the offline accumulation session before interactive rendering",
+        ));
         let frame = self
             .scene
             .render_interactive_internal(
@@ -723,7 +788,10 @@ impl TerrainRenderer {
                 vector_batches.as_ref(),
                 furniture_batches.as_ref(),
                 point_batches.as_ref(),
-                InteractiveExports { hdr: _export_hdr, visibility: _export_visibility },
+                InteractiveExports {
+                    hdr: _export_hdr,
+                    visibility: _export_visibility,
+                },
             )
             .map_err(|error| {
                 PyRuntimeError::new_err(format!("CONCORDIA rendering failed: {error:#}"))

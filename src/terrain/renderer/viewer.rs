@@ -1,7 +1,7 @@
-use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _};
 use super::*;
+use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _};
 use crate::core::resource_tracker::{
-    tracked_uniform_buffer, tracked_create_buffer_from_bytes, TrackedBuffer,
+    tracked_create_buffer_from_bytes, tracked_uniform_buffer, TrackedBuffer,
 };
 
 impl TerrainScene {
@@ -251,29 +251,34 @@ impl TerrainScene {
         let lut_view = &self.height_curve_identity_view;
         let lut_sampler = &self.sampler_linear;
 
-        let bind_group = self.device.bind_group("terrain.viewer.bind_group", &self.bind_group_layout, &[
-            binding::resource(0, uniform_buffer.as_entire_binding()),
-            binding::texture(1, &terrain.heightmap_view),
-            binding::sampler(2, &self.sampler_linear),
-            binding::texture(3, &terrain.heightmap_view),
-            binding::sampler(4, &self.sampler_linear),
-            binding::resource(5, uniform_buffer.as_entire_binding()),
-            binding::texture(6, lut_view),
-            binding::sampler(7, lut_sampler),
-            binding::resource(8, viewer_overlay_buffer.as_entire_binding()),
-            binding::texture(9, &self.height_curve_identity_view),
-            binding::sampler(10, &self.height_curve_lut_sampler),
-            binding::texture(11, &self.heightfield_resources.height_ao_fallback_view),
-            binding::sampler(12, &self.heightfield_resources.ao_debug_sampler),
-            binding::texture(13, &self.heightfield_resources.sun_vis_fallback_view),
-            binding::sampler(14, &self.csm_renderer.shadow_sampler),
-            binding::texture(15, &self.detail_normal_fallback_view),
-            binding::sampler(16, &self.detail_normal_sampler),
-        ]);
+        let bind_group = self.device.bind_group(
+            "terrain.viewer.bind_group",
+            &self.bind_group_layout,
+            &[
+                binding::resource(0, uniform_buffer.as_entire_binding()),
+                binding::texture(1, &terrain.heightmap_view),
+                binding::sampler(2, &self.sampler_linear),
+                binding::texture(3, &terrain.heightmap_view),
+                binding::sampler(4, &self.sampler_linear),
+                binding::resource(5, uniform_buffer.as_entire_binding()),
+                binding::texture(6, lut_view),
+                binding::sampler(7, lut_sampler),
+                binding::resource(8, viewer_overlay_buffer.as_entire_binding()),
+                binding::texture(9, &self.height_curve_identity_view),
+                binding::sampler(10, &self.height_curve_lut_sampler),
+                binding::texture(11, &self.heightfield_resources.height_ao_fallback_view),
+                binding::sampler(12, &self.heightfield_resources.ao_debug_sampler),
+                binding::texture(13, &self.heightfield_resources.sun_vis_fallback_view),
+                binding::sampler(14, &self.noop_shadow.shadow_sampler),
+                binding::texture(15, &self.detail_normal_fallback_view),
+                binding::sampler(16, &self.detail_normal_sampler),
+            ],
+        );
 
         {
             let mut pass = encoder.single_color_pass(
-                "terrain.viewer.render_pass", target_view,
+                "terrain.viewer.render_pass",
+                target_view,
                 if background_initialized {
                     wgpu::LoadOp::Load
                 } else {

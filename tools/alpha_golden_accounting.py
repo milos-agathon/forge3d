@@ -58,11 +58,14 @@ def render(repo, destination, mode, fixture=None):
     assert Path(f3d.__file__).resolve().is_relative_to(repo)
     adapter = f3d.device_probe()
     assert adapter["status"] == "ok" and not adapter["software_fallback"], adapter
+    status = subprocess.check_output(["git", "status", "--porcelain"], cwd=repo)
     if mode == "baseline":
-        assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True).strip()
+        assert not status, "The baseline must come from a clean checkout"
+    tracked_diff = subprocess.check_output(["git", "diff", "--binary", "HEAD"], cwd=repo)
     frames = {}
     receipt = {
         "head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
+        "tracked_diff_sha256": hashlib.sha256(tracked_diff).hexdigest() if tracked_diff else None,
         "forge3d": f3d.__version__,
         "native_sha256": _digest(Path(get_native_module().__file__)),
         "adapter": adapter,
@@ -76,7 +79,9 @@ def render(repo, destination, mode, fixture=None):
     previous = {}
     if (mode == "baseline" or fixture is not None) and receipt_path.is_file():
         saved = json.loads(receipt_path.read_text(encoding="utf-8"))
-        same_runtime = all(saved[key] == receipt[key] for key in ("head", "native_sha256", "adapter", "mode"))
+        same_runtime = all(saved.get(key) == receipt[key] for key in (
+            "head", "tracked_diff_sha256", "native_sha256", "adapter", "mode",
+        ))
         if fixture is not None:
             if not same_runtime:
                 raise SystemExit("Fixture reruns require the same revision, native extension, and adapter")
@@ -174,7 +179,7 @@ def _historical_receipt(directory, baseline, repo):
     return saved
 
 
-def compare(destination, repo=None, *, catalog=None, historical_baseline=None):
+def compare(destination, repo=None, *, catalog=None, historical_baseline=None, baseline_revision=None):
     from forge3d._png import save_png
 
     receipts = {
@@ -187,8 +192,23 @@ def compare(destination, repo=None, *, catalog=None, historical_baseline=None):
     for mode, receipt in receipts.items():
         assert receipt["mode"] == mode
         assert receipt["adapter"] == baseline["adapter"]
-        assert receipt["head"] == baseline["head"]
         assert receipt["fixtures"] == baseline["fixtures"]
+    candidate = receipts["legacy"]["head"]
+    assert candidate == receipts["linear_light"]["head"], "Candidate revisions differ"
+    candidate_diff = receipts["legacy"].get("tracked_diff_sha256")
+    assert candidate_diff == receipts["linear_light"].get("tracked_diff_sha256"), "Candidate edits differ"
+    assert not baseline.get("tracked_diff_sha256"), "The baseline must come from a clean checkout"
+    if repo is not None:
+        revision = baseline_revision or baseline["head"]
+        expected = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"], cwd=repo, text=True,
+        ).strip()
+        assert baseline["head"] == expected, "Unexpected baseline revision"
+        resolved_candidate = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{candidate}^{{commit}}"], cwd=repo, text=True,
+        ).strip()
+        assert candidate == resolved_candidate, "Expected a full candidate commit ID"
+        subprocess.run(["git", "merge-base", "--is-ancestor", expected, candidate], cwd=repo, check=True)
     assert receipts["legacy"]["native_sha256"] == receipts["linear_light"]["native_sha256"]
     historical = (
         _historical_receipt(historical_baseline, baseline, repo)
@@ -228,6 +248,9 @@ def compare(destination, repo=None, *, catalog=None, historical_baseline=None):
         if delta[..., 3].any():
             save_png(destination / f"{scene_id}-alpha-difference.png", delta[..., 3])
         table[scene_id] = {
+            "baseline_revision": baseline["head"],
+            "candidate_revision": candidate,
+            "candidate_tracked_diff_sha256": candidate_diff,
             "sites": sites,
             "bit_depth": bit_depth,
             "pixels": int(changed.size),
@@ -284,6 +307,7 @@ def main():
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--fixture", help="Render just one recipe and retain other matching receipts")
+    parser.add_argument("--baseline-revision", help="Verify the baseline capture against this Git revision")
     parser.add_argument("--historical-baseline", type=Path,
                         help="Compare unavailable clean fixtures against a verified clean ancestor capture")
     args = parser.parse_args()
@@ -293,10 +317,11 @@ def main():
         if args.fixture is not None:
             parser.error("--fixture applies to rendering only")
         repo = args.repo.resolve()
-        compare(path, repo, catalog=_catalog(repo), historical_baseline=args.historical_baseline)
+        compare(path, repo, catalog=_catalog(repo), historical_baseline=args.historical_baseline,
+                baseline_revision=args.baseline_revision)
     else:
-        if args.historical_baseline is not None:
-            parser.error("--historical-baseline applies to comparison only")
+        if args.historical_baseline is not None or args.baseline_revision is not None:
+            parser.error("Baseline revision options apply to comparison only")
         assert os.environ.get("WGPU_BACKEND"), "select and record one physical GPU backend"
         render(args.repo.resolve(), path, args.mode, args.fixture)
 

@@ -301,6 +301,55 @@ def test_categoria_viewer_geotiff_preserves_exact_class_ids(
 
 
 @pytest.mark.gpu_lane
+@pytest.mark.parametrize("opacity,expected_id,expected_code", [
+    (float(np.nextafter(np.float32(0.01), np.float32(0))), 0, 25),
+    (float(np.nextafter(np.float32(0.01), np.float32(1))), 1, 25),
+    (0.5, 1, 188),
+], ids=["below-class-cutoff", "above-class-cutoff", "half-coverage"])
+def test_categoria_viewer_linear_color_is_independent_of_class_visibility(
+    tmp_path, monkeypatch, opacity, expected_id, expected_code
+):
+    from forge3d.alignment import _require_rasterio
+    from forge3d.viewer import open_viewer_async
+    from rasterio.transform import from_origin
+
+    rasterio = _require_rasterio()
+    transform = from_origin(500000, 5200000, 8, 8)
+    crs = "EPSG:32631"
+    dem = tmp_path / "terrain.tif"
+    f3d.gis.write_raster(dem, np.zeros((9, 9), dtype=np.float32), crs=crs,
+                         transform=tuple(transform)[:6], registration="area")
+    source = tmp_path / "classes.tif"
+    with rasterio.open(source, "w", driver="GTiff", width=9, height=9, count=1,
+                       dtype="uint8", crs=crs, transform=transform) as dataset:
+        dataset.write(np.ones((9, 9), dtype=np.uint8), 1)
+
+    monkeypatch.setenv("FORGE3D_VIEWER_COMPOSITING_MODE", "linear_light")
+    for palette_code in (0, 255):
+        style = f3d.CategoricalRasterStyle(
+            {1: (palette_code, palette_code, palette_code, 255)}, display_sampling="area_majority",
+        )
+        spec = tmp_path / f"palette-{palette_code}.categoria.json"
+        spec.write_text(json.dumps({"source": source.name, "style": style.to_dict()}), encoding="utf-8")
+        snapshot = tmp_path / f"palette-{palette_code}.tif"
+        with open_viewer_async(width=128, height=96, terrain_path=dem) as viewer:
+            viewer.load_overlay("Coverage over black", spec, opacity=opacity, preserve_colors=True)
+            viewer._send_command({"cmd": "set_terrain_pbr", "exposure": 0.0})
+            viewer.snapshot_geotiff(snapshot, 16, 16)
+            stats = viewer.get_stats()
+        with rasterio.open(snapshot) as color:
+            np.testing.assert_array_equal(color.read()[:3], expected_code if palette_code else 0)
+        with rasterio.open(tmp_path / f"palette-{palette_code}_aov-class_id.tif") as identity:
+            class_ids, valid = identity.read()
+            np.testing.assert_array_equal(class_ids[valid != 0], expected_id)
+            assert int(np.count_nonzero(valid)) == (256 if expected_id else 0)
+        (tmp_path / "adapter.json").write_text(json.dumps({
+            "adapter": stats["adapter_name"], "backend": stats["adapter_backend"],
+            "driver": stats["adapter_driver_info"],
+        }), encoding="utf-8")
+
+
+@pytest.mark.gpu_lane
 @pytest.mark.parametrize("georeferenced", [True, False], ids=["georeferenced", "sample-aligned"])
 def test_categoria_geotiff_preserves_wide_nodata_and_explicit_mask(tmp_path, georeferenced):
     from forge3d.alignment import _require_rasterio

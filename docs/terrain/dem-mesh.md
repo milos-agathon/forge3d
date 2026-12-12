@@ -30,16 +30,14 @@ span for both world axes. The mesh uses the supplied heightmap while
 retaining its texture filtering and height-curve behavior.
 
 The selected density is used for beauty, AOV, offline accumulation, planar
-reflections, physical water traversal, and terrain shadow casters. Default
-mesh rendering stays at 512 vertices per side, with its existing 1024-vertex
-shadow-caster grid.
-In DEM mode, a source axis below 1024 samples therefore uses fewer shadow
-vertices along that axis than the default; shadows can become coarser.
+reflections, physical water traversal, and terrain shadow casters. Each
+mesh casts shadows from the same grid and triangles it draws. The default
+mesh uses 512 vertices per side. In DEM mode, a source axis below 512 samples
+uses fewer shadow vertices along that axis and can produce coarser shadows.
 Shading normals still come from the full height texture.
 
 For cached beauty renders, opting into DEM density invalidates the shadow
-pass as well as the beauty pass. Existing modes retain their shadow cache
-keys. AOV and offline cache support are unchanged.
+pass as well as the beauty pass. AOV and offline cache support are unchanged.
 
 A 3000-by-3000 DEM therefore uses 17,988,002 triangles and approximately
 13.87 m grid spacing over a 41.6 km domain, versus 522,242 triangles and
@@ -53,3 +51,17 @@ ambient occlusion scanned up to 288 neighbours per height texel. Current
 renderers skip it when neither `ao_weight` nor raw-AO debug mode consumes it.
 Explicit coarse-AO consumers retain that work. See the
 [cost acceptance evidence](../terrain-native-cost-acceptance-evidence.md).
+
+## Terrain shadows on the ORBIS globe
+
+`GlobeScene` renders curved terrain. The flat terrain shadow map cannot
+represent that surface. When `config.shadows.enabled` is true, the renderer
+skips the shadow pass and reports a `rendering_fallback` named
+`orbis_terrain_shadows` in the `degradations` list of
+`json.loads(forge3d.render_execution_report())`. The globe remains lit
+without terrain cast shadows. Debug mode 31 shows full visibility on terrain,
+and enabling cascade debugging adds no overlay.
+
+To request this behavior explicitly, set `config.shadows.enabled = False`
+before constructing `TerrainRenderParams`. This suppresses the globe shadow
+fallback. Flat terrain meshes and flat clipmaps still support cast shadows.

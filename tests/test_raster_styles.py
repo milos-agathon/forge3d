@@ -783,6 +783,22 @@ def test_area_majority_combines_source_areas_across_grid_free_datum_operations(p
 
 
 def test_area_majority_combines_grid_shift_and_helmert_source_areas(tmp_path):
+    import multiprocessing
+
+    # The synthetic grid changes PROJ's process-wide data path. Keep that
+    # state inside a fresh process so later tests can still launch subprocesses.
+    process = multiprocessing.get_context("spawn").Process(
+        target=_assert_area_majority_combines_grid_shift_and_helmert_source_areas,
+        args=(tmp_path,),
+    )
+    process.start()
+    process.join()
+    exit_code = process.exitcode
+    process.close()
+    assert exit_code == 0
+
+
+def _assert_area_majority_combines_grid_shift_and_helmert_source_areas(tmp_path):
     from os import pathsep
     from pathlib import Path
     from shutil import copyfile

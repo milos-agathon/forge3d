@@ -656,7 +656,22 @@ def test_furniture_and_material_blends_keep_float_grouping():
     assert np.max(np.abs(left.data - right.data)) <= bound
 
 
-def test_terrain_raster_drape_composes_two_translucent_images(tmp_path, monkeypatch):
+@pytest.fixture
+def drape_host_reservation(monkeypatch):
+    from types import SimpleNamespace
+
+    from forge3d import _native
+
+    # Budget reservation is the only isolated native dependency in these
+    # texel-level checks. The render test exercises the actual GPU upload.
+    if _native.get_native_module() is None:
+        reservation = SimpleNamespace(close=lambda: None)
+        monkeypatch.setattr(_native, "get_native_module", lambda: SimpleNamespace(
+            _reserve_label_depth_host_allocation=lambda *_: reservation,
+        ))
+
+
+def test_terrain_raster_drape_composes_two_translucent_images(tmp_path, drape_host_reservation):
     import forge3d.map_scene as ms
     from PIL import Image
     from forge3d._map_scene_rasters import terrain_raster_drape
@@ -671,18 +686,105 @@ def test_terrain_raster_drape_composes_two_translucent_images(tmp_path, monkeypa
         terrain=TerrainSource(data=dem, crs="EPSG:32610"), lighting=LightingPreset(),
         layers=layers, output=OutputSpec(4, 4, compositing_mode="linear_light"),
     )
-    from forge3d._native import get_native_module
-
-    # Only budget reservation is isolated. This exercises the actual loader,
-    # source-over, and emitted native input instead of standing in for a frame.
-    if get_native_module() is None:
-        from types import SimpleNamespace
-        from forge3d import _native
-
-        reservation = SimpleNamespace(close=lambda: None)
-        monkeypatch.setattr(_native, "get_native_module",
-                            lambda: SimpleNamespace(_reserve_label_depth_host_allocation=lambda *_: reservation))
     with terrain_raster_drape(scene.recipe, dem) as (path, count):
         assert count == 2
-        with Image.open(path) as drape:
-            assert drape.getpixel((0, 0)) == (213, 213, 213, 192)
+        texture = _read_drape_texels(path)
+        alpha = 128 / 255
+        expected = np.array([alpha, alpha, alpha, alpha + alpha * (1 - alpha)], dtype=np.float16)
+        np.testing.assert_array_equal(texture, np.broadcast_to(expected, (*dem.shape, 4)))
+
+
+def _read_drape_texels(path):
+    import struct
+    from pathlib import Path
+
+    header_size = struct.calcsize("<II")
+    payload = Path(path).read_bytes()
+    width, height = struct.unpack_from("<II", payload)
+    return np.frombuffer(payload, dtype="<f2", offset=header_size).reshape(height, width, 4)
+
+
+def test_terrain_drape_grouping_survives_premultiplied_upload(tmp_path, monkeypatch, drape_host_reservation):
+    from PIL import Image
+    from forge3d import _map_scene_rasters as rasters
+    from forge3d.map_scene import RasterOverlay
+
+    height, width = 31, 23
+    rng = np.random.default_rng(65)
+    images = {name: rng.integers(0, 256, (height, width, 4), dtype=np.uint8) for name in "abc"}
+    layers = {}
+    for name, image in images.items():
+        path = tmp_path / f"{name}.png"
+        Image.fromarray(image).save(path)
+        layers[name] = RasterOverlay(layer_id=name, path=str(path), crs="EPSG:32610")
+    a, b, c = [_working(images[name]) for name in "abc"]
+    foreground = over(a, b)
+    layers["ab"] = replace(layers["a"], layer_id="ab")
+
+    load_aligned = rasters._overlay_in_terrain_uv
+
+    def aligned_source(layer, recipe, shape):
+        # A grouped source has already been aligned and blended in working
+        # space. The three ungrouped sources use the real PNG loader.
+        if layer.layer_id == "ab":
+            return foreground
+        return load_aligned(layer, recipe, shape)
+
+    monkeypatch.setattr(rasters, "_overlay_in_terrain_uv", aligned_source)
+    dem = np.zeros((height, width), dtype=np.float32)
+
+    def upload(order):
+        model = MapScene(
+            terrain=TerrainSource(data=dem, crs="EPSG:32610"), lighting=LightingPreset(),
+            layers=[layers[name] for name in order],
+            output=OutputSpec(width, height, compositing_mode="linear_light"),
+        )
+        with rasters.terrain_raster_drape(model.recipe, dem) as (path, count):
+            assert count == len(order)
+            return _read_drape_texels(path).astype(np.float64)
+
+    sequential = upload(("c", "b", "a"))
+    grouped = upload(("c", "ab"))
+    reference = over(a, over(b, c)).data
+    # Normalized channels use at most half the binary16 spacing at one.
+    # Rounding to nearest costs half that spacing at each upload.
+    upload_rounding = np.finfo(np.float16).eps / 4
+    working_rounding = 15 * np.finfo(np.float64).eps / 2
+    assert np.max(np.abs(sequential - reference)) <= upload_rounding
+    assert np.max(np.abs(grouped - reference)) <= upload_rounding + working_rounding
+    assert np.max(np.abs(sequential - grouped)) <= 2 * upload_rounding + working_rounding
+
+
+@pytest.mark.parametrize("scale", [1, 2], ids=["native-size", "resized"])
+def test_terrain_drape_float_upload_preserves_white_disc_edges(tmp_path, scale, drape_host_reservation):
+    from PIL import Image
+    from forge3d._map_scene_rasters import terrain_raster_drape
+    from forge3d.map_scene import RasterOverlay
+    size = 8
+    y, x = np.indices((size, size)) - (size - 1) / 2
+    radius = np.hypot(2.5, 1.5) + 1 / 255
+    coverage = np.rint(255 * np.clip(radius - np.hypot(x, y), 0, 1)).astype(np.uint8)
+    disc = np.full((size, size, 4), 255, dtype=np.uint8)
+    disc[..., 3] = coverage
+    disc[coverage == 0, :3] = [51, 17, 209]
+    path = tmp_path / "disc.png"
+    Image.fromarray(disc.repeat(scale, axis=0).repeat(scale, axis=1)).save(path)
+    dem = np.zeros((size, size), dtype=np.float32)
+    layer = RasterOverlay(layer_id="white-disc", path=str(path), crs="EPSG:32610", opacity=0.5)
+    model = MapScene(
+        terrain=TerrainSource(data=dem, crs="EPSG:32610"), lighting=LightingPreset(),
+        layers=[layer], output=OutputSpec(size, size, compositing_mode="linear_light"),
+    )
+    with terrain_raster_drape(model.recipe, dem) as (texture_path, count):
+        assert count == 1
+        texture = _read_drape_texels(texture_path).astype(np.float64)
+    expected = coverage / 510
+    expected_texels = np.broadcast_to(expected[..., None].astype(np.float16), texture.shape)
+    np.testing.assert_array_equal(texture, expected_texels)
+    for backdrop in (0.0, 1.0):
+        joined = texture[..., 0] + backdrop * (1 - texture[..., 3])
+        expected_rgb = np.vectorize(_encode_sample)(expected + backdrop * (1 - expected))
+        np.testing.assert_array_equal(np.vectorize(_encode_sample)(joined), expected_rgb)
+    assert np.count_nonzero(coverage == 1) == 8
+    assert _encode_sample(1 / 510) == 6
+    assert _encode_sample(texture[..., 0].max()) == 188

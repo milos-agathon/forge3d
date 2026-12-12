@@ -136,7 +136,7 @@ def test_every_vt_source_reaches_the_atlas_through_the_store_trait():
 
     # Both source kinds are the same type at rest and after preparation.
     assert "store: Arc<dyn crate::terrain::vt::VirtualTextureStore>," in runtime
-    assert "MemoryPageStore::new(" in runtime
+    assert "let store = crate::terrain::vt::MemoryPageStore::from_source(" in runtime
     assert "MmapPageStore::open(" in runtime
     assert "rebind_tile_geometry(" in runtime
 

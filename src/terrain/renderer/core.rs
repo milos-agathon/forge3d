@@ -50,8 +50,7 @@ pub struct TerrainScene {
     pub(super) _water_mask_fallback_texture: TrackedTexture,
     pub(super) water_mask_fallback_view: wgpu::TextureView,
     pub(super) ao_debug_view: Option<wgpu::TextureView>,
-    pub(super) coarse_ao_texture: Option<TrackedTexture>,
-    pub(super) coarse_ao_view: Option<wgpu::TextureView>,
+    pub(super) coarse_ao: Option<super::resources::CoarseAo>,
     pub(super) detail_normal_fallback_view: wgpu::TextureView,
     pub(super) _categorical_fallback_texture: TrackedTexture,
     pub(super) categorical_fallback_view: wgpu::TextureView,
@@ -64,12 +63,13 @@ pub struct TerrainScene {
     pub(super) light_buffer: Arc<Mutex<LightBuffer>>,
     pub(super) light_override: Mutex<Option<Vec<Light>>>,
     pub(super) noop_shadow: NoopShadow,
-    pub(in crate::terrain) csm_renderer: crate::shadows::CsmRenderer,
+    pub(super) shadow_debug_mode: u32,
+    pub(super) csm_renderer: Option<crate::shadows::CsmRenderer>,
     pub(super) shadow_depth_pipeline: wgpu::RenderPipeline,
     pub(super) shadow_depth_bind_group_layout: wgpu::BindGroupLayout,
     pub(super) shadow_bind_group_layout: wgpu::BindGroupLayout,
     pub(super) shadow_pcss_radius: f32,
-    pub(super) shadow_technique: u32,
+    pub(super) shadow_caster_key: u64,
     pub(super) moment_pass: Option<crate::shadows::MomentGenerationPass>,
     pub(super) moment_blur_pass: Option<crate::shadows::ShadowBlurPass>,
     pub(super) fog_bind_group_layout: wgpu::BindGroupLayout,
@@ -179,6 +179,8 @@ pub struct TerrainScene {
     pub(super) culling_stats: crate::terrain::culling::two_phase::CullingStats,
     pub(super) height_streaming: Option<super::streaming::HeightVtFamilyRuntime>,
     pub(in crate::terrain) media_resources: Mutex<Option<super::media::TerrainMediaResources>>,
+    /// HDRI sky pipeline and resident environment, built on first use.
+    pub(in crate::terrain) sky_hdri: Mutex<Option<super::atmosphere::HdriSkyState>>,
     pub(in crate::terrain) media_terrain_occlusion_enabled: Mutex<bool>,
     pub(super) height_detail_blend_override: Option<f32>,
     #[cfg(feature = "enable-globe")]
@@ -242,6 +244,9 @@ pub(super) struct OfflineAccumulationState {
     pub(super) materials: super::draw::PreparedMaterials,
     pub(super) ibl_bind_group: wgpu::BindGroup,
     pub(super) media_environment_radiance: [f32; 3],
+    /// The HDR the IBL was built from and its rotation, for the HDRI sky.
+    pub(super) sky_environment_image: Option<std::sync::Arc<crate::formats::hdr::HdrImage>>,
+    pub(super) sky_environment_rotation_rad: f32,
     pub(super) height_curve_lut_uploaded: Option<(TrackedTexture, wgpu::TextureView)>,
     pub(super) hdr_aov_pipeline: wgpu::RenderPipeline,
     pub(super) hdr_background_blit_pipeline: wgpu::RenderPipeline,
@@ -284,14 +289,32 @@ pub(super) struct OfflineComputeResources {
 }
 
 pub(super) struct NoopShadow {
-    pub(super) _csm_uniform_buffer: TrackedBuffer,
-    pub(super) _shadow_maps_texture: TrackedTexture,
-    pub(super) _shadow_maps_view: wgpu::TextureView,
-    pub(super) _shadow_sampler: wgpu::Sampler,
+    pub(super) uniforms: crate::shadows::CsmUniforms,
+    pub(super) uniform_buffer: TrackedBuffer,
+    pub(super) shadow_maps_texture: Arc<TrackedTexture>,
+    pub(super) shadow_maps_view: wgpu::TextureView,
+    pub(super) shadow_sampler: wgpu::Sampler,
     pub(super) _moment_maps_texture: TrackedTexture,
     pub(super) moment_maps_view: wgpu::TextureView,
     pub(super) moment_sampler: wgpu::Sampler,
     pub(super) bind_group: wgpu::BindGroup,
+}
+
+impl TerrainScene {
+    pub(in crate::terrain) fn shadow_inputs(&self) -> super::media::ShadowInputs<'_> {
+        match self.csm_renderer.as_ref() {
+            Some(csm) => super::media::ShadowInputs {
+                caster_key: self.shadow_caster_key,
+                ..csm.into()
+            },
+            None => super::media::ShadowInputs {
+                caster_key: 0,
+                shadow_maps: &self.noop_shadow.shadow_maps_texture,
+                uniforms: &self.noop_shadow.uniforms,
+                uniform_buffer: &self.noop_shadow.uniform_buffer,
+            },
+        }
+    }
 }
 
 pub(super) struct OverlayBinding {

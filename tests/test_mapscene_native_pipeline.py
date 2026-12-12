@@ -641,3 +641,100 @@ def test_default_screen_landmark_rectangle_remains_renderable(tmp_path):
     result,data=capture(model)
     np.testing.assert_array_equal(data["vector_coverage"],expected)
     assert result.metadata["gltf_layer_stages"]["textured-landmark"]=="post_resolve_cartographic"
+
+
+def test_ordinary_landmark_and_furniture_share_the_final_encode(tmp_path, monkeypatch):
+    from PIL import Image
+    from forge3d._map_scene_native_inputs import furniture_batches, landmark_batches
+    from forge3d._rgba_composite import RgbaLayer, display_working_layer, over, to_srgb8
+    from test_recipe_goldens import _textured_gltf_landmark
+
+    require_gpu()
+    model = scene(width=128, height=96, effects=(), cartography=False, height_ao=False)
+    model.recipe.output = f3d.OutputSpec(128, 96, compositing_mode="linear_light")
+    model.recipe.reproducibility_profile = f3d.ReproducibilityProfile(seed=2026)
+    landmark, = _textured_gltf_landmark(tmp_path).recipe.layers
+    texture = tmp_path / "white.png"
+    Image.new("RGBA", (2, 2), (255, 255, 255, 255)).save(texture)
+    landmark.metadata["screen_rect"] = [0, 0, 1, 1]
+    material = landmark.metadata["textured_materials"][0]
+    material["albedo_texture"] = str(texture)
+    model.recipe.layers = (landmark,)
+    furniture = f3d.MapFurnitureLayer(title="CONCORDIA", north_arrow={"style": "simple", "size": 24})
+
+    def frame(name, opacity, overlay):
+        material["opacity"] = opacity
+        model.recipe.map_furniture = overlay
+        path = tmp_path / f"{name}.png"
+        model.render(str(path))
+        assert model.last_render_backend == "gpu_terrain"
+        assert model.last_render_metadata["gltf_textured_backend"] == "mapscene_textured_landmark"
+        with Image.open(path) as image:
+            return np.array(image.convert("RGBA"))
+
+    with ms._shared_terrain_render_context():
+        base = display_working_layer(frame("base", 0, None))
+        furniture_only = frame("furniture", 0, furniture)
+        landmark_only = frame("landmark", 0.001, None)
+        joint = frame("joint", 0.001, furniture)
+
+    def working(batch):
+        return RgbaLayer(batch["rgba"].astype(np.float64), "linear", "premultiplied")
+
+    (landmark_batch,), _ = landmark_batches(model.recipe)
+    furniture_batch, = furniture_batches(model.recipe)
+    fg, mid = working(furniture_batch), working(landmark_batch)
+    np.testing.assert_array_equal(furniture_only, to_srgb8(over(fg, base)).data)
+    np.testing.assert_array_equal(landmark_only, to_srgb8(over(mid, base)).data)
+    grouped = to_srgb8(over(over(fg, mid), base)).data
+    assert np.any(grouped != to_srgb8(over(fg, display_working_layer(landmark_only))).data)
+    np.testing.assert_array_equal(joint, grouped)
+
+    from forge3d._native import get_native_module
+
+    native = get_native_module()
+    reserve = native._reserve_label_depth_host_allocation
+    display_reservations = []
+
+    def track(bytes_required, label):
+        reservation = reserve(bytes_required, label)
+        if label == "mapscene.display_composite":
+            display_reservations.append(reservation)
+        return reservation
+
+    def fail_furniture(*_):
+        raise RuntimeError("injected furniture failure")
+
+    monkeypatch.setattr(native, "_reserve_label_depth_host_allocation", track)
+    monkeypatch.setattr(ms, "_compose_furniture", fail_furniture)
+    with ms._shared_terrain_render_context():
+        with pytest.raises(RuntimeError, match="injected furniture failure"):
+            frame("failed", 0.001, furniture)
+        reservation, = display_reservations
+        assert not reservation.active
+
+
+def test_native_terrain_drape_keeps_subbyte_coverage(tmp_path):
+    from dataclasses import replace
+
+    from PIL import Image
+    from test_recipe_goldens import _terrain_raster
+
+    require_gpu()
+    model = _terrain_raster(tmp_path)
+    model.recipe.output = replace(model.recipe.output, compositing_mode="linear_light")
+    template, = model.recipe.layers
+    source = tmp_path / "white.png"
+    Image.new("RGBA", (32, 32), "white").save(source)
+    frames = {}
+    with ms._shared_terrain_render_context():
+        for opacity in (0.0, 0.001, 1.0):
+            model.recipe.layers = (replace(template, path=str(source), opacity=opacity),)
+            path = tmp_path / f"terrain-drape-{opacity}.png"
+            model.render(str(path))
+            assert model.last_render_backend == "gpu_terrain"
+            assert model.last_render_metadata["raster_overlay_backend"] == "native_terrain_uv"
+            with Image.open(path) as png:
+                frames[opacity] = np.array(png)
+    assert np.any(frames[1.0] != frames[0.0])
+    assert np.any(frames[0.001] != frames[0.0])

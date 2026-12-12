@@ -14,6 +14,10 @@ on:
         options:
           - 'true'
           - 'false'
+      release_tag:
+        description: Existing annotated release tag to recover from protected main
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -30,20 +34,70 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      release_sha: ${{ steps.gate.outputs.release_sha }}
+      release_tag: ${{ steps.gate.outputs.release_tag }}
+      tag_object: ${{ steps.gate.outputs.tag_object }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.ref == 'refs/heads/main' && github.ref_protected && inputs.release_tag && '0' || '1' }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - name: Verify exact-SHA full acceptance before release work
+        id: gate
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_DRY_RUN: ${{ inputs.dry_run }}
+          REQUESTED_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
+          release_sha="$GITHUB_SHA"
+          release_ref="$GITHUB_REF_NAME"
+          release_tag=''
+          tag_object=''
+
+          if [[ -n "$REQUESTED_RELEASE_TAG" ]]; then
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main || "$GITHUB_REF_PROTECTED" != true ]]; then
+              echo '::error::An explicit release tag requires a dispatch on protected main.'
+              exit 1
+            fi
+            if [[ ! "$REQUESTED_RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo '::error::The release tag must use the vMAJOR.MINOR.PATCH format.'
+              exit 1
+            fi
+            release_tag="$REQUESTED_RELEASE_TAG"
+          elif [[ "$GITHUB_REF" == refs/tags/v* && "$RELEASE_DRY_RUN" != true ]]; then
+            release_tag="$GITHUB_REF_NAME"
+          fi
+
+          if [[ -n "$release_tag" ]]; then
+            git fetch --no-tags origin "refs/tags/$release_tag"
+            tag_object=$(git rev-parse --verify FETCH_HEAD)
+            tagged_sha=$(git rev-parse --verify "$tag_object^{commit}")
+            if [[ -n "$REQUESTED_RELEASE_TAG" ]]; then
+              if [[ $(git cat-file -t "$tag_object") != tag ]]; then
+                echo '::error::Recovery requires an existing annotated release tag.'
+                exit 1
+              fi
+              if ! git merge-base --is-ancestor "$tagged_sha" "$GITHUB_SHA"; then
+                echo '::error::The release tag must point to a commit on protected main history.'
+                exit 1
+              fi
+              release_sha="$tagged_sha"
+              release_ref="$release_tag"
+            elif [[ "$tagged_sha" != "$release_sha" ]]; then
+              echo '::error::The current release tag differs from the workflow commit.'
+              exit 1
+            fi
+          fi
+
           python scripts/require_full_ci.py \
-            --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" \
-            --ref "$GITHUB_REF_NAME" --event "$GITHUB_EVENT_NAME" \
+            --repository "$GITHUB_REPOSITORY" --sha "$release_sha" \
+            --ref "$release_ref" --event "$GITHUB_EVENT_NAME" \
             --dry-run "$RELEASE_DRY_RUN"
+          printf 'release_sha=%s\nrelease_tag=%s\ntag_object=%s\n' \
+            "$release_sha" "$release_tag" "$tag_object" >> "$GITHUB_OUTPUT"
 
   build-wheels:
     name: Build Wheel (${{ matrix.platform.os }})
@@ -72,6 +126,21 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-full-ci.outputs.release_sha }}
+
+      - name: Pin wheel build provenance to the release commit
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ needs.release-full-ci.outputs.release_sha }}
+        run: |
+          if [[ $(git rev-parse --verify HEAD) != "$RELEASE_SHA" ]]; then
+            echo '::error::The wheel checkout differs from the verified release commit.'
+            exit 1
+          fi
+          # build.rs reads GITHUB_SHA, which points to main during recovery.
+          printf '[env]\nGITHUB_SHA = { value = "%s", force = true }\n' \
+            "$RELEASE_SHA" > .forge3d-release-cargo.toml
 
       - name: Build wheel
         uses: PyO3/maturin-action@v1
@@ -82,7 +151,7 @@ jobs:
           # Match the reviewed full-CI toolchain; newer runner defaults fail objc2.
           rust-toolchain: '1.97.1'
           target: ${{ matrix.platform.target }}
-          args: ${{ matrix.platform.maturin_args }}
+          args: ${{ matrix.platform.maturin_args }} --config .forge3d-release-cargo.toml
           manylinux: auto
 
       - name: Upload wheel artifact
@@ -99,6 +168,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-full-ci.outputs.release_sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -122,6 +193,8 @@ jobs:
     name: Smoke Test (${{ matrix.platform.os }})
     needs: [release-full-ci, build-wheels]
     runs-on: ${{ matrix.platform.runner }}
+    env:
+      EXPECTED_RELEASE_SHA: ${{ needs.release-full-ci.outputs.release_sha }}
     strategy:
       fail-fast: false
       matrix:
@@ -141,6 +214,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-full-ci.outputs.release_sha }}
 
       - name: Set up Python
         if: matrix.platform.os != 'linux-arm'
@@ -161,6 +236,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip pytest numpy
           python scripts/install_compatible_wheel.py dist
+          python -c "import json, os, forge3d; actual = json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; expected = os.environ['EXPECTED_RELEASE_SHA']; assert actual == expected, f'{actual} != {expected}'"
           pytest tests/test_install_smoke.py -v --tb=short
 
       - name: Set up QEMU
@@ -173,31 +249,38 @@ jobs:
         if: matrix.platform.os == 'linux-arm'
         shell: bash
         run: |
-          docker run --rm --platform linux/arm64/v8 \
+          docker run --rm --interactive --platform linux/arm64/v8 \
             -v "${PWD}:/workspace" \
             -w /workspace \
-            python:3.11-slim \
-            bash -lc "python -m pip install -U pip pytest numpy && python /workspace/scripts/install_compatible_wheel.py /workspace/dist && FORGE3D_NO_BOOTSTRAP=1 pytest tests/test_install_smoke.py -v --tb=short"
+            --env EXPECTED_RELEASE_SHA \
+            python:3.11-slim bash -lse <<'BASH'
+          python -m pip install -U pip pytest numpy
+          python /workspace/scripts/install_compatible_wheel.py /workspace/dist
+          python -c "import json, os, forge3d; actual = json.loads(forge3d.anamnesis_engine_fingerprint())['git_sha']; expected = os.environ['EXPECTED_RELEASE_SHA']; assert actual == expected, f'{actual} != {expected}'"
+          FORGE3D_NO_BOOTSTRAP=1 pytest tests/test_install_smoke.py -v --tb=short
+          BASH
 
   release-assets:
     name: Upload Release Assets
-    if: startsWith(github.ref, 'refs/tags/v') && !(github.event_name == 'workflow_dispatch' && inputs.dry_run == 'true')
+    if: (startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.release_tag)) && !(github.event_name == 'workflow_dispatch' && inputs.dry_run == 'true')
     needs: [release-full-ci, build-wheels, build-sdist, smoke-test]
+    concurrency:
+      group: ${{ github.workflow }}-refs/tags/${{ needs.release-full-ci.outputs.release_tag }}-assets
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-full-ci.outputs.release_sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
-      - name: Validate tag matches pyproject version
-        run: |
-          python -c "import tomllib; from pathlib import Path; version = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']; tag = '${{ github.ref_name }}'.lstrip('v'); assert version == tag, f'{version}!={tag}'"
 
       - name: Download wheel artifacts
         uses: actions/download-artifact@v4
@@ -212,16 +295,44 @@ jobs:
           name: sdist
           path: dist/
 
+      - name: Validate the current tag and package version
+        env:
+          RELEASE_TAG: ${{ needs.release-full-ci.outputs.release_tag }}
+          TAG_OBJECT: ${{ needs.release-full-ci.outputs.tag_object }}
+        run: |
+          tag_ref="refs/tags/$RELEASE_TAG"
+          remote_tag=$(git ls-remote --exit-code --refs origin "$tag_ref")
+          if [[ "$remote_tag" != "$TAG_OBJECT"$'\t'"$tag_ref" ]]; then
+            echo '::error::The remote release tag changed after verification.'
+            exit 1
+          fi
+          python - <<'PY'
+          import os
+          import tomllib
+
+          with open('pyproject.toml', 'rb') as project:
+              version = tomllib.load(project)['project']['version']
+          tag = os.environ['RELEASE_TAG']
+          if version != tag.lstrip('v'):
+              raise SystemExit(f'Package version {version} does not match release tag {tag}.')
+          PY
+
       - name: Create GitHub release assets
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.release-full-ci.outputs.release_tag }}
+          target_commitish: ${{ needs.release-full-ci.outputs.release_sha }}
           files: dist/*
           generate_release_notes: true
 
   publish:
     name: Publish
-    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'false'))
+    if: (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || ((startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.release_tag)) && github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'false')
     needs: [release-full-ci, build-wheels, build-sdist, smoke-test]
+    concurrency:
+      group: ${{ github.workflow }}-refs/tags/${{ needs.release-full-ci.outputs.release_tag }}-publish
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -234,16 +345,13 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-full-ci.outputs.release_sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
-      - name: Validate tag matches pyproject version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          python -c "import tomllib; from pathlib import Path; version = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']; tag = '${{ github.ref_name }}'.lstrip('v'); assert version == tag, f'{version}!={tag}'"
 
       - name: Download wheel artifacts
         uses: actions/download-artifact@v4
@@ -265,6 +373,28 @@ jobs:
           else
             echo "No PYPI_API_TOKEN configured; falling back to PyPI trusted publishing."
           fi
+
+      - name: Validate the current tag and package version
+        env:
+          RELEASE_TAG: ${{ needs.release-full-ci.outputs.release_tag }}
+          TAG_OBJECT: ${{ needs.release-full-ci.outputs.tag_object }}
+        run: |
+          tag_ref="refs/tags/$RELEASE_TAG"
+          remote_tag=$(git ls-remote --exit-code --refs origin "$tag_ref")
+          if [[ "$remote_tag" != "$TAG_OBJECT"$'\t'"$tag_ref" ]]; then
+            echo '::error::The remote release tag changed after verification.'
+            exit 1
+          fi
+          python - <<'PY'
+          import os
+          import tomllib
+
+          with open('pyproject.toml', 'rb') as project:
+              version = tomllib.load(project)['project']['version']
+          tag = os.environ['RELEASE_TAG']
+          if version != tag.lstrip('v'):
+              raise SystemExit(f'Package version {version} does not match release tag {tag}.')
+          PY
 
       - name: Publish to PyPI with API token
         if: env.HAS_PYPI_API_TOKEN == 'true'

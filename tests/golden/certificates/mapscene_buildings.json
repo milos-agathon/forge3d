@@ -147,7 +147,7 @@
   },
   "degradations": [],
   "engine": {
-    "git_sha": "fd2a491eb330",
+    "git_sha": "150eef8bbf24",
     "version": "1.53.0",
     "wgsl_module_hashes": {
       "ibl.precompute.shader.brdf": "1ae542caaac04a941c211ec924c0072a3110cbff03aff23e140ea9305ba8dc75",
@@ -155,28 +155,28 @@
       "ibl.precompute.shader.prefilter": "7e705dff6742aa1a9ad760a42561d01d66899e27408043c0e62f8c907f9d1694",
       "mesh_instanced_shader": "41a7dc7ca51bffc323c2bc8dc3329efb39ed278b81dadb3febe689fba7eeea8b",
       "terrain.shadow_depth.shader": "6648029f1bdab2554965f3c063ec4095aa61465db07159ddf62a5686c02b83e7",
-      "terrain_pbr_pom.shader": "4435e8b0733b27b9d540ea9a4ca84054f781b168feee989a7bf7b5b6a6573e3d"
+      "terrain_pbr_pom.shader": "ac3ed3e14280f21282c7e30ded30cbd63c19c19179f8353ae34dc6797479853e"
     }
   },
   "passes": [
     {
       "draw_calls": 0,
-      "gpu_ms": 7.326720237731934,
+      "gpu_ms": 12.172287940979004,
       "label": "terrain.shadow"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.0030720001086592674,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.material_vt"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.0030720001086592674,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.height_ao"
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.002047999994829297,
+      "gpu_ms": 0.0030720001086592674,
       "label": "terrain.sun_visibility"
     },
     {
@@ -186,12 +186,12 @@
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.9809920191764832,
+      "gpu_ms": 1.0280959606170654,
       "label": "terrain.main"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.0030720001086592674,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.resolve"
     },
     {
@@ -204,7 +204,7 @@
   "signature": {
     "alg": "ed25519",
     "pubkey": "293714d07f70116c88cea0db72023726047d3de56cb4f3f6964305937952f46e",
-    "sig": "23ae7c00d09d82ff8469c4b87f5f03cebeb6bdc86977f828d01ed7948bc0871e53fcb47fb62b824e6602114b2e67c30511ef9342fc9d3ad3c29270f0e8864801",
+    "sig": "2d6c07786def352e3730a5f7998107d2b86caa9697ec04157bcb1c738f148b1d7017771aa4e61840a09deb25fa15e379166c817ce53392585c97eccce2d17201",
     "signed_fields": [
       "adapter",
       "allocations",

@@ -295,8 +295,113 @@ Local NVIDIA RTX 3070, Vulkan (`docs/superpowers/plans/2026-10-03-splat-fused-li
   traversal assumes power-of-two node coordinates).
 * Heightfields cannot represent overhangs: cliffs stay 2.5D even with smooth
   shading normals.
-* Splats are treated as emission-free scattering surfaces lit by the scene sun
-  and sky; capture lighting baked into the SH colour is used as albedo.
+* Splat colour is display-referred: 3DGS training fits `0.5 + SH(dir)` to
+  sRGB photographs, so the colour carries the capture lighting and the sRGB
+  encoding. `render_fused(splat_color=...)` decides what shading does with
+  it (see [Splat colour](#splat-colour)). The default `"albedo"` decodes it
+  and lights the result, so the capture lighting is still in the albedo.
+
+## Splat colour
+
+LiDAR colours are sRGB bytes decoded to linear on the host
+(`srgb_byte_to_linear`). Splat colours are evaluated in the kernel from the
+SH coefficients and are sRGB-encoded. Both travel to shading in the hit
+record as three 21-bit fixed-point channels over `[0, 8]`, always
+sRGB-encoded: the kernel re-encodes the LiDAR colour before packing. The
+step is 3.8e-6 in sRGB, so sRGB byte 1 decodes within 0.05 % of its
+linear value on both paths. The former pack held linear LiDAR colour at
+16 bits, which returned byte 1 20 % low. `get_surface_properties` decodes
+after the pack and resolves splat colour by mode. The CPU mirror
+(`hit_color_round_trip`, `linear_to_srgb` in src/splat/fusion.rs) checks
+every byte on both paths.
+
+| `splat_color` | Lit albedo | Emission |
+| --- | --- | --- |
+| `"albedo"` (default) | `srgb_to_linear(c)` | none |
+| `"legacy"` | encoded colour `c`, undecoded | none |
+| `"captured"` | `(1 - s) * srgb_to_linear(c)`; the whole sun response (diffuse and specular lobes) is weighted `1 - s` | `s * d / (1 - d) / exposure`, `d = clamp(c, 0, 0.999)` |
+
+`s` is `splat_captured_strength`. The fused display transform is
+`rgba = round(255 * clamp(x / (1 + x)))` with `x = exposure * radiance` and
+no sRGB encode, so the captured emission at `s = 1` maps an opaque splat
+back to its captured colour. The emission is added by its own guarded
+statement after the aerial-perspective blend (fog dims it like any other
+surface response); the other modes run the base beauty statement
+unchanged. A captured splat still casts shadows and blocks sky light, but
+it receives no light itself. `fusion_lit_response` weights the full BRDF
+evaluation, not just the albedo, so the specular lobes of Phong,
+Cook-Torrance and the other non-Lambert BRDFs cannot light a fully
+captured splat. The `direct` AOV uses the same response.
+
+Captured splats (strength > 0) need an `exposure` in
+`CAPTURED_EXPOSURE_RANGE` = [1e-11, 1e30]; outside it `render_fused` and
+`render_fused_sequence` raise `ValueError`, and the host checks again.
+The emitter `d / (1 - d) / exposure` reaches `999 / exposure`. The
+per-pixel variance accumulates its square over the frames: at 1e-17 it was
+already 6.6e37 after 2 frames on a pixel mixing the splat with sky, so
+1e-18 overflows f32 and the render fails. The lower bound keeps the square
+finite for up to `u32::MAX` frames. At the top, the smallest display value
+that rounds to a visible byte must stay a normal f32, or the GPU flushes it
+to zero: byte 1 survived at 1e34 and was lost at 1e36. The other modes
+never divide by the exposure and accept any positive value.
+
+Where the camera ray can pass through a splat (the accepted hit is drawn
+with probability `1 - T`), a pixel mixes the splat with what lies behind it
+in every mode. The captured colour is reproduced exactly where the splat
+stack is opaque.
+
+Measured on NVIDIA Vulkan (tests/test_splat_colour_encoding.py):
+
+* A flat splat in `"albedo"` mode and terrain lit with the decoded albedo
+  agree in radiance, for sRGB (200, 120, 40) and (1, 2, 3); the test allows
+  0.5 % at the near-black colour.
+* A LiDAR surfel plane and a splat of the same sRGB colour, under a fixed
+  overhead sun with the sky off, agree within 0.15 % on every channel for
+  both colours. The test allows 0.5 %. The residual ratio is the same on
+  every channel and for both colours, so it comes from the surface
+  geometry, not colour. At (1, 2, 3) and exposure 256 the centre pixels
+  read (41, 70, 89) for both; the linear 16-bit pack gave (34, 70, 85) for
+  LiDAR.
+* A camera-facing opaque splat in `"captured"` mode at strength 1
+  reproduces its sRGB bytes exactly (0 levels; the test allows 1). The
+  tests cover all 11 BRDFs `render_fused` accepts, and a separate sweep of
+  the 11 BRDFs at exposures 0.5, 1 and 2 and three sun positions also
+  gave 0 levels. Five colours from black to (254, 253, 255) render within
+  1 level at exposures 1e-11, 1e-6, 1e-3, 1e3, 1e6 and 1e30, on a splat
+  whose edge pixels mix with the sky, and so does a sequence whose views
+  span the range.
+
+### Default change (owner-approved 2026-12-11)
+
+The default changed from `"legacy"` to `"albedo"` after the owner approved
+the changes below. Measured on the fused golden configuration
+(`tests/golden/splat_fusion/fused_fixture.png`, 96x96, 2048 spp, seed 7,
+shared by `test_fused_golden_image` in tests/test_splat_fusion_occlusion.py
+and `fused_fixture_matches_golden_image` in
+tests/test_splat_fusion_occlusion.rs; gate SSIM >= 0.995 and mean abs
+<= 2.0):
+
+| `splat_color` | SSIM vs golden | Mean abs | Splat pixels, mean RGB (golden 51.4, 40.8, 54.6) | Golden gate |
+| --- | --- | --- | --- | --- |
+| `"legacy"` | 0.9976 | 0.32 | 51.5, 40.9, 54.8 | passes |
+| `"albedo"` | 0.9914 | 0.73 | 37.4, 15.6, 33.9 | fails (SSIM) |
+| `"captured"` | 0.9578 | 2.00 | 138.7, 96.5, 136.0 | fails |
+
+The table compares each mode with the former (legacy) golden. The golden
+PNG was regenerated in `"albedo"` (`FORGE3D_UPDATE_SPLAT_FUSION_GOLDENS=1`);
+that one PNG serves both the Python and Rust golden tests. No other committed golden
+renders splats. `tests/test_splat_fused_map_example.py` compares reruns
+with each other, not with a committed hash.
+
+Certificates: every `render_fused` and `render_fused_sequence`
+certificate now records two more inputs, `fused.splat_color` and
+`fused.splat_captured_strength`, so certificate digests of every fused
+render change, including renders that pass `splat_color="legacy"`.
+
+The CPU mirror is `splat_shading` in src/splat/fusion.rs. Per-cloud
+`opacity_scale` and `point_scale` are applied when a cloud is prepared:
+`GaussianSplatCloud.with_appearance(opacity_scale, point_scale)` returns a
+copy (write it to a page store to page it).
 
 The fused path needs `max_storage_buffers_per_shader_stage >= 13`; on a
 smaller adapter `render_fused` raises a capability diagnostic.

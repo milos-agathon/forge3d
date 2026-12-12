@@ -16,6 +16,11 @@ SUBSTRATIA_TESTS = (
     "tests/test_terrain_vt_pbr_families.py::TestTerrainVTPbrFamilies::test_partial_normal_residency_degrades_gracefully",
 )
 VISUAL_TESTS = (
+    "tests/test_shadow_techniques.py::test_mapscene_shadows_darken_terrain_behind_a_cliff",
+    "tests/test_shadow_techniques.py::test_a_saddle_cell_caster_matches_the_visible_mesh",
+    "tests/test_shadow_techniques.py::test_screen_mode_shadow_follows_an_off_centre_cliff",
+    "tests/test_shadow_techniques.py::test_plain_mesh_caster_uses_the_visible_grid",
+    "tests/test_terrain_shadow_inactive.py",
     "tests/test_terrain_visual_goldens.py",
     "tests/test_terrain_tv10_goldens.py",
     "tests/test_terrain_water_optics.py",

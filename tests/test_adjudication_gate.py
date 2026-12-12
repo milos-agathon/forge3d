@@ -101,15 +101,27 @@ def test_srgb_uint8_matches_normalized_float(code):
         assert not lit_mask(encoded).any()
 
 
-@pytest.mark.parametrize("key", ["lit_pass_fraction", "shadow_band_ssim"])
-def test_reference_consistency_rejects_lowered_scores(key):
+def test_reference_consistency_allows_portable_rounding_below_reference():
     reference = {
         "width": GATE_WIDTH, "height": GATE_HEIGHT, "spp": GATE_SPP,
         "ssim_region": "shadow_boundary_pixels",
-        "lit_pass_fraction": 1.0, "shadow_band_ssim": 1.0,
+        "lit_pass_fraction": 1.0, "shadow_band_ssim": 0.97,
     }
     measured = dict(reference)
-    reference[key] = float(reference[key] - 2.0 * REFERENCE_METRIC_PORTABILITY_ABS)
+    measured["shadow_band_ssim"] -= REFERENCE_METRIC_PORTABILITY_ABS / 2.0
+    _assert_reference_consistency(measured, reference)
+
+
+@pytest.mark.parametrize("key", ["lit_pass_fraction", "shadow_band_ssim"])
+@pytest.mark.parametrize("direction", [-1.0, 1.0])
+def test_reference_consistency_rejects_score_mismatch(key, direction):
+    reference = {
+        "width": GATE_WIDTH, "height": GATE_HEIGHT, "spp": GATE_SPP,
+        "ssim_region": "shadow_boundary_pixels",
+        "lit_pass_fraction": 0.99, "shadow_band_ssim": 0.97,
+    }
+    measured = dict(reference)
+    measured[key] += direction * 2.0 * REFERENCE_METRIC_PORTABILITY_ABS
     with pytest.raises(AssertionError, match="reference does not describe PNG"):
         _assert_reference_consistency(measured, reference)
 
@@ -215,7 +227,7 @@ def _assert_matches_golden(name: str, actual: np.ndarray) -> None:
     assert mean_abs <= DRIFT_MEAN_ABS_MAX, f"{name} drift: mean abs diff too high: {mean_abs:.4f}"
 
 
-def _assert_score_reference(scores, reference):
+def _assert_reference_metadata(reference):
     for key, expected in (
         ("width", GATE_WIDTH), ("height", GATE_HEIGHT), ("spp", GATE_SPP),
         ("ssim_region", "shadow_boundary_pixels"),
@@ -230,13 +242,21 @@ def _assert_score_reference(scores, reference):
         assert minimum <= value <= 1.0, f"invalid reference score: {key}"
         if key == "shadow_band_ssim":
             assert value > minimum
+
+
+def _assert_score_reference(scores, reference):
+    _assert_reference_metadata(reference)
+    for key in ("lit_pass_fraction", "shadow_band_ssim"):
+        value = reference[key]
         assert np.isfinite(scores[key]) and scores[key] >= value, (
             f"{key} score drift: {scores[key]} < committed {value}"
         )
 
 
 def _assert_reference_consistency(scores, reference):
-    _assert_score_reference(scores, reference)
+    _assert_reference_metadata(reference)
+    assert scores["lit_pass_fraction"] >= LIT_PASS_FRACTION_MIN
+    assert scores["shadow_band_ssim"] > BAND_SSIM_MIN
     for key in ("lit_pass_fraction", "shadow_band_ssim"):
         assert abs(scores[key] - reference[key]) <= REFERENCE_METRIC_PORTABILITY_ABS, (
             f"reference does not describe PNG: {key}"

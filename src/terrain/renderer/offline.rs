@@ -1,12 +1,12 @@
-use crate::core::error::{detailed_context, OrError as _, runtime_context};
-use crate::core::gpu_types::{
-    QueueUpload as _, DeviceSetup as _, labeled_encoder, dispatch_single_group,
-};
 use super::aov::{AovPass, AovPipelineKey, AOV_ALL_BITS};
 use super::core::{OfflineComputePass, OfflineComputeResources};
 use super::draw::RenderTargets;
 use super::*;
-use crate::core::resource_tracker::{tracked_uniform_buffer, tracked_texture_2d, TrackedTexture};
+use crate::core::error::{detailed_context, runtime_context, OrError as _};
+use crate::core::gpu_types::{
+    dispatch_single_group, labeled_encoder, DeviceSetup as _, QueueUpload as _,
+};
+use crate::core::resource_tracker::{tracked_texture_2d, tracked_uniform_buffer, TrackedTexture};
 use crate::terrain::accumulation::apply_jitter_to_projection;
 use crate::PyValueError;
 use half::f16;
@@ -94,19 +94,30 @@ struct OfflineDepthCopyUniforms {
 }
 
 impl TerrainScene {
-    pub(super) fn create_offline_compute_resources(device: &wgpu::Device) -> OfflineComputeResources {
+    pub(super) fn create_offline_compute_resources(
+        device: &wgpu::Device,
+    ) -> OfflineComputeResources {
         use crate::core::gpu_types::{descriptor, layout};
         let create_pass = |(layout_label, labels): (&str, [&'static str; 4]),
-                           entries: &[wgpu::BindGroupLayoutEntry], shader_source: &str| {
+                           entries: &[wgpu::BindGroupLayoutEntry],
+                           shader_source: &str| {
             let layout = device.bind_group_layout(layout_label, entries);
             let label = labels[3];
-            let shader = crate::core::shader_registry::create_labeled_shader_module(device, label, shader_source);
+            let shader = crate::core::shader_registry::create_labeled_shader_module(
+                device,
+                label,
+                shader_source,
+            );
             let pipeline_layout = device.pipeline_layout(&format!("{label}.layout"), &[&layout]);
             let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
                 device,
                 &descriptor::compute_main(label, Some(&pipeline_layout), &shader),
             );
-            OfflineComputePass { layout, pipeline, labels }
+            OfflineComputePass {
+                layout,
+                pipeline,
+                labels,
+            }
         };
         let image_pass = |labels, output_format, shader_source| {
             create_pass(
@@ -171,14 +182,8 @@ impl TerrainScene {
         format: wgpu::TextureFormat,
         usage: wgpu::TextureUsages,
     ) -> Result<(TrackedTexture, wgpu::TextureView)> {
-        let texture = tracked_texture_2d(
-            self.device.as_ref(),
-            label,
-            width,
-            height,
-            format,
-            usage,
-        )?;
+        let texture =
+            tracked_texture_2d(self.device.as_ref(), label, width, height, format, usage)?;
         let view = texture.default_view();
         Ok((texture, view))
     }
@@ -202,8 +207,14 @@ impl TerrainScene {
         let probe_world_span = select_value!(is_mesh_camera_mode(&offline_params.camera_mode) =>
             offline_params.terrain_span.max(1e-3); otherwise 1.0);
         let materials = self.prepare_frame_materials(
-            material_set, env_maps, &offline_params, &decoded, &height_inputs, probe_world_span,
-            true, None,
+            material_set,
+            env_maps,
+            &offline_params,
+            &decoded,
+            &height_inputs,
+            probe_world_span,
+            true,
+            None,
         )?;
         let ibl_bind_group = self.prepare_ibl_bind_group(env_maps)?;
         let height_curve_lut_uploaded = self.prepare_height_curve(&offline_params)?;
@@ -219,7 +230,9 @@ impl TerrainScene {
         )?;
         let new_accumulation = || {
             crate::terrain::AccumulationBuffer::new(
-                self.device.as_ref(), render_targets.internal_width, render_targets.internal_height,
+                self.device.as_ref(),
+                render_targets.internal_width,
+                render_targets.internal_height,
             )
         };
         let beauty_accumulation = new_accumulation()?;
@@ -273,6 +286,8 @@ impl TerrainScene {
             materials,
             ibl_bind_group,
             media_environment_radiance: media::ibl_mean_radiance(env_maps),
+            sky_environment_image: env_maps.hdr_image().cloned(),
+            sky_environment_rotation_rad: env_maps.rotation_rad(),
             height_curve_lut_uploaded,
             hdr_aov_pipeline,
             hdr_background_blit_pipeline,
@@ -335,7 +350,11 @@ impl TerrainScene {
         let uniforms =
             Self::build_uniforms_with_matrices(&state.params, &state.decoded, view, jittered_proj);
         super::runtime_contract::record_observation(
-            "terrain.accumulate_batch", &uniforms, &state.materials, &state.height_inputs, &state.params,
+            "terrain.accumulate_batch",
+            &uniforms,
+            &state.materials,
+            &state.height_inputs,
+            &state.params,
         )
         .map_err(anyhow::Error::msg)?;
         let uniform_buffer = tracked_uniform_buffer(
@@ -363,22 +382,40 @@ impl TerrainScene {
             let aov_targets = &state.aov_targets;
 
             let (height_ao_computed, sun_vis_computed) = self.encode_heightfield_lighting(
-                &mut encoder, &mut None, &state.height_inputs, render_targets, &state.params, &state.decoded,
+                &mut encoder,
+                &mut None,
+                &state.height_inputs,
+                render_targets,
+                &state.params,
+                &state.decoded,
             )?;
             let height_curve_view =
                 self.height_curve_view(state.height_curve_lut_uploaded.as_ref());
 
             let shadow_setup = self.prepare_shadow_setup(
-                &mut encoder, &mut None, &state.params, &state.decoded, &state.height_inputs,
+                &mut encoder,
+                &state.params,
+                &state.decoded,
+                &state.height_inputs.heightmap_view,
                 &height_curve_view,
+                state.height_inputs.width,
+                state.height_inputs.height,
             )?;
             let shadow_bind_group = shadow_setup
                 .shadow_bind_group
                 .as_ref()
                 .unwrap_or(&self.noop_shadow.bind_group);
+            let sky_environment = state.sky_environment_image.as_ref().map(|image| {
+                crate::terrain::renderer::atmosphere::SkyEnvironment {
+                    image,
+                    rotation_rad: state.sky_environment_rotation_rad,
+                }
+            });
             let sky_texture = self.render_sky_texture(
                 &mut encoder,
                 &state.decoded,
+                sky_environment,
+                &state.params.camera_mode,
                 view,
                 jittered_proj,
                 eye,
@@ -394,7 +431,12 @@ impl TerrainScene {
                 state.media_environment_radiance,
             )?;
             self.encode_attached_surface_cloudlight_with_matrices(
-                &mut encoder, &state.params, &state.decoded, eye, view, jittered_proj,
+                &mut encoder,
+                &state.params,
+                &state.decoded,
+                eye,
+                view,
+                jittered_proj,
             )?;
 
             let pass_bind_groups = self.create_terrain_pass_bind_groups(
@@ -442,7 +484,10 @@ impl TerrainScene {
                     encoder.copy_texture_to_texture(
                         sky.texture.as_image_copy(),
                         render_targets.internal_texture.as_image_copy(),
-                        extent_2d(render_targets.internal_width, render_targets.internal_height),
+                        extent_2d(
+                            render_targets.internal_width,
+                            render_targets.internal_height,
+                        ),
                     );
                 } else {
                     let bind_group = self.create_background_blit_bind_group(
@@ -566,7 +611,7 @@ impl TerrainScene {
         accumulation: &mut crate::terrain::AccumulationBuffer,
         sample_index: u32,
     ) -> Result<()> {
-        use crate::core::gpu_types::{descriptor, binding};
+        use crate::core::gpu_types::{binding, descriptor};
         let resources = &self.offline_compute.accumulate;
         let [uniform_label, group_label, pass_label, pipeline_label] = resources.labels;
         let uniforms = OfflineAccumulateUniforms {
@@ -575,7 +620,10 @@ impl TerrainScene {
             height: accumulation.height,
             _pad: 0,
         };
-        let uniform_buffer = self.device.as_ref().tracked_uniform(uniform_label, &uniforms)?;
+        let uniform_buffer = self
+            .device
+            .as_ref()
+            .tracked_uniform(uniform_label, &uniforms)?;
         let bind_group = binding::group!(self.device, group_label, &resources.layout;
             texture 0 => sample_view,
             texture 1 => accumulation.current_view(),
@@ -583,14 +631,17 @@ impl TerrainScene {
             buffer 3 => uniform_buffer,
         );
 
-        let mut pass = encoder
-            .begin_compute_pass(&descriptor::compute_pass(pass_label));
+        let mut pass = encoder.begin_compute_pass(&descriptor::compute_pass(pass_label));
         crate::core::shader_registry::record_shader_use(pipeline_label);
         dispatch_single_group(
             &mut pass,
             &resources.pipeline,
             &bind_group,
-            [(accumulation.width + 7) / 8, (accumulation.height + 7) / 8, 1],
+            [
+                (accumulation.width + 7) / 8,
+                (accumulation.height + 7) / 8,
+                1,
+            ],
         );
         drop(pass);
 
@@ -607,12 +658,15 @@ impl TerrainScene {
         label: &str,
     ) -> Result<TrackedTexture> {
         let texture = self.device.as_ref().tracked_sampled_target_transfer(
-            label, [width, height], OFFLINE_HDR_FORMAT,
+            label,
+            [width, height],
+            OFFLINE_HDR_FORMAT,
         )?;
 
         let mut bytes = Vec::with_capacity(data.len() * 2);
         extend_slices!(bytes, for value in data => &f16::from_f32(*value).to_bits().to_le_bytes());
-        self.queue.write_image_2d(&texture, &bytes, width * 8, width, height);
+        self.queue
+            .write_image_2d(&texture, &bytes, width * 8, width, height);
         Ok(texture)
     }
 
@@ -635,7 +689,11 @@ impl TerrainScene {
             [accumulation.current_view(), output_view],
             &self.offline_compute.resolve,
             bytemuck::bytes_of(&uniforms),
-            [(accumulation.width + 7) / 8, (accumulation.height + 7) / 8, 1],
+            [
+                (accumulation.width + 7) / 8,
+                (accumulation.height + 7) / 8,
+                1,
+            ],
         )
     }
 
@@ -788,10 +846,16 @@ impl TerrainRenderer {
     fn lock_offline_state(
         &self,
     ) -> PyResult<std::sync::MutexGuard<'_, Option<super::core::OfflineAccumulationState>>> {
-        self.scene.offline_state.lock().or_runtime_error("offline_state mutex poisoned")
+        self.scene
+            .offline_state
+            .lock()
+            .or_runtime_error("offline_state mutex poisoned")
     }
 
-    pub(super) fn require_inactive_offline_session(&self, active_error: &'static str) -> PyResult<()> {
+    pub(super) fn require_inactive_offline_session(
+        &self,
+        active_error: &'static str,
+    ) -> PyResult<()> {
         reject_if!(self.scene.offline_session_active()
             .map_err(detailed_context("Failed to query offline state"))? =>
             PyRuntimeError::new_err(active_error));
@@ -819,14 +883,18 @@ impl TerrainRenderer {
         jitter_sequence_samples: Option<u32>,
     ) -> PyResult<()> {
         self.check_gpu_generation()?;
-        self.require_inactive_offline_session("An offline accumulation session is already active.")?;
+        self.require_inactive_offline_session(
+            "An offline accumulation session is already active.",
+        )?;
 
         // Keep missing or malformed VT family requests fail-before-mutation:
         // build_offline_state allocates the complete offline graph and the
         // returned state is installed as an active session below.
         self.scene
             .validate_material_vt_request(params, material_set.materials().len() as u32)
-            .map_err(detailed_context("Failed to begin offline accumulation during material VT preflight"))?;
+            .map_err(detailed_context(
+                "Failed to begin offline accumulation during material VT preflight",
+            ))?;
 
         let jitter_sequence_samples =
             resolve_offline_jitter_sequence_samples(params.aa_samples, jitter_sequence_samples)
@@ -871,7 +939,9 @@ impl TerrainRenderer {
         let start = Instant::now();
         let mut state = {
             let mut guard = self.lock_offline_state()?;
-            guard.take().or_runtime_error("No offline accumulation session is active")?
+            guard
+                .take()
+                .or_runtime_error("No offline accumulation session is active")?
         };
 
         let work_result = (|| -> PyResult<()> {
@@ -945,7 +1015,9 @@ impl TerrainRenderer {
         self.check_gpu_generation()?;
         let mut state = {
             let mut guard = self.lock_offline_state()?;
-            guard.take().or_runtime_error("No offline accumulation session is active")?
+            guard
+                .take()
+                .or_runtime_error("No offline accumulation session is active")?
         };
         if state.total_samples == 0 {
             let mut guard = self.lock_offline_state()?;
@@ -964,7 +1036,8 @@ impl TerrainRenderer {
                     &state.beauty_accumulation,
                     &state.luminance_view,
                     state.total_samples,
-                ).map_err(detailed_context("Luminance pass failed"))?;
+                )
+                .map_err(detailed_context("Luminance pass failed"))?;
             self.scene.queue.submit(Some(encoder.finish()));
 
             let luminance = py
@@ -976,7 +1049,8 @@ impl TerrainRenderer {
                         state.luminance_width,
                         state.luminance_height,
                     )
-                }).map_err(runtime_context("Luminance readback failed"))?;
+                })
+                .map_err(runtime_context("Luminance readback failed"))?;
             let means = TerrainScene::tile_luminance_means(
                 &luminance,
                 state.luminance_width,
@@ -1061,47 +1135,88 @@ impl TerrainRenderer {
     ) -> PyResult<(Py<crate::HdrFrame>, Py<crate::AovFrame>)> {
         self.check_gpu_generation()?;
         let guard = self.lock_offline_state()?;
-        let state = guard.as_ref().or_runtime_error("No offline accumulation session is active")?;
+        let state = guard
+            .as_ref()
+            .or_runtime_error("No offline accumulation session is active")?;
         reject_if!(state.total_samples == 0 =>
             PyRuntimeError::new_err("Cannot resolve offline HDR before rendering any samples"));
 
         bind_fields!(state; internal_width, internal_height, out_width, out_height, needs_scaling);
         let decoded = state.decoded.clone();
 
-        let mut encoder =
-            labeled_encoder(&self.scene.device, "terrain.offline.resolve.encoder");
+        let mut encoder = labeled_encoder(&self.scene.device, "terrain.offline.resolve.encoder");
 
-        let mut resolve = |channel: &str, accumulation: &crate::terrain::AccumulationBuffer,
-                           renormalize, [internal_label, resolved_label]: [&str; 2]| -> PyResult<_> {
-            let (texture, view) = self.scene.create_offline_output_texture(
-                internal_label,
-                internal_width,
-                internal_height,
-                OFFLINE_HDR_FORMAT,
-                wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
-            ).map_err(|e| PyRuntimeError::new_err(format!("{channel} target alloc failed: {e:#}")))?;
-            self.scene.dispatch_offline_resolve_pass(
-                &mut encoder, accumulation, &view, state.total_samples, renormalize,
-            ).map_err(|e| PyRuntimeError::new_err(format!("{channel} resolve pass failed: {e:#}")))?;
-            self.scene.resolve_aux_output(
-                &mut encoder, &decoded.sampling, texture, view,
-                out_width, out_height, needs_scaling, renormalize, resolved_label,
-            ).map_err(|e| PyRuntimeError::new_err(format!("{channel} resolve failed: {e:#}")))
+        let mut resolve = |channel: &str,
+                           accumulation: &crate::terrain::AccumulationBuffer,
+                           renormalize,
+                           [internal_label, resolved_label]: [&str; 2]|
+         -> PyResult<_> {
+            let (texture, view) = self
+                .scene
+                .create_offline_output_texture(
+                    internal_label,
+                    internal_width,
+                    internal_height,
+                    OFFLINE_HDR_FORMAT,
+                    wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                )
+                .map_err(|e| {
+                    PyRuntimeError::new_err(format!("{channel} target alloc failed: {e:#}"))
+                })?;
+            self.scene
+                .dispatch_offline_resolve_pass(
+                    &mut encoder,
+                    accumulation,
+                    &view,
+                    state.total_samples,
+                    renormalize,
+                )
+                .map_err(|e| {
+                    PyRuntimeError::new_err(format!("{channel} resolve pass failed: {e:#}"))
+                })?;
+            self.scene
+                .resolve_aux_output(
+                    &mut encoder,
+                    &decoded.sampling,
+                    texture,
+                    view,
+                    out_width,
+                    out_height,
+                    needs_scaling,
+                    renormalize,
+                    resolved_label,
+                )
+                .map_err(|e| PyRuntimeError::new_err(format!("{channel} resolve failed: {e:#}")))
         };
         let beauty_texture = resolve(
-            "Beauty", &state.beauty_accumulation, false,
-            ["terrain.offline.beauty.internal", "terrain.offline.beauty.resolved"],
+            "Beauty",
+            &state.beauty_accumulation,
+            false,
+            [
+                "terrain.offline.beauty.internal",
+                "terrain.offline.beauty.resolved",
+            ],
         )?;
         let albedo_texture = resolve(
-            "Albedo", &state.albedo_accumulation, false,
-            ["terrain.offline.albedo.internal", "terrain.offline.albedo.resolved"],
+            "Albedo",
+            &state.albedo_accumulation,
+            false,
+            [
+                "terrain.offline.albedo.internal",
+                "terrain.offline.albedo.resolved",
+            ],
         )?;
         let normal_texture = resolve(
-            "Normal", &state.normal_accumulation, true,
-            ["terrain.offline.normal.internal", "terrain.offline.normal.resolved"],
+            "Normal",
+            &state.normal_accumulation,
+            true,
+            [
+                "terrain.offline.normal.internal",
+                "terrain.offline.normal.resolved",
+            ],
         )?;
 
         let (depth_internal, depth_internal_view) = self
@@ -1114,7 +1229,8 @@ impl TerrainRenderer {
                 wgpu::TextureUsages::STORAGE_BINDING
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
-            ).map_err(detailed_context("Depth target alloc failed"))?;
+            )
+            .map_err(detailed_context("Depth target alloc failed"))?;
         self.scene
             .dispatch_offline_depth_copy_pass(
                 &mut encoder,
@@ -1123,7 +1239,8 @@ impl TerrainRenderer {
                 internal_width,
                 internal_height,
                 &self.scene.offline_compute.depth_expand,
-            ).map_err(detailed_context("Depth expand pass failed"))?;
+            )
+            .map_err(detailed_context("Depth expand pass failed"))?;
         let depth_texture = self
             .scene
             .resolve_aux_output(
@@ -1136,7 +1253,8 @@ impl TerrainRenderer {
                 needs_scaling,
                 false,
                 "terrain.offline.depth.resolved",
-            ).map_err(detailed_context("Depth resolve failed"))?;
+            )
+            .map_err(detailed_context("Depth resolve failed"))?;
 
         self.scene.queue.submit(Some(encoder.finish()));
         drop(guard);
@@ -1244,12 +1362,12 @@ impl TerrainRenderer {
                 height,
                 OFFLINE_LDR_FORMAT,
                 wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            ).map_err(detailed_context("Tonemap target alloc failed"))?;
+            )
+            .map_err(detailed_context("Tonemap target alloc failed"))?;
         let hdr_view = hdr_frame
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder =
-            labeled_encoder(&self.scene.device, "terrain.offline.tonemap.encoder");
+        let mut encoder = labeled_encoder(&self.scene.device, "terrain.offline.tonemap.encoder");
         self.scene
             .dispatch_offline_tonemap_pass(
                 &mut encoder,
@@ -1260,7 +1378,8 @@ impl TerrainRenderer {
                 operator_index,
                 white_point,
                 gamma,
-            ).map_err(detailed_context("Tonemap pass failed"))?;
+            )
+            .map_err(detailed_context("Tonemap pass failed"))?;
         self.scene.queue.submit(Some(encoder.finish()));
         let frame = crate::Frame::new(
             self.scene.device.clone(),

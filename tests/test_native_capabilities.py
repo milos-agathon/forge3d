@@ -38,6 +38,9 @@ def native_runtime(monkeypatch):
     monkeypatch.setattr(importlib, "invalidate_caches", invalidate)
 
     def refresh(module=None, error=None):
+        if module is not None and not hasattr(module, "__contracts__"):
+            # A fake stands in for a matching build of this package.
+            module.__contracts__ = _native.REQUIRED_NATIVE_CONTRACTS
         state.module = module
         if error is not None:
             state.error = error
@@ -284,6 +287,7 @@ from types import ModuleType
 original_import = importlib.import_module
 def module():
     result = ModuleType("forge3d._forge3d")
+    result.__contracts__ = ("mesh-gpu-camera/1", "sky-hdri/1", "ibl-intensity/1")
     for name in ("Scene", "MemoryBudgetExceeded", "CameraAnimation", "CameraKeyframe",
                  "CameraState", "ShapedText", "RasterInfo", "VectorInfo",
                  "AffineTransform", "CrsTransform"):
@@ -362,6 +366,7 @@ class NativeFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         return ModuleType(spec.name)
 
     def exec_module(self, module):
+        module.__contracts__ = ("mesh-gpu-camera/1", "sky-hdri/1", "ibl-intensity/1")
         module.CogDataset = type("CogDataset", (), {})
         module.mesh_generate_cube_tbn = lambda: None
         module.decode_b3dm_py = lambda _: {"native": True}
@@ -413,3 +418,42 @@ check_absent(modules)
     script = "import sys\nsys.path.insert(0, " + repr(str(Path(__file__).resolve().parents[1] / "python")) + ")\n" + script
     result = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_an_extension_without_the_required_contracts_is_refused(native_runtime):
+    native, state, refresh = native_runtime
+    stale = ModuleType("forge3d._forge3d")
+    stale.__version__ = native._package_version()
+    stale.__contracts__ = ("mesh-gpu-camera/1",)
+    with pytest.raises(native.NativeExtensionMismatch, match="sky-hdri/1") as caught:
+        refresh(stale)
+    assert isinstance(caught.value, ImportError)
+    assert "Reinstall the forge3d wheel" in str(caught.value)
+
+
+def test_an_extension_from_another_version_is_refused(native_runtime):
+    native, state, refresh = native_runtime
+    foreign = ModuleType("forge3d._forge3d")
+    foreign.__version__ = "0.0.0-foreign"
+    foreign.__contracts__ = native.REQUIRED_NATIVE_CONTRACTS
+    with pytest.raises(native.NativeExtensionMismatch, match="0.0.0-foreign"):
+        refresh(foreign)
+
+
+def test_an_extension_predating_the_contract_handshake_is_refused(native_runtime):
+    native, state, refresh = native_runtime
+    legacy = ModuleType("forge3d._forge3d")
+    legacy.__version__ = native._package_version()
+    legacy.__contracts__ = ()
+    with pytest.raises(native.NativeExtensionMismatch, match="missing"):
+        refresh(legacy)
+
+
+def test_the_installed_extension_exports_every_required_contract():
+    from forge3d import _native
+
+    module = _native.get_native_module()
+    if module is None:
+        pytest.skip("native extension not available in this environment")
+    assert set(_native.REQUIRED_NATIVE_CONTRACTS) <= set(module.__contracts__)
+    assert module.__version__ == _native._package_version()

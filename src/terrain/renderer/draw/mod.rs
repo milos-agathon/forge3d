@@ -1,8 +1,8 @@
-use crate::core::error::OrError as _;
 use super::*;
 use crate::core::anamnesis::{
     leaf_key, EngineFingerprint, GraphPassAction, GraphPassOutcome, GraphScheduler,
 };
+use crate::core::error::OrError as _;
 use crate::core::framegraph_impl::{RendererGraphExecution, ResourceHandle};
 use crate::core::resource_tracker::tracked_updatable_uniform_buffer;
 use std::{collections::BTreeMap, io::Error as IoError};
@@ -35,8 +35,12 @@ fn validate_resolve_transition(
     handles: &super::render_graph::TerrainGraphHandles,
     barriers: &[&crate::core::framegraph_impl::ResourceBarrier],
 ) -> Result<()> {
-    let source = handles.media.map_or(handles.beauty, |media| media.composite);
-    let resource = graph.resource(source).or_failure("terrain.resolve has no compiled input")?;
+    let source = handles
+        .media
+        .map_or(handles.beauty, |media| media.composite);
+    let resource = graph
+        .resource(source)
+        .or_failure("terrain.resolve has no compiled input")?;
     // SampledTexture does not model a storage-write transition. The media
     // composite is already ordered before resolve by its declared read edge.
     reject_if!(resource.desc.resource_type != crate::core::framegraph_impl::ResourceType::SampledTexture
@@ -89,7 +93,8 @@ impl CachedColorTarget {
                 ),
                 payload,
                 descriptor::image_data_layout(
-                    self.width.checked_mul(self.bytes_per_pixel)
+                    self.width
+                        .checked_mul(self.bytes_per_pixel)
                         .or_failure("terrain cache row stride overflow")?,
                     self.height,
                 ),
@@ -117,7 +122,8 @@ impl TerrainScene {
             self.begin_certificate_capture("terrain.render_internal");
         let mut timing = self.take_render_timing();
         let decoded = params.decoded();
-        self.ensure_shadow_atlas(&decoded.shadow)?;
+        let shadow_technique = self.ensure_shadow_atlas(&decoded.shadow)?;
+        let shadows_enabled = shadow_technique.is_some();
         let media_graph = self.realtime_media_graph_config(params.size_px)?;
         let media_enabled = media_graph.enabled;
         // ANAMNESIS stores the legacy LDR forward/resolve blobs. Media owns
@@ -134,13 +140,22 @@ impl TerrainScene {
             1.0
         };
         let materials = self.prepare_frame_materials(
-            material_set, env_maps, params, decoded, &height_inputs, probe_world_span,
-            media_enabled, cache.map(|options| &options.material_maps),
+            material_set,
+            env_maps,
+            params,
+            decoded,
+            &height_inputs,
+            probe_world_span,
+            media_enabled,
+            cache.map(|options| &options.material_maps),
         )?;
         if media_enabled {
             self.prepare_realtime_media_terrain_trace(
-                params, &height_inputs.heightmap_data, (height_inputs.width, height_inputs.height),
-                height_inputs.terrain_data_hash, materials.terrain_trace_albedo,
+                params,
+                &height_inputs.heightmap_data,
+                (height_inputs.width, height_inputs.height),
+                height_inputs.terrain_data_hash,
+                materials.terrain_trace_albedo,
             )?;
         }
         let uniforms = self.build_uniforms(
@@ -150,7 +165,11 @@ impl TerrainScene {
             height_inputs.height as f32,
         )?;
         super::runtime_contract::record_observation(
-            "terrain.render_internal", &uniforms, &materials, &height_inputs, params,
+            "terrain.render_internal",
+            &uniforms,
+            &materials,
+            &height_inputs,
+            params,
         )
         .map_err(anyhow::Error::msg)?;
         let prepared_bytes = bytemuck::cast_slice(&uniforms).to_vec();
@@ -168,6 +187,7 @@ impl TerrainScene {
             select_effective_msaa(requested_msaa, render_format, &self.adapter, module_path!());
         let shader = self.forward_shader_for_draw(
             params,
+            shadow_technique,
             &height_inputs.heightmap_texture,
             &materials.overlay_binding.uniform,
         );
@@ -204,18 +224,15 @@ impl TerrainScene {
         resolve_declaration.extend_from_slice(&render_targets.internal_width.to_le_bytes());
         resolve_declaration.extend_from_slice(&render_targets.internal_height.to_le_bytes());
         resolve_declaration.extend_from_slice(&params.render_scale.to_bits().to_le_bytes());
-        let shadow_width = self.csm_renderer.allocation_size;
-        let shadow_layers = decoded
-            .shadow
-            .cascades
-            .max(1)
-            .min(self.csm_renderer.allocation_layers);
+        let shadow_maps = self.shadow_inputs().shadow_maps;
+        let shadow_width = shadow_maps.width();
+        let shadow_layers = shadow_maps.depth_or_array_layers();
         let mut shadow_declaration = cache
             .map(|options| options.shadow_bytes.clone())
             .unwrap_or_else(|| declaration_uniforms.clone());
         shadow_declaration.extend_from_slice(&shadow_width.to_le_bytes());
         shadow_declaration.extend_from_slice(&shadow_layers.to_le_bytes());
-        shadow_declaration.push(u8::from(decoded.shadow.enabled));
+        shadow_declaration.push(u8::from(shadows_enabled));
         shadow_declaration
             .extend_from_slice(&(decoded.shadow.technique.len() as u32).to_le_bytes());
         shadow_declaration.extend_from_slice(decoded.shadow.technique.as_bytes());
@@ -266,7 +283,7 @@ impl TerrainScene {
             .begin_execution(self.device.clone(), self.queue.clone());
         execution.bind_texture(handles.height, height_inputs.heightmap_texture.clone())?;
         execution.bind_buffer(handles.prepared, uniform_buffer.clone())?;
-        execution.bind_texture(handles.shadow, self.csm_renderer.shadow_maps.clone())?;
+        execution.bind_texture(handles.shadow, shadow_maps.clone())?;
         execution.bind_texture(handles.beauty, render_targets.internal_texture.clone())?;
         execution.bind_texture(handles.resolved, render_targets.resolved_texture.clone())?;
         apply_if!(let Some(media_handles) = handles.media =>
@@ -291,7 +308,9 @@ impl TerrainScene {
             .map(|options| leaf_key(&options.height_bytes))
             .unwrap_or_else(|| leaf_key(bytemuck::cast_slice(&height_inputs.heightmap_data)));
         let leaf_keys = leaf_keys::terrain_graph_leaf_keys(
-            &handles, source_key, self.realtime_media_graph_input_keys()?,
+            &handles,
+            source_key,
+            self.realtime_media_graph_input_keys()?,
         )?;
         let mut shadow_setup = None;
         let mut shadow_transition_observed = false;
@@ -341,10 +360,22 @@ impl TerrainScene {
                     }
                     ("terrain.shadow", GraphPassAction::Execute { .. }) => {
                         let setup = execution.run_pass("terrain.shadow", |context| {
-                            self.prepare_shadow_setup(
-                                context.encoder(), &mut timing, params, decoded, &height_inputs,
+                            let scope = if shadows_enabled {
+                                ts_begin(&mut timing, context.encoder(), "terrain.shadow")
+                            } else {
+                                None
+                            };
+                            let setup = self.prepare_shadow_setup(
+                                context.encoder(),
+                                params,
+                                decoded,
+                                &height_inputs.heightmap_view,
                                 &height_curve_view,
-                            )
+                                height_inputs.width,
+                                height_inputs.height,
+                            )?;
+                            ts_end(&mut timing, context.encoder(), scope, 0);
+                            Ok::<_, anyhow::Error>(setup)
                         })?;
                         shadow_setup = Some(setup);
                         Ok(GraphPassOutcome::Executed(Vec::new()))
@@ -385,7 +416,7 @@ impl TerrainScene {
                                 &uniform_buffer,
                                 &ibl_bind_group,
                                 media::ibl_mean_radiance(env_maps),
-                                env_maps.hdr_image().map(AsRef::as_ref),
+                                crate::terrain::renderer::atmosphere::SkyEnvironment::from_ibl(env_maps),
                                 env_maps.intensity.max(0.0),
                                 &height_curve_view,
                                 &render_targets,

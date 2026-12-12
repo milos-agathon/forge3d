@@ -389,52 +389,36 @@ class TestTerrainViewerPbr:
                 "did not produce an observable result"
             )
 
-    def test_pbr_exposure_affects_output(self, viewer_context):
+    def test_pbr_exposure_affects_output(self, viewer_context, tmp_path):
         """Test that changing exposure produces different output."""
         sock = viewer_context["sock"]
-        
-        with tempfile.TemporaryDirectory() as tmpdir:
-            exp1_path = Path(tmpdir) / "exp1.png"
-            exp2_path = Path(tmpdir) / "exp2.png"
-            
-            # Enable PBR with exposure 0.5
-            send_ipc(sock, {
-                "cmd": "set_terrain_pbr",
-                "enabled": True,
-                "exposure": 0.5,
-            })
-            time.sleep(0.3)
-            send_ipc(sock, {
+        snapshots = (
+            ({"enabled": True, "exposure": 0.5}, tmp_path / "exp1.png"),
+            ({"exposure": 2.0}, tmp_path / "exp2.png"),
+        )
+        hashes = []
+        for settings, path in snapshots:
+            exposure = settings["exposure"]
+            response = send_ipc(sock, {"cmd": "set_terrain_pbr", **settings})
+            assert response.get("ok"), response
+            wait_for_frame_advance(sock)
+
+            response = send_ipc(sock, {
                 "cmd": "snapshot",
-                "path": str(exp1_path),
+                "path": str(path),
                 "width": 640,
                 "height": 480,
             })
-            time.sleep(0.5)
-            
-            # Change to exposure 2.0
-            send_ipc(sock, {
-                "cmd": "set_terrain_pbr",
-                "exposure": 2.0,
-            })
-            time.sleep(0.3)
-            send_ipc(sock, {
-                "cmd": "snapshot",
-                "path": str(exp2_path),
-                "width": 640,
-                "height": 480,
-            })
-            time.sleep(0.5)
-            
-            exp1_hash = image_hash(exp1_path)
-            exp2_hash = image_hash(exp2_path)
-            
-            print(f"[test] Exposure 0.5 hash: {exp1_hash}")
-            print(f"[test] Exposure 2.0 hash: {exp2_hash}")
-            
-            assert exp1_hash != exp2_hash, (
-                "PBR exposure 0.5 and 2.0 produced identical output"
-            )
+            assert response.get("ok"), response
+            assert wait_for_snapshot(path), f"Exposure {exposure} snapshot did not finish"
+            digest = image_hash(path)
+            assert digest, f"Exposure {exposure} snapshot is missing"
+            print(f"[test] Exposure {exposure} hash: {digest}")
+            hashes.append(digest)
+
+        assert hashes[0] != hashes[1], (
+            "PBR exposure 0.5 and 2.0 produced identical output"
+        )
 
     @pytest.mark.skipif(not HAS_PIL, reason="Requires Pillow")
     def test_hdr_path_changes_indirect_lighting(self, viewer_context):

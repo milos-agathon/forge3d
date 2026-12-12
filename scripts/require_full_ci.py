@@ -8,6 +8,8 @@ from urllib.parse import urlencode
 
 SUMMARY_JOB = "Full Acceptance Summary"
 FULL_SCOPE_STEP = "Record acceptance scope: full"
+# The 100-item pages selected by gh --paginate can return 502 for large CI runs.
+API_PAGE_SIZE = 25
 
 
 def api_items(endpoint: str, key: str) -> list[dict]:
@@ -20,7 +22,7 @@ def api_items(endpoint: str, key: str) -> list[dict]:
 
 
 def find_green_full_run(repository: str, sha: str) -> dict | None:
-    query = urlencode({"head_sha": sha, "status": "completed"})
+    query = urlencode({"head_sha": sha, "status": "completed", "per_page": API_PAGE_SIZE})
     runs = api_items(
         f"repos/{repository}/actions/workflows/ci.yml/runs?{query}", "workflow_runs"
     )
@@ -29,7 +31,8 @@ def find_green_full_run(repository: str, sha: str) -> dict | None:
                 or run.get("event") not in {"schedule", "workflow_dispatch"}):
             continue
         jobs = api_items(
-            f"repos/{repository}/actions/runs/{run['id']}/jobs?filter=latest", "jobs"
+            f"repos/{repository}/actions/runs/{run['id']}/jobs?filter=latest&per_page={API_PAGE_SIZE}",
+            "jobs",
         )
         for job in jobs:
             if (job.get("name") != SUMMARY_JOB or job.get("status") != "completed"

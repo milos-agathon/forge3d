@@ -139,20 +139,20 @@
   },
   "degradations": [],
   "engine": {
-    "git_sha": "fd2a491eb330",
+    "git_sha": "150eef8bbf24",
     "version": "1.53.0",
     "wgsl_module_hashes": {
       "ibl.precompute.shader.brdf": "1ae542caaac04a941c211ec924c0072a3110cbff03aff23e140ea9305ba8dc75",
       "ibl.precompute.shader.equirect": "c77440fdaca6bb421e6775d86cb0be2f7cb3638e103de07121027e338c2a9772",
       "ibl.precompute.shader.prefilter": "7e705dff6742aa1a9ad760a42561d01d66899e27408043c0e62f8c907f9d1694",
       "terrain.shadow_depth.shader": "6648029f1bdab2554965f3c063ec4095aa61465db07159ddf62a5686c02b83e7",
-      "terrain_pbr_pom.shader": "4435e8b0733b27b9d540ea9a4ca84054f781b168feee989a7bf7b5b6a6573e3d"
+      "terrain_pbr_pom.shader": "ac3ed3e14280f21282c7e30ded30cbd63c19c19179f8353ae34dc6797479853e"
     }
   },
   "passes": [
     {
       "draw_calls": 0,
-      "gpu_ms": 7.491583824157715,
+      "gpu_ms": 5.3534722328186035,
       "label": "terrain.shadow"
     },
     {
@@ -167,7 +167,7 @@
     },
     {
       "draw_calls": 0,
-      "gpu_ms": 0.0030720001086592674,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.sun_visibility"
     },
     {
@@ -177,12 +177,12 @@
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 3.4549760818481445,
+      "gpu_ms": 1.9599360227584839,
       "label": "terrain.main"
     },
     {
       "draw_calls": 1,
-      "gpu_ms": 0.0030720001086592674,
+      "gpu_ms": 0.002047999994829297,
       "label": "terrain.resolve"
     },
     {
@@ -195,7 +195,7 @@
   "signature": {
     "alg": "ed25519",
     "pubkey": "293714d07f70116c88cea0db72023726047d3de56cb4f3f6964305937952f46e",
-    "sig": "73486ac3a1ba216a2e667e51ea843b6735d3be0d003d9e181c2323aca38504e810764abae5bf0d6a0f18bab50df36536039989fed08252da33c8ee4dd60ba308",
+    "sig": "1d8eb4a3c265bc1adaac68751d2d349ec7719f89d935f63088fe9f2f66f2b175627a54bd09416051ccdb068ebf7e75eb0b2ca392e556aa99f50c56ec5dac2c03",
     "signed_fields": [
       "adapter",
       "allocations",

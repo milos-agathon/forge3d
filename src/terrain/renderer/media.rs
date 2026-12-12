@@ -4,16 +4,16 @@
 //! the view-aligned froxel representation and its temporal/render-graph state.
 #![allow(dead_code)] // Activated by the additive TerrainRenderParams.media adapter lane.
 
-use crate::core::error::{OrError as _, RenderResult, string_context};
-use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _, labeled_encoder};
+use crate::core::anamnesis::{leaf_key, pass_key, EngineFingerprint, InputKey, PassKey};
+use crate::core::error::{string_context, OrError as _, RenderResult};
 use crate::core::gpu_types::single_level_texture_descriptor;
+use crate::core::gpu_types::{labeled_encoder, DeviceSetup as _, QueueUpload as _};
 use crate::core::resource_tracker::{
     calculate_texture_descriptor_size, tracked_create_texture, tracked_empty_uniform_buffer,
     tracked_host_allocation, ResourceHandle, StorageBufferUsage, TrackedBuffer, TrackedTexture,
 };
 use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
-use crate::core::anamnesis::{leaf_key, pass_key, EngineFingerprint, InputKey, PassKey};
 
 #[derive(Clone, Copy)]
 pub(super) struct MediaGraphInputKeys {
@@ -31,30 +31,62 @@ pub(super) struct MediaGraphInputKeys {
 /// keys in the derivation also identifies persistent GPU output without a readback.
 fn media_graph_key(label: &str, bytes: &[u8], inputs: &[PassKey]) -> PassKey {
     let payload = leaf_key(bytes);
-    let inputs = inputs.iter().enumerate()
-        .map(|(index, key)| InputKey::new(index.to_string(), *key)).collect::<Vec<_>>();
-    pass_key(label, b"nephele.gpu-content", &payload.0, &inputs, &[],
-        &EngineFingerprint::current().canonical_bytes()).0
+    let inputs = inputs
+        .iter()
+        .enumerate()
+        .map(|(index, key)| InputKey::new(index.to_string(), *key))
+        .collect::<Vec<_>>();
+    pass_key(
+        label,
+        b"nephele.gpu-content",
+        &payload.0,
+        &inputs,
+        &[],
+        &EngineFingerprint::current().canonical_bytes(),
+    )
+    .0
 }
 
 fn uploaded_media_graph_key(
-    label: &str, identity: crate::media::MediumIdentity, resource_version: u64,
-    dimensions: [u32; 3], contents: &[u8], sun: Option<glam::Vec3>,
+    label: &str,
+    identity: crate::media::MediumIdentity,
+    resource_version: u64,
+    dimensions: [u32; 3],
+    contents: &[u8],
+    sun: Option<glam::Vec3>,
 ) -> PassKey {
     let mut bytes = bytemuck::cast_slice(&[
-        identity.version, resource_version, u64::from(dimensions[0]),
-        u64::from(dimensions[1]), u64::from(dimensions[2]),
-    ]).to_vec();
+        identity.version,
+        resource_version,
+        u64::from(dimensions[0]),
+        u64::from(dimensions[1]),
+        u64::from(dimensions[2]),
+    ])
+    .to_vec();
     bytes.extend_from_slice(&identity.digest);
-    if let Some(sun) = sun { bytes.extend_from_slice(bytemuck::cast_slice(&sun.to_array())); }
+    if let Some(sun) = sun {
+        bytes.extend_from_slice(bytemuck::cast_slice(&sun.to_array()));
+    }
     media_graph_key(label, &bytes, &[leaf_key(contents)])
 }
 
-fn zero_media_graph_key(label: &str, viewport: (u32, u32), version: u64, texel_bytes: u64) -> PassKey {
+fn zero_media_graph_key(
+    label: &str,
+    viewport: (u32, u32),
+    version: u64,
+    texel_bytes: u64,
+) -> PassKey {
     // wgpu initializes newly allocated resources to zero before their first read.
-    media_graph_key(label, bytemuck::cast_slice(&[
-        u64::from(viewport.0), u64::from(viewport.1), version, texel_bytes,
-    ]), &[])
+    media_graph_key(
+        label,
+        bytemuck::cast_slice(&[
+            u64::from(viewport.0),
+            u64::from(viewport.1),
+            version,
+            texel_bytes,
+        ]),
+        &[],
+    )
 }
 
 #[repr(C, align(16))]
@@ -395,8 +427,8 @@ struct DirectionalTransport {
     clear: CloudlightDispatch,
     buffers: Vec<Arc<TrackedBuffer>>,
     slice_offset: Arc<TrackedBuffer>,
-    textures: [Arc<TrackedTexture>;4],
-    cache_workgroups: [u32;3],
+    textures: [Arc<TrackedTexture>; 4],
+    cache_workgroups: [u32; 3],
     surface_workgroups: [u32; 3],
     allocation_bytes: u64,
     solve_key: std::cell::Cell<Option<u64>>,
@@ -417,8 +449,10 @@ impl DirectionalStoredLayout {
     fn range(self, row: u32) -> crate::core::error::RenderResult<std::ops::Range<usize>> {
         let start = self.offset + self.padded_row_bytes * u64::from(row);
         let end = start + self.row_bytes;
-        Ok(usize::try_from(start).map_err(crate::core::error::RenderError::render)?
-            ..usize::try_from(end).map_err(crate::core::error::RenderError::render)?)
+        Ok(
+            usize::try_from(start).map_err(crate::core::error::RenderError::render)?
+                ..usize::try_from(end).map_err(crate::core::error::RenderError::render)?,
+        )
     }
 }
 
@@ -447,8 +481,14 @@ impl DirectionalStoredBits {
                 (u64::from(size.width) * 8, size.height)
             };
             let padded_row_bytes = row_bytes.div_ceil(alignment) * alignment;
-            *layout = DirectionalStoredLayout { offset: total, row_bytes, padded_row_bytes, rows };
-            total = total.checked_add(padded_row_bytes * u64::from(rows))
+            *layout = DirectionalStoredLayout {
+                offset: total,
+                row_bytes,
+                padded_row_bytes,
+                rows,
+            };
+            total = total
+                .checked_add(padded_row_bytes * u64::from(rows))
                 .or_render_error("directional snapshot size overflow")?;
         }
         // MAP_READ allocations remain in the host-visible ledger until both
@@ -458,16 +498,29 @@ impl DirectionalStoredBits {
         let mut encoder = labeled_encoder(device, "nephele.media.directional.stored_bits_copy");
         for (index, layout) in layouts.iter().enumerate() {
             if index < 2 {
-                encoder.copy_buffer_to_buffer(&directional.buffers[index], 0, &buffer, layout.offset, layout.row_bytes);
+                encoder.copy_buffer_to_buffer(
+                    &directional.buffers[index],
+                    0,
+                    &buffer,
+                    layout.offset,
+                    layout.row_bytes,
+                );
             } else {
                 let texture = &directional.textures[index - 2];
                 encoder.copy_texture_to_buffer(
                     texture.as_image_copy(),
-                    wgpu::ImageCopyBuffer { buffer: &buffer, layout: wgpu::ImageDataLayout {
-                        offset: layout.offset,
-                        bytes_per_row: Some(u32::try_from(layout.padded_row_bytes).map_err(crate::core::error::RenderError::render)?),
-                        rows_per_image: Some(layout.rows),
-                    } }, texture.size(),
+                    wgpu::ImageCopyBuffer {
+                        buffer: &buffer,
+                        layout: wgpu::ImageDataLayout {
+                            offset: layout.offset,
+                            bytes_per_row: Some(
+                                u32::try_from(layout.padded_row_bytes)
+                                    .map_err(crate::core::error::RenderError::render)?,
+                            ),
+                            rows_per_image: Some(layout.rows),
+                        },
+                    },
+                    texture.size(),
                 );
             }
         }
@@ -480,7 +533,8 @@ impl DirectionalStoredBits {
         eprintln!("[NEPHELE stored-bits] order={order} stage=before_recv");
         let received = receiver.recv();
         eprintln!("[NEPHELE stored-bits] order={order} stage=after_recv");
-        received.map_err(crate::core::error::RenderError::render)?
+        received
+            .map_err(crate::core::error::RenderError::render)?
             .map_err(crate::core::error::RenderError::render)?;
         let snapshot = Self { buffer, layouts };
         if let Some(directory) = std::env::var_os("FORGE3D_NEPHELE_ARTIFACT_DIR") {
@@ -488,18 +542,28 @@ impl DirectionalStoredBits {
             let mapped = snapshot.buffer.slice(..).get_mapped_range();
             for (index, layout) in snapshot.layouts.iter().enumerate() {
                 let name = Self::NAMES[index];
-                let path = std::path::PathBuf::from(&directory).join(format!("directional-stored-order-{order}-{name}.bin"));
-                let mut file = std::fs::File::create(path).map_err(crate::core::error::RenderError::render)?;
+                let path = std::path::PathBuf::from(&directory)
+                    .join(format!("directional-stored-order-{order}-{name}.bin"));
+                let mut file =
+                    std::fs::File::create(path).map_err(crate::core::error::RenderError::render)?;
                 for row in 0..layout.rows {
-                    file.write_all(&mapped[layout.range(row)?]).map_err(crate::core::error::RenderError::render)?;
+                    file.write_all(&mapped[layout.range(row)?])
+                        .map_err(crate::core::error::RenderError::render)?;
                 }
             }
         }
-        eprintln!("[NEPHELE stored-bits] order={order} stage=snapshot_complete readback_bytes={total}");
+        eprintln!(
+            "[NEPHELE stored-bits] order={order} stage=snapshot_complete readback_bytes={total}"
+        );
         Ok(snapshot)
     }
 
-    fn compare(&self, next: &Self, order_k: u32, order_k2: u32) -> crate::core::error::RenderResult<bool> {
+    fn compare(
+        &self,
+        next: &Self,
+        order_k: u32,
+        order_k2: u32,
+    ) -> crate::core::error::RenderResult<bool> {
         reject_if!(self.layouts != next.layouts =>
             crate::core::error::RenderError::render("directional snapshot layout changed"));
         let previous = self.buffer.slice(..).get_mapped_range();
@@ -509,8 +573,13 @@ impl DirectionalStoredBits {
             let mut changed_bytes = 0u64;
             for row in 0..layout.rows {
                 let range = layout.range(row)?;
-                let count = previous[range.clone()].iter().zip(&current[range]).filter(|(a, b)| a != b).count();
-                changed_bytes += u64::try_from(count).map_err(crate::core::error::RenderError::render)?;
+                let count = previous[range.clone()]
+                    .iter()
+                    .zip(&current[range])
+                    .filter(|(a, b)| a != b)
+                    .count();
+                changed_bytes +=
+                    u64::try_from(count).map_err(crate::core::error::RenderError::render)?;
             }
             let same = changed_bytes == 0;
             identical &= same;
@@ -518,7 +587,9 @@ impl DirectionalStoredBits {
             let bytes = layout.row_bytes * u64::from(layout.rows);
             eprintln!("[NEPHELE stored-bits] k={order_k} k2={order_k2} resource={name} bytes={bytes} changed_bytes={changed_bytes} identical={same}");
         }
-        eprintln!("[NEPHELE stored-bits] k={order_k} k2={order_k2} all_stored_bits_identical={identical}");
+        eprintln!(
+            "[NEPHELE stored-bits] k={order_k} k2={order_k2} all_stored_bits_identical={identical}"
+        );
         Ok(identical)
     }
 }
@@ -526,6 +597,26 @@ impl DirectionalStoredBits {
 struct TerminationReadback {
     values: Vec<f32>,
     allocation: ResourceHandle,
+}
+
+/// Keep the depth atlas, CPU parameters and uploaded buffer from one source.
+/// A disabled frame uses the same zero-cascade data in graphics and compute.
+pub(super) struct ShadowInputs<'a> {
+    pub(super) caster_key: u64,
+    pub(super) shadow_maps: &'a Arc<TrackedTexture>,
+    pub(super) uniforms: &'a crate::shadows::CsmUniforms,
+    pub(super) uniform_buffer: &'a TrackedBuffer,
+}
+
+impl<'a> From<&'a crate::shadows::CsmRenderer> for ShadowInputs<'a> {
+    fn from(csm: &'a crate::shadows::CsmRenderer) -> Self {
+        Self {
+            caster_key: 0,
+            shadow_maps: &csm.shadow_maps,
+            uniforms: &csm.uniforms,
+            uniform_buffer: &csm.uniform_buffer,
+        }
+    }
 }
 
 struct InjectBindGroups {
@@ -718,7 +809,11 @@ impl ViewerMediaPass {
         options: ViewerMediaOptions,
     ) -> crate::core::error::RenderResult<TerrainMediaResources> {
         let mut resources = TerrainMediaResources::new_with_depth(
-            device, queue, viewport, version, options.froxel_depth_slices,
+            device,
+            queue,
+            viewport,
+            version,
+            options.froxel_depth_slices,
         )?;
         resources.uniform_ambient_radiance = Some(options.ambient_radiance);
         resources.diffuse_ibl = diffuse_ibl_irradiance(options.ambient_radiance);
@@ -737,17 +832,27 @@ impl ViewerMediaPass {
         queue: &wgpu::Queue,
         sun_radiance: [f32; 3],
     ) -> crate::core::error::RenderResult<()> {
-        let frame = self.prepared_frame
+        let frame = self
+            .prepared_frame
             .or_render_error("viewer cloud light requires a prepared frame")?;
         let uniforms = self.resources.cloudlight_uniforms(
-            frame.camera_position, frame.inverse_view_projection, frame.sun_direction,
-            sun_radiance, true,
+            frame.camera_position,
+            frame.inverse_view_projection,
+            frame.sun_direction,
+            sun_radiance,
+            true,
         );
         if let Some(ambient) = self.resources.uniform_ambient_radiance {
-            fill_radiance_provider(queue, &self.resources.radiance_provider, self.resources.viewport, ambient)?;
+            fill_radiance_provider(
+                queue,
+                &self.resources.radiance_provider,
+                self.resources.viewport,
+                ambient,
+            )?;
         }
         let mut encoder = labeled_encoder(device, "nephele.viewer.surface_cloudlight.encoder");
-        self.resources.encode_cloudlight(device, queue, &mut encoder, uniforms)?;
+        self.resources
+            .encode_cloudlight(device, queue, &mut encoder, uniforms)?;
         queue.submit(Some(encoder.finish()));
         Ok(())
     }
@@ -898,8 +1003,9 @@ impl ViewerMediaPass {
         let view_projection = projection * view;
         let depth = FroxelDepthTransform::new(near, far)
             .map_err(crate::core::error::RenderError::render)?;
-        let medium_identity = self.prepared_medium_identity.take()
-            .or_render_error("viewer media frame was not prepared before terrain direct lighting")?;
+        let medium_identity = self.prepared_medium_identity.take().or_render_error(
+            "viewer media frame was not prepared before terrain direct lighting",
+        )?;
         let ambient = self.options.ambient_radiance;
         fill_radiance_provider(
             queue,
@@ -914,8 +1020,13 @@ impl ViewerMediaPass {
             medium_identity,
             // Ambient sky light is lighting: changing it must reject history.
             stable_words_hash(
-                std::iter::once(media_lighting_identity(sun_direction, sun_radiance, 1.0, true))
-                    .chain(ambient.map(|value| u64::from(value.to_bits()))),
+                std::iter::once(media_lighting_identity(
+                    sun_direction,
+                    sun_radiance,
+                    1.0,
+                    true,
+                ))
+                .chain(ambient.map(|value| u64::from(value.to_bits()))),
             ),
             &adapter.get_info(),
         );
@@ -933,7 +1044,7 @@ impl ViewerMediaPass {
             device,
             queue,
             encoder,
-            csm,
+            csm.into(),
             uniforms,
             history_key,
         )?;
@@ -1026,50 +1137,78 @@ macro_rules! froxel_bind_group_set {
 }
 
 impl TerrainMediaResources {
-    fn graph_frame_key(&self, uniforms: &MediaUniforms, terrain_identity: u64) -> crate::core::error::RenderResult<PassKey> {
-        let uploads = self.uploaded_graph_keys
+    fn graph_frame_key(
+        &self,
+        uniforms: &MediaUniforms,
+        terrain_identity: u64,
+    ) -> crate::core::error::RenderResult<PassKey> {
+        let uploads = self
+            .uploaded_graph_keys
             .or_render_error("media content keys require a completed canonical upload")?;
         let mut bytes = bytemuck::bytes_of(uniforms).to_vec();
         bytes.extend_from_slice(&terrain_identity.to_le_bytes());
-        Ok(media_graph_key("nephele.media.frame.contents", &bytes, &[
-            uploads[0], uploads[1], uploads[2], self.radiance_provider_graph_key.get(),
-            self.history_graph_keys[0], self.history_graph_keys[1],
-        ]))
+        Ok(media_graph_key(
+            "nephele.media.frame.contents",
+            &bytes,
+            &[
+                uploads[0],
+                uploads[1],
+                uploads[2],
+                self.radiance_provider_graph_key.get(),
+                self.history_graph_keys[0],
+                self.history_graph_keys[1],
+            ],
+        ))
     }
 
     fn graph_input_keys(&self) -> crate::core::error::RenderResult<MediaGraphInputKeys> {
-        let uploads = self.uploaded_graph_keys
+        let uploads = self
+            .uploaded_graph_keys
             .or_render_error("media graph leaf keys require a completed canonical upload")?;
-        let directional = self.terrain_trace.as_ref().and_then(|trace| trace.directional.as_ref());
+        let directional = self
+            .terrain_trace
+            .as_ref()
+            .and_then(|trace| trace.directional.as_ref());
         let (directional_buffers, directional_textures) = if let Some(transport) = directional {
-            let nodes = self.canonical_density_nodes.as_ref()
+            let nodes = self
+                .canonical_density_nodes
+                .as_ref()
                 .or_render_error("directional graph keys require canonical density nodes")?;
             let buffers = std::array::from_fn(|index| {
-            if index == 2 {
-                leaf_key(&nodes.bytes)
-            } else {
-                media_graph_key("nephele.media.directional.buffer", bytemuck::cast_slice(&[
-                    index as u64, transport.buffers[index].size(),
-                ]), &[transport.graph_state_key.get()])
-            }
+                if index == 2 {
+                    leaf_key(&nodes.bytes)
+                } else {
+                    media_graph_key(
+                        "nephele.media.directional.buffer",
+                        bytemuck::cast_slice(&[index as u64, transport.buffers[index].size()]),
+                        &[transport.graph_state_key.get()],
+                    )
+                }
             });
             let textures = std::array::from_fn(|index| {
-            if index == 3 {
-                leaf_key(bytemuck::cast_slice(&nodes.active_indices))
-            } else {
-                media_graph_key("nephele.media.directional.texture", &(index as u64).to_le_bytes(),
-                    &[transport.graph_state_key.get()])
-            }
+                if index == 3 {
+                    leaf_key(bytemuck::cast_slice(&nodes.active_indices))
+                } else {
+                    media_graph_key(
+                        "nephele.media.directional.texture",
+                        &(index as u64).to_le_bytes(),
+                        &[transport.graph_state_key.get()],
+                    )
+                }
             });
             (Some(buffers), Some(textures))
         } else {
             (None, None)
         };
         Ok(MediaGraphInputKeys {
-            extinction: uploads[0], light_transmittance: uploads[1], world_medium: uploads[2],
+            extinction: uploads[0],
+            light_transmittance: uploads[1],
+            world_medium: uploads[2],
             radiance_provider: self.radiance_provider_graph_key.get(),
-            history: self.history_graph_keys[0], history_depth: self.history_graph_keys[1],
-            directional_buffers, directional_textures,
+            history: self.history_graph_keys[0],
+            history_depth: self.history_graph_keys[1],
+            directional_buffers,
+            directional_textures,
         })
     }
 
@@ -1110,7 +1249,13 @@ impl TerrainMediaResources {
         viewport: (u32, u32),
         resource_version: u64,
     ) -> crate::core::error::RenderResult<Self> {
-        Self::new_with_depth(device, queue, viewport, resource_version, FROXEL_DEPTH_SLICES)
+        Self::new_with_depth(
+            device,
+            queue,
+            viewport,
+            resource_version,
+            FROXEL_DEPTH_SLICES,
+        )
     }
 
     pub(super) fn new_with_depth(
@@ -1128,15 +1273,24 @@ impl TerrainMediaResources {
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC;
         let storage_texture = |label, size, dimension| {
-            tracked_texture(device, label, size, dimension, wgpu::TextureFormat::Rgba16Float, froxel_usage)
+            tracked_texture(
+                device,
+                label,
+                size,
+                dimension,
+                wgpu::TextureFormat::Rgba16Float,
+                froxel_usage,
+            )
         };
         let froxel = |label| storage_texture(label, grid.extent(), wgpu::TextureDimension::D3);
         let (extinction, a) = froxel("nephele.media.froxel.extinction")?;
         let (in_scatter, b) = froxel("nephele.media.froxel.in_scatter")?;
         let (single_scatter, single_bytes) = froxel("nephele.media.froxel.single_scatter")?;
-        let (single_filtered, single_filtered_bytes) = froxel("nephele.media.froxel.single_filtered")?;
+        let (single_filtered, single_filtered_bytes) =
+            froxel("nephele.media.froxel.single_filtered")?;
         let (single_sun, single_sun_bytes) = froxel("nephele.media.froxel.single_sun")?;
-        let (light_transmittance, light_bytes) = froxel("nephele.media.froxel.light_transmittance")?;
+        let (light_transmittance, light_bytes) =
+            froxel("nephele.media.froxel.light_transmittance")?;
         // Use the live transport's depth resolution on each world-space axis.
         // Unlike a view frustum, this grid covers the complete bounded medium,
         // including cloud light arriving at terrain from outside the viewport.
@@ -1152,12 +1306,20 @@ impl TerrainMediaResources {
         let out = extent_2d(viewport.0, viewport.1);
         let output = |label| storage_texture(label, out, wgpu::TextureDimension::D2);
         let sampled_usage = wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC;
         let history_depth_texture = |label| {
-            tracked_texture(device, label, out, wgpu::TextureDimension::D2,
-                            wgpu::TextureFormat::Depth32Float, sampled_usage)
+            tracked_texture(
+                device,
+                label,
+                out,
+                wgpu::TextureDimension::D2,
+                wgpu::TextureFormat::Depth32Float,
+                sampled_usage,
+            )
         };
-        let (surface_cloudlight, surface_cloudlight_bytes) = output("nephele.media.surface.cloudlight")?;
+        let (surface_cloudlight, surface_cloudlight_bytes) =
+            output("nephele.media.surface.cloudlight")?;
         let (integrated, c) = output("nephele.media.aov.in_scatter")?;
         let (transmittance, d) = output("nephele.media.aov.transmittance")?;
         let (cloud_shadow, e) = output("nephele.media.aov.cloud_shadow")?;
@@ -1223,10 +1385,24 @@ impl TerrainMediaResources {
                 * 16,
             uploaded_graph_keys: None,
             radiance_provider_graph_key: std::cell::Cell::new(zero_media_graph_key(
-                "nephele.media.radiance_provider.zero", viewport, resource_version, 8)),
+                "nephele.media.radiance_provider.zero",
+                viewport,
+                resource_version,
+                8,
+            )),
             history_graph_keys: [
-                zero_media_graph_key("nephele.media.history.previous.in_scatter.zero", viewport, resource_version, 8),
-                zero_media_graph_key("nephele.media.history.previous.depth.zero", viewport, resource_version, 4),
+                zero_media_graph_key(
+                    "nephele.media.history.previous.in_scatter.zero",
+                    viewport,
+                    resource_version,
+                    8,
+                ),
+                zero_media_graph_key(
+                    "nephele.media.history.previous.depth.zero",
+                    viewport,
+                    resource_version,
+                    4,
+                ),
             ],
             pending_graph_key: None,
             history_key: None,
@@ -1305,28 +1481,49 @@ impl TerrainMediaResources {
         majorant
             .validate_for(medium)
             .map_err(crate::core::error::RenderError::render)?;
-        let identity = medium.identity(density_version).map_err(crate::core::error::RenderError::render)?;
+        let identity = medium
+            .identity(density_version)
+            .map_err(crate::core::error::RenderError::render)?;
         if self.medium_identity != Some(identity) {
             // Legacy trace geometry is independent of the medium. Keep it when
             // the viewer uploads its first canonical frame after the terrain.
             // Directional resources also own density-dependent allocations.
-            if self.terrain_trace.as_ref().is_some_and(|trace| trace.directional.is_some()) {
+            if self
+                .terrain_trace
+                .as_ref()
+                .is_some_and(|trace| trace.directional.is_some())
+            {
                 if let Some(previous) = self.terrain_trace.take() {
-                    self.device_local_bytes = self.device_local_bytes.saturating_sub(previous.allocation_bytes);
+                    self.device_local_bytes = self
+                        .device_local_bytes
+                        .saturating_sub(previous.allocation_bytes);
                 }
             }
             self.canonical_density_nodes = match medium.density() {
                 crate::media::DensityField::Grid3D(field) => {
                     let bytes = 16 + field.r16_density_bits().len() as u64 * 4;
-                    let allocation = tracked_host_allocation(bytes, "nephele.media.canonical_density_nodes")?;
+                    let allocation =
+                        tracked_host_allocation(bytes, "nephele.media.canonical_density_nodes")?;
                     let mut data = Vec::with_capacity(bytes as usize);
                     let dimensions = field.dimensions();
-                    data.extend_from_slice(bytemuck::cast_slice(&[dimensions[0], dimensions[1], dimensions[2], 0]));
+                    data.extend_from_slice(bytemuck::cast_slice(&[
+                        dimensions[0],
+                        dimensions[1],
+                        dimensions[2],
+                        0,
+                    ]));
                     for &bits in field.r16_density_bits() {
-                        let density = field.mapping().to_physical(half::f16::from_bits(bits).to_f32());
+                        let density = field
+                            .mapping()
+                            .to_physical(half::f16::from_bits(bits).to_f32());
                         data.extend_from_slice(&density.to_le_bytes());
                     }
-                    Some(CanonicalDensityNodes { bytes: data, _allocation: allocation, active_indices: Vec::new(), _active_allocation: None })
+                    Some(CanonicalDensityNodes {
+                        bytes: data,
+                        _allocation: allocation,
+                        active_indices: Vec::new(),
+                        _active_allocation: None,
+                    })
                 }
                 _ => None,
             };
@@ -1367,9 +1564,14 @@ impl TerrainMediaResources {
                         "density",
                         &mut out.f16_flush,
                     )?);
-                    out.density_froxel_count += u64::from(out.texels.last().copied().unwrap_or(0) != 0);
-                    let (light_t, diagnostic) =
-                        canonical_sun_transmittance(medium, world, sun_direction, homogeneous_reach)?;
+                    out.density_froxel_count +=
+                        u64::from(out.texels.last().copied().unwrap_or(0) != 0);
+                    let (light_t, diagnostic) = canonical_sun_transmittance(
+                        medium,
+                        world,
+                        sun_direction,
+                        homogeneous_reach,
+                    )?;
                     out.sun.record(diagnostic);
                     out.light_texels
                         .extend(light_t.map(|v| half::f16::from_f32(v).to_bits()));
@@ -1422,23 +1624,52 @@ impl TerrainMediaResources {
             f16_flush.merge(part.f16_flush);
             sun_transmittance_diagnostic.merge(part.sun);
         }
-        if let Some(nodes)=self.canonical_density_nodes.as_mut() {
-            nodes._active_allocation=None;
-            nodes.active_indices=Vec::new();
-            nodes._active_allocation=Some(tracked_host_allocation(count*4,"nephele.media.directional.active_indices")?);
-            let mut active=0u32;
-            nodes.active_indices=texels.chunks_exact(4).map(|p| {
-                if p[3]!=0 { active+=1; active } else { 0 }
-            }).collect();
-            if self.density_froxel_count!=density_froxel_count
-                && self.terrain_trace.as_ref().is_some_and(|trace| trace.directional.is_some()) {
-                if let Some(previous)=self.terrain_trace.take() {
-                    self.device_local_bytes=self.device_local_bytes.saturating_sub(previous.allocation_bytes);
+        if let Some(nodes) = self.canonical_density_nodes.as_mut() {
+            nodes._active_allocation = None;
+            nodes.active_indices = Vec::new();
+            nodes._active_allocation = Some(tracked_host_allocation(
+                count * 4,
+                "nephele.media.directional.active_indices",
+            )?);
+            let mut active = 0u32;
+            nodes.active_indices = texels
+                .chunks_exact(4)
+                .map(|p| {
+                    if p[3] != 0 {
+                        active += 1;
+                        active
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            if self.density_froxel_count != density_froxel_count
+                && self
+                    .terrain_trace
+                    .as_ref()
+                    .is_some_and(|trace| trace.directional.is_some())
+            {
+                if let Some(previous) = self.terrain_trace.take() {
+                    self.device_local_bytes = self
+                        .device_local_bytes
+                        .saturating_sub(previous.allocation_bytes);
                 }
             }
-            if let Some(transport)=self.terrain_trace.as_ref().and_then(|t|t.directional.as_ref()) {
-                queue.write_texture(transport.textures[3].as_image_copy(),
-                    bytemuck::cast_slice(&nodes.active_indices),wgpu::ImageDataLayout {offset:0,bytes_per_row:Some(grid.width*4),rows_per_image:Some(grid.height)},grid.extent());
+            if let Some(transport) = self
+                .terrain_trace
+                .as_ref()
+                .and_then(|t| t.directional.as_ref())
+            {
+                queue.write_texture(
+                    transport.textures[3].as_image_copy(),
+                    bytemuck::cast_slice(&nodes.active_indices),
+                    wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(grid.width * 4),
+                        rows_per_image: Some(grid.height),
+                    },
+                    grid.extent(),
+                );
             }
         }
         repeat_calls! {
@@ -1451,19 +1682,34 @@ impl TerrainMediaResources {
             (self.extinction.as_image_copy(), bytemuck::cast_slice(&texels)),
             (self.light_transmittance.as_image_copy(), bytemuck::cast_slice(&light_texels)),
         };
-        let world_key = self.upload_world_medium(queue, medium, identity, sun_direction, &mut f16_flush)?;
+        let world_key =
+            self.upload_world_medium(queue, medium, identity, sun_direction, &mut f16_flush)?;
         let dimensions = [grid.width, grid.height, grid.depth];
         self.uploaded_graph_keys = Some([
-            uploaded_media_graph_key("nephele.media.extinction", identity, self.resource_version,
-                dimensions, bytemuck::cast_slice(&texels), None),
-            uploaded_media_graph_key("nephele.media.froxel.light_transmittance", identity, self.resource_version,
-                dimensions, bytemuck::cast_slice(&light_texels), Some(sun_direction)),
+            uploaded_media_graph_key(
+                "nephele.media.extinction",
+                identity,
+                self.resource_version,
+                dimensions,
+                bytemuck::cast_slice(&texels),
+                None,
+            ),
+            uploaded_media_graph_key(
+                "nephele.media.froxel.light_transmittance",
+                identity,
+                self.resource_version,
+                dimensions,
+                bytemuck::cast_slice(&light_texels),
+                Some(sun_direction),
+            ),
             world_key,
         ]);
         self.density_froxel_count = density_froxel_count;
         self.f16_flush = f16_flush;
         self.sun_transmittance_diagnostic = sun_transmittance_diagnostic;
-        let identity = medium.identity(density_version).map_err(crate::core::error::RenderError::render)?;
+        let identity = medium
+            .identity(density_version)
+            .map_err(crate::core::error::RenderError::render)?;
         self.medium_identity = Some(identity);
         self.majorant_proof = Some(majorant.proof().clone());
         self.sigma_s = medium.sigma_s().components();
@@ -1501,8 +1747,7 @@ impl TerrainMediaResources {
             let span = glam::Vec3::from_array(bounds.max) - minimum;
             for (z, y) in crate::util::grid_indices(0..n, 0..n) {
                 for x in 0..n {
-                    let unit = glam::Vec3::from_array([x, y, z].map(|v| v as f32 + 0.5))
-                        / n as f32;
+                    let unit = glam::Vec3::from_array([x, y, z].map(|v| v as f32 + 0.5)) / n as f32;
                     let world = minimum + span * unit;
                     let (sun_t, _) =
                         canonical_sun_transmittance(medium, world, sun_direction, None)?;
@@ -1518,11 +1763,19 @@ impl TerrainMediaResources {
             texels.resize(count as usize * 4, 0);
         }
         queue.write_image(
-            &self.world_medium, bytemuck::cast_slice(&texels),
-            n * 8, crate::core::texture_layout::extent_3d(n, n, n),
+            &self.world_medium,
+            bytemuck::cast_slice(&texels),
+            n * 8,
+            crate::core::texture_layout::extent_3d(n, n, n),
         );
-        Ok(uploaded_media_graph_key("nephele.media.world.medium", identity, self.resource_version,
-            [n, n, n], bytemuck::cast_slice(&texels), Some(sun_direction)))
+        Ok(uploaded_media_graph_key(
+            "nephele.media.world.medium",
+            identity,
+            self.resource_version,
+            [n, n, n],
+            bytemuck::cast_slice(&texels),
+            Some(sun_direction),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1577,7 +1830,7 @@ impl TerrainMediaResources {
         terrain_identity: u64,
         height_offset: f32,
     ) -> crate::core::error::RenderResult<()> {
-        use crate::core::gpu_types::{descriptor, binding};
+        use crate::core::gpu_types::{binding, descriptor};
         return_if!(self
             .terrain_trace
             .as_ref()
@@ -1619,16 +1872,14 @@ impl TerrainMediaResources {
                 enabled: 0,
                 _pad1: 0,
             };
-        let terrain_buffer = device
-            .tracked_uniform("nephele.media.terrain_trace.uniforms", &terrain_uniform)?;
-        let curvature_buffer = device
-            .tracked_uniform("nephele.media.terrain_trace.curvature", &curvature_uniform)?;
+        let terrain_buffer =
+            device.tracked_uniform("nephele.media.terrain_trace.uniforms", &terrain_uniform)?;
+        let curvature_buffer =
+            device.tracked_uniform("nephele.media.terrain_trace.curvature", &curvature_uniform)?;
         let froxel_count =
             u64::from(self.grid.width) * u64::from(self.grid.height) * u64::from(self.grid.depth);
         let hit_bytes = froxel_count * std::mem::size_of::<GpuTerrainHit>() as u64;
-        let make_hits = |label| {
-            StorageBufferUsage::NO_COPY.allocate(device, label, hit_bytes)
-        };
+        let make_hits = |label| StorageBufferUsage::NO_COPY.allocate(device, label, hit_bytes);
         let sun_hits = make_hits("nephele.media.terrain_trace.sun_hits")?;
         let phase_hits = make_hits("nephele.media.terrain_trace.phase_hits")?;
         let source = format!(
@@ -1658,7 +1909,8 @@ impl TerrainMediaResources {
         let (height_binding, minmax_binding) = select_value!(backend == wgpu::Backend::Metal =>
             (&minmax_view, &height_view); otherwise (&height_view, &minmax_view));
         let terrain_group = device.bind_group(
-            "nephele.media.terrain_trace.group2", &pipeline.get_bind_group_layout(2),
+            "nephele.media.terrain_trace.group2",
+            &pipeline.get_bind_group_layout(2),
             &[
                 binding::texture(1, height_binding),
                 binding::texture(2, minmax_binding),
@@ -1669,7 +1921,8 @@ impl TerrainMediaResources {
         let blue_noise = self.blue_noise.default_view();
         let extinction = self.extinction.default_view();
         let query_group = device.bind_group(
-            "nephele.media.terrain_trace.group3", &pipeline.get_bind_group_layout(3),
+            "nephele.media.terrain_trace.group3",
+            &pipeline.get_bind_group_layout(3),
             &[
                 buffer_entry(8, &self.uniforms),
                 texture_entry(9, &blue_noise),
@@ -1685,7 +1938,8 @@ impl TerrainMediaResources {
             let pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
                 device,
                 &descriptor::compute_pipeline(label, None, &shader, entry),
-            ).map_err(crate::core::error::RenderError::render)?;
+            )
+            .map_err(crate::core::error::RenderError::render)?;
             froxel_bind_group_set!(device, pipeline;
                 group0(0, label) => &[],
                 group1(1, label) => &[],
@@ -1706,111 +1960,311 @@ impl TerrainMediaResources {
             })
         };
         let world_sun = cloud_dispatch(
-            "main_nephele_world_sun", "nephele.media.world_sun.pipeline",
-            &[buffer_entry(8, &self.cloudlight_uniforms), texture_entry(13, &world_medium), texture_entry(14, &world_sun_view)],
+            "main_nephele_world_sun",
+            "nephele.media.world_sun.pipeline",
+            &[
+                buffer_entry(8, &self.cloudlight_uniforms),
+                texture_entry(13, &world_medium),
+                texture_entry(14, &world_sun_view),
+            ],
         )?;
         let surface_cloudlight = cloud_dispatch(
-            "main_nephele_surface_cloudlight", "nephele.media.surface_cloudlight.pipeline",
-            &[buffer_entry(8, &self.cloudlight_uniforms), texture_entry(15, &world_sun_view), texture_entry(16, &surface_view)],
+            "main_nephele_surface_cloudlight",
+            "nephele.media.surface_cloudlight.pipeline",
+            &[
+                buffer_entry(8, &self.cloudlight_uniforms),
+                texture_entry(15, &world_sun_view),
+                texture_entry(16, &surface_view),
+            ],
         )?;
         let directional = if let Some(nodes) = self.canonical_density_nodes.as_ref() {
             // Surface-cache resolution follows the froxel grid, not the DEM.
             // The original DEM remains authoritative for heights and tracing.
             let surface_bytes = u64::from(self.grid.width) * u64::from(self.grid.height) * 8;
             let sizes = [surface_bytes, surface_bytes];
-            if sizes.into_iter().chain([nodes.bytes.len() as u64]).any(|size| size > u64::from(device.limits().max_storage_buffer_binding_size)) {
-                return Err(crate::core::error::RenderError::render("directional transport exceeds the adapter's storage binding size"));
+            if sizes
+                .into_iter()
+                .chain([nodes.bytes.len() as u64])
+                .any(|size| size > u64::from(device.limits().max_storage_buffer_binding_size))
+            {
+                return Err(crate::core::error::RenderError::render(
+                    "directional transport exceeds the adapter's storage binding size",
+                ));
             }
-            let mut buffers = sizes.into_iter().map(|size| StorageBufferUsage::COPY_SRC_DST.allocate(
+            let mut buffers = sizes
+                .into_iter()
+                .map(|size| {
+                    StorageBufferUsage::COPY_SRC_DST
+                        .allocate(device, "nephele.media.directional.cache", size)
+                        .map(Arc::new)
+                })
+                .collect::<crate::core::error::RenderResult<Vec<_>>>()?;
+            buffers.push(Arc::new(
+                crate::core::resource_tracker::tracked_create_buffer_init(
+                    device,
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("nephele.media.directional.density"),
+                        contents: &nodes.bytes,
+                        usage: wgpu::BufferUsages::STORAGE,
+                    },
+                )?,
+            ));
+            buffers.push(Arc::new(StorageBufferUsage::COPY_DST.allocate(
                 device,
-                "nephele.media.directional.cache",
-                size,
-            ).map(Arc::new)).collect::<crate::core::error::RenderResult<Vec<_>>>()?;
-            buffers.push(Arc::new(crate::core::resource_tracker::tracked_create_buffer_init(device, &wgpu::util::BufferInitDescriptor {
-                label: Some("nephele.media.directional.density"), contents: &nodes.bytes, usage: wgpu::BufferUsages::STORAGE,
-            })?));
-            buffers.push(Arc::new(StorageBufferUsage::COPY_DST
-                .allocate(device, "nephele.media.directional.first_surface", surface_bytes)?));
-            buffers.push(Arc::new(StorageBufferUsage::COPY_SRC_DST
-                .allocate(device, "nephele.media.directional.progress", 16)?));
+                "nephele.media.directional.first_surface",
+                surface_bytes,
+            )?));
+            buffers.push(Arc::new(StorageBufferUsage::COPY_SRC_DST.allocate(
+                device,
+                "nephele.media.directional.progress",
+                16,
+            )?));
             buffers.push(Arc::new(device.tracked_readback(
-                "nephele.media.directional.progress_readback", 16,
+                "nephele.media.directional.progress_readback",
+                16,
             )?));
             // Texture storage avoids a whole-view buffer binding and stores
             // only occupied froxels. Packing changes no transport coefficient.
-            let texels=self.density_froxel_count.checked_mul(DIRECTIONAL_DIRECTIONS)
-                .or_render_error("directional cache index overflow")?.max(1);
-            let width=texels.min(u64::from(device.limits().max_texture_dimension_2d)) as u32;
-            let height=texels.div_ceil(u64::from(width));
-            if height>u64::from(device.limits().max_texture_dimension_2d) || texels>u64::from(u32::MAX) {
-                return Err(crate::core::error::RenderError::render("directional cache exceeds the adapter texture or WGSL index dimensions"));
+            let texels = self
+                .density_froxel_count
+                .checked_mul(DIRECTIONAL_DIRECTIONS)
+                .or_render_error("directional cache index overflow")?
+                .max(1);
+            let width = texels.min(u64::from(device.limits().max_texture_dimension_2d)) as u32;
+            let height = texels.div_ceil(u64::from(width));
+            if height > u64::from(device.limits().max_texture_dimension_2d)
+                || texels > u64::from(u32::MAX)
+            {
+                return Err(crate::core::error::RenderError::render(
+                    "directional cache exceeds the adapter texture or WGSL index dimensions",
+                ));
             }
-            let extent=wgpu::Extent3d {width,height:height as u32,depth_or_array_layers:1};
-            let usage=wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::STORAGE_BINDING;
-            let source_usage=usage|wgpu::TextureUsages::COPY_SRC;
-            let slice_offset = Arc::new(device.tracked_uniform_upload(
-                "nephele.media.directional.slice_offset", 16,
-            )?);
-            let (source0,b0)=tracked_texture(device,"nephele.media.directional.source0",extent,wgpu::TextureDimension::D2,wgpu::TextureFormat::Rg32Uint,source_usage)?;
-            let (source1,b1)=tracked_texture(device,"nephele.media.directional.source1",extent,wgpu::TextureDimension::D2,wgpu::TextureFormat::Rg32Uint,source_usage)?;
-            let (incoming,bi)=tracked_texture(device,"nephele.media.directional.incoming",extent,wgpu::TextureDimension::D2,wgpu::TextureFormat::Rgba32Uint,usage)?;
-            let (active,ba)=tracked_texture(device,"nephele.media.directional.active",self.grid.extent(),wgpu::TextureDimension::D3,wgpu::TextureFormat::R32Uint,wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST)?;
-            queue.write_texture(active.as_image_copy(),bytemuck::cast_slice(&nodes.active_indices),wgpu::ImageDataLayout {offset:0,bytes_per_row:Some(self.grid.width*4),rows_per_image:Some(self.grid.height)},self.grid.extent());
-            let textures=[Arc::new(source0),Arc::new(source1),Arc::new(incoming),Arc::new(active)];
-            let views=textures.each_ref().map(|texture|texture.default_view());
+            let extent = wgpu::Extent3d {
+                width,
+                height: height as u32,
+                depth_or_array_layers: 1,
+            };
+            let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
+            let source_usage = usage | wgpu::TextureUsages::COPY_SRC;
+            let slice_offset = Arc::new(
+                device.tracked_uniform_upload("nephele.media.directional.slice_offset", 16)?,
+            );
+            let (source0, b0) = tracked_texture(
+                device,
+                "nephele.media.directional.source0",
+                extent,
+                wgpu::TextureDimension::D2,
+                wgpu::TextureFormat::Rg32Uint,
+                source_usage,
+            )?;
+            let (source1, b1) = tracked_texture(
+                device,
+                "nephele.media.directional.source1",
+                extent,
+                wgpu::TextureDimension::D2,
+                wgpu::TextureFormat::Rg32Uint,
+                source_usage,
+            )?;
+            let (incoming, bi) = tracked_texture(
+                device,
+                "nephele.media.directional.incoming",
+                extent,
+                wgpu::TextureDimension::D2,
+                wgpu::TextureFormat::Rgba32Uint,
+                usage,
+            )?;
+            let (active, ba) = tracked_texture(
+                device,
+                "nephele.media.directional.active",
+                self.grid.extent(),
+                wgpu::TextureDimension::D3,
+                wgpu::TextureFormat::R32Uint,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            )?;
+            queue.write_texture(
+                active.as_image_copy(),
+                bytemuck::cast_slice(&nodes.active_indices),
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.grid.width * 4),
+                    rows_per_image: Some(self.grid.height),
+                },
+                self.grid.extent(),
+            );
+            let textures = [
+                Arc::new(source0),
+                Arc::new(source1),
+                Arc::new(incoming),
+                Arc::new(active),
+            ];
+            let views = textures.each_ref().map(|texture| texture.default_view());
             let sky = self.radiance_provider.default_view();
             let scatter = self.in_scatter.default_view();
             let single = self.single_filtered.default_view();
             let dispatch = |entry, label, parity: usize| {
                 let source = &views[parity];
-                let next_source = &views[1-parity];
+                let next_source = &views[1 - parity];
                 let surface = &buffers[parity];
-                let next_surface = &buffers[1-parity];
+                let next_surface = &buffers[1 - parity];
                 // Auto-layouts contain only bindings reached by this entry.
-                let mut entries = if entry=="main_nephele_directional_clear" {vec![]} else {vec![buffer_entry(8, &self.cloudlight_uniforms)]};
+                let mut entries = if entry == "main_nephele_directional_clear" {
+                    vec![]
+                } else {
+                    vec![buffer_entry(8, &self.cloudlight_uniforms)]
+                };
                 match entry {
                     "main_nephele_directional_incoming" => entries.extend([
-                        texture_entry(10, &extinction), buffer_entry(17, &buffers[2]), texture_entry(18, source), buffer_entry(21, surface), texture_entry(23, &sky), texture_entry(27,&views[2]), texture_entry(28,&views[3]),
+                        texture_entry(10, &extinction),
+                        buffer_entry(17, &buffers[2]),
+                        texture_entry(18, source),
+                        buffer_entry(21, surface),
+                        texture_entry(23, &sky),
+                        texture_entry(27, &views[2]),
+                        texture_entry(28, &views[3]),
                     ]),
                     "main_nephele_directional_source" => entries.extend([
-                        texture_entry(10, &extinction), buffer_entry(17, &buffers[2]), texture_entry(18, source), texture_entry(19, next_source), texture_entry(20, &views[2]), texture_entry(28,&views[3]), buffer_entry(30,&buffers[4]),
+                        texture_entry(10, &extinction),
+                        buffer_entry(17, &buffers[2]),
+                        texture_entry(18, source),
+                        texture_entry(19, next_source),
+                        texture_entry(20, &views[2]),
+                        texture_entry(28, &views[3]),
+                        buffer_entry(30, &buffers[4]),
                     ]),
                     "main_nephele_directional_surface" => entries.extend([
-                        texture_entry(10, &extinction), buffer_entry(17, &buffers[2]), texture_entry(18, source), buffer_entry(21, surface), buffer_entry(22, next_surface), texture_entry(23, &sky), texture_entry(28,&views[3]), buffer_entry(30,&buffers[4]),
+                        texture_entry(10, &extinction),
+                        buffer_entry(17, &buffers[2]),
+                        texture_entry(18, source),
+                        buffer_entry(21, surface),
+                        buffer_entry(22, next_surface),
+                        texture_entry(23, &sky),
+                        texture_entry(28, &views[3]),
+                        buffer_entry(30, &buffers[4]),
                     ]),
                     "main_nephele_directional_camera" => entries.extend([
-                        texture_entry(10, &extinction), buffer_entry(17, &buffers[2]), texture_entry(20, &views[2]), texture_entry(23, &sky), texture_entry(24, &scatter), texture_entry(25, &single), buffer_entry(26, &buffers[3]), texture_entry(28,&views[3]),
+                        texture_entry(10, &extinction),
+                        buffer_entry(17, &buffers[2]),
+                        texture_entry(20, &views[2]),
+                        texture_entry(23, &sky),
+                        texture_entry(24, &scatter),
+                        texture_entry(25, &single),
+                        buffer_entry(26, &buffers[3]),
+                        texture_entry(28, &views[3]),
                     ]),
                     "main_nephele_directional_primary" => entries.extend([
-                        texture_entry(10, &extinction), texture_entry(16, &surface_view), buffer_entry(17, &buffers[2]), texture_entry(18, source), buffer_entry(21, surface), texture_entry(23, &sky), texture_entry(28,&views[3]),
+                        texture_entry(10, &extinction),
+                        texture_entry(16, &surface_view),
+                        buffer_entry(17, &buffers[2]),
+                        texture_entry(18, source),
+                        buffer_entry(21, surface),
+                        texture_entry(23, &sky),
+                        texture_entry(28, &views[3]),
                     ]),
-                    "main_nephele_directional_clear" => entries.extend([texture_entry(19,&views[1]),texture_entry(29,&views[0])]),
+                    "main_nephele_directional_clear" => {
+                        entries.extend([texture_entry(19, &views[1]), texture_entry(29, &views[0])])
+                    }
                     _ => unreachable!("fixed directional entry points"),
                 }
-                if !matches!(entry,"main_nephele_directional_primary"|"main_nephele_directional_clear") {
-                    entries.push(buffer_entry(31,&slice_offset));
+                if !matches!(
+                    entry,
+                    "main_nephele_directional_primary" | "main_nephele_directional_clear"
+                ) {
+                    entries.push(buffer_entry(31, &slice_offset));
                 }
                 cloud_dispatch(entry, label, &entries)
             };
-            let iteration = |parity| Ok::<_, crate::core::error::RenderError>([
-                dispatch("main_nephele_directional_incoming", "nephele.media.directional.incoming", parity)?,
-                dispatch("main_nephele_directional_source", "nephele.media.directional.source", parity)?,
-                dispatch("main_nephele_directional_surface", "nephele.media.directional.surface", parity)?,
-            ]);
+            let iteration = |parity| {
+                Ok::<_, crate::core::error::RenderError>([
+                    dispatch(
+                        "main_nephele_directional_incoming",
+                        "nephele.media.directional.incoming",
+                        parity,
+                    )?,
+                    dispatch(
+                        "main_nephele_directional_source",
+                        "nephele.media.directional.source",
+                        parity,
+                    )?,
+                    dispatch(
+                        "main_nephele_directional_surface",
+                        "nephele.media.directional.surface",
+                        parity,
+                    )?,
+                ])
+            };
             let iterations = [iteration(0)?, iteration(1)?];
-            let final_incoming = [dispatch("main_nephele_directional_incoming", "nephele.media.directional.incoming", 0)?,dispatch("main_nephele_directional_incoming", "nephele.media.directional.incoming", 1)?];
-            let camera = dispatch("main_nephele_directional_camera", "nephele.media.directional.camera", 0)?;
-            let primary = [dispatch("main_nephele_directional_primary", "nephele.media.directional.primary", 0)?,dispatch("main_nephele_directional_primary", "nephele.media.directional.primary", 1)?];
-            let clear=dispatch("main_nephele_directional_clear","nephele.media.directional.clear",0)?;
-            let allocation_bytes = sizes.into_iter().sum::<u64>() + nodes.bytes.len() as u64 + surface_bytes+b0+b1+bi+ba+buffers[4].size();
-            Some(DirectionalTransport { iterations, final_incoming, camera, primary, clear, buffers, slice_offset, textures,
-                cache_workgroups:[width.div_ceil(8),(height as u32).div_ceil(8),1],
-                surface_workgroups: [self.grid.width.div_ceil(8), self.grid.height.div_ceil(8), 1], allocation_bytes,
-                solve_key: std::cell::Cell::new(None), solve_diagnostics: std::cell::Cell::new(None), executed_orders: std::cell::Cell::new(0),
-                graph_state_key: std::cell::Cell::new(media_graph_key("nephele.media.directional.zero",
-                    bytemuck::cast_slice(&[self.resource_version, u64::from(self.grid.width),
-                        u64::from(self.grid.height), u64::from(self.grid.depth), self.density_froxel_count]), &[])) })
-        } else { None };
+            let final_incoming = [
+                dispatch(
+                    "main_nephele_directional_incoming",
+                    "nephele.media.directional.incoming",
+                    0,
+                )?,
+                dispatch(
+                    "main_nephele_directional_incoming",
+                    "nephele.media.directional.incoming",
+                    1,
+                )?,
+            ];
+            let camera = dispatch(
+                "main_nephele_directional_camera",
+                "nephele.media.directional.camera",
+                0,
+            )?;
+            let primary = [
+                dispatch(
+                    "main_nephele_directional_primary",
+                    "nephele.media.directional.primary",
+                    0,
+                )?,
+                dispatch(
+                    "main_nephele_directional_primary",
+                    "nephele.media.directional.primary",
+                    1,
+                )?,
+            ];
+            let clear = dispatch(
+                "main_nephele_directional_clear",
+                "nephele.media.directional.clear",
+                0,
+            )?;
+            let allocation_bytes = sizes.into_iter().sum::<u64>()
+                + nodes.bytes.len() as u64
+                + surface_bytes
+                + b0
+                + b1
+                + bi
+                + ba
+                + buffers[4].size();
+            Some(DirectionalTransport {
+                iterations,
+                final_incoming,
+                camera,
+                primary,
+                clear,
+                buffers,
+                slice_offset,
+                textures,
+                cache_workgroups: [width.div_ceil(8), (height as u32).div_ceil(8), 1],
+                surface_workgroups: [self.grid.width.div_ceil(8), self.grid.height.div_ceil(8), 1],
+                allocation_bytes,
+                solve_key: std::cell::Cell::new(None),
+                solve_diagnostics: std::cell::Cell::new(None),
+                executed_orders: std::cell::Cell::new(0),
+                graph_state_key: std::cell::Cell::new(media_graph_key(
+                    "nephele.media.directional.zero",
+                    bytemuck::cast_slice(&[
+                        self.resource_version,
+                        u64::from(self.grid.width),
+                        u64::from(self.grid.height),
+                        u64::from(self.grid.depth),
+                        self.density_froxel_count,
+                    ]),
+                    &[],
+                )),
+            })
+        } else {
+            None
+        };
         apply_if!(let Some(previous) = self.terrain_trace.take() =>
             self.device_local_bytes = self
             .device_local_bytes
@@ -1851,38 +2305,68 @@ impl TerrainMediaResources {
         uniforms: MediaUniforms,
     ) -> crate::core::error::RenderResult<()> {
         use crate::core::gpu_types::descriptor;
-        let trace = self.terrain_trace.as_ref()
+        let trace = self
+            .terrain_trace
+            .as_ref()
             .or_render_error("cloud light requires production terrain_trace")?;
         queue.write_buffer(&self.cloudlight_uniforms, 0, bytemuck::bytes_of(&uniforms));
         if let Some(directional) = trace.directional.as_ref() {
-            self.directional_occlusion.set(Some(uniforms.scattering[0]>0.5));
+            self.directional_occlusion
+                .set(Some(uniforms.scattering[0] > 0.5));
             directional.executed_orders.set(0);
-            let key=stable_words_hash(bytemuck::cast_slice::<MediaUniforms,u32>(std::slice::from_ref(&uniforms)).iter()
-                .map(|word|u64::from(*word)).chain([self.radiance_provider_identity]));
-            if self.radiance_provider_cacheable && directional.solve_key.get()==Some(key) { return Ok(()); }
+            let key = stable_words_hash(
+                bytemuck::cast_slice::<MediaUniforms, u32>(std::slice::from_ref(&uniforms))
+                    .iter()
+                    .map(|word| u64::from(*word))
+                    .chain([self.radiance_provider_identity]),
+            );
+            if self.radiance_provider_cacheable && directional.solve_key.get() == Some(key) {
+                return Ok(());
+            }
             let graph_key = self.graph_frame_key(&uniforms, trace.terrain_identity)?;
             directional.solve_key.set(None);
             directional.solve_diagnostics.set(None);
-            let started=std::time::Instant::now();
-            let trace_enabled=std::env::var("FORGE3D_NEPHELE_TRACE").is_ok_and(|value| value=="1");
-            let trace_stage=|order:u32,stage:&str| {
+            let started = std::time::Instant::now();
+            let trace_enabled =
+                std::env::var("FORGE3D_NEPHELE_TRACE").is_ok_and(|value| value == "1");
+            let trace_stage = |order: u32, stage: &str| {
                 if trace_enabled {
-                    eprintln!("[NEPHELE directional] order={} stage={stage} elapsed_ms={}",u64::from(order)+1,started.elapsed().as_millis());
+                    eprintln!(
+                        "[NEPHELE directional] order={} stage={stage} elapsed_ms={}",
+                        u64::from(order) + 1,
+                        started.elapsed().as_millis()
+                    );
                 }
             };
             for buffer in &directional.buffers[..2] {
                 encoder.clear_buffer(buffer, 0, None);
             }
-            let workgroups = [self.grid.width.div_ceil(4), self.grid.height.div_ceil(4), self.grid.depth.div_ceil(4)];
-            let dispatch = |encoder: &mut wgpu::CommandEncoder, dispatch: &CloudlightDispatch, groups: [u32; 3]| {
-                crate::core::shader_registry::record_shader_use("nephele.media.terrain_trace.shader");
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nephele.media.directional"), timestamp_writes: None });
+            let workgroups = [
+                self.grid.width.div_ceil(4),
+                self.grid.height.div_ceil(4),
+                self.grid.depth.div_ceil(4),
+            ];
+            let dispatch = |encoder: &mut wgpu::CommandEncoder,
+                            dispatch: &CloudlightDispatch,
+                            groups: [u32; 3]| {
+                crate::core::shader_registry::record_shader_use(
+                    "nephele.media.terrain_trace.shader",
+                );
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("nephele.media.directional"),
+                    timestamp_writes: None,
+                });
                 pass.set_pipeline(&dispatch.pipeline);
-                for (index, group) in dispatch.groups.iter().enumerate() { pass.set_bind_group(index as u32, group, &[]); }
+                for (index, group) in dispatch.groups.iter().enumerate() {
+                    pass.set_bind_group(index as u32, group, &[]);
+                }
                 pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
             };
             let flush_dispatch = |encoder: &mut wgpu::CommandEncoder| {
-                let submitted=std::mem::replace(encoder,labeled_encoder(device, "nephele.media.directional.continue"));
+                let submitted = std::mem::replace(
+                    encoder,
+                    labeled_encoder(device, "nephele.media.directional.continue"),
+                );
                 queue.submit([submitted.finish()]);
                 crate::core::gpu::wait_for_device_idle(device);
             };
@@ -1890,99 +2374,173 @@ impl TerrainMediaResources {
             // outlast the 2 s Windows GPU watchdog and lose the device. Every
             // invocation writes only its own cell and reads the previous
             // iteration, so tiling cannot change the stored bits.
-            let dispatch_tiled = |encoder: &mut wgpu::CommandEncoder, tiled: &CloudlightDispatch, groups: [u32; 3], workgroup_size: u32, y_groups_per_tile: u32| {
+            let dispatch_tiled = |encoder: &mut wgpu::CommandEncoder,
+                                  tiled: &CloudlightDispatch,
+                                  groups: [u32; 3],
+                                  workgroup_size: u32,
+                                  y_groups_per_tile: u32| {
                 for z in 0..groups[2] {
                     for y in (0..groups[1]).step_by(y_groups_per_tile as usize) {
-                        let offset=[0u32,y*workgroup_size,z*workgroup_size,0u32];
-                        queue.write_buffer(&directional.slice_offset,0,bytemuck::cast_slice(&offset));
-                        dispatch(encoder,tiled,[groups[0],y_groups_per_tile.min(groups[1]-y),1]);
+                        let offset = [0u32, y * workgroup_size, z * workgroup_size, 0u32];
+                        queue.write_buffer(
+                            &directional.slice_offset,
+                            0,
+                            bytemuck::cast_slice(&offset),
+                        );
+                        dispatch(
+                            encoder,
+                            tiled,
+                            [groups[0], y_groups_per_tile.min(groups[1] - y), 1],
+                        );
                         flush_dispatch(encoder);
                     }
                 }
             };
-            dispatch(encoder,&directional.clear,directional.cache_workgroups);
-            let mut orders=0u32;
-            let mut previous_trace_progress=None;
-            let mut stored_trace:Option<(u32,DirectionalStoredBits)>=None;
-            let mut stored_trace_done=false;
+            dispatch(encoder, &directional.clear, directional.cache_workgroups);
+            let mut orders = 0u32;
+            let mut previous_trace_progress = None;
+            let mut stored_trace: Option<(u32, DirectionalStoredBits)> = None;
+            let mut stored_trace_done = false;
             loop {
-                trace_stage(orders,"begin");
-                encoder.clear_buffer(&directional.buffers[4],0,None);
-                let [incoming, source, surface] = &directional.iterations[(orders%2) as usize];
+                trace_stage(orders, "begin");
+                encoder.clear_buffer(&directional.buffers[4], 0, None);
+                let [incoming, source, surface] = &directional.iterations[(orders % 2) as usize];
                 dispatch_tiled(encoder, incoming, workgroups, 4, FROXEL_TILE_Y_GROUPS);
-                trace_stage(orders,"after_incoming");
+                trace_stage(orders, "after_incoming");
                 dispatch_tiled(encoder, source, workgroups, 4, FROXEL_TILE_Y_GROUPS);
-                trace_stage(orders,"after_source");
+                trace_stage(orders, "after_source");
                 dispatch_tiled(encoder, surface, directional.surface_workgroups, 8, 1);
-                if orders==0 {
-                    encoder.copy_buffer_to_buffer(&directional.buffers[1],0,&directional.buffers[3],0,directional.buffers[3].size());
+                if orders == 0 {
+                    encoder.copy_buffer_to_buffer(
+                        &directional.buffers[1],
+                        0,
+                        &directional.buffers[3],
+                        0,
+                        directional.buffers[3].size(),
+                    );
                 }
-                encoder.copy_buffer_to_buffer(&directional.buffers[4],0,&directional.buffers[5],0,16);
-                let submitted=std::mem::replace(encoder,labeled_encoder(device, "nephele.media.directional.continue"));
+                encoder.copy_buffer_to_buffer(
+                    &directional.buffers[4],
+                    0,
+                    &directional.buffers[5],
+                    0,
+                    16,
+                );
+                let submitted = std::mem::replace(
+                    encoder,
+                    labeled_encoder(device, "nephele.media.directional.continue"),
+                );
                 queue.submit([submitted.finish()]);
-                let slice=directional.buffers[5].slice(..);
+                let slice = directional.buffers[5].slice(..);
                 let receiver = crate::core::gpu::map_read_channel(&slice);
-                trace_stage(orders,"before_wait_for_device_idle");
+                trace_stage(orders, "before_wait_for_device_idle");
                 crate::core::gpu::wait_for_device_idle(device);
-                trace_stage(orders,"after_wait_for_device_idle");
-                trace_stage(orders,"before_recv");
-                let received=receiver.recv();
-                trace_stage(orders,"after_recv");
-                received.map_err(crate::core::error::RenderError::render)?
+                trace_stage(orders, "after_wait_for_device_idle");
+                trace_stage(orders, "before_recv");
+                let received = receiver.recv();
+                trace_stage(orders, "after_recv");
+                received
+                    .map_err(crate::core::error::RenderError::render)?
                     .map_err(crate::core::error::RenderError::render)?;
-                let mapped=slice.get_mapped_range();
-                let mut progress=[0u32;4];
+                let mapped = slice.get_mapped_range();
+                let mut progress = [0u32; 4];
                 progress.copy_from_slice(bytemuck::cast_slice(&mapped));
                 drop(mapped);
                 directional.buffers[5].unmap();
                 if trace_enabled {
-                    eprintln!("[NEPHELE directional] order={} progress={progress:?} elapsed_ms={}",u64::from(orders)+1,started.elapsed().as_millis());
+                    eprintln!(
+                        "[NEPHELE directional] order={} progress={progress:?} elapsed_ms={}",
+                        u64::from(orders) + 1,
+                        started.elapsed().as_millis()
+                    );
                 }
                 reject_if!(progress[3]!=0 =>
                     crate::core::error::RenderError::render("directional transport lost monotonicity or exceeded finite f16 radiance"));
-                orders=orders.checked_add(1).ok_or_else(||crate::core::error::RenderError::render("directional transport order count exceeds u32"))?;
+                orders = orders.checked_add(1).ok_or_else(|| {
+                    crate::core::error::RenderError::render(
+                        "directional transport order count exceeds u32",
+                    )
+                })?;
                 if trace_enabled {
-                    if let Some((order_k,previous))=stored_trace.as_ref() {
-                        if u64::from(orders)==u64::from(*order_k)+2 {
-                            let current=DirectionalStoredBits::capture(directional,device,queue,orders)?;
-                            previous.compare(&current,*order_k,orders)?;
+                    if let Some((order_k, previous)) = stored_trace.as_ref() {
+                        if u64::from(orders) == u64::from(*order_k) + 2 {
+                            let current =
+                                DirectionalStoredBits::capture(directional, device, queue, orders)?;
+                            previous.compare(&current, *order_k, orders)?;
                             previous.buffer.unmap();
                             current.buffer.unmap();
-                            stored_trace=None;
-                            stored_trace_done=true;
+                            stored_trace = None;
+                            stored_trace_done = true;
                         }
-                    } else if !stored_trace_done && previous_trace_progress==Some(progress) {
-                        stored_trace=Some((orders,DirectionalStoredBits::capture(directional,device,queue,orders)?));
+                    } else if !stored_trace_done && previous_trace_progress == Some(progress) {
+                        stored_trace = Some((
+                            orders,
+                            DirectionalStoredBits::capture(directional, device, queue, orders)?,
+                        ));
                     }
-                    previous_trace_progress=Some(progress);
+                    previous_trace_progress = Some(progress);
                 }
-                if progress[0]==0 {
-                    directional.solve_diagnostics.set(Some(DirectionalSolveDiagnostics {
-                        orders,converged:true,maximum_source_change:f64::from(f32::from_bits(progress[1])),
-                        maximum_surface_change:f64::from(f32::from_bits(progress[2])),
-                        surface_cache_dimensions:[self.grid.width,self.grid.height],
-                        cache_reused:false,
-                    }));
+                if progress[0] == 0 {
+                    directional
+                        .solve_diagnostics
+                        .set(Some(DirectionalSolveDiagnostics {
+                            orders,
+                            converged: true,
+                            maximum_source_change: f64::from(f32::from_bits(progress[1])),
+                            maximum_surface_change: f64::from(f32::from_bits(progress[2])),
+                            surface_cache_dimensions: [self.grid.width, self.grid.height],
+                            cache_reused: false,
+                        }));
                     break;
                 }
             }
-            let parity=(orders%2) as usize;
-            dispatch_tiled(encoder, &directional.final_incoming[parity], workgroups, 4, FROXEL_TILE_Y_GROUPS);
-            dispatch_tiled(encoder, &directional.camera, workgroups, 4, FROXEL_TILE_Y_GROUPS);
-            dispatch(encoder, &directional.primary[parity], [self.viewport.0.div_ceil(8), self.viewport.1.div_ceil(8), 1]);
-            let submitted=std::mem::replace(encoder,labeled_encoder(device, "nephele.media.directional.output"));
+            let parity = (orders % 2) as usize;
+            dispatch_tiled(
+                encoder,
+                &directional.final_incoming[parity],
+                workgroups,
+                4,
+                FROXEL_TILE_Y_GROUPS,
+            );
+            dispatch_tiled(
+                encoder,
+                &directional.camera,
+                workgroups,
+                4,
+                FROXEL_TILE_Y_GROUPS,
+            );
+            dispatch(
+                encoder,
+                &directional.primary[parity],
+                [self.viewport.0.div_ceil(8), self.viewport.1.div_ceil(8), 1],
+            );
+            let submitted = std::mem::replace(
+                encoder,
+                labeled_encoder(device, "nephele.media.directional.output"),
+            );
             queue.submit([submitted.finish()]);
             directional.solve_key.set(Some(key));
             directional.executed_orders.set(orders);
             directional.graph_state_key.set(graph_key);
             self.radiance_provider_graph_key.set(media_graph_key(
-                "nephele.media.radiance_provider.directional", &orders.to_le_bytes(), &[graph_key]));
+                "nephele.media.radiance_provider.directional",
+                &orders.to_le_bytes(),
+                &[graph_key],
+            ));
             return Ok(());
         }
         let n = self.grid.depth.div_ceil(4);
         for (dispatch, label, workgroups) in [
-            (&trace.world_sun, "nephele.media.world_sun.pipeline", [n, n, n]),
-            (&trace.surface_cloudlight, "nephele.media.surface_cloudlight.pipeline", [self.viewport.0.div_ceil(8), self.viewport.1.div_ceil(8), 1]),
+            (
+                &trace.world_sun,
+                "nephele.media.world_sun.pipeline",
+                [n, n, n],
+            ),
+            (
+                &trace.surface_cloudlight,
+                "nephele.media.surface_cloudlight.pipeline",
+                [self.viewport.0.div_ceil(8), self.viewport.1.div_ceil(8), 1],
+            ),
         ] {
             crate::core::shader_registry::record_shader_use("nephele.media.terrain_trace.shader");
             let mut pass = encoder.begin_compute_pass(&descriptor::compute_pass(label));
@@ -2071,61 +2629,101 @@ impl TerrainMediaResources {
         }
     }
 
+    pub(super) fn invalidate_shadow_inputs(&mut self) {
+        // The inject group owns the old depth view and uniform buffer.
+        // Integration history contains the lighting produced by that pair.
+        self.inject_bind_groups = None;
+        self.history_key = None;
+        self.pending_history = None;
+        self.pending_graph_key = None;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_and_encode_inject(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        csm: &crate::shadows::CsmRenderer,
+        csm: ShadowInputs,
         mut uniforms: MediaUniforms,
-        history_key: MediaHistoryKey,
+        mut history_key: MediaHistoryKey,
     ) -> crate::core::error::RenderResult<HistoryDecision> {
-        use crate::core::gpu_types::descriptor;
         self.termination_readback = None;
+        // Changes to the kernel, splits or bias can reuse the same allocation.
+        // The caster can change without changing the CSM uniforms. Both
+        // inputs must participate in the temporal and graph identities.
+        let shadow_key = stable_words_hash(
+            bytemuck::cast_slice::<_, u32>(std::slice::from_ref(csm.uniforms))
+                .iter()
+                .copied()
+                .map(u64::from)
+                .chain([csm.caster_key]),
+        );
+        history_key.lighting = stable_words_hash([history_key.lighting, shadow_key]);
         let decision = history_decision(self.history_key, history_key);
         uniforms.viewport[2] = u32::from(decision == HistoryDecision::Accept);
         let terrain_identity = match self.terrain_trace.as_ref() {
-            Some(trace) => trace.terrain_identity,
-            // Without a production trace, identify the viewer depth revision,
-            // camera and lighting, plus the exact shadow uniforms it consumes.
-            None => stable_words_hash(
-                [history_key.scene_depth, history_key.camera, history_key.lighting].into_iter()
-                    .chain(bytemuck::cast_slice::<_, u32>(std::slice::from_ref(&csm.uniforms))
-                        .iter().map(|word| u64::from(*word))),
-            ),
+            Some(trace) => stable_words_hash([trace.terrain_identity, shadow_key]),
+            None => stable_words_hash([
+                history_key.scene_depth,
+                history_key.camera,
+                history_key.lighting,
+            ]),
         };
         self.pending_graph_key = Some(self.graph_frame_key(&uniforms, terrain_identity)?);
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
-        let extinction = self.extinction.default_view();
-        let light_transmittance = self.light_transmittance.default_view();
-        let blue_noise = self.blue_noise.default_view();
-        let single_scatter = self.single_scatter.default_view();
-        let single_filtered = self.single_filtered.default_view();
-        let single_sun = self.single_sun.default_view();
-        let in_scatter = self.in_scatter.default_view();
-        let radiance_provider = self.radiance_provider.default_view();
-        let world_medium = self.world_medium.default_view();
-        let world_sun = self.world_sun.default_view();
-        let terrain_shadow_maps = csm.shadow_maps.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("nephele.media.terrain-shadow-maps"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
+        let extinction = self
+            .extinction
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let light_transmittance = self
+            .light_transmittance
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let blue_noise = self
+            .blue_noise
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let single_scatter = self
+            .single_scatter
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let single_filtered = self
+            .single_filtered
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let single_sun = self
+            .single_sun
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let in_scatter = self
+            .in_scatter
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let radiance_provider = self
+            .radiance_provider
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let world_medium = self
+            .world_medium
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let world_sun = self
+            .world_sun
+            .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let trace = self.terrain_trace.as_ref().or_render_error(
-            "realtime media execution requires a prepared production terrain_trace scene",
-        )?;
-        if let Some(directional)=trace.directional.as_ref() {
-            let orders=directional.executed_orders.get();
-            self.single_scatter_dispatches += u64::from(orders>0);
+        let trace = self.terrain_trace.as_ref().ok_or_else(|| {
+            crate::core::error::RenderError::render(
+                "realtime media execution requires a prepared production terrain_trace scene",
+            )
+        })?;
+        if let Some(directional) = trace.directional.as_ref() {
+            let orders = directional.executed_orders.get();
+            self.single_scatter_dispatches += u64::from(orders > 0);
             self.multiple_scatter_dispatches += u64::from(orders);
-            self.pending_history = Some((history_key, decision, glam::Mat4::from_cols_array_2d(&uniforms.view_proj)));
+            self.pending_history = Some((
+                history_key,
+                decision,
+                glam::Mat4::from_cols_array_2d(&uniforms.view_proj),
+            ));
             return Ok(decision);
         }
         {
-            let mut pass = encoder
-                .begin_compute_pass(&descriptor::compute_pass("nephele.media.terrain_trace"));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nephele.media.terrain_trace"),
+                timestamp_writes: None,
+            });
             crate::core::shader_registry::record_shader_use("nephele.media.terrain_trace.shader");
             pass.set_pipeline(&trace.pipeline);
             pass.set_bind_group(0, &trace.empty0, &[]);
@@ -2150,28 +2748,39 @@ impl TerrainMediaResources {
             .as_ref()
             .is_none_or(|cached| cached.key != binding_key)
         {
-            froxel_bind_group_set!(
-                device, &self.pipelines.inject_single, "nephele.media.inject.single";
-                single_group0(0) => &[
+            let terrain_shadow_maps = csm.shadow_maps.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("nephele.media.terrain-shadow-maps"),
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let single_group0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nephele.media.inject.single.group0"),
+                layout: &self.pipelines.inject_single.get_bind_group_layout(0),
+                entries: &[
                     buffer_entry(0, &self.uniforms),
                     texture_entry(1, &extinction),
                     texture_entry(2, &blue_noise),
                     texture_entry(3, &terrain_shadow_maps),
-                    buffer_entry(4, &csm.uniform_buffer),
+                    buffer_entry(4, csm.uniform_buffer),
                     texture_entry(5, &light_transmittance),
                     texture_entry(6, &radiance_provider),
                     buffer_entry(7, &trace.sun_hits),
                     buffer_entry(8, &trace.phase_hits),
                     texture_entry(9, &world_medium),
                 ],
-                single_group1(1) => &[
+            });
+            let single_group1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nephele.media.inject.single.group1"),
+                layout: &self.pipelines.inject_single.get_bind_group_layout(1),
+                entries: &[
                     texture_entry(0, &single_scatter),
                     texture_entry(2, &single_sun),
                 ],
-            );
-            froxel_bind_group_set!(
-                device, &self.pipelines.inject_multiple, "nephele.media.inject.multiple";
-                multiple_group0(0) => &[
+            });
+            let multiple_group0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nephele.media.inject.multiple.group0"),
+                layout: &self.pipelines.inject_multiple.get_bind_group_layout(0),
+                entries: &[
                     buffer_entry(0, &self.uniforms),
                     texture_entry(1, &extinction),
                     texture_entry(2, &blue_noise),
@@ -2179,22 +2788,39 @@ impl TerrainMediaResources {
                     texture_entry(9, &world_medium),
                     texture_entry(10, &world_sun),
                 ],
-                multiple_group1(1) => &[texture_entry(1, &in_scatter)],
-                multiple_group2(2) => &[
+            });
+            let multiple_group1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nephele.media.inject.multiple.group1"),
+                layout: &self.pipelines.inject_multiple.get_bind_group_layout(1),
+                entries: &[texture_entry(1, &in_scatter)],
+            });
+            let multiple_group2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nephele.media.inject.multiple.group2"),
+                layout: &self.pipelines.inject_multiple.get_bind_group_layout(2),
+                entries: &[
                     texture_entry(0, &extinction),
                     texture_entry(9, &single_filtered),
                     texture_entry(10, &single_sun),
                 ],
-            );
-            froxel_bind_group_set!(
-                device, &self.pipelines.filter_single, "nephele.media.filter.single";
-                filter_group0(0) => &[buffer_entry(0, &self.uniforms)],
-                filter_group1(1) => &[texture_entry(0, &single_filtered)],
-                filter_group2(2) => &[
+            });
+            let filter_group0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nephele.media.filter.single.group0"),
+                layout: &self.pipelines.filter_single.get_bind_group_layout(0),
+                entries: &[buffer_entry(0, &self.uniforms)],
+            });
+            let filter_group1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nephele.media.filter.single.group1"),
+                layout: &self.pipelines.filter_single.get_bind_group_layout(1),
+                entries: &[texture_entry(0, &single_filtered)],
+            });
+            let filter_group2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nephele.media.filter.single.group2"),
+                layout: &self.pipelines.filter_single.get_bind_group_layout(2),
+                entries: &[
                     texture_entry(0, &extinction),
                     texture_entry(9, &single_scatter),
                 ],
-            );
+            });
             self.inject_bind_groups = Some(InjectBindGroups {
                 key: binding_key,
                 single: [single_group0, single_group1],
@@ -2202,26 +2828,62 @@ impl TerrainMediaResources {
                 multiple: [multiple_group0, multiple_group1, multiple_group2],
             });
         }
-        let cached = self.inject_bind_groups.as_ref()
-            .or_render_error("media bind group cache was not initialized")?;
-        let workgroups = [
-            self.grid.width.div_ceil(4),
-            self.grid.height.div_ceil(4),
-            self.grid.depth.div_ceil(4),
-        ];
-        encode_froxel_pass(
-            encoder,
-            "nephele.media.inject.single",
-            &self.pipelines.inject_single,
-            &cached.single,
-            workgroups,
-        );
+        let cached = self.inject_bind_groups.as_ref().ok_or_else(|| {
+            crate::core::error::RenderError::render("media bind group cache was not initialized")
+        })?;
+        let [single_group0, single_group1] = &cached.single;
+        let [filter_group0, filter_group1, filter_group2] = &cached.filter;
+        let [multiple_group0, multiple_group1, multiple_group2] = &cached.multiple;
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nephele.media.inject.single"),
+                timestamp_writes: None,
+            });
+            crate::core::shader_registry::record_shader_use("nephele.media.froxel.shader");
+            pass.set_pipeline(&self.pipelines.inject_single);
+            pass.set_bind_group(0, single_group0, &[]);
+            pass.set_bind_group(1, single_group1, &[]);
+            pass.dispatch_workgroups(
+                self.grid.width.div_ceil(4),
+                self.grid.height.div_ceil(4),
+                self.grid.depth.div_ceil(4),
+            );
+        }
         self.single_scatter_dispatches = self.single_scatter_dispatches.wrapping_add(1);
 
-        repeat_calls! { run [function encode_froxel_pass; before (encoder) after (workgroups)];
-            ("nephele.media.filter.single", &self.pipelines.filter_single, &cached.filter),
-            ("nephele.media.inject.multiple", &self.pipelines.inject_multiple, &cached.multiple),
-        };
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nephele.media.filter.single"),
+                timestamp_writes: None,
+            });
+            crate::core::shader_registry::record_shader_use("nephele.media.froxel.shader");
+            pass.set_pipeline(&self.pipelines.filter_single);
+            pass.set_bind_group(0, filter_group0, &[]);
+            pass.set_bind_group(1, filter_group1, &[]);
+            pass.set_bind_group(2, filter_group2, &[]);
+            pass.dispatch_workgroups(
+                self.grid.width.div_ceil(4),
+                self.grid.height.div_ceil(4),
+                self.grid.depth.div_ceil(4),
+            );
+        }
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nephele.media.inject.multiple"),
+                timestamp_writes: None,
+            });
+            crate::core::shader_registry::record_shader_use("nephele.media.froxel.shader");
+            pass.set_pipeline(&self.pipelines.inject_multiple);
+            pass.set_bind_group(0, multiple_group0, &[]);
+            pass.set_bind_group(1, multiple_group1, &[]);
+            pass.set_bind_group(2, multiple_group2, &[]);
+            pass.dispatch_workgroups(
+                self.grid.width.div_ceil(4),
+                self.grid.height.div_ceil(4),
+                self.grid.depth.div_ceil(4),
+            );
+        }
         self.multiple_scatter_dispatches = self.multiple_scatter_dispatches.wrapping_add(1);
 
         self.pending_history = Some((
@@ -2287,7 +2949,9 @@ impl TerrainMediaResources {
                 groups: [integrate_group0, integrate_group1, integrate_group2],
             });
         }
-        let cached = self.integrate_bind_groups.as_ref()
+        let cached = self
+            .integrate_bind_groups
+            .as_ref()
             .or_render_error("media bind group cache was not initialized")?;
         encode_froxel_pass(
             encoder,
@@ -2341,7 +3005,9 @@ impl TerrainMediaResources {
                 ],
             });
         }
-        let cached = self.composite_bind_groups.as_ref()
+        let cached = self
+            .composite_bind_groups
+            .as_ref()
             .or_render_error("media bind group cache was not initialized")?;
         encode_froxel_pass(
             encoder,
@@ -2363,7 +3029,9 @@ impl TerrainMediaResources {
             self.pending_history.take().or_render_error(
                 "nephele.media.history.commit executed without a prepared media frame",
             )?;
-        let graph_key = self.pending_graph_key.take()
+        let graph_key = self
+            .pending_graph_key
+            .take()
             .or_render_error("media history commit has no producing frame identity")?;
 
         encoder.copy_texture_to_texture(
@@ -2383,7 +3051,11 @@ impl TerrainMediaResources {
         };
         self.history_key = Some(history_key);
         self.history_graph_keys = [
-            media_graph_key("nephele.media.history.previous.in_scatter", &[], &[graph_key]),
+            media_graph_key(
+                "nephele.media.history.previous.in_scatter",
+                &[],
+                &[graph_key],
+            ),
             media_graph_key("nephele.media.history.previous.depth", &[], &[graph_key]),
         ];
         self.last_history_decision = decision;
@@ -2409,23 +3081,28 @@ impl TerrainMediaResources {
             let values = crate::util::map_vec(rgba.chunks_exact(4), |pixel| pixel[3]);
             let expected = u64::from(self.viewport.0) * u64::from(self.viewport.1);
             reject_if!(u64::try_from(values.len()).ok() != Some(expected) =>
-                crate::core::error::RenderError::render(
-                    "termination readback size does not match the internal viewport",
-                ));
+            crate::core::error::RenderError::render(
+                "termination readback size does not match the internal viewport",
+            ));
             termination_integration_steps(&values, self.grid.depth)?;
             let bytes = u64::try_from(values.len())
-                .or_render_error("termination readback length exceeds u64")? * std::mem::size_of::<f32>() as u64;
+                .or_render_error("termination readback length exceeds u64")?
+                * std::mem::size_of::<f32>() as u64;
             let allocation =
                 tracked_host_allocation(bytes, "nephele.media.termination-readback-cache")?;
             self.termination_readback = Some(TerminationReadback { values, allocation });
         }
-        self.termination_readback.as_ref()
+        self.termination_readback
+            .as_ref()
             .or_render_error("termination readback cache is unavailable")
     }
 
     pub(super) fn allocation_breakdown(&self) -> crate::media::AllocationBreakdown {
-        let convergence_readback=self.terrain_trace.as_ref().and_then(|t|t.directional.as_ref())
-            .map_or(0,|d|d.buffers[5].size());
+        let convergence_readback = self
+            .terrain_trace
+            .as_ref()
+            .and_then(|t| t.directional.as_ref())
+            .map_or(0, |d| d.buffers[5].size());
         crate::media::AllocationBreakdown {
             // The convergence staging buffer is the sole persistent mapped
             // media resource. The scoped ledger records peak host allocations.
@@ -2433,35 +3110,59 @@ impl TerrainMediaResources {
             froxel_device_local_bytes: self.device_local_bytes - self.density_device_local_bytes,
             density_device_local_bytes: self.density_device_local_bytes,
             majorant_device_local_bytes: 0,
-            staging_readback_bytes: self.staging_bytes+convergence_readback,
+            staging_readback_bytes: self.staging_bytes + convergence_readback,
         }
     }
 
-    fn directional_known_query_count(&self) -> Option<(u64,bool)> {
-        let enabled=self.directional_occlusion.get()?;
-        let transport=self.terrain_trace.as_ref()?.directional.as_ref()?;
-        let orders=transport.executed_orders.get();
-        if orders==0 {return Some((0,true));}
-        let pixels=u64::from(self.viewport.0)*u64::from(self.viewport.1);
-        if !enabled {return Some((pixels,true));}
-        let active=self.density_froxel_count;
-        let vertices=transport.buffers[0].size()/8;
-        let directions=DIRECTIONAL_DIRECTIONS;
-        Some((u64::from(orders)*(active+vertices)*(directions+1)
-            +active*(directions*2+1)+pixels,false))
+    fn directional_known_query_count(&self) -> Option<(u64, bool)> {
+        let enabled = self.directional_occlusion.get()?;
+        let transport = self.terrain_trace.as_ref()?.directional.as_ref()?;
+        let orders = transport.executed_orders.get();
+        if orders == 0 {
+            return Some((0, true));
+        }
+        let pixels = u64::from(self.viewport.0) * u64::from(self.viewport.1);
+        if !enabled {
+            return Some((pixels, true));
+        }
+        let active = self.density_froxel_count;
+        let vertices = transport.buffers[0].size() / 8;
+        let directions = DIRECTIONAL_DIRECTIONS;
+        Some((
+            u64::from(orders) * (active + vertices) * (directions + 1)
+                + active * (directions * 2 + 1)
+                + pixels,
+            false,
+        ))
     }
 
-    fn directional_query_count(&self,device: &wgpu::Device,queue: &wgpu::Queue) -> crate::core::error::RenderResult<Option<u64>> {
-        let Some((known,complete))=self.directional_known_query_count() else {return Ok(None);};
-        if complete {return Ok(Some(known));}
-        let pixels=u64::from(self.viewport.0)*u64::from(self.viewport.1);
+    fn directional_query_count(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> crate::core::error::RenderResult<Option<u64>> {
+        let Some((known, complete)) = self.directional_known_query_count() else {
+            return Ok(None);
+        };
+        if complete {
+            return Ok(Some(known));
+        }
+        let pixels = u64::from(self.viewport.0) * u64::from(self.viewport.1);
         // The primary shader marks its actual bilinear hits with exact f16
         // alpha 3. Raster depth coverage is not a substitute for those hits.
-        let _allocation=tracked_host_allocation(pixels*16,"nephele.media.directional.query_readback")?;
-        let rgba=crate::core::hdr::read_hdr_texture(device,queue,&self.surface_cloudlight,self.viewport.0,self.viewport.1,wgpu::TextureFormat::Rgba16Float)
-            .map_err(crate::core::error::RenderError::render)?;
-        let hits=rgba.chunks_exact(4).filter(|p|p[3]==3.0).count() as u64;
-        Ok(Some(known+hits*DIRECTIONAL_DIRECTIONS))
+        let _allocation =
+            tracked_host_allocation(pixels * 16, "nephele.media.directional.query_readback")?;
+        let rgba = crate::core::hdr::read_hdr_texture(
+            device,
+            queue,
+            &self.surface_cloudlight,
+            self.viewport.0,
+            self.viewport.1,
+            wgpu::TextureFormat::Rgba16Float,
+        )
+        .map_err(crate::core::error::RenderError::render)?;
+        let hits = rgba.chunks_exact(4).filter(|p| p[3] == 3.0).count() as u64;
+        Ok(Some(known + hits * DIRECTIONAL_DIRECTIONS))
     }
 
     fn diagnostics(&self, adapter: &wgpu::Adapter) -> MediaExecutionDiagnostics {
@@ -2500,15 +3201,28 @@ impl TerrainMediaResources {
             executed_multi_scatter: self.multiple_scatter_dispatches > 0,
             single_scatter_dispatches: self.single_scatter_dispatches,
             multiple_scatter_dispatches: self.multiple_scatter_dispatches,
-            terrain_trace_queries: self
-                .directional_known_query_count()
-                .map_or_else(||self.terrain_trace.as_ref().map_or(0,|trace|trace.query_count),|(count,_)|count),
-            terrain_trace_queries_complete:self.terrain_trace.is_none()
-                || self.directional_known_query_count().is_some_and(|(_,complete)|complete),
-            directional_transport:self.terrain_trace.as_ref().and_then(|t|t.directional.as_ref()).and_then(|d|d.solve_diagnostics.get().map(|mut status| {
-                status.cache_reused=d.executed_orders.get()==0;
-                status
-            })),
+            terrain_trace_queries: self.directional_known_query_count().map_or_else(
+                || {
+                    self.terrain_trace
+                        .as_ref()
+                        .map_or(0, |trace| trace.query_count)
+                },
+                |(count, _)| count,
+            ),
+            terrain_trace_queries_complete: self.terrain_trace.is_none()
+                || self
+                    .directional_known_query_count()
+                    .is_some_and(|(_, complete)| complete),
+            directional_transport: self
+                .terrain_trace
+                .as_ref()
+                .and_then(|t| t.directional.as_ref())
+                .and_then(|d| {
+                    d.solve_diagnostics.get().map(|mut status| {
+                        status.cache_reused = d.executed_orders.get() == 0;
+                        status
+                    })
+                }),
             sun_transmittance_method: self.sun_transmittance_diagnostic.method.into(),
             sun_transmittance_bias: self.sun_transmittance_diagnostic.bias.into(),
             sun_transmittance_max_segment_length: self
@@ -2522,7 +3236,9 @@ impl TerrainMediaResources {
             f16_flushed_sample_count: self.f16_flush.count,
             f16_flushed_max_value: f64::from(self.f16_flush.max_value),
             froxel_depth_slices: self.grid.depth,
-            uniform_ambient_radiance: self.uniform_ambient_radiance.map(|value| value.map(f64::from)),
+            uniform_ambient_radiance: self
+                .uniform_ambient_radiance
+                .map(|value| value.map(f64::from)),
             single_scatter_luminance: 0.0,
             multiple_scatter_luminance: 0.0,
             energy_accounting_residual: None,
@@ -2631,9 +3347,9 @@ fn required_positive_f16(
 ) -> crate::core::error::RenderResult<u16> {
     let represented = half::f16::from_f32(value);
     reject_if!(!represented.is_finite() =>
-        crate::core::error::RenderError::render(format!(
-            "canonical {quantity} {value} is not representable as finite f16"
-        )));
+    crate::core::error::RenderError::render(format!(
+        "canonical {quantity} {value} is not representable as finite f16"
+    )));
     apply_if!(value > 0.0 && represented == half::f16::ZERO => flushed.record(value));
     Ok(represented.to_bits())
 }
@@ -2648,10 +3364,11 @@ fn termination_integration_steps(termination: &[f32], froxel_depth: u32) -> Rend
     let mut steps = 0u64;
     for (index, &slice) in termination.iter().enumerate() {
         reject_if!(!slice.is_finite() || slice < 0.0 || slice > max_slice || slice.fract() != 0.0 =>
-            crate::core::error::RenderError::render(format!(
-                "termination slice {index} must be an integer in [0, {max_slice}], got {slice}"
-            )));
-        steps = steps.checked_add(slice as u64 + 1)
+        crate::core::error::RenderError::render(format!(
+            "termination slice {index} must be an integer in [0, {max_slice}], got {slice}"
+        )));
+        steps = steps
+            .checked_add(slice as u64 + 1)
             .or_render_error("termination integration step count overflowed")?;
     }
     Ok(steps)
@@ -2684,9 +3401,8 @@ fn fill_radiance_provider(
         .into_iter()
         .chain([half::f16::ONE.to_bits()])
         .collect::<Vec<_>>();
-    let texel_count =
-        usize::try_from(u64::from(viewport.0) * u64::from(viewport.1))
-            .or_render_error("radiance-provider fill size exceeds usize")?;
+    let texel_count = usize::try_from(u64::from(viewport.0) * u64::from(viewport.1))
+        .or_render_error("radiance-provider fill size exceeds usize")?;
     let texels = pixel.repeat(texel_count);
     queue.write_texture(
         image_copy(texture, wgpu::TextureAspect::All),
@@ -2706,11 +3422,11 @@ fn upload_directional_radiance_provider(
 ) -> crate::core::error::RenderResult<()> {
     use crate::core::gpu_types::{descriptor, extent_2d};
     reject_if!(image.width == 0
-        || image.height == 0
-        || image.data.len() != image.pixel_count().saturating_mul(3) =>
-        crate::core::error::RenderError::render(
-            "directional radiance provider requires a nonempty RGB equirectangular image",
-        ));
+    || image.height == 0
+    || image.data.len() != image.pixel_count().saturating_mul(3) =>
+    crate::core::error::RenderError::render(
+        "directional radiance provider requires a nonempty RGB equirectangular image",
+    ));
     let texel_count = usize::try_from(u64::from(viewport.0) * u64::from(viewport.1))
         .or_render_error("radiance provider exceeds usize")?;
     let _allocation = tracked_host_allocation(
@@ -2771,14 +3487,18 @@ pub(crate) fn ibl_mean_radiance(env_maps: &crate::lighting::ibl_wrapper::IBL) ->
 impl crate::terrain::renderer::TerrainScene {
     fn lock_media_resources(
         &self,
-    ) -> crate::core::error::RenderResult<std::sync::MutexGuard<'_, Option<TerrainMediaResources>>> {
-        self.media_resources.lock().or_render_error("media_resources mutex poisoned")
+    ) -> crate::core::error::RenderResult<std::sync::MutexGuard<'_, Option<TerrainMediaResources>>>
+    {
+        self.media_resources
+            .lock()
+            .or_render_error("media_resources mutex poisoned")
     }
 
     fn lock_media_terrain_occlusion(
         &self,
     ) -> crate::core::error::RenderResult<std::sync::MutexGuard<'_, bool>> {
-        self.media_terrain_occlusion_enabled.lock()
+        self.media_terrain_occlusion_enabled
+            .lock()
             .or_render_error("media terrain-occlusion control mutex poisoned")
     }
 
@@ -2800,9 +3520,11 @@ impl crate::terrain::renderer::TerrainScene {
         let mut resources = self.lock_media_resources()?;
         let resources = resources.as_mut().ok_or_else(Self::media_not_attached)?;
         let mut diagnostics = resources.diagnostics(&self.adapter);
-        if let Some(count)=resources.directional_query_count(self.device.as_ref(),self.queue.as_ref())? {
-            diagnostics.terrain_trace_queries=count;
-            diagnostics.terrain_trace_queries_complete=true;
+        if let Some(count) =
+            resources.directional_query_count(self.device.as_ref(), self.queue.as_ref())?
+        {
+            diagnostics.terrain_trace_queries = count;
+            diagnostics.terrain_trace_queries_complete = true;
         }
         let froxel_depth = resources.grid.depth;
         let termination = resources
@@ -2854,7 +3576,9 @@ impl crate::terrain::renderer::TerrainScene {
         let mut resources = self.lock_media_resources()?;
         let resources = resources.as_mut().ok_or_else(Self::media_not_attached)?;
         resources.termination_readback(self.device.as_ref(), self.queue.as_ref())?;
-        let readback = resources.termination_readback.take()
+        let readback = resources
+            .termination_readback
+            .take()
             .or_render_error("termination readback cache is unavailable")?;
         Ok((
             readback.values,
@@ -2885,7 +3609,7 @@ impl crate::terrain::renderer::TerrainScene {
         let sky = &decoded.sky;
         // Live rendered skies may contain state beyond the static HDR identity.
         // Reuse is safe only for the completely identified static providers.
-        resources.radiance_provider_cacheable=rendered.is_none();
+        resources.radiance_provider_cacheable = rendered.is_none();
         let mut identity_words = vec![
             u64::from(rendered.is_some()),
             u64::from(environment.is_some()),
@@ -2901,9 +3625,9 @@ impl crate::terrain::renderer::TerrainScene {
         identity_words.push(u64::from(sky.aerial_perspective));
         identity_words.push(u64::from(sky.lut_handle.is_some()));
         apply_if!(let Some(lut) = sky.lut_handle.as_ref() =>
-            identity_words.push(stable_words_hash(
-                lut.deterministic_sha256().into_iter().map(u64::from),
-            )));
+        identity_words.push(stable_words_hash(
+            lut.deterministic_sha256().into_iter().map(u64::from),
+        )));
         if let Some(rendered) = rendered {
             encoder.copy_texture_to_texture(
                 image_copy(&rendered.directional_texture, wgpu::TextureAspect::All),
@@ -2931,8 +3655,11 @@ impl crate::terrain::renderer::TerrainScene {
         }
         push_each! { identity_words, for value in fallback_radiance => u64::from(value.to_bits()) }
         identity_words.push(u64::from(environment_intensity.to_bits()));
-        resources.radiance_provider_graph_key.set(media_graph_key("nephele.media.radiance_provider.upload",
-            bytemuck::cast_slice(&identity_words), &[]));
+        resources.radiance_provider_graph_key.set(media_graph_key(
+            "nephele.media.radiance_provider.upload",
+            bytemuck::cast_slice(&identity_words),
+            &[],
+        ));
         resources.radiance_provider_identity = stable_words_hash(identity_words);
         resources.diffuse_ibl = diffuse_ibl_irradiance(fallback_radiance);
         Ok(())
@@ -2953,10 +3680,10 @@ impl crate::terrain::renderer::TerrainScene {
             );
         };
         reject_if!(resources.viewport != viewport =>
-            crate::core::error::RenderError::render(format!(
-                "prepared realtime media viewport {:?} does not match render viewport {viewport:?}",
-                resources.viewport
-            )));
+        crate::core::error::RenderError::render(format!(
+            "prepared realtime media viewport {:?} does not match render viewport {viewport:?}",
+            resources.viewport
+        )));
         Ok(
             crate::terrain::renderer::render_graph::TerrainMediaGraphConfig {
                 enabled: true,
@@ -2971,7 +3698,9 @@ impl crate::terrain::renderer::TerrainScene {
         &self,
     ) -> crate::core::error::RenderResult<Option<MediaGraphInputKeys>> {
         self.lock_media_resources()?
-            .as_ref().map(TerrainMediaResources::graph_input_keys).transpose()
+            .as_ref()
+            .map(TerrainMediaResources::graph_input_keys)
+            .transpose()
     }
 
     pub(super) fn bind_realtime_media_graph_resources(
@@ -2993,13 +3722,20 @@ impl crate::terrain::renderer::TerrainScene {
         execution.bind_texture(handles.in_scatter, resources.in_scatter.clone())?;
         execution.bind_texture(handles.world_medium, resources.world_medium.clone())?;
         execution.bind_texture(handles.world_sun, resources.world_sun.clone())?;
-        execution.bind_texture(handles.surface_cloudlight, resources.surface_cloudlight.clone())?;
+        execution.bind_texture(
+            handles.surface_cloudlight,
+            resources.surface_cloudlight.clone(),
+        )?;
         if let Some(buffer_handles) = handles.directional_buffers {
-            let directional = resources.terrain_trace.as_ref().and_then(|t| t.directional.as_ref())
+            let directional = resources
+                .terrain_trace
+                .as_ref()
+                .and_then(|t| t.directional.as_ref())
                 .or_render_error("directional graph requires prepared transport buffers")?;
             try_each!((handle, buffer) in buffer_handles.into_iter().zip(&directional.buffers) =>
                 execution.bind_buffer(handle, buffer.clone()));
-            let texture_handles = handles.directional_textures
+            let texture_handles = handles
+                .directional_textures
                 .or_render_error("directional graph requires transport texture handles")?;
             try_each!((handle,texture) in texture_handles.into_iter().zip(&directional.textures) =>
                 execution.bind_texture(handle,texture.clone()));
@@ -3057,9 +3793,9 @@ impl crate::terrain::renderer::TerrainScene {
         let mut resources = self.lock_media_resources()?;
         let_or!(Some(resources) = resources.as_mut() => return Ok(()));
         reject_if!(!crate::terrain::is_yup_camera_mode(&params.camera_mode) =>
-            crate::core::error::RenderError::render(
-                "realtime terrain/media transport requires the authoritative mesh:yup world frame",
-            ));
+        crate::core::error::RenderError::render(
+            "realtime terrain/media transport requires the authoritative mesh:yup world frame",
+        ));
         let terrain_identity = stable_words_hash(
             [
                 terrain_data_hash,
@@ -3107,7 +3843,9 @@ impl crate::terrain::renderer::TerrainScene {
                 version,
             )?);
         }
-        let r = slot.as_mut().or_render_error("media resource initialization is incomplete")?;
+        let r = slot
+            .as_mut()
+            .or_render_error("media resource initialization is incomplete")?;
         let identity = r.upload_canonical_extinction(
             self.queue.as_ref(),
             medium,
@@ -3134,37 +3872,70 @@ impl crate::terrain::renderer::TerrainScene {
     ) -> crate::core::error::RenderResult<()> {
         let (camera, view, projection) = Self::build_camera_matrices(params);
         if self.realtime_media_directional_enabled()? {
-        let viewport = self.lock_media_resources()?.as_ref().map(|r| r.viewport);
-        let Some(viewport) = viewport else { return Ok(()); };
-        let sky = self.render_sky_texture(encoder, decoded, view, projection, camera, viewport.0, viewport.1)
-            .map_err(crate::core::error::RenderError::render)?;
-        self.prepare_realtime_media_radiance_provider(encoder, sky.as_ref(), decoded,
-            env_maps.hdr_image().map(AsRef::as_ref), env_maps.intensity.max(0.0), ibl_mean_radiance(env_maps))?;
+            let viewport = self.lock_media_resources()?.as_ref().map(|r| r.viewport);
+            let Some(viewport) = viewport else {
+                return Ok(());
+            };
+            let sky = self
+                .render_sky_texture(
+                    encoder,
+                    decoded,
+                    crate::terrain::renderer::atmosphere::SkyEnvironment::from_ibl(env_maps),
+                    &params.camera_mode,
+                    view,
+                    projection,
+                    camera,
+                    viewport.0,
+                    viewport.1,
+                )
+                .map_err(crate::core::error::RenderError::render)?;
+            self.prepare_realtime_media_radiance_provider(
+                encoder,
+                sky.as_ref(),
+                decoded,
+                env_maps.hdr_image().map(AsRef::as_ref),
+                env_maps.intensity.max(0.0),
+                ibl_mean_radiance(env_maps),
+            )?;
         }
-        self.encode_attached_surface_cloudlight_with_matrices(encoder, params, decoded, camera, view, projection)
+        self.encode_attached_surface_cloudlight_with_matrices(
+            encoder, params, decoded, camera, view, projection,
+        )
     }
 
-    pub(super) fn realtime_media_directional_enabled(&self) -> crate::core::error::RenderResult<bool> {
-        Ok(self.lock_media_resources()?
-            .as_ref().is_some_and(|r|r.canonical_density_nodes.is_some()))
+    pub(super) fn realtime_media_directional_enabled(
+        &self,
+    ) -> crate::core::error::RenderResult<bool> {
+        Ok(self
+            .lock_media_resources()?
+            .as_ref()
+            .is_some_and(|r| r.canonical_density_nodes.is_some()))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_attached_surface_cloudlight_with_matrices(
-        &self, encoder: &mut wgpu::CommandEncoder,
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
         params: &crate::terrain::render_params::TerrainRenderParams,
         decoded: &crate::terrain::render_params::DecodedTerrainSettings,
-        camera: glam::Vec3, view: glam::Mat4, projection: glam::Mat4,
+        camera: glam::Vec3,
+        view: glam::Mat4,
+        projection: glam::Mat4,
     ) -> crate::core::error::RenderResult<()> {
         let resources = self.lock_media_resources()?;
-        let Some(resources) = resources.as_ref() else { return Ok(()); };
+        let Some(resources) = resources.as_ref() else {
+            return Ok(());
+        };
         let sun_direction = terrain_light_direction(&params.camera_mode, decoded.light.direction);
         let occlusion = *self.lock_media_terrain_occlusion()?;
         let uniforms = resources.cloudlight_uniforms(
-            camera, (projection * view).inverse(), sun_direction,
-            decoded.light.color.map(|v| v * decoded.light.intensity), occlusion,
+            camera,
+            (projection * view).inverse(),
+            sun_direction,
+            decoded.light.color.map(|v| v * decoded.light.intensity),
+            occlusion,
         );
-        resources.encode_cloudlight(self.device.as_ref(),self.queue.as_ref(), encoder, uniforms)
+        resources.encode_cloudlight(self.device.as_ref(), self.queue.as_ref(), encoder, uniforms)
     }
 
     pub(super) fn encode_attached_realtime_media_inject_for_terrain(
@@ -3176,7 +3947,8 @@ impl crate::terrain::renderer::TerrainScene {
         let (camera, view, projection) = Self::build_camera_matrices(params);
         self.encode_attached_realtime_media_inject_with_matrices(
             encoder, params, decoded, camera, view, projection,
-        )?.or_failure("media graph executed without attached resources")?;
+        )?
+        .or_failure("media graph executed without attached resources")?;
         Ok(())
     }
 
@@ -3207,12 +3979,12 @@ impl crate::terrain::renderer::TerrainScene {
         resources
             .terrain_shading_model
             .clone_from(&params.terrain_shading_model);
-        let medium_identity = resources.medium_identity
+        let medium_identity = resources
+            .medium_identity
             .or_render_error("canonical medium upload is incomplete")?;
         let adapter_info = self.adapter.get_info();
         let sun_direction = terrain_light_direction(&params.camera_mode, decoded.light.direction);
-        let terrain_occlusion_enabled =
-            *self.lock_media_terrain_occlusion()?;
+        let terrain_occlusion_enabled = *self.lock_media_terrain_occlusion()?;
         let history_key = resources.build_history_key(
             view_projection,
             stable_words_hash([
@@ -3247,7 +4019,7 @@ impl crate::terrain::renderer::TerrainScene {
                 self.device.as_ref(),
                 self.queue.as_ref(),
                 encoder,
-                &self.csm_renderer,
+                self.shadow_inputs(),
                 uniforms,
                 history_key,
             )
@@ -3303,7 +4075,8 @@ impl crate::terrain::renderer::TerrainScene {
         selected: [bool; 4],
     ) -> crate::core::error::RenderResult<RealtimeMediaCaptureTextures> {
         let resources = self.lock_media_resources()?;
-        let resources = resources.as_ref()
+        let resources = resources
+            .as_ref()
             .or_render_error("media AOV capture requires an attached canonical medium")?;
         let extent = output_extent(resources.viewport);
         let mut capture_encoder =
@@ -3360,7 +4133,7 @@ impl crate::terrain::renderer::TerrainScene {
 
 /// FNV-1a over explicitly ordered little-endian u64 words. No toolchain or
 /// process-dependent hashing, and no commutative XOR of independent identities.
-fn stable_words_hash(words: impl IntoIterator<Item = u64>) -> u64 {
+pub(super) fn stable_words_hash(words: impl IntoIterator<Item = u64>) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in words.into_iter().flat_map(u64::to_le_bytes) {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
@@ -3505,7 +4278,8 @@ fn canonical_sun_transmittance(
     direction: glam::Vec3,
     homogeneous_reach: Option<f32>,
 ) -> crate::core::error::RenderResult<([f32; 3], SunTransmittanceDiagnostic)> {
-    let direction = direction.try_normalize()
+    let direction = direction
+        .try_normalize()
         .or_render_error("media sun direction must be finite and nonzero")?;
     let interval = repeat_calls! { match medium.density();
         before {
@@ -3651,7 +4425,8 @@ fn parse_blue_noise_asset() -> Result<Vec<u8>, String> {
         .filter(|l| !l.trim_start().starts_with('#'))
         .flat_map(str::split_whitespace)
         .map(|v| v.parse::<u8>())
-        .collect::<Result<_, _>>().map_err(string_context("invalid blue-noise rank"))?;
+        .collect::<Result<_, _>>()
+        .map_err(string_context("invalid blue-noise rank"))?;
     reject_if!(values.len() != (BLUE_NOISE_WIDTH * BLUE_NOISE_HEIGHT) as usize =>
         "blue-noise tile must contain 64 ranks".into());
     let mut sorted = values.clone();
@@ -3690,11 +4465,17 @@ mod tests {
             for call in source.split("record_shader_use(").skip(1) {
                 let argument = call.split(")").next().unwrap().trim();
                 if std::ptr::eq(source, media) {
-                    assert!(argument.starts_with(quote), "media use must name its module: {argument}");
+                    assert!(
+                        argument.starts_with(quote),
+                        "media use must name its module: {argument}"
+                    );
                 }
                 for label in argument.split(quote).skip(1).step_by(2) {
                     if std::ptr::eq(source, media) || label.starts_with("nephele.") {
-                        assert!(registered.contains(label), "unregistered NEPHELE module: {label}");
+                        assert!(
+                            registered.contains(label),
+                            "unregistered NEPHELE module: {label}"
+                        );
                     }
                 }
             }
@@ -3703,25 +4484,75 @@ mod tests {
 
     #[test]
     fn media_graph_upload_keys_cover_contents_versions_grid_and_sun() {
-        let identity = crate::media::MediumIdentity { version: 7, digest: [5; 32] };
-        let key = |identity, version, dimensions, contents: &[u8], sun| uploaded_media_graph_key(
-            "nephele.media.froxel.light_transmittance", identity, version, dimensions, contents, Some(sun));
+        let identity = crate::media::MediumIdentity {
+            version: 7,
+            digest: [5; 32],
+        };
+        let key = |identity, version, dimensions, contents: &[u8], sun| {
+            uploaded_media_graph_key(
+                "nephele.media.froxel.light_transmittance",
+                identity,
+                version,
+                dimensions,
+                contents,
+                Some(sun),
+            )
+        };
         let sun = glam::Vec3::Y;
         let base = key(identity, 3, [10, 10, 64], &[0, 0x3c], sun);
         assert_eq!(base, key(identity, 3, [10, 10, 64], &[0, 0x3c], sun));
         assert_ne!(base, key(identity, 3, [10, 10, 64], &[1, 0x3c], sun));
-        assert_ne!(base, key(crate::media::MediumIdentity { digest: [6; 32], ..identity }, 3, [10, 10, 64], &[0, 0x3c], sun));
-        assert_ne!(base, key(crate::media::MediumIdentity { version: 8, ..identity }, 3, [10, 10, 64], &[0, 0x3c], sun));
+        assert_ne!(
+            base,
+            key(
+                crate::media::MediumIdentity {
+                    digest: [6; 32],
+                    ..identity
+                },
+                3,
+                [10, 10, 64],
+                &[0, 0x3c],
+                sun
+            )
+        );
+        assert_ne!(
+            base,
+            key(
+                crate::media::MediumIdentity {
+                    version: 8,
+                    ..identity
+                },
+                3,
+                [10, 10, 64],
+                &[0, 0x3c],
+                sun
+            )
+        );
         assert_ne!(base, key(identity, 4, [10, 10, 64], &[0, 0x3c], sun));
         assert_ne!(base, key(identity, 3, [10, 64, 10], &[0, 0x3c], sun));
-        assert_ne!(base, key(identity, 3, [10, 10, 64], &[0, 0x3c], glam::Vec3::X));
+        assert_ne!(
+            base,
+            key(identity, 3, [10, 10, 64], &[0, 0x3c], glam::Vec3::X)
+        );
         // Initial history describes the actual wgpu zero initialization, including
         // its extent, format/texel size and owning resource generation.
         let zero = zero_media_graph_key("history.depth.zero", (64, 64), 3, 4);
-        assert_eq!(zero, zero_media_graph_key("history.depth.zero", (64, 64), 3, 4));
-        assert_ne!(zero, zero_media_graph_key("history.depth.zero", (128, 64), 3, 4));
-        assert_ne!(zero, zero_media_graph_key("history.depth.zero", (64, 64), 4, 4));
-        assert_ne!(zero, zero_media_graph_key("history.depth.zero", (64, 64), 3, 8));
+        assert_eq!(
+            zero,
+            zero_media_graph_key("history.depth.zero", (64, 64), 3, 4)
+        );
+        assert_ne!(
+            zero,
+            zero_media_graph_key("history.depth.zero", (128, 64), 3, 4)
+        );
+        assert_ne!(
+            zero,
+            zero_media_graph_key("history.depth.zero", (64, 64), 4, 4)
+        );
+        assert_ne!(
+            zero,
+            zero_media_graph_key("history.depth.zero", (64, 64), 3, 8)
+        );
         let previous = media_graph_key("history.depth", &[], &[base, zero]);
         let next = media_graph_key("history.depth", &[], &[base, previous]);
         assert_ne!(previous, next);
@@ -3925,7 +4756,7 @@ mod tests {
                 7,
                 ViewerMediaOptions::default(),
             )
-                .expect("live viewer media pass must construct");
+            .expect("live viewer media pass must construct");
             pass.prepare_viewer_terrain_trace(
                 &device,
                 &queue,
@@ -4313,18 +5144,36 @@ mod tests {
         };
         assert!(valid.validate(&homogeneous, 2048).is_ok());
         for bad in [
-            ViewerMediaOptions { ambient_radiance: [-0.1, 0.0, 0.0], ..valid },
-            ViewerMediaOptions { ambient_radiance: [f32::NAN, 0.0, 0.0], ..valid },
-            ViewerMediaOptions { froxel_depth_slices: 0, ..valid },
-            ViewerMediaOptions { froxel_depth_slices: 4096, ..valid },
-            ViewerMediaOptions { homogeneous_reach: Some(0.0), ..valid },
+            ViewerMediaOptions {
+                ambient_radiance: [-0.1, 0.0, 0.0],
+                ..valid
+            },
+            ViewerMediaOptions {
+                ambient_radiance: [f32::NAN, 0.0, 0.0],
+                ..valid
+            },
+            ViewerMediaOptions {
+                froxel_depth_slices: 0,
+                ..valid
+            },
+            ViewerMediaOptions {
+                froxel_depth_slices: 4096,
+                ..valid
+            },
+            ViewerMediaOptions {
+                homogeneous_reach: Some(0.0),
+                ..valid
+            },
         ] {
             assert!(bad.validate(&homogeneous, 2048).is_err(), "{bad:?}");
         }
     }
     #[test]
     fn froxel_grid_depth_follows_requested_slices() {
-        assert_eq!(FroxelGrid::for_viewport(640, 480).depth, FROXEL_DEPTH_SLICES);
+        assert_eq!(
+            FroxelGrid::for_viewport(640, 480).depth,
+            FROXEL_DEPTH_SLICES
+        );
         let deep = FroxelGrid::for_viewport_with_depth(640, 480, 128);
         assert_eq!((deep.width, deep.height, deep.depth), (82, 62, 128));
     }
@@ -4335,7 +5184,10 @@ mod tests {
         assert_eq!(low, [0, 0]);
         assert_eq!(low_weight, glam::Vec2::splat(0.5));
         let (high, high_weight) = froxel_footprint_for_uv(grid, glam::Vec2::ONE);
-        assert_eq!([high[0] + 1, high[1] + 1], [grid.width - 1, grid.height - 1]);
+        assert_eq!(
+            [high[0] + 1, high[1] + 1],
+            [grid.width - 1, grid.height - 1]
+        );
         assert_eq!(high_weight, glam::Vec2::splat(0.5));
     }
     #[test]
@@ -4390,15 +5242,30 @@ mod tests {
             crate::media::Medium::new([0.1; 3], [0.0; 3], crate::media::Phase::Isotropic, density)
                 .unwrap();
         let diagnostics = [
-            canonical_sun_transmittance(&medium, glam::Vec3::new(-1.0, 0.0, 0.0), glam::Vec3::X, None)
-                .unwrap()
-                .1,
-            canonical_sun_transmittance(&medium, glam::Vec3::new(2.0, 0.0, 0.0), glam::Vec3::X, None)
-                .unwrap()
-                .1,
-            canonical_sun_transmittance(&medium, glam::Vec3::new(-1.0, 3.0, 0.0), glam::Vec3::X, None)
-                .unwrap()
-                .1,
+            canonical_sun_transmittance(
+                &medium,
+                glam::Vec3::new(-1.0, 0.0, 0.0),
+                glam::Vec3::X,
+                None,
+            )
+            .unwrap()
+            .1,
+            canonical_sun_transmittance(
+                &medium,
+                glam::Vec3::new(2.0, 0.0, 0.0),
+                glam::Vec3::X,
+                None,
+            )
+            .unwrap()
+            .1,
+            canonical_sun_transmittance(
+                &medium,
+                glam::Vec3::new(-1.0, 3.0, 0.0),
+                glam::Vec3::X,
+                None,
+            )
+            .unwrap()
+            .1,
         ];
         let mut total = SunTransmittanceDiagnostic::default();
         for diagnostic in diagnostics {
@@ -4435,7 +5302,10 @@ mod tests {
     #[test]
     fn canonical_f16_transport_reports_positive_underflow_and_rejects_overflow() {
         let mut flushed = F16FlushDiagnostic::default();
-        assert_eq!(required_positive_f16(0.0, "density", &mut flushed).unwrap(), 0);
+        assert_eq!(
+            required_positive_f16(0.0, "density", &mut flushed).unwrap(),
+            0
+        );
         assert_eq!(flushed, F16FlushDiagnostic::default());
         let minimum_subnormal = f32::from(half::f16::from_bits(1));
         assert_ne!(
@@ -4450,7 +5320,9 @@ mod tests {
         );
         assert_eq!(flushed.count, 1);
         assert_eq!(flushed.max_value, underflow);
-        assert!(required_positive_f16(f32::from(half::f16::MAX), "extinction", &mut flushed).is_ok());
+        assert!(
+            required_positive_f16(f32::from(half::f16::MAX), "extinction", &mut flushed).is_ok()
+        );
         let overflow_boundary = 65_520.0_f32;
         assert!(required_positive_f16(
             f32::from_bits(overflow_boundary.to_bits() - 1),
@@ -4594,7 +5466,6 @@ mod tests {
         assert!(depth32_history_matches(depth, adjacent));
         assert!(!depth32_history_matches(depth, 0.51));
         assert!(!depth32_history_matches(depth, f32::NAN));
-
     }
 
     #[test]
@@ -4610,9 +5481,6 @@ mod tests {
         naga::front::wgsl::parse_str(crate::viewer::TERRAIN_PBR_SHADER)
             .expect("viewer PBR WGSL must validate");
     }
-
-
-
 
     #[cfg(target_os = "macos")]
     #[test]
