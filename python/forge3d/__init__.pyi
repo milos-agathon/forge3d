@@ -27,17 +27,17 @@ from . import atmosphere as atmosphere
 from .atmosphere import AtmosphereSettings, SUN_ELEVATION_SWEEP_DEG
 from .precision import dd_harness, dd_jitter_demo, dd_selftest
 from .graticule import GraticuleSpec, generate_graticule
-from .legend import Legend, LegendConfig
+from .legend import Legend as Legend, LegendConfig as LegendConfig
 from .raster_recipe import RasterRecipe as RasterRecipe, RasterRecipeSource as RasterRecipeSource
 from .raster_style import RasterHeightSurfaceStyle as RasterHeightSurfaceStyle, CategoricalRasterStyle as CategoricalRasterStyle, BivariateRasterStyle as BivariateRasterStyle, RasterStyleResult as RasterStyleResult
 from .terrain_materials import MaterialGrid as MaterialGrid, MaterialTexture as MaterialTexture, MaterialMask as MaterialMask, TerrainMaterialLayer as TerrainMaterialLayer, TerrainMaterialRecipe as TerrainMaterialRecipe, PreparedTerrainMaterial as PreparedTerrainMaterial, TerrainMaterialStyle as TerrainMaterialStyle
 from .geospatial_materials import GeospatialMaterialRecipe as GeospatialMaterialRecipe, MaterialLayer as MaterialLayer, MaterialEvaluation as MaterialEvaluation, MaterialRasterStyle as MaterialRasterStyle
-from .map_plate import BBox, MapPlate, MapPlateConfig, PlateRegion
+from .map_plate import BBox as BBox, MapPlate as MapPlate, MapPlateConfig as MapPlateConfig, PlateRegion as PlateRegion
 from .publication import PublicationSource as PublicationSource, PublicationExtent as PublicationExtent, PublicationRecipe as PublicationRecipe
 from .publication import PublicationInset as PublicationInset, PublicationLayout as PublicationLayout, PublicationSubject as PublicationSubject, publication_output_support as publication_output_support
 from .value_faithful import ValueFaithfulRasterBinding as ValueFaithfulRasterBinding
-from .north_arrow import NorthArrow, NorthArrowConfig
-from .scale_bar import ScaleBar, ScaleBarConfig
+from .north_arrow import NorthArrow as NorthArrow, NorthArrowConfig as NorthArrowConfig
+from .scale_bar import ScaleBar as ScaleBar, ScaleBarConfig as ScaleBarConfig
 from .bundle import (
     BUNDLE_VERSION,
     BundleManifest,
