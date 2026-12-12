@@ -22,6 +22,7 @@ use crate::path_tracing::hybrid_compute::{
 use crate::splat::bvh::Aabb;
 use crate::splat::fusion::{
     FusedScene, FusionParams, MediaParams, PagingPolicy, PagingStats, ShadingParams,
+    SplatColorMode,
 };
 use crate::splat::kernel::{ray_gaussian, splat_transmittance};
 use crate::splat::stream::{
@@ -220,6 +221,20 @@ impl PyGaussianSplatCloud {
         }
         Ok(Self {
             inner: Arc::new(self.inner.transformed(scale, rotation, translation)?),
+        })
+    }
+
+    /// Copy of the cloud with per-cloud appearance scales: opacities times
+    /// `opacity_scale` (clamped to [0, 1]) and per-splat extents times
+    /// `point_scale` about each centre.
+    #[pyo3(signature = (opacity_scale = 1.0, point_scale = 1.0))]
+    fn with_appearance(&self, opacity_scale: f32, point_scale: f32) -> PyResult<Self> {
+        let inner = self
+            .inner
+            .with_appearance(opacity_scale, point_scale)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self {
+            inner: Arc::new(inner),
         })
     }
 
@@ -777,6 +792,8 @@ fn output_dict(py: Python<'_>, out: FusedRenderOutput) -> PyResult<Py<PyDict>> {
     lidar_self_bias_radii = 1.0,
     terrain_smooth_normals = true,
     lidar_surfels = true,
+    splat_color = "albedo",
+    splat_captured_strength = 1.0,
     brdf = "lambert",
     roughness = 0.6,
     metallic = 0.0,
@@ -836,6 +853,8 @@ pub(crate) fn render_fused(
     lidar_self_bias_radii: f32,
     terrain_smooth_normals: bool,
     lidar_surfels: bool,
+    splat_color: &str,
+    splat_captured_strength: f32,
     brdf: &str,
     roughness: f32,
     metallic: f32,
@@ -884,6 +903,8 @@ pub(crate) fn render_fused(
         lidar_self_bias_radii,
         terrain_smooth_normals,
         lidar_surfels,
+        splat_color,
+        splat_captured_strength,
         brdf,
         roughness,
         metallic,
@@ -926,6 +947,11 @@ pub(crate) fn render_fused(
         ("fused.lidar_radius", lidar_radius.to_string()),
         ("fused.lidar_opacity", lidar_opacity.to_string()),
         ("fused.lidar_surfels", lidar_surfels.to_string()),
+        ("fused.splat_color", splat_color.to_string()),
+        (
+            "fused.splat_captured_strength",
+            splat_captured_strength.to_string(),
+        ),
         ("fused.seed", seed.to_string()),
         ("fused.spp", spp.to_string()),
         ("fused.frames", frames.to_string()),
@@ -1012,6 +1038,8 @@ fn fusion_params(
     lidar_self_bias_radii: f32,
     terrain_smooth_normals: bool,
     lidar_surfels: bool,
+    splat_color: &str,
+    splat_captured_strength: f32,
     brdf: &str,
     roughness: f32,
     metallic: f32,
@@ -1032,6 +1060,8 @@ fn fusion_params(
             )))
         }
     };
+    let splat_color = SplatColorMode::from_name(splat_color)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
     Ok(FusionParams {
         kappa,
         lidar_radius,
@@ -1044,6 +1074,8 @@ fn fusion_params(
         lidar_self_bias_radii,
         terrain_smooth_normals,
         lidar_surfels,
+        splat_color,
+        splat_captured_strength,
         shading: ShadingParams {
             brdf: brdf_index(brdf)?,
             metallic,
@@ -1172,6 +1204,8 @@ fn sequence_view(index: usize, view: &Bound<'_, PyDict>) -> PyResult<SequenceVie
     lidar_self_bias_radii = 1.0,
     terrain_smooth_normals = true,
     lidar_surfels = true,
+    splat_color = "albedo",
+    splat_captured_strength = 1.0,
     brdf = "lambert",
     roughness = 0.6,
     metallic = 0.0,
@@ -1222,6 +1256,8 @@ pub(crate) fn render_fused_sequence(
     lidar_self_bias_radii: f32,
     terrain_smooth_normals: bool,
     lidar_surfels: bool,
+    splat_color: &str,
+    splat_captured_strength: f32,
     brdf: &str,
     roughness: f32,
     metallic: f32,
@@ -1279,6 +1315,8 @@ pub(crate) fn render_fused_sequence(
         lidar_self_bias_radii,
         terrain_smooth_normals,
         lidar_surfels,
+        splat_color,
+        splat_captured_strength,
         brdf,
         roughness,
         metallic,
@@ -1322,6 +1360,11 @@ pub(crate) fn render_fused_sequence(
         ("fused.lidar_radius", lidar_radius.to_string()),
         ("fused.lidar_opacity", lidar_opacity.to_string()),
         ("fused.lidar_surfels", lidar_surfels.to_string()),
+        ("fused.splat_color", splat_color.to_string()),
+        (
+            "fused.splat_captured_strength",
+            splat_captured_strength.to_string(),
+        ),
         ("fused.brdf", brdf.to_string()),
         ("fused.spp", spp.to_string()),
         ("fused.frames", frames.to_string()),

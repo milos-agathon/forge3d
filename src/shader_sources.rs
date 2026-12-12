@@ -272,7 +272,7 @@ const FUSED_TERRAIN_EDITS: &[(&str, &str, &str)] = &[
     (
         "sun surface response",
         "            sun = albedo * sampled_spectrum * nd * vis;",
-        "            sun = fusion_surface_response(n, -rd, sun_dir, albedo) * sampled_spectrum * nd * vis;",
+        "            sun = fusion_lit_response(hit, n, -rd, sun_dir, albedo) * sampled_spectrum * nd * vis;",
     ),
     // Aerial perspective: the same height fog that dims sun visibility also
     // blends the camera response toward the environment over the distance to
@@ -339,6 +339,13 @@ const FUSED_TERRAIN_EDITS: &[(&str, &str, &str)] = &[
             "                + terrain_env_effective(rd) * (1.0 - aer_t);\n",
             "        } else {\n",
             "            frame_radiance = frame_radiance + sun + ibl;\n",
+            "        }\n",
+            // Captured splat appearance: an unlit emitter, dimmed by the same
+            // aerial perspective. A separate guarded statement, so the other
+            // colour modes keep the base beauty statement bit for bit.
+            "        if (fusion_splat_emissive(hit)) {\n",
+            "            frame_radiance = frame_radiance\n",
+            "                + fusion_splat_emission(hit, uniforms.cam_exposure) * min(aer_t, 1.0);\n",
             "        }\n",
         ),
     ),
@@ -1687,6 +1694,44 @@ mod fused_kernel_tests {
         );
     }
 
+    /// The captured splat appearance is added by its own guarded statement
+    /// after the aerial-perspective block, so the legacy and albedo colour
+    /// modes (no emitter) run exactly the base beauty statement.
+    #[test]
+    fn captured_splat_emission_is_a_separate_guarded_term() {
+        let source = fused_kernel().expect("fused kernel assembly");
+        let main_terrain = body(&source, "main_terrain");
+        let guarded = concat!(
+            "        if (fusion_splat_emissive(hit)) {\n",
+            "            frame_radiance = frame_radiance\n",
+            "                + fusion_splat_emission(hit, uniforms.cam_exposure) * min(aer_t, 1.0);\n",
+            "        }\n",
+        );
+        assert_eq!(main_terrain.matches(guarded).count(), 1);
+        assert_eq!(source.matches("fusion_splat_emission(").count(), 2);
+        let emissive = body(&source, "fusion_splat_emissive");
+        assert!(emissive.contains("FUSION_SPLAT_COLOR_CAPTURED"));
+        assert!(emissive.contains("hit.hit_type == FUSION_HIT_SPLAT"));
+        // Splat colours are decoded at unpack time; LiDAR colours arrive linear.
+        let surface = body(&source, "get_surface_properties");
+        assert!(surface.contains("fusion_srgb_to_linear(display)"));
+        assert!(surface.contains("hit.hit_type == FUSION_HIT_LIDAR"));
+        // A captured splat's whole BRDF response is weighted 1 - s, in the
+        // beauty and the direct AOV alike.
+        let lit = body(&source, "fusion_lit_response");
+        assert!(lit.contains("fusion_surface_response(n, v, l, full) * lit"));
+        assert!(body(&source, "fusion_write_aovs").contains("fusion_lit_response(hit,"));
+        // Both representations pack sRGB-encoded colour and decode after it.
+        assert!(source.contains("fusion_pack_color(fusion_linear_to_srgb(point.color))"));
+        assert!(surface.contains("fusion_srgb_to_linear(fusion_unpack_color(hit._pad))"));
+        let emission = body(&source, "fusion_splat_emission");
+        assert!(emission.contains("d / (vec3<f32>(1.0) - d) / exposure;"));
+        assert!(!emission.contains("max(exposure"), "a clamp would mis-invert small exposures");
+        // The inverted display transform is the one main_terrain applies.
+        assert!(main_terrain.contains("reinhard_tonemap(mean_rgb, uniforms.cam_exposure)"));
+        assert!(body(&source, "reinhard_tonemap").contains("exposed / (vec3<f32>(1.0) + exposed)"));
+    }
+
     /// The media transmittance is exactly 1 when the fog density is zero, so
     /// the branch above is the one a disabled fog actually takes.
     #[test]
@@ -1736,7 +1781,8 @@ mod fused_kernel_tests {
         assert!(main_terrain.contains(
             "vis = fusion_shading_visibility(sray, prev_valid, prev_r.sample.intensity);"
         ));
-        assert!(main_terrain.contains("fusion_surface_response(n, -rd, sun_dir, albedo)"));
+        assert!(main_terrain.contains("fusion_lit_response(hit, n, -rd, sun_dir, albedo)"));
+        assert!(body(&source, "fusion_lit_response").contains("fusion_surface_response(n, v, l, albedo)"));
         assert!(body(&source, "fusion_surface_response").contains("eval_brdf("));
         assert!(body(&source, "fusion_shading_visibility").contains("shadow_transmittance(sray)"));
     }

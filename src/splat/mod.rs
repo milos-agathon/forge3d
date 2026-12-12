@@ -324,6 +324,47 @@ impl GaussianSplatCloud {
         out.apply_similarity(scale, rotation, translation)?;
         Ok(out)
     }
+
+    /// A copy of this cloud with per-cloud appearance scales: every opacity
+    /// is multiplied by `opacity_scale` (and clamped to `[0, 1]`), and every
+    /// splat's standard deviations by `point_scale` about its own centre
+    /// (positions, orientations and colours are unchanged). The source cloud
+    /// is untouched; the copy registers its own host bytes.
+    pub fn with_appearance(&self, opacity_scale: f32, point_scale: f32) -> Result<Self, RenderError> {
+        if !(opacity_scale.is_finite() && opacity_scale >= 0.0) {
+            return Err(RenderError::Upload(format!(
+                "splat opacity_scale must be finite and >= 0, got {opacity_scale}"
+            )));
+        }
+        if !(point_scale.is_finite() && point_scale > 0.0) {
+            return Err(RenderError::Upload(format!(
+                "splat point_scale must be finite and > 0, got {point_scale}"
+            )));
+        }
+        let scales = self
+            .scales
+            .iter()
+            .map(|s| s.map(|v| v * point_scale))
+            .collect::<Vec<_>>();
+        if let Some(i) = scales.iter().position(|s| s.iter().any(|v| !(v.is_finite() && *v > 0.0))) {
+            return Err(RenderError::Upload(format!(
+                "splat point_scale {point_scale} makes splat {i}'s scale {:?} non-positive or \
+                 non-finite",
+                scales[i]
+            )));
+        }
+        Self::from_parts(
+            self.positions.clone(),
+            scales,
+            self.rotations.clone(),
+            self.opacities
+                .iter()
+                .map(|o| (o * opacity_scale).clamp(0.0, 1.0))
+                .collect(),
+            self.sh0.clone(),
+            self.sh_rest.clone(),
+        )
+    }
 }
 
 /// Hamilton product `a * b` of two `(w, x, y, z)` quaternions.
@@ -459,6 +500,29 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn appearance_scales_opacity_and_extent_only() {
+        let source = cloud_of([0.2, 0.1, 0.05], [1.0, 0.0, 0.0, 0.0]);
+        let scaled = source.with_appearance(0.5, 2.0).unwrap();
+        assert_eq!(scaled.positions, source.positions);
+        assert_eq!(scaled.rotations, source.rotations);
+        assert_eq!(scaled.sh0, source.sh0);
+        assert_eq!(scaled.scales[0], [0.4, 0.2, 0.1]);
+        assert!((scaled.opacities[0] - 0.5 * source.opacities[0]).abs() < 1e-7);
+        // The inverse covariance follows the new extent (1 / sigma^2).
+        assert!((scaled.inv_cov()[0][0] - source.inv_cov()[0][0] / 4.0).abs() < 1e-4);
+        // Opacity saturates at 1; identity scales reproduce the cloud.
+        assert_eq!(source.with_appearance(1e6, 1.0).unwrap().opacities[0], 1.0);
+        let same = source.with_appearance(1.0, 1.0).unwrap();
+        assert_eq!(same.scales, source.scales);
+        assert_eq!(same.opacities, source.opacities);
+        assert!(source.with_appearance(-1.0, 1.0).is_err());
+        assert!(source.with_appearance(1.0, 0.0).is_err());
+        assert!(source.with_appearance(f32::NAN, 1.0).is_err());
+        assert!(source.with_appearance(1.0, f32::INFINITY).is_err());
+        assert!(source.with_appearance(1.0, 1e-45).is_err());
     }
 
     #[test]

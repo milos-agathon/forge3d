@@ -361,6 +361,7 @@ jobs:
               - 'tests/test_splat_fusion_occlusion.py'
               - 'tests/test_splat_fusion_occlusion.rs'
               - 'tests/test_splat_api.py'
+              - 'tests/test_splat_colour_encoding.py'
               - 'tests/fixtures/splat_fusion/**'
               - 'tests/golden/splat_fusion/**'
               - 'tests/data/prometheus/**'
@@ -1653,7 +1654,7 @@ jobs:
           cargo test --release --features $fusionFeatures --test test_splat_fusion_occlusion -- --test-threads=1 --nocapture *>&1 | Tee-Object -FilePath (Join-Path $fusionDir 'rust-occlusion.log')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $junit = Join-Path $fusionDir 'junit.xml'
-          python -m pytest tests/test_splat_fusion_occlusion.py tests/test_splat_api.py -v --tb=short --capture=tee-sys --junitxml="$junit"
+          python -m pytest tests/test_splat_fusion_occlusion.py tests/test_splat_api.py tests/test_splat_colour_encoding.py -v --tb=short --capture=tee-sys --junitxml="$junit"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/assert_junit_zero_skips.py "$junit"
           exit $LASTEXITCODE

@@ -112,7 +112,11 @@ def _resolve_cloud_class():
 #: ``count``, ``sh_degree``, ``byte_size``, ``bounds``, ``positions`` (N, 3),
 #: ``scales`` (N, 3 per-axis sigma), ``rotations`` (N, 4 as w, x, y, z),
 #: ``opacities`` (N,), ``sh0`` (N, 3) and ``inverse_covariance`` (N, 6, the
-#: packed upper triangle the intersection kernel consumes).
+#: packed upper triangle the intersection kernel consumes). Methods include
+#: ``transformed(scale, rotation, translation)`` and
+#: ``with_appearance(opacity_scale=1.0, point_scale=1.0)``, a copy with every
+#: opacity scaled (clamped to [0, 1]) and every splat's extent scaled about
+#: its centre: the per-cloud knobs for a cloud whose look needs adjusting.
 GaussianSplatCloud = _resolve_cloud_class()
 
 
@@ -517,6 +521,52 @@ def _point_array_kwargs(
     return out
 
 
+#: Accepted ``splat_color`` values of :func:`render_fused`.
+SPLAT_COLOR_MODES = ("legacy", "albedo", "captured")
+
+
+def _splat_color_kwargs(splat_color: str, splat_captured_strength: float) -> Dict[str, Any]:
+    """Validate the splat colour mode into native-call kwargs."""
+    if splat_color not in SPLAT_COLOR_MODES:
+        raise ValueError(
+            f"splat_color must be one of {', '.join(map(repr, SPLAT_COLOR_MODES))}, "
+            f"got {splat_color!r}"
+        )
+    strength = float(splat_captured_strength)
+    if not (math.isfinite(strength) and 0.0 <= strength <= 1.0):
+        raise ValueError(
+            f"splat_captured_strength must be in [0, 1], got {splat_captured_strength!r}"
+        )
+    if splat_color != "captured" and strength != 1.0:
+        raise ValueError(
+            "splat_captured_strength only applies to splat_color='captured', "
+            f"not {splat_color!r}"
+        )
+    return {"splat_color": splat_color, "splat_captured_strength": strength}
+
+
+#: Camera exposures at which captured splats (strength > 0) render exactly:
+#: the emitter d / (1 - d) / exposure and its square stay finite, normal f32
+#: values (CAPTURED_EXPOSURE_RANGE in src/splat/fusion.rs).
+CAPTURED_EXPOSURE_RANGE = (1e-11, 1e30)
+
+
+def _captured_exposure_check(color_kwargs: Mapping[str, Any], exposures: Sequence[float]) -> None:
+    """Refuse exposures captured splats cannot represent (before any work)."""
+    if color_kwargs.get("splat_color") != "captured":
+        return
+    if float(color_kwargs.get("splat_captured_strength", 1.0)) <= 0.0:
+        return
+    lo, hi = CAPTURED_EXPOSURE_RANGE
+    for exposure in exposures:
+        if not lo <= float(exposure) <= hi:
+            raise ValueError(
+                f"splat_color='captured' needs an exposure in [{lo:g}, {hi:g}], got "
+                f"{float(exposure):g}: outside it the captured radiance "
+                "d / (1 - d) / exposure overflows or flushes to zero in f32"
+            )
+
+
 def _env_kwargs(
     env_map: "str | os.PathLike[str] | None", env_rotation_deg: float
 ) -> Dict[str, Any]:
@@ -566,6 +616,8 @@ def render_fused(
     lidar_self_bias_radii: float = 1.0,
     terrain_smooth_normals: bool = True,
     lidar_surfels: bool = True,
+    splat_color: str = "albedo",
+    splat_captured_strength: float = 1.0,
     tile: Optional[Tuple[int, int]] = None,
     brdf: str = "lambert",
     roughness: float = 0.6,
@@ -629,6 +681,31 @@ def render_fused(
         terrain_smooth_normals: shade terrain with interpolated vertex
             normals (continuous across DEM cells) instead of the per-cell
             patch normal; the intersection is the exact patch either way.
+        splat_color: what the splat colour means to shading. 3DGS training
+            fits ``0.5 + SH(dir)`` to display-referred sRGB photographs, so
+            the evaluated colour is sRGB-encoded with the capture lighting
+            baked in.
+
+            * ``"albedo"`` (default): the colour is decoded with the sRGB
+              EOTF, then lit like every other surface; splats and LiDAR
+              returns of the same sRGB colour get the same albedo.
+            * ``"legacy"``: the sRGB-encoded colour is used as linear albedo,
+              undecoded, as in releases before this option. A splat shades
+              brighter than a LiDAR return of the same sRGB colour (sRGB 0.5
+              as 0.5 instead of 0.214).
+            * ``"captured"``: the splat shows its captured appearance as an
+              unlit emitter whose radiance inverts this render's display
+              transform (``exposure`` then Reinhard ``x / (1 + x)``), so an
+              opaque splat reproduces its captured sRGB value in ``rgba``.
+              It casts shadows as usual but does not receive light, and the
+              ``albedo`` AOV reports the remaining lit part. Needs an
+              ``exposure`` in :data:`CAPTURED_EXPOSURE_RANGE` (1e-11 to
+              1e30) while ``splat_captured_strength > 0``; the other modes
+              accept any positive exposure.
+
+        splat_captured_strength: weight of the captured appearance in
+            ``[0, 1]`` (``"captured"`` only): the beauty blends the lit
+            decoded albedo (weight ``1 - s``) with the emitter (weight ``s``).
         brdf: surface response evaluated through the shared BRDF dispatcher
             (``lambert``, ``oren_nayar``, ``cook_torrance_ggx``, ...).
         fog_density, fog_height_falloff: exponential height fog along sun
@@ -676,6 +753,8 @@ def render_fused(
     from ._cache_policy import report_cache_bypass
     report_cache_bypass(cache, "splat.render_fused")
     native = _native("render_fused")
+    color_kwargs = _splat_color_kwargs(splat_color, splat_captured_strength)
+    _captured_exposure_check(color_kwargs, [exposure])
     if samples < 1:
         raise ValueError(f"samples must be >= 1, got {samples}")
     if width < 1 or height < 1:
@@ -742,6 +821,7 @@ def render_fused(
         certificate=_certificate_arg(certificate),
         cache=None,
         **tile_kwargs,
+        **color_kwargs,
         **arrays_kwargs,
         **env_kwargs,
         **scene,
@@ -814,6 +894,8 @@ def render_fused_sequence(
     lidar_self_bias_radii: float = 1.0,
     terrain_smooth_normals: bool = True,
     lidar_surfels: bool = True,
+    splat_color: str = "albedo",
+    splat_captured_strength: float = 1.0,
     tile: Optional[Tuple[int, int]] = None,
     brdf: str = "lambert",
     roughness: float = 0.6,
@@ -846,6 +928,7 @@ def render_fused_sequence(
     from ._cache_policy import report_cache_bypass
     report_cache_bypass(cache, "splat.render_fused_sequence")
     native = _native("render_fused_sequence")
+    color_kwargs = _splat_color_kwargs(splat_color, splat_captured_strength)
     if samples < 1:
         raise ValueError(f"samples must be >= 1, got {samples}")
     if width < 1 or height < 1:
@@ -853,6 +936,9 @@ def render_fused_sequence(
     views = list(views)
     if not views:
         raise ValueError("render_fused_sequence needs at least one view")
+    _captured_exposure_check(
+        color_kwargs, [getattr(view, "exposure", 1.0) for view in views]
+    )
     native_views = []
     for index, view in enumerate(views):
         if not isinstance(view, FusedView):
@@ -924,6 +1010,7 @@ def render_fused_sequence(
         certificate=_certificate_arg(certificate),
         cache=None,
         **tile_kwargs,
+        **color_kwargs,
         **arrays_kwargs,
         **env_kwargs,
         **scene,
