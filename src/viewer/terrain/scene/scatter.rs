@@ -1,14 +1,13 @@
-#[cfg(feature = "enable-gpu-instancing")]
+use crate::core::gpu_types::RenderPassExt as _;
 use super::*;
+use super::super::render::TerrainRenderState;
 
-#[cfg(feature = "enable-gpu-instancing")]
 use crate::terrain::scatter::{
-    accumulate_frame_stats, compute_wind_uniforms, pack_hlod_identity_instance,
+    accumulate_frame_stats, pack_hlod_identity_instance, ScatterDrawContext,
     TerrainScatterBatch, TerrainScatterBlendConfig, TerrainScatterContactConfig,
     TerrainScatterFrameStats, TerrainScatterLevelSpec,
 };
 
-#[cfg(feature = "enable-gpu-instancing")]
 fn viewer_render_from_contract(
     render_origin_span: [f32; 4],
     terrain_dimensions: (u32, u32),
@@ -28,49 +27,41 @@ fn viewer_render_from_contract(
     (transform, instance_scale)
 }
 
-#[cfg(feature = "enable-gpu-instancing")]
 pub(in crate::viewer::terrain) fn render_scatter_batches(
     encoder: &mut wgpu::CommandEncoder,
     color_view: &wgpu::TextureView,
     depth_view: &wgpu::TextureView,
     batches: &mut [TerrainScatterBatch],
-    view: glam::Mat4,
-    proj: glam::Mat4,
-    eye_render: glam::Vec3,
-    heightmap_view: &wgpu::TextureView,
-    render_origin_span: [f32; 4],
-    terrain_dimensions: (u32, u32),
-    terrain_min_height: f32,
-    z_scale: f32,
-    light_dir: [f32; 3],
-    light_intensity: f32,
+    state: &TerrainRenderState,
+    terrain: &ViewerTerrainData,
     elapsed_time: f32,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &mut crate::render::mesh_instanced::MeshInstancedRenderer,
     hlod_instance_buffer: &wgpu::Buffer,
 ) -> Result<TerrainScatterFrameStats> {
-    if batches.is_empty() {
-        return Ok(TerrainScatterFrameStats::default());
-    }
+    use crate::core::gpu_types::{color_attachment, depth_attachment};
+    return_if!(batches.is_empty() => Ok(TerrainScatterFrameStats::default()));
 
+    let render_origin_span = state.render_origin_span;
+    let z_scale = terrain.z_scale;
     let (render_from_contract, instance_scale) =
-        viewer_render_from_contract(render_origin_span, terrain_dimensions);
-    let eye_contract = render_from_contract.inverse().transform_point3(eye_render);
+        viewer_render_from_contract(render_origin_span, terrain.dimensions);
+    let eye_contract = render_from_contract.inverse().transform_point3(state.eye);
 
     renderer.reset_draw_batch_uniforms();
     renderer.set_terrain_context(
         device,
         queue,
         Some(crate::render::mesh_instanced::TerrainBlendContext {
-            heightmap_view,
+            heightmap_view: &terrain.heightmap_view,
             world_to_uv_scale_bias: [
                 1.0 / render_origin_span[2],
                 1.0 / render_origin_span[3],
                 -render_origin_span[0] / render_origin_span[2],
                 -render_origin_span[1] / render_origin_span[3],
             ],
-            height_to_world: [z_scale, -terrain_min_height * z_scale, 0.0, 0.0],
+            height_to_world: [z_scale, -terrain.domain.0 * z_scale, 0.0, 0.0],
         }),
     );
     let mut frame_stats = TerrainScatterFrameStats::default();
@@ -81,108 +72,29 @@ pub(in crate::viewer::terrain) fn render_scatter_batches(
         bytemuck::cast_slice(&identity_packed),
     );
 
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("terrain_viewer.scatter_pass"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: color_view,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-            view: depth_view,
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            }),
-            stencil_ops: None,
-        }),
-        timestamp_writes: None,
-        occlusion_query_set: None,
-    });
+    let mut pass = encoder.render_pass(
+        "terrain_viewer.scatter_pass", &[Some(color_attachment(color_view, wgpu::LoadOp::Load))],
+        Some(depth_attachment(depth_view, wgpu::LoadOp::Load)),
+    );
 
+    let draw_context = ScatterDrawContext {
+        device,
+        queue,
+        renderer,
+        hlod_instance_buffer,
+        shadow_bind_group: None,
+        view: state.view_mat,
+        proj: state.proj,
+        light_dir: [-state.sun_dir.x, -state.sun_dir.y, -state.sun_dir.z],
+        light_intensity: state.vo_lighting[0],
+        eye_contract,
+        render_from_contract,
+        instance_scale,
+        time_seconds: elapsed_time,
+    };
     for batch in batches {
-        let (batch_stats, draws) = batch.prepare_draws(
-            device,
-            queue,
-            eye_contract,
-            render_from_contract,
-            instance_scale,
-        )?;
-        accumulate_frame_stats(&mut frame_stats, &batch_stats);
-
-        // Compute batch-constant wind fields
-        let base_wind = compute_wind_uniforms(
-            &batch.wind,
-            elapsed_time,
-            0.0, // placeholder, overridden per-draw
-            instance_scale,
-        );
-
-        for draw in draws {
-            let Some(instbuf) = batch.level_instbuf(draw.level_index) else {
-                continue;
-            };
-            // Inject per-draw mesh_height_max
-            let mut wind = base_wind;
-            wind.wind_vec_bounds[3] = batch.level_mesh_height_max(draw.level_index);
-
-            renderer.draw_batch_params(
-                device,
-                &mut pass,
-                queue,
-                view,
-                proj,
-                batch.color,
-                light_dir,
-                light_intensity,
-                wind.wind_phase,
-                wind.wind_vec_bounds,
-                wind.wind_bend_fade,
-                batch.terrain_blend.uniform(),
-                batch.terrain_contact.uniform(),
-                None,
-                batch.level_vbuf(draw.level_index),
-                batch.level_ibuf(draw.level_index),
-                instbuf,
-                batch.level_index_count(draw.level_index),
-                draw.instance_count,
-            );
-        }
-
-        // Draw active HLOD clusters
-        let active_clusters = batch.hlod_active_clusters(eye_contract);
-        for cluster_idx in active_clusters {
-            if let (Some(vbuf), Some(ibuf)) = (
-                batch.hlod_cluster_vbuf(cluster_idx),
-                batch.hlod_cluster_ibuf(cluster_idx),
-            ) {
-                let index_count = batch.hlod_cluster_index_count(cluster_idx);
-                renderer.draw_batch_params(
-                    device,
-                    &mut pass,
-                    queue,
-                    view,
-                    proj,
-                    batch.color,
-                    light_dir,
-                    light_intensity,
-                    [0.0; 4],
-                    [0.0; 4],
-                    [0.0; 4],
-                    batch.terrain_blend.uniform(),
-                    batch.terrain_contact.uniform(),
-                    None,
-                    vbuf,
-                    ibuf,
-                    hlod_instance_buffer,
-                    index_count,
-                    1,
-                );
-            }
-        }
+        let stats = batch.draw(&mut pass, &draw_context, [0; 4])?;
+        accumulate_frame_stats(&mut frame_stats, &stats);
     }
 
     drop(pass);
@@ -190,21 +102,33 @@ pub(in crate::viewer::terrain) fn render_scatter_batches(
 }
 
 impl ViewerTerrainScene {
+    pub(in crate::viewer::terrain) fn finish_scatter_frame(
+        &mut self,
+        batches: Vec<TerrainScatterBatch>,
+        result: Result<TerrainScatterFrameStats>,
+        label: &str,
+    ) {
+        self.scatter_batches = batches;
+        match result {
+            Ok(stats) => self.scatter_last_frame_stats = stats,
+            Err(err) => {
+                self.scatter_last_frame_stats = TerrainScatterFrameStats::default();
+                eprintln!("[terrain_scatter] {label} render failed: {err:#}");
+            }
+        }
+    }
+
     pub(crate) fn stage_scatter_batches_from_configs(
         &self,
         batches: &[crate::viewer::viewer_enums::ViewerTerrainScatterBatchConfig],
     ) -> Result<Vec<TerrainScatterBatch>> {
         let mut gpu_batches = Vec::with_capacity(batches.len());
         for batch in batches {
-            let levels = batch
-                .levels
-                .iter()
-                .cloned()
-                .map(|level| TerrainScatterLevelSpec {
+            let levels =
+                crate::util::map_vec(batch.levels.iter().cloned(), |level| TerrainScatterLevelSpec {
                     mesh: level.mesh,
                     max_distance: level.max_distance,
-                })
-                .collect::<Vec<_>>();
+                });
             let mut gpu_batch = TerrainScatterBatch::new(
                 self.device.as_ref(),
                 self.queue.as_ref(),
@@ -215,17 +139,12 @@ impl ViewerTerrainScene {
                 batch.name.clone(),
                 batch.wind.clone(),
                 batch.hlod_config.clone(),
-                TerrainScatterBlendConfig {
-                    enabled: batch.terrain_blend.enabled,
-                    bury_depth: batch.terrain_blend.bury_depth,
-                    fade_distance: batch.terrain_blend.fade_distance,
-                },
-                TerrainScatterContactConfig {
-                    enabled: batch.terrain_contact.enabled,
-                    distance: batch.terrain_contact.distance,
-                    strength: batch.terrain_contact.strength,
-                    vertical_weight: batch.terrain_contact.vertical_weight,
-                },
+                record_fields!(TerrainScatterBlendConfig; (from batch . terrain_blend;
+                    enabled, bury_depth, fade_distance,
+                )),
+                record_fields!(TerrainScatterContactConfig; (from batch . terrain_contact;
+                    enabled, distance, strength, vertical_weight,
+                )),
             )?;
             gpu_batch.preallocate_instance_buffers(self.device.as_ref())?;
             gpu_batches.push(gpu_batch);

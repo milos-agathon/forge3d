@@ -1,14 +1,15 @@
+use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _};
 use super::*;
-use crate::core::resource_tracker::{tracked_create_buffer_init, TrackedBuffer};
+use crate::core::resource_tracker::{
+    tracked_uniform_buffer, tracked_create_buffer_from_bytes, TrackedBuffer,
+};
 
 impl TerrainScene {
     pub fn load_terrain_for_viewer(&mut self, dem_path: &str) -> Result<()> {
         use std::path::Path;
 
         let path = Path::new(dem_path);
-        if !path.exists() {
-            return Err(anyhow!("DEM file not found: {}", dem_path));
-        }
+        reject_if!(!path.exists() => anyhow!("DEM file not found: {}", dem_path));
 
         let (heightmap, width, height, domain) = self.load_geotiff_heightmap(dem_path)?;
         let heightmap_texture = self.upload_heightmap_texture(width, height, &heightmap)?;
@@ -78,16 +79,11 @@ impl TerrainScene {
         let mut min_h = f32::MAX;
         let mut max_h = f32::MIN;
         for &h in &heightmap {
-            if h.is_finite() {
-                min_h = min_h.min(h);
-                max_h = max_h.max(h);
-            }
+            apply_if!(all h.is_finite(); min_h = min_h.min(h), max_h = max_h.max(h));
         }
 
-        let heightmap: Vec<f32> = heightmap
-            .iter()
-            .map(|&h| if h.is_finite() { h } else { min_h })
-            .collect();
+        let heightmap: Vec<f32> =
+            crate::util::map_collect(heightmap.iter(), |&h| if h.is_finite() { h } else { min_h });
 
         Ok((heightmap, width, height, (min_h, max_h)))
     }
@@ -102,15 +98,13 @@ impl TerrainScene {
         let grid = grid_resolution as usize;
         let inv_grid = 1.0 / (grid - 1) as f32;
 
-        for y in 0..grid {
-            for x in 0..grid {
-                let u = x as f32 * inv_grid;
-                let v = y as f32 * inv_grid;
-                vertices.push(u - 0.5);
-                vertices.push(v - 0.5);
-                vertices.push(u);
-                vertices.push(v);
-            }
+        for (y, x) in crate::util::grid_indices(0..grid, 0..grid) {
+            let u = x as f32 * inv_grid;
+            let v = y as f32 * inv_grid;
+            vertices.push(u - 0.5);
+            vertices.push(v - 0.5);
+            vertices.push(u);
+            vertices.push(v);
         }
 
         for y in 0..(grid - 1) {
@@ -125,33 +119,27 @@ impl TerrainScene {
             }
         }
 
-        let vertex_buffer = tracked_create_buffer_init(
+        let vertex_buffer = tracked_create_buffer_from_bytes(
             self.device.as_ref(),
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.viewer.vertex_buffer"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            },
+            "terrain.viewer.vertex_buffer",
+            bytemuck::cast_slice(&vertices),
+            wgpu::BufferUsages::VERTEX,
         )?;
 
-        let index_buffer = tracked_create_buffer_init(
+        let index_buffer = tracked_create_buffer_from_bytes(
             self.device.as_ref(),
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.viewer.index_buffer"),
-                contents: bytemuck::cast_slice(&indices),
-                usage: wgpu::BufferUsages::INDEX,
-            },
+            "terrain.viewer.index_buffer",
+            bytemuck::cast_slice(&indices),
+            wgpu::BufferUsages::INDEX,
         )?;
 
         Ok((vertex_buffer, index_buffer, indices.len() as u32))
     }
 
-    pub fn has_viewer_terrain(&self) -> bool {
-        self.viewer_heightmap.is_some()
-    }
+    delegate_methods! {
+        pub fn has_viewer_terrain(&self) -> bool => viewer_heightmap.is_some;
 
-    pub fn viewer_terrain(&self) -> Option<&ViewerTerrainData> {
-        self.viewer_heightmap.as_ref()
+        pub fn viewer_terrain(&self) -> Option<&ViewerTerrainData> => viewer_heightmap.as_ref;
     }
 
     pub fn viewer_terrain_mut(&mut self) -> Option<&mut ViewerTerrainData> {
@@ -184,10 +172,8 @@ impl TerrainScene {
         height: u32,
         background_initialized: bool,
     ) -> bool {
-        let terrain = match &self.viewer_heightmap {
-            Some(t) => t,
-            None => return false,
-        };
+        use crate::core::gpu_types::binding;
+        let terrain = value_or!(&self.viewer_heightmap, t => return false);
 
         let phi_rad = terrain.cam_phi_deg.to_radians();
         let theta_rad = terrain.cam_theta_deg.to_radians();
@@ -201,11 +187,8 @@ impl TerrainScene {
         let eye = glam::Vec3::new(eye_x, eye_y, eye_z);
 
         let view_dir = (terrain_center - eye).normalize_or_zero();
-        let up = if view_dir.dot(glam::Vec3::Y).abs() > 0.999 {
-            -glam::Vec3::Z
-        } else {
-            glam::Vec3::Y
-        };
+        let up = select_value!(view_dir.dot(glam::Vec3::Y).abs() > 0.999 =>
+            -glam::Vec3::Z; otherwise glam::Vec3::Y);
         let view = glam::Mat4::look_at_rh(eye, terrain_center, up);
         let aspect = width as f32 / height as f32;
         let proj = glam::Mat4::perspective_rh(
@@ -229,13 +212,10 @@ impl TerrainScene {
         let uniforms =
             crate::terrain::TerrainUniforms::new(view, proj, sun_dir, 1.0, spacing, h_range, 1.0);
 
-        let uniform_buffer = match tracked_create_buffer_init(
+        let uniform_buffer = match tracked_uniform_buffer(
             self.device.as_ref(),
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.viewer.uniforms"),
-                contents: bytemuck::cast_slice(&[uniforms]),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
+            "terrain.viewer.uniforms",
+            bytemuck::cast_slice(&[uniforms]),
         ) {
             Ok(buffer) => buffer,
             Err(err) => {
@@ -248,13 +228,10 @@ impl TerrainScene {
         // bytes except for the new hue lane, which keeps the historical 0.08 default.
         let mut viewer_overlay_lanes = uniforms.to_debug_lanes_44();
         viewer_overlay_lanes[14] = 0.08;
-        let viewer_overlay_buffer = match tracked_create_buffer_init(
+        let viewer_overlay_buffer = match tracked_uniform_buffer(
             self.device.as_ref(),
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.viewer.overlay_uniforms"),
-                contents: bytemuck::cast_slice(&viewer_overlay_lanes),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
+            "terrain.viewer.overlay_uniforms",
+            bytemuck::cast_slice(&viewer_overlay_lanes),
         ) {
             Ok(buffer) => buffer,
             Err(err) => {
@@ -270,115 +247,46 @@ impl TerrainScene {
             }
         }
         let pipeline_guard = self.pipeline.lock().unwrap();
-        let Some(pipeline) = pipeline_guard.pipeline.as_ref() else {
-            return false;
-        };
+        let_or!(Some(pipeline) = pipeline_guard.pipeline.as_ref() => return false);
         let lut_view = &self.height_curve_identity_view;
         let lut_sampler = &self.sampler_linear;
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.viewer.bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&terrain.heightmap_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler_linear),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&terrain.heightmap_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler_linear),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(lut_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::Sampler(lut_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: viewer_overlay_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::TextureView(&self.height_curve_identity_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::Sampler(&self.height_curve_lut_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::TextureView(&self.height_ao_fallback_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::Sampler(&self.ao_debug_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: wgpu::BindingResource::TextureView(&self.sun_vis_fallback_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::Sampler(&self.csm_renderer.shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: wgpu::BindingResource::TextureView(&self.detail_normal_fallback_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: wgpu::BindingResource::Sampler(&self.detail_normal_sampler),
-                },
-            ],
-        });
+        let bind_group = self.device.bind_group("terrain.viewer.bind_group", &self.bind_group_layout, &[
+            binding::resource(0, uniform_buffer.as_entire_binding()),
+            binding::texture(1, &terrain.heightmap_view),
+            binding::sampler(2, &self.sampler_linear),
+            binding::texture(3, &terrain.heightmap_view),
+            binding::sampler(4, &self.sampler_linear),
+            binding::resource(5, uniform_buffer.as_entire_binding()),
+            binding::texture(6, lut_view),
+            binding::sampler(7, lut_sampler),
+            binding::resource(8, viewer_overlay_buffer.as_entire_binding()),
+            binding::texture(9, &self.height_curve_identity_view),
+            binding::sampler(10, &self.height_curve_lut_sampler),
+            binding::texture(11, &self.heightfield_resources.height_ao_fallback_view),
+            binding::sampler(12, &self.heightfield_resources.ao_debug_sampler),
+            binding::texture(13, &self.heightfield_resources.sun_vis_fallback_view),
+            binding::sampler(14, &self.csm_renderer.shadow_sampler),
+            binding::texture(15, &self.detail_normal_fallback_view),
+            binding::sampler(16, &self.detail_normal_sampler),
+        ]);
 
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terrain.viewer.render_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: if background_initialized {
-                            wgpu::LoadOp::Load
-                        } else {
-                            wgpu::LoadOp::Clear(wgpu::Color {
-                                r: terrain.sun_intensity.min(1.0) as f64 * 0.5,
-                                g: terrain.sun_intensity.min(1.0) as f64 * 0.7,
-                                b: terrain.sun_intensity.min(1.0) as f64 * 0.9,
-                                a: 1.0,
-                            })
-                        },
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let mut pass = encoder.single_color_pass(
+                "terrain.viewer.render_pass", target_view,
+                if background_initialized {
+                    wgpu::LoadOp::Load
+                } else {
+                    wgpu::LoadOp::Clear(crate::core::gpu_types::descriptor::rgb(
+                        terrain.sun_intensity.min(1.0) as f64 * 0.5,
+                        terrain.sun_intensity.min(1.0) as f64 * 0.7,
+                        terrain.sun_intensity.min(1.0) as f64 * 0.9,
+                    ))
+                },
+            );
 
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.set_bind_group(1, &self.noop_shadow.bind_group, &[]);
+            bind_groups!(pass; 0 => &bind_group, 1 => &self.noop_shadow.bind_group);
             pass.set_vertex_buffer(0, terrain.vertex_buffer.slice(..));
             pass.set_index_buffer(terrain.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..terrain.index_count, 0, 0..1);

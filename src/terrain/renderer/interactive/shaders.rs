@@ -1,5 +1,6 @@
 //! CONCORDIA specializes the authoritative forward shaders. The ordinary
 //! terrain assembly and its pinned determinism hash remain byte-identical.
+use crate::core::error::OrError as _;
 use anyhow::{bail, Result};
 
 fn replace_once(source: String, before: &str, after: &str) -> Result<String> {
@@ -11,11 +12,8 @@ fn replace_once(source: String, before: &str, after: &str) -> Result<String> {
 }
 
 pub(crate) fn terrain_source(bindless: bool) -> Result<String> {
-    let mut source = if bindless {
-        crate::shader_sources::terrain_bindless()
-    } else {
-        crate::shader_sources::terrain()
-    };
+    let mut source = select_value!(bindless =>
+        crate::shader_sources::terrain_bindless(); otherwise crate::shader_sources::terrain());
     source = replace_once(
         source,
         "    @location(4) source_id : u32,",
@@ -322,12 +320,10 @@ pub(crate) fn froxel_source() -> Result<String> {
         "    let uv = light_ndc.xy * vec2<f32>(0.5,-0.5) + vec2<f32>(0.5, 0.5);",
     )?;
     let begin = source
-        .find("fn reconstruct_world_pos(")
-        .ok_or_else(|| anyhow::anyhow!("fog projection anchor missing"))?;
+        .find("fn reconstruct_world_pos(").or_failure("fog projection anchor missing")?;
     let end = source[begin..]
         .find("\n}\n")
-        .map(|offset| begin + offset + 3)
-        .ok_or_else(|| anyhow::anyhow!("fog projection end missing"))?;
+        .map(|offset| begin + offset + 3).or_failure("fog projection end missing")?;
     source.replace_range(
         begin..end,
         r#"fn reconstruct_world_pos(uv: vec2<f32>, linear: f32) -> vec3<f32> {

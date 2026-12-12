@@ -29,34 +29,21 @@ impl BrdfModel {
     }
 }
 
-/// Material shading parameters
-/// GPU-aligned struct for uniform buffer upload
-/// Size: 32 bytes (2 vec4s)
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct MaterialShading {
-    pub brdf: u32,
-    pub metallic: f32,
-    pub roughness: f32,
-    pub sheen: f32,
-    pub clearcoat: f32,
-    pub subsurface: f32,
-    pub anisotropy: f32,
-    pub _pad: f32,
-}
-
-impl Default for MaterialShading {
-    fn default() -> Self {
-        Self {
-            brdf: BrdfModel::CookTorranceGgx.as_u32(),
-            metallic: 0.0,
-            roughness: 0.5,
-            sheen: 0.0,
-            clearcoat: 0.0,
-            subsurface: 0.0,
-            anisotropy: 0.0,
-            _pad: 0.0,
-        }
+settings_with_defaults! {
+    /// Material shading parameters
+    /// GPU-aligned struct for uniform buffer upload
+    /// Size: 32 bytes (2 vec4s)
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+    pub struct MaterialShading {
+        pub brdf: u32 = BrdfModel::CookTorranceGgx.as_u32(),
+        pub metallic: f32 = 0.0,
+        pub roughness: f32 = 0.5,
+        pub sheen: f32 = 0.0,
+        pub clearcoat: f32 = 0.0,
+        pub subsurface: f32 = 0.0,
+        pub anisotropy: f32 = 0.0,
+        pub _pad: f32 = 0.0,
     }
 }
 
@@ -65,35 +52,27 @@ pub type ShadingParamsGPU = MaterialShading;
 
 impl MaterialShading {
     pub fn validate(&self) -> Result<(), String> {
-        if self.roughness < 0.0 || self.roughness > 1.0 {
-            return Err(format!(
+        reject_if! {
+            self.roughness < 0.0 || self.roughness > 1.0 => format!(
                 "roughness must be in [0,1], got {}",
                 self.roughness
-            ));
-        }
-        if self.metallic < 0.0 || self.metallic > 1.0 {
-            return Err(format!("metallic must be in [0,1], got {}", self.metallic));
-        }
-        if self.sheen < 0.0 || self.sheen > 1.0 {
-            return Err(format!("sheen must be in [0,1], got {}", self.sheen));
-        }
-        if self.clearcoat < 0.0 || self.clearcoat > 1.0 {
-            return Err(format!(
+            ),
+            self.metallic < 0.0 || self.metallic > 1.0 =>
+                format!("metallic must be in [0,1], got {}", self.metallic),
+            self.sheen < 0.0 || self.sheen > 1.0 =>
+                format!("sheen must be in [0,1], got {}", self.sheen),
+            self.clearcoat < 0.0 || self.clearcoat > 1.0 => format!(
                 "clearcoat must be in [0,1], got {}",
                 self.clearcoat
-            ));
-        }
-        if self.subsurface < 0.0 || self.subsurface > 1.0 {
-            return Err(format!(
+            ),
+            self.subsurface < 0.0 || self.subsurface > 1.0 => format!(
                 "subsurface must be in [0,1], got {}",
                 self.subsurface
-            ));
-        }
-        if self.anisotropy < -1.0 || self.anisotropy > 1.0 {
-            return Err(format!(
+            ),
+            self.anisotropy < -1.0 || self.anisotropy > 1.0 => format!(
                 "anisotropy must be in [-1,1], got {}",
                 self.anisotropy
-            ));
+            ),
         }
         Ok(())
     }

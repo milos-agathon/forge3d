@@ -1,8 +1,7 @@
 use super::{outline::PathSink, parse_named_instances, to_q26_6, variation};
 use crate::core::provenance::sha256;
 use lyon_path::Path;
-use std::fmt;
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 use ttf_parser::{gdef::GlyphClass, Face, GlyphId, Tag};
 
 #[derive(Clone)]
@@ -185,10 +184,7 @@ impl FontCollection {
     }
 
     pub fn descriptors(&self) -> Vec<FaceDescriptor> {
-        self.faces
-            .iter()
-            .map(|face| face.descriptor.clone())
-            .collect()
+        crate::util::map_collect(self.faces.iter(), |face| face.descriptor.clone())
     }
 
     /// Immutable source labels in the same order as shaped `font_index` values.
@@ -211,12 +207,11 @@ impl FontCollection {
         for font_index in 0..self.faces.len() {
             let face = self.face(font_index)?;
             if let Some(glyph_id) = face.glyph_index(codepoint) {
-                if glyph_id.0 != 0 {
-                    return Ok(FontGlyph {
+                return_if!(glyph_id.0 != 0 =>
+                    Ok(FontGlyph {
                         font_index,
                         glyph_id,
-                    });
-                }
+                    }));
             }
         }
         Err(TextError::MissingGlyph {

@@ -1,6 +1,5 @@
-use crate::vector::extrusion::extrude_polygon;
-use crate::vector::gpu_extrusion::GpuExtrusion;
-use futures_intrusive::channel::shared::oneshot_channel;
+use crate::core::error::OrError as _;
+use crate::vector::{extrusion::extrude_polygon, gpu_extrusion::GpuExtrusion};
 use glam::Vec2;
 use numpy::{PyArray1, PyReadonlyArray2, ToPyArray};
 use pyo3::prelude::*;
@@ -17,11 +16,9 @@ pub fn extrude_polygon_gpu_py<'py>(
     Py<PyArray1<f32>>,
     Py<PyArray1<f32>>,
 )> {
-    if polygons.is_empty() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "polygons must not be empty",
-        ));
-    }
+    reject_if!(
+        polygons.is_empty() => pyo3::exceptions::PyValueError::new_err("polygons must not be empty")
+    );
 
     // CENSOR: route through the negotiated, tracked global context instead of
     // a private `DeviceDescriptor::default()` device that bypassed capability
@@ -30,16 +27,9 @@ pub fn extrude_polygon_gpu_py<'py>(
     let device = ctx.device.as_ref();
     let queue = ctx.queue.as_ref();
 
-    let polygons_vec: Vec<Vec<Vec2>> = polygons
-        .iter()
-        .map(|polygon| {
-            polygon
-                .as_array()
-                .outer_iter()
-                .map(|row| Vec2::new(row[0], row[1]))
-                .collect()
-        })
-        .collect();
+    let polygons_vec: Vec<Vec<Vec2>> = crate::util::map_collect(polygons.iter(), |polygon| {
+        crate::util::map_collect(polygon.as_array().outer_iter(), |row| Vec2::new(row[0], row[1]))
+    });
 
     let gpu_extrusion = GpuExtrusion::new(device);
     let output = gpu_extrusion
@@ -49,75 +39,45 @@ pub fn extrude_polygon_gpu_py<'py>(
     let vertex_count = output.vertex_count as usize;
     let index_count = output.index_count as usize;
 
-    if vertex_count == 0 || index_count == 0 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "Extrusion produced empty mesh",
-        ));
-    }
+    reject_if!(vertex_count == 0 || index_count == 0 =>
+        pyo3::exceptions::PyRuntimeError::new_err("Extrusion produced empty mesh"));
 
     let vertex_bytes = vertex_count * 16;
     let normal_bytes = vertex_count * 16;
     let uv_bytes = vertex_count * 8;
     let index_bytes = index_count * 4;
 
-    let positions = output.positions;
-    let indices = output.indices;
-    let normals = output.normals;
-    let uvs = output.uvs;
+    bind_fields!(output; positions, indices, normals, uvs);
 
     let position_slice = positions.slice(0..vertex_bytes as u64);
     let index_slice = indices.slice(0..index_bytes as u64);
     let normal_slice = normals.slice(0..normal_bytes as u64);
     let uv_slice = uvs.slice(0..uv_bytes as u64);
 
-    let (pos_sender, pos_receiver) = oneshot_channel();
-    position_slice.map_async(wgpu::MapMode::Read, move |result| {
-        pos_sender.send(result).ok();
-    });
-    let (idx_sender, idx_receiver) = oneshot_channel();
-    index_slice.map_async(wgpu::MapMode::Read, move |result| {
-        idx_sender.send(result).ok();
-    });
-    let (norm_sender, norm_receiver) = oneshot_channel();
-    normal_slice.map_async(wgpu::MapMode::Read, move |result| {
-        norm_sender.send(result).ok();
-    });
-    let (uv_sender, uv_receiver) = oneshot_channel();
-    uv_slice.map_async(wgpu::MapMode::Read, move |result| {
-        uv_sender.send(result).ok();
-    });
+    let pos_receiver = crate::core::gpu::map_read_oneshot(&position_slice);
+    let idx_receiver = crate::core::gpu::map_read_oneshot(&index_slice);
+    let norm_receiver = crate::core::gpu::map_read_oneshot(&normal_slice);
+    let uv_receiver = crate::core::gpu::map_read_oneshot(&uv_slice);
 
     crate::core::gpu::wait_for_device_idle(&device);
 
-    pollster::block_on(pos_receiver.receive())
-        .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("Vertex map cancelled"))?
-        .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to map vertices buffer: {}",
-                e
-            ))
-        })?;
-    pollster::block_on(idx_receiver.receive())
-        .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("Index map cancelled"))?
-        .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to map indices buffer: {}",
-                e
-            ))
-        })?;
-    pollster::block_on(norm_receiver.receive())
-        .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("Normal map cancelled"))?
-        .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to map normals buffer: {}",
-                e
-            ))
-        })?;
-    pollster::block_on(uv_receiver.receive())
-        .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("UV map cancelled"))?
-        .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to map uvs buffer: {}", e))
-        })?;
+    pollster::block_on(pos_receiver.receive()).or_runtime_error("Vertex map cancelled")?
+        .map_err(format_error!(block py e => pyo3::exceptions::PyRuntimeError;
+            "Failed to map vertices buffer: {}",
+            e
+        ))?;
+    pollster::block_on(idx_receiver.receive()).or_runtime_error("Index map cancelled")?
+        .map_err(format_error!(block py e => pyo3::exceptions::PyRuntimeError;
+            "Failed to map indices buffer: {}",
+            e
+        ))?;
+    pollster::block_on(norm_receiver.receive()).or_runtime_error("Normal map cancelled")?
+        .map_err(format_error!(block py e => pyo3::exceptions::PyRuntimeError;
+            "Failed to map normals buffer: {}",
+            e
+        ))?;
+    pollster::block_on(uv_receiver.receive()).or_runtime_error("UV map cancelled")?
+        .map_err(crate::core::error::runtime_context("Failed to map uvs buffer"))?;
 
     let position_view = position_slice.get_mapped_range();
     let index_view = index_slice.get_mapped_range();
@@ -130,14 +90,10 @@ pub fn extrude_polygon_gpu_py<'py>(
     let index_values = bytemuck::cast_slice::<u8, u32>(&index_view);
 
     let mut vertices_flat = Vec::with_capacity(vertex_count * 3);
-    for chunk in position_floats.chunks_exact(4) {
-        vertices_flat.extend_from_slice(&chunk[..3]);
-    }
+    extend_slices!(vertices_flat, for chunk in position_floats.chunks_exact(4) => &chunk[..3]);
 
     let mut normals_flat = Vec::with_capacity(vertex_count * 3);
-    for chunk in normal_floats.chunks_exact(4) {
-        normals_flat.extend_from_slice(&chunk[..3]);
-    }
+    extend_slices!(normals_flat, for chunk in normal_floats.chunks_exact(4) => &chunk[..3]);
 
     let uvs_flat = uv_floats.to_vec();
     let indices_flat = index_values.to_vec();
@@ -171,31 +127,21 @@ pub fn extrude_polygon_py<'py>(
     Py<PyArray1<f32>>,
     Py<PyArray1<f32>>,
 )> {
-    let polygon_vec: Vec<Vec2> = polygon
-        .as_array()
-        .outer_iter()
-        .map(|row| Vec2::new(row[0], row[1]))
-        .collect();
+    let polygon_vec: Vec<Vec2> =
+        crate::util::map_collect(polygon.as_array().outer_iter(), |row| Vec2::new(row[0], row[1]));
 
     let (vertices, indices, normals, uvs) = extrude_polygon(&polygon_vec, height);
 
-    let vertices_py = vertices
-        .iter()
-        .flat_map(|v| [v.x, v.y, v.z])
-        .collect::<Vec<f32>>()
+    let vertices_py =
+        crate::util::flat_map_collect::<_, _, Vec<f32>>(vertices.iter(), |v| [v.x, v.y, v.z])
         .to_pyarray_bound(py)
         .into();
     let indices_py = indices.to_pyarray_bound(py).into();
-    let normals_py = normals
-        .iter()
-        .flat_map(|n| [n.x, n.y, n.z])
-        .collect::<Vec<f32>>()
+    let normals_py =
+        crate::util::flat_map_collect::<_, _, Vec<f32>>(normals.iter(), |n| [n.x, n.y, n.z])
         .to_pyarray_bound(py)
         .into();
-    let uvs_py = uvs
-        .iter()
-        .flat_map(|uv| [uv.x, uv.y])
-        .collect::<Vec<f32>>()
+    let uvs_py = crate::util::flat_map_collect::<_, _, Vec<f32>>(uvs.iter(), |uv| [uv.x, uv.y])
         .to_pyarray_bound(py)
         .into();
 

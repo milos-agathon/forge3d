@@ -11,8 +11,7 @@
 use glam::Vec3;
 
 use crate::core::error::RenderError;
-use crate::sdf::primitives::SdfPrimitiveType;
-use crate::sdf::{CsgOperation, SdfPrimitive, SdfScene};
+use crate::sdf::{primitives::SdfPrimitiveType, CsgOperation, SdfPrimitive, SdfScene};
 
 // Exact declarations in src/shaders/hybrid_traversal.wgsl. specialize()
 // replaces each once; a drift in either file is a hard error, not a partial
@@ -56,11 +55,8 @@ fn bound_intersection(a: SdfBound, b: SdfBound) -> SdfBound {
         (SdfBound::Box(amin, amax), SdfBound::Box(bmin, bmax)) => {
             let lo = amin.max(bmin);
             let hi = amax.min(bmax);
-            if lo.x < hi.x && lo.y < hi.y && lo.z < hi.z {
-                SdfBound::Box(lo, hi)
-            } else {
-                SdfBound::Empty
-            }
+            select_value!(lo.x < hi.x && lo.y < hi.y && lo.z < hi.z =>
+                SdfBound::Box(lo, hi); otherwise SdfBound::Empty)
         }
     }
 }
@@ -96,11 +92,8 @@ fn primitive_bound(prim: &SdfPrimitive) -> Result<SdfBound, RenderError> {
     let p = &prim.params;
     let center = Vec3::new(p[0], p[1], p[2]);
     let make = |lo: Vec3, hi: Vec3| -> Result<SdfBound, RenderError> {
-        if !lo.is_finite() || !hi.is_finite() || !lo.cmplt(hi).all() {
-            return Err(err(
-                "SDF primitive produced a degenerate or non-finite bound",
-            ));
-        }
+        reject_if!(!lo.is_finite() || !hi.is_finite() || !lo.cmplt(hi).all() =>
+            err("SDF primitive produced a degenerate or non-finite bound"));
         Ok(SdfBound::Box(lo, hi))
     };
     match prim.primitive_type {
@@ -136,69 +129,43 @@ fn primitive_bound(prim: &SdfPrimitive) -> Result<SdfBound, RenderError> {
 /// Validate one primitive's parameter block against the layout shared with
 /// evaluate_sdf_primitive in sdf_primitives.wgsl.
 fn validate_primitive(prim: &SdfPrimitive, index: usize) -> Result<(), RenderError> {
-    if prim.params.iter().any(|v| !v.is_finite()) {
-        return Err(err(format!(
-            "SDF primitive {index} has non-finite parameters; all params must be finite"
-        )));
-    }
+    reject_if!(prim.params.iter().any(|v| !v.is_finite()) =>
+        err(format!("SDF primitive {index} has non-finite parameters; all params must be finite")));
     let p = &prim.params;
     match prim.primitive_type {
         t if t == SdfPrimitiveType::Sphere as u32 => {
-            if p[3] <= 0.0 {
-                return Err(err(format!(
-                    "SDF sphere primitive {index} radius must be > 0"
-                )));
-            }
+            reject_if!(p[3] <= 0.0 => err(format!("SDF sphere primitive {index} radius must be > 0")));
         }
         t if t == SdfPrimitiveType::Box as u32 => {
-            if p[4] <= 0.0 || p[5] <= 0.0 || p[6] <= 0.0 {
-                return Err(err(format!(
-                    "SDF box primitive {index} extents must be > 0"
-                )));
-            }
+            reject_if!(p[4] <= 0.0 || p[5] <= 0.0 || p[6] <= 0.0 =>
+                err(format!("SDF box primitive {index} extents must be > 0")));
         }
         t if t == SdfPrimitiveType::Cylinder as u32 => {
-            if p[3] <= 0.0 || p[4] <= 0.0 {
-                return Err(err(format!(
-                    "SDF cylinder primitive {index} radius and height must be > 0"
-                )));
-            }
+            reject_if!(p[3] <= 0.0 || p[4] <= 0.0 =>
+                err(format!("SDF cylinder primitive {index} radius and height must be > 0")));
         }
         t if t == SdfPrimitiveType::Plane as u32 => {
             // Huge finite components overflow length() to inf; a subnormal
             // norm turns distance/norm into inf. Reject both before
             // emit_primitive normalizes.
             let norm = Vec3::new(p[0], p[1], p[2]).length();
-            if !norm.is_finite() || norm <= 0.0 || !(p[3] / norm).is_finite() {
-                return Err(err(format!(
-                    "SDF plane primitive {index} normal must be finite and non-zero"
-                )));
-            }
+            reject_if!(!norm.is_finite() || norm <= 0.0 || !(p[3] / norm).is_finite() =>
+                err(format!("SDF plane primitive {index} normal must be finite and non-zero")));
         }
         t if t == SdfPrimitiveType::Torus as u32 => {
-            if p[3] <= 0.0 || p[4] <= 0.0 {
-                return Err(err(format!(
-                    "SDF torus primitive {index} major and minor radii must be > 0"
-                )));
-            }
+            reject_if!(p[3] <= 0.0 || p[4] <= 0.0 =>
+                err(format!("SDF torus primitive {index} major and minor radii must be > 0")));
         }
         t if t == SdfPrimitiveType::Capsule as u32 => {
             let a = Vec3::new(p[0], p[1], p[2]);
             let b = Vec3::new(p[4], p[5], p[6]);
-            if p[3] <= 0.0 {
-                return Err(err(format!(
-                    "SDF capsule primitive {index} radius must be > 0"
-                )));
-            }
+            reject_if!(p[3] <= 0.0 => err(format!("SDF capsule primitive {index} radius must be > 0")));
             // sdf_capsule divides by dot(segment, segment): distinct
             // endpoints are not enough — a tiny segment underflows the
             // squared length to zero and a huge one overflows it.
             let segment_squared = (b - a).length_squared();
-            if !segment_squared.is_finite() || segment_squared <= 0.0 {
-                return Err(err(format!(
-                    "SDF capsule primitive {index} endpoints must be distinct"
-                )));
-            }
+            reject_if!(!segment_squared.is_finite() || segment_squared <= 0.0 =>
+                err(format!("SDF capsule primitive {index} endpoints must be distinct")));
         }
         _ => {
             return Err(err(format!(
@@ -224,10 +191,7 @@ fn emit_primitive(prim: &SdfPrimitive) -> String {
         params[2] /= norm;
         params[3] /= norm;
     }
-    let fields = params
-        .iter()
-        .map(|v| format!("{v:e}"))
-        .collect::<Vec<_>>()
+    let fields = crate::util::map_vec(params.iter(), |v| format!("{v:e}"))
         .join(", ");
     format!(
         "SdfPrimitive({}u, {}u, vec2u(0u), array<f32, 16>({}))",
@@ -236,11 +200,9 @@ fn emit_primitive(prim: &SdfPrimitive) -> String {
 }
 
 fn replace_once(source: &str, placeholder: &str, replacement: &str) -> Result<String, RenderError> {
-    if source.matches(placeholder).count() != 1 {
-        return Err(err(format!(
-            "SDF specialization placeholder is not unique in the assembled hybrid kernel: {placeholder:?}"
-        )));
-    }
+    reject_if!(source.matches(placeholder).count() != 1 => err(format!(
+        "SDF specialization placeholder is not unique in the assembled hybrid kernel: {placeholder:?}"
+    )));
     Ok(source.replacen(placeholder, replacement, 1))
 }
 
@@ -251,52 +213,38 @@ fn replace_once(source: &str, placeholder: &str, replacement: &str) -> Result<St
 /// `hybrid_sdf_evaluate`.
 pub(crate) fn specialize(scene: &SdfScene) -> Result<String, RenderError> {
     let tree = &scene.csg_tree;
-    if tree.nodes.is_empty() {
-        return Err(err("SDF scene is empty: it has no CSG nodes"));
-    }
+    reject_if!(tree.nodes.is_empty() => err("SDF scene is empty: it has no CSG nodes"));
 
     // Validate every primitive up front: all params finite, known type,
     // positive dimensions, distinct capsule endpoints.
-    for (index, prim) in tree.primitives.iter().enumerate() {
-        validate_primitive(prim, index)?;
-    }
+    try_each!((index, prim) in tree.primitives.iter().enumerate() => validate_primitive(prim, index));
 
     // Nodes are stored topologically: every operation's children must point
     // at strictly earlier nodes, which rejects cycles and forward
     // references without a separate graph walk.
     for (i, node) in tree.nodes.iter().enumerate() {
-        if node.is_leaf > 1 {
-            return Err(err(format!(
-                "SDF CSG node {i} has invalid is_leaf {}; expected 0 or 1",
-                node.is_leaf
-            )));
-        }
+        reject_if!(node.is_leaf > 1 =>
+            err(format!("SDF CSG node {i} has invalid is_leaf {}; expected 0 or 1", node.is_leaf)));
         if node.is_leaf == 1 {
             let prim_index = node.left_child as usize;
-            if prim_index >= tree.primitives.len() {
-                return Err(err(format!(
+            reject_if!(prim_index >= tree.primitives.len() =>
+                err(format!(
                     "SDF leaf node {i} references primitive {prim_index} but only {} exist",
                     tree.primitives.len()
                 )));
-            }
         } else {
-            if node.operation > CsgOperation::SmoothSubtraction as u32 {
-                return Err(err(format!(
+            reject_if! {
+                node.operation > CsgOperation::SmoothSubtraction as u32 => err(format!(
                     "SDF CSG node {i} has invalid operation {}; expected 0..=5",
                     node.operation
-                )));
-            }
-            if !node.smoothing.is_finite() || node.smoothing < 0.0 {
-                return Err(err(format!(
+                )),
+                !node.smoothing.is_finite() || node.smoothing < 0.0 => err(format!(
                     "SDF CSG node {i} smoothing must be finite and >= 0"
-                )));
+                )),
             }
             let (l, r) = (node.left_child as usize, node.right_child as usize);
-            if l >= i || r >= i {
-                return Err(err(format!(
-                    "SDF CSG node {i} references child ({l}, {r}) that is not an earlier node"
-                )));
-            }
+            reject_if!(l >= i || r >= i =>
+                err(format!("SDF CSG node {i} references child ({l}, {r}) that is not an earlier node")));
         }
     }
 
@@ -316,19 +264,12 @@ pub(crate) fn specialize(scene: &SdfScene) -> Result<String, RenderError> {
     for i in (0..tree.nodes.len()).rev() {
         let Some(level) = levels[i] else { continue };
         let node = &tree.nodes[i];
-        if node.is_leaf == 1 {
-            continue;
-        }
-        let child_level = if node.operation == CsgOperation::SmoothUnion as u32 {
-            level + node.smoothing / 4.0
-        } else {
-            level
-        };
-        if !child_level.is_finite() {
-            return Err(err(format!(
-                "SDF CSG node {i} smooth-union level is not finite"
-            )));
-        }
+        continue_if!(node.is_leaf == 1);
+        let child_level = select_value!(node.operation == CsgOperation::SmoothUnion as u32 =>
+            level + node.smoothing / 4.0; otherwise level);
+        reject_if!(
+            !child_level.is_finite() => err(format!("SDF CSG node {i} smooth-union level is not finite"))
+        );
         for child in [node.left_child as usize, node.right_child as usize] {
             levels[child] = Some(match levels[child] {
                 Some(existing) => existing.max(child_level),
@@ -361,9 +302,8 @@ pub(crate) fn specialize(scene: &SdfScene) -> Result<String, RenderError> {
         match bounds[tree.nodes.len() - 1] {
             SdfBound::Box(lo, hi) => {
                 // Expansion by a level can overflow an otherwise valid bound.
-                if !lo.is_finite() || !hi.is_finite() || !lo.cmplt(hi).all() {
-                    return Err(err("SDF root bound is non-finite or degenerate"));
-                }
+                reject_if!(!lo.is_finite() || !hi.is_finite() || !lo.cmplt(hi).all() =>
+                    err("SDF root bound is non-finite or degenerate"));
                 (lo, hi)
             }
             SdfBound::Empty => {
@@ -380,15 +320,11 @@ pub(crate) fn specialize(scene: &SdfScene) -> Result<String, RenderError> {
     // well-formed, and contain the computed root bound, which stays
     // authoritative so geometry is never silently clipped.
     if let Some((smin, smax)) = scene.bounds {
-        if !smin.is_finite() || !smax.is_finite() || !smin.cmplt(smax).all() {
-            return Err(err(
-                "supplied SDF scene bounds are non-finite or degenerate",
-            ));
-        }
-        if !(smin.cmple(bound_min).all() && smax.cmpge(bound_max).all()) {
-            return Err(err(
-                "supplied SDF scene bounds do not contain the computed root bound",
-            ));
+        reject_if! {
+            !smin.is_finite() || !smax.is_finite() || !smin.cmplt(smax).all() =>
+                err("supplied SDF scene bounds are non-finite or degenerate"),
+            !(smin.cmple(bound_min).all() && smax.cmpge(bound_max).all()) =>
+                err("supplied SDF scene bounds do not contain the computed root bound"),
         }
     }
 
@@ -412,27 +348,23 @@ pub(crate) fn specialize(scene: &SdfScene) -> Result<String, RenderError> {
     body.push_str(&format!("    return sdf_node_{};", tree.nodes.len() - 1));
 
     let source = crate::shader_sources::hybrid_kernel();
-    let source = replace_once(
-        &source,
-        ENABLED_PLACEHOLDER,
-        "const HYBRID_SDF_ENABLED: bool = true;",
-    )?;
-    let source = replace_once(
-        &source,
-        MIN_PLACEHOLDER,
-        &format!(
-            "const HYBRID_SDF_MIN: vec3<f32> = vec3<f32>({:e}, {:e}, {:e});",
-            bound_min.x, bound_min.y, bound_min.z
+    repeat_calls! { bind [function replace_once; before (&source) then (?)];
+        source => (ENABLED_PLACEHOLDER, "const HYBRID_SDF_ENABLED: bool = true;"),
+        source => (
+            MIN_PLACEHOLDER,
+            &format!(
+                "const HYBRID_SDF_MIN: vec3<f32> = vec3<f32>({:e}, {:e}, {:e});",
+                bound_min.x, bound_min.y, bound_min.z
+            ),
         ),
-    )?;
-    let source = replace_once(
-        &source,
-        MAX_PLACEHOLDER,
-        &format!(
-            "const HYBRID_SDF_MAX: vec3<f32> = vec3<f32>({:e}, {:e}, {:e});",
-            bound_max.x, bound_max.y, bound_max.z
+        source => (
+            MAX_PLACEHOLDER,
+            &format!(
+                "const HYBRID_SDF_MAX: vec3<f32> = vec3<f32>({:e}, {:e}, {:e});",
+                bound_max.x, bound_max.y, bound_max.z
+            ),
         ),
-    )?;
+    };
     replace_once(&source, EVALUATE_BODY_PLACEHOLDER, &body)
 }
 

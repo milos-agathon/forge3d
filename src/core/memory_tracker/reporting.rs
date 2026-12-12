@@ -97,3 +97,43 @@ impl ResourceRegistry {
         Ok(())
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MemoryMetrics {
+    pub(crate) fn into_py_dict(
+        self,
+        py: pyo3::Python<'_>,
+        include_global_fields: bool,
+    ) -> pyo3::PyResult<pyo3::Bound<'_, pyo3::types::PyDict>> {
+        use pyo3::types::PyDictMethods;
+
+        let d = pyo3::types::PyDict::new_bound(py);
+        set_dict_fields!(d, self;
+            buffer_count, texture_count, buffer_bytes, texture_bytes, host_visible_bytes,
+            total_bytes
+        );
+        if include_global_fields {
+            set_dict_fields!(d, self; peak_host_visible_bytes, peak_total_bytes);
+        }
+        set_dict_fields!(d, self;
+            limit_bytes, within_budget, utilization_ratio, resident_tiles, resident_tile_bytes
+        );
+        for (slot, family) in ["albedo", "normal", "mask", "height"].iter().enumerate() {
+            d.set_item(
+                format!("resident_tiles_{family}"),
+                self.resident_tiles_by_family[slot],
+            )?;
+            d.set_item(
+                format!("resident_bytes_{family}"),
+                self.resident_tile_bytes_by_family[slot],
+            )?;
+        }
+        set_dict_fields!(d, self;
+            staging_bytes_in_flight, staging_ring_count, staging_buffer_size, staging_buffer_stalls
+        );
+        if include_global_fields {
+            d.set_item("budget_policy", self.budget_policy)?;
+        }
+        Ok(d)
+    }
+}

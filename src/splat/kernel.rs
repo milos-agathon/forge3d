@@ -34,11 +34,7 @@ pub fn erf(x: f32) -> f32 {
         * (0.254_829_6
             + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152 + t * 1.061_405_4))));
     let value = 1.0 - poly * (-ax * ax).exp();
-    if x < 0.0 {
-        -value
-    } else {
-        value
-    }
+    select_value!(x < 0.0 => -value; otherwise value)
 }
 
 /// Standard normal CDF.
@@ -86,24 +82,15 @@ pub fn ray_gaussian(
     inv_cov: [f32; 6],
     opacity: f32,
 ) -> GaussianRayResponse {
-    let delta = [
-        origin[0] - center[0],
-        origin[1] - center[1],
-        origin[2] - center[2],
-    ];
+    let delta = [0, 1, 2].map(|i| origin[i] - center[i]);
     let sd = symmetric_mul(inv_cov, dir);
     let a = dot(dir, sd).max(1e-30);
     let t_star = -dot(delta, sd) / a;
-    let closest = [
-        delta[0] + t_star * dir[0],
-        delta[1] + t_star * dir[1],
-        delta[2] + t_star * dir[2],
-    ];
+    let closest = [0, 1, 2].map(|i| delta[i] + t_star * dir[i]);
     let g_star = dot(closest, symmetric_mul(inv_cov, closest)).max(0.0);
-    let response = if g_star > MAHALANOBIS_CUTOFF {
-        0.0
-    } else {
-        opacity * (-0.5 * g_star).exp() * segment_fraction(a, t_star, tmin, tmax)
+    let response = select_value! {
+        g_star > MAHALANOBIS_CUTOFF => 0.0;
+        otherwise opacity * (-0.5 * g_star).exp() * segment_fraction(a, t_star, tmin, tmax),
     };
     let t_hit = t_star - ((SHELL_LEVEL - g_star).max(0.0) / a).sqrt();
     GaussianRayResponse {
@@ -124,11 +111,7 @@ pub fn gaussian_gradient(
     center: [f32; 3],
     inv_cov: [f32; 6],
 ) -> [f32; 3] {
-    let p = [
-        origin[0] + t * dir[0] - center[0],
-        origin[1] + t * dir[1] - center[1],
-        origin[2] + t * dir[2] - center[2],
-    ];
+    let p = [0, 1, 2].map(|i| origin[i] + t * dir[i] - center[i]);
     symmetric_mul(inv_cov, p).map(|v| 2.0 * v)
 }
 
@@ -170,25 +153,13 @@ pub fn sphelet_coverage(
     radius: f32,
     opacity: f32,
 ) -> SpheletCoverage {
-    let oc = [
-        center[0] - origin[0],
-        center[1] - origin[1],
-        center[2] - origin[2],
-    ];
+    let oc = [0, 1, 2].map(|i| center[i] - origin[i]);
     let t_closest = dot(oc, dir);
-    let perp = [
-        oc[0] - t_closest * dir[0],
-        oc[1] - t_closest * dir[1],
-        oc[2] - t_closest * dir[2],
-    ];
+    let perp = [0, 1, 2].map(|i| oc[i] - t_closest * dir[i]);
     let b2 = dot(perp, perp);
     let r2 = radius * radius;
     let inside = t_closest > tmin && t_closest < tmax && b2 < r2;
-    let coverage = if inside {
-        opacity * (1.0 - b2 / r2)
-    } else {
-        0.0
-    };
+    let coverage = select_value!(inside => opacity * (1.0 - b2 / r2); otherwise 0.0);
     SpheletCoverage {
         coverage,
         t_closest,
@@ -213,31 +184,15 @@ pub fn disc_coverage(
     opacity: f32,
 ) -> SpheletCoverage {
     let denom = dot(dir, normal);
-    if denom.abs() < 1e-6 {
-        return SpheletCoverage {
-            coverage: 0.0,
-            t_closest: 1e30,
-            t_hit: 1e30,
-        };
-    }
-    let oc = [
-        center[0] - origin[0],
-        center[1] - origin[1],
-        center[2] - origin[2],
-    ];
+    return_if!(denom.abs() < 1e-6 =>
+        SpheletCoverage { coverage: 0.0, t_closest: 1e30, t_hit: 1e30 });
+    let oc = [0, 1, 2].map(|i| center[i] - origin[i]);
     let t = dot(oc, normal) / denom;
-    let q = [
-        origin[0] + t * dir[0] - center[0],
-        origin[1] + t * dir[1] - center[1],
-        origin[2] + t * dir[2] - center[2],
-    ];
+    let q = [0, 1, 2].map(|i| origin[i] + t * dir[i] - center[i]);
     let b2 = dot(q, q);
     let r2 = radius * radius;
-    let coverage = if t > tmin && t < tmax && b2 < r2 {
-        opacity * (1.0 - b2 / r2)
-    } else {
-        0.0
-    };
+    let coverage = select_value!(t > tmin && t < tmax && b2 < r2 =>
+        opacity * (1.0 - b2 / r2); otherwise 0.0);
     SpheletCoverage {
         coverage,
         t_closest: t,
@@ -269,16 +224,11 @@ pub fn media_optical_depth(
     density: f32,
     height_falloff: f32,
 ) -> f32 {
-    if density <= 0.0 || distance <= 0.0 {
-        return 0.0;
-    }
+    return_if!(density <= 0.0 || distance <= 0.0 => 0.0);
     let base = density * (-height_falloff * origin_y).exp();
     let k = height_falloff * dir_y;
-    if k.abs() < 1e-6 {
-        base * distance
-    } else {
-        base * (1.0 - (-k * distance).exp()) / k
-    }
+    select_value!(k.abs() < 1e-6 =>
+        base * distance; otherwise base * (1.0 - (-k * distance).exp()) / k)
 }
 
 /// The unified occlusion model: every sub-occluder is a transmittance in
@@ -335,11 +285,7 @@ pub fn terrain_smooth_normal(
         normalize3([-dhdx, 1.0, -dhdz])
     };
     let lerp = |a: [f32; 3], b: [f32; 3], t: f32| {
-        [
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
-            a[2] + (b[2] - a[2]) * t,
-        ]
+        [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
     };
     let n = lerp(
         lerp(vertex(cx, cz), vertex(cx + 1, cz), u),
@@ -348,11 +294,7 @@ pub fn terrain_smooth_normal(
     );
     let s = normalize3(n);
     let base = terrain_patch_normal(heights, w, spacing, ex, u, v, cx, cz);
-    if s[0] * base[0] + s[1] * base[1] + s[2] * base[2] > 0.0 {
-        s
-    } else {
-        base
-    }
+    select_value!(s[0] * base[0] + s[1] * base[1] + s[2] * base[2] > 0.0 => s; otherwise base)
 }
 
 pub fn compose_transmittance(t_splat: f32, t_lidar: f32, t_terrain: f32) -> f32 {

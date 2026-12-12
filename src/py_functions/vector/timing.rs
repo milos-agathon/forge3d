@@ -1,4 +1,6 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::*;
+use wgpu::{Device, Queue};
 
 struct LiveVectorPassTiming {
     device: Arc<wgpu::Device>,
@@ -20,17 +22,12 @@ pub(super) struct VectorPassTiming {
 }
 
 impl VectorPassTiming {
-    pub(super) fn new(
-        device: Arc<wgpu::Device>,
-        queue: &wgpu::Queue,
-        max_passes: u32,
-    ) -> PyResult<Self> {
-        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-            return Ok(Self {
+    pub(super) fn new(device: Arc<Device>, queue: &Queue, max_passes: u32) -> PyResult<Self> {
+        return_if!(!device.features().contains(wgpu::Features::TIMESTAMP_QUERY) =>
+            Ok(Self {
                 live: None,
                 labels: Vec::new(),
-            });
-        }
+            }));
         let query_count = max_passes.max(1) * 2;
         let size = u64::from(query_count) * std::mem::size_of::<u64>() as u64;
         let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -38,25 +35,9 @@ impl VectorPassTiming {
             ty: wgpu::QueryType::Timestamp,
             count: query_count,
         });
-        let resolve_buffer = crate::core::resource_tracker::tracked_create_buffer(
-            &device,
-            &wgpu::BufferDescriptor {
-                label: Some("vf.Vector.PassTiming.Resolve"),
-                size,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )
+        let resolve_buffer = device.tracked_query_resolve("vf.Vector.PassTiming.Resolve", size)
         .map_err(vector_runtime_err)?;
-        let readback_buffer = crate::core::resource_tracker::tracked_create_buffer(
-            &device,
-            &wgpu::BufferDescriptor {
-                label: Some("vf.Vector.PassTiming.Readback"),
-                size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
-        )
+        let readback_buffer = device.tracked_readback("vf.Vector.PassTiming.Readback", size)
         .map_err(vector_runtime_err)?;
         Ok(Self {
             live: Some(LiveVectorPassTiming {
@@ -91,46 +72,38 @@ impl VectorPassTiming {
     }
 
     pub(super) fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
-        let Some(live) = self.live.as_ref() else {
-            return;
-        };
+        let_or!(Some(live) = self.live.as_ref() => return);
         let count = self.labels.len() as u32 * 2;
-        if count == 0 {
-            return;
-        }
+        return_if!(count == 0);
         let size = u64::from(count) * std::mem::size_of::<u64>() as u64;
         encoder.resolve_query_set(&live.query_set, 0..count, &live.resolve_buffer, 0);
         encoder.copy_buffer_to_buffer(&live.resolve_buffer, 0, &live.readback_buffer, 0, size);
     }
 
-    pub(super) fn record_into_certificate(self) -> bool {
-        let Some(live) = self.live else {
-            return false;
-        };
-        let count = self.labels.len() as u32 * 2;
-        if count == 0 {
-            return false;
+    pub(super) fn record_or_fallback(self, passes: &[(&str, u32)]) {
+        if !self.record_into_certificate() {
+            for &(label, draws) in passes {
+                crate::core::certificate::record_pass(label, 0.0, draws);
+            }
         }
+    }
+
+    fn record_into_certificate(self) -> bool {
+        let_or!(Some(live) = self.live => return false);
+        let count = self.labels.len() as u32 * 2;
+        return_if!(count == 0 => false);
         let size = u64::from(count) * std::mem::size_of::<u64>() as u64;
         let slice = live.readback_buffer.slice(0..size);
-        let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).ok();
-        });
+        let receiver = crate::core::gpu::map_read_oneshot(&slice);
         crate::core::gpu::wait_for_device_idle(&live.device);
-        let Some(Ok(())) = pollster::block_on(receiver.receive()) else {
-            return false;
-        };
+        let_or!(Some(Ok(())) = pollster::block_on(receiver.receive()) => return false);
         let data = slice.get_mapped_range();
         let timestamps = bytemuck::cast_slice::<u8, u64>(&data);
         for (index, (label, draw_calls)) in self.labels.iter().enumerate() {
             let begin = timestamps[index * 2];
             let end = timestamps[index * 2 + 1];
-            let gpu_ms = if begin != 0 && end >= begin {
-                (end - begin) as f64 * live.timestamp_period / 1_000_000.0
-            } else {
-                0.0
-            };
+            let gpu_ms = select_value!(begin != 0 && end >= begin =>
+                (end - begin) as f64 * live.timestamp_period / 1_000_000.0; otherwise 0.0);
             crate::core::certificate::record_pass(label, gpu_ms, *draw_calls);
         }
         drop(data);

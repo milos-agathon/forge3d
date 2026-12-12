@@ -1,7 +1,6 @@
 use pyo3::prelude::*;
 use std::path::Path;
 
-#[cfg(feature = "extension-module")]
 use std::sync::{Arc, Mutex};
 
 /// Material set for terrain rendering
@@ -12,9 +11,7 @@ pub struct MaterialSet {
     pub(crate) normal_strength: f32,
     pub(crate) blend_sharpness: f32,
     pub(crate) _texture_paths: Vec<Option<String>>,
-    #[cfg(feature = "extension-module")]
     pub(crate) gpu_cache: Mutex<Option<Arc<super::GpuMaterialSet>>>,
-    #[cfg(feature = "extension-module")]
     pub(crate) physical_gpu_cache: Mutex<Option<Arc<super::GpuMaterialSet>>>,
 }
 
@@ -26,9 +23,7 @@ impl Clone for MaterialSet {
             normal_strength: self.normal_strength,
             blend_sharpness: self.blend_sharpness,
             _texture_paths: self._texture_paths.clone(),
-            #[cfg(feature = "extension-module")]
             gpu_cache: Mutex::new(None),
-            #[cfg(feature = "extension-module")]
             physical_gpu_cache: Mutex::new(None),
         }
     }
@@ -48,9 +43,7 @@ impl MaterialSet {
             normal_strength,
             blend_sharpness,
             _texture_paths: texture_paths,
-            #[cfg(feature = "extension-module")]
             gpu_cache: Mutex::new(None),
-            #[cfg(feature = "extension-module")]
             physical_gpu_cache: Mutex::new(None),
         }
     }
@@ -69,11 +62,10 @@ impl MaterialSet {
     /// constant material. Physical terrain can then use the original f32
     /// reflectance without an sRGB8 texture round trip.
     pub(crate) fn single_untextured_base_color(&self) -> Option<[f32; 3]> {
-        if self.materials.len() != 1
-            || self._texture_paths.len() != 1
-            || self._texture_paths[0].is_some()
-        {
-            return None;
+        return_if! {
+            self.materials.len() != 1
+                || self._texture_paths.len() != 1
+                || self._texture_paths[0].is_some() => None,
         }
 
         let base_color = self.materials[0].base_color;
@@ -85,7 +77,6 @@ impl MaterialSet {
     /// Files may change after the OnceCell has uploaded them. Hash the same
     /// resolved mip chain and sampler used by rendering, including any resize,
     /// rather than describing a different resource by rereading its source.
-    #[cfg(feature = "extension-module")]
     pub(crate) fn anamnesis_bytes(
         &self,
         device: &Arc<wgpu::Device>,
@@ -110,9 +101,5 @@ pub(super) fn resolve_default_texture(file_name: &str) -> Option<String> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("assets/materials"));
     let candidate = asset_root.join(file_name);
-    if Path::new(&candidate).exists() {
-        Some(candidate.to_string_lossy().to_string())
-    } else {
-        None
-    }
+    option_if!(Path::new(&candidate).exists() => candidate.to_string_lossy().to_string())
 }

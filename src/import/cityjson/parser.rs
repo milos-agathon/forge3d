@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use super::geometry::{compute_normals, parse_geometry};
 use super::{BuildingGeom, CityJsonError, CityJsonMeta, CityJsonResult};
 use crate::import::building_materials::material_from_tags;
-use crate::import::osm_buildings::infer_roof_type_from_json;
+use crate::import::osm_buildings::{building_tags, infer_roof_type};
 
 /// Parse a CityJSON file and extract building geometries.
 pub fn parse_cityjson(data: &[u8]) -> CityJsonResult<(Vec<BuildingGeom>, CityJsonMeta)> {
@@ -12,12 +12,11 @@ pub fn parse_cityjson(data: &[u8]) -> CityJsonResult<(Vec<BuildingGeom>, CityJso
         .map_err(|e| CityJsonError::new(format!("JSON parse error: {e}")))?;
 
     let doc_type = root.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if doc_type != "CityJSON" {
-        return Err(CityJsonError::new(
-            "Not a CityJSON file (missing type: CityJSON)",
-        ));
-    }
+    reject_if!(
+        doc_type != "CityJSON" => CityJsonError::new("Not a CityJSON file (missing type: CityJSON)")
+    );
 
+    let (scale, translate) = parse_transform(&root);
     let mut meta = CityJsonMeta {
         version: root
             .get("version")
@@ -25,8 +24,8 @@ pub fn parse_cityjson(data: &[u8]) -> CityJsonResult<(Vec<BuildingGeom>, CityJso
             .unwrap_or("1.0")
             .to_string(),
         crs_epsg: parse_crs(&root),
-        scale: parse_transform(&root).0,
-        translate: parse_transform(&root).1,
+        scale,
+        translate,
         extent: parse_extent(&root),
         skipped_buildings: Vec::new(),
     };
@@ -37,20 +36,19 @@ pub fn parse_cityjson(data: &[u8]) -> CityJsonResult<(Vec<BuildingGeom>, CityJso
 }
 
 fn parse_transform(root: &JsonValue) -> ([f64; 3], [f64; 3]) {
-    let transform = root.get("transform");
-
-    let scale = transform
-        .and_then(|t| t.get("scale"))
-        .and_then(|s| s.as_array())
-        .map(|arr| parse_vec3_or_default(arr))
-        .unwrap_or([1.0, 1.0, 1.0]);
-    let translate = transform
-        .and_then(|t| t.get("translate"))
-        .and_then(|s| s.as_array())
-        .map(|arr| parse_vec3_or_zero(arr))
-        .unwrap_or([0.0, 0.0, 0.0]);
-
-    (scale, translate)
+    let components = |name: &str, fallback| {
+        let values = root
+            .get("transform")
+            .and_then(|t| t.get(name))
+            .and_then(JsonValue::as_array);
+        std::array::from_fn(|i| {
+            values
+                .and_then(|v| v.get(i))
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(fallback)
+        })
+    };
+    (components("scale", 1.0), components("translate", 0.0))
 }
 
 fn parse_crs(root: &JsonValue) -> Option<u32> {
@@ -73,9 +71,7 @@ fn parse_extent(root: &JsonValue) -> Option<[f64; 6]> {
         .and_then(|m| m.get("geographicalExtent"))
         .and_then(|e| e.as_array())
         .and_then(|arr| {
-            if arr.len() < 6 {
-                return None;
-            }
+            return_if!(arr.len() < 6 => None);
             Some([
                 arr[0].as_f64()?,
                 arr[1].as_f64()?,
@@ -98,11 +94,9 @@ fn parse_vertices(root: &JsonValue, meta: &CityJsonMeta) -> CityJsonResult<Vec<[
         let arr = vertex
             .as_array()
             .ok_or_else(|| CityJsonError::new(format!("Vertex {i} is not an array")))?;
-        if arr.len() < 3 {
-            return Err(CityJsonError::new(format!(
-                "Vertex {i} has fewer than 3 components"
-            )));
-        }
+        reject_if!(
+            arr.len() < 3 => CityJsonError::new(format!("Vertex {i} has fewer than 3 components"))
+        );
 
         let x = parse_number(&arr[0], format!("Vertex {i} X is not a number"))?;
         let y = parse_number(&arr[1], format!("Vertex {i} Y is not a number"))?;
@@ -131,22 +125,19 @@ fn parse_city_objects(
     let mut buildings = Vec::new();
     for (id, obj) in objects.iter() {
         let obj_type = obj.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        if !obj_type.starts_with("Building") {
-            continue;
-        }
+        continue_if!(!obj_type.starts_with("Building"));
 
-        if let Some(geoms) = obj.get("geometry").and_then(|g| g.as_array()) {
-            if !geoms.is_empty() && select_best_geometry(geoms).1.is_none() {
+        let_or!(Some(geometries) = obj.get("geometry").and_then(JsonValue::as_array) => continue);
+        let Some((lod, geometry)) = select_best_geometry(geometries) else {
+            apply_if!(!geometries.is_empty() =>
                 meta.skipped_buildings.push(HashMap::from([
                     ("id".to_string(), id.clone()),
                     ("reason".to_string(), "no supported geometry".to_string()),
-                ]));
-                continue;
-            }
-        }
-        if let Some(building) = parse_building(id, obj, vertices)? {
-            buildings.push(building);
-        }
+                ])));
+            continue;
+        };
+        apply_if!(let Some(building) = parse_building(id, obj, lod, geometry, vertices)? =>
+            buildings.push(building));
     }
 
     Ok(buildings)
@@ -155,6 +146,8 @@ fn parse_city_objects(
 fn parse_building(
     id: &str,
     obj: &JsonValue,
+    lod: u8,
+    geometry: &JsonValue,
     vertices: &[[f64; 3]],
 ) -> CityJsonResult<Option<BuildingGeom>> {
     let mut building = BuildingGeom::new(id);
@@ -166,64 +159,17 @@ fn parse_building(
         }
     }
 
-    building.roof_type = infer_roof_type_from_json(obj.get("attributes"));
-    let tags: HashMap<String, String> = building
-        .attributes
-        .iter()
-        .filter_map(|(key, value)| {
-            let val = match value {
-                JsonValue::String(s) => s.clone(),
-                JsonValue::Number(n) => n.to_string(),
-                JsonValue::Bool(b) => b.to_string(),
-                _ => return None,
-            };
-            Some((key.clone(), val))
-        })
-        .collect();
+    let tags = building_tags(obj.get("attributes"));
+    building.roof_type = infer_roof_type(&tags);
     building.material = material_from_tags(&tags);
+    building.lod = lod;
+    parse_geometry(&mut building, geometry, vertices)?;
 
-    let geoms = obj.get("geometry").and_then(|g| g.as_array());
-    let Some(geoms) = geoms else {
-        return Ok(None);
-    };
-    if geoms.is_empty() {
-        return Ok(None);
-    }
-
-    let (best_lod, best_geom) = select_best_geometry(geoms);
-    if let Some(geom) = best_geom {
-        building.lod = best_lod;
-        parse_geometry(&mut building, geom, vertices)?;
-    } else {
-        return Err(CityJsonError::new(format!(
-            "Building {id} has no supported geometry"
-        )));
-    }
-
-    if building.is_empty() {
-        return Ok(None);
-    }
-    if building.normals.is_none() {
-        building.normals = Some(compute_normals(&building.positions, &building.indices));
-    }
+    return_if!(building.is_empty() => Ok(None));
+    apply_if!(building.normals.is_none() =>
+        building.normals = Some(compute_normals(&building.positions, &building.indices)));
 
     Ok(Some(building))
-}
-
-fn parse_vec3_or_default(arr: &[JsonValue]) -> [f64; 3] {
-    [
-        arr.get(0).and_then(|v| v.as_f64()).unwrap_or(1.0),
-        arr.get(1).and_then(|v| v.as_f64()).unwrap_or(1.0),
-        arr.get(2).and_then(|v| v.as_f64()).unwrap_or(1.0),
-    ]
-}
-
-fn parse_vec3_or_zero(arr: &[JsonValue]) -> [f64; 3] {
-    [
-        arr.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0),
-        arr.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0),
-        arr.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0),
-    ]
 }
 
 fn parse_number(value: &JsonValue, message: String) -> CityJsonResult<f64> {
@@ -245,33 +191,25 @@ fn update_height_fields(building: &mut BuildingGeom, key: &str, value: &JsonValu
     }
 }
 
-fn select_best_geometry(geoms: &[JsonValue]) -> (u8, Option<&JsonValue>) {
-    let mut best_geom = None;
-    let mut best_lod = 0u8;
-
-    for geom in geoms {
-        if !matches!(
-            geom.get("type").and_then(|v| v.as_str()),
-            Some("Solid" | "MultiSolid" | "CompositeSolid" | "MultiSurface" | "CompositeSurface")
-        ) {
-            continue;
-        }
-        let lod_str = geom
-            .get("lod")
-            .and_then(|l| l.as_str().or_else(|| l.as_f64().map(|_| "")))
-            .unwrap_or("1");
-        let lod = lod_str
-            .chars()
-            .next()
-            .and_then(|c| c.to_digit(10))
-            .map(|d| d as u8)
-            .unwrap_or(1);
-
-        if lod >= best_lod {
-            best_lod = lod;
-            best_geom = Some(geom);
-        }
-    }
-
-    (best_lod, best_geom)
+fn select_best_geometry(geometries: &[JsonValue]) -> Option<(u8, &JsonValue)> {
+    geometries
+        .iter()
+        .filter(|geometry| {
+            matches!(
+                geometry.get("type").and_then(JsonValue::as_str),
+                Some(
+                    "Solid" | "MultiSolid" | "CompositeSolid" | "MultiSurface" | "CompositeSurface"
+                )
+            )
+        })
+        .map(|geometry| {
+            let lod = geometry
+                .get("lod")
+                .and_then(JsonValue::as_str)
+                .and_then(|s| s.chars().next())
+                .and_then(|c| c.to_digit(10))
+                .unwrap_or(1) as u8;
+            (lod, geometry)
+        })
+        .max_by_key(|(lod, _)| *lod)
 }

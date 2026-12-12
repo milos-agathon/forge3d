@@ -28,10 +28,11 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union, overload
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
 from ._native import get_native_module as _get_native_module
 
 __all__ = [
@@ -113,7 +114,50 @@ def _resolve_cloud_class():
 #: ``scales`` (N, 3 per-axis sigma), ``rotations`` (N, 4 as w, x, y, z),
 #: ``opacities`` (N,), ``sh0`` (N, 3) and ``inverse_covariance`` (N, 6, the
 #: packed upper triangle the intersection kernel consumes).
-GaussianSplatCloud = _resolve_cloud_class()
+if TYPE_CHECKING:
+    # The native class supplies these descriptors in the installed extension.
+    class GaussianSplatCloud:
+        @staticmethod
+        def from_arrays(
+            positions: np.ndarray,
+            scales: np.ndarray,
+            rotations: np.ndarray,
+            opacities: np.ndarray,
+            sh0: np.ndarray,
+            sh_rest: Optional[np.ndarray] = ...,
+        ) -> "GaussianSplatCloud": ...
+        @property
+        def count(self) -> int: ...
+        @property
+        def sh_degree(self) -> int: ...
+        @property
+        def byte_size(self) -> int: ...
+        @property
+        def bounds(self) -> Optional[Tuple[List[float], List[float]]]: ...
+        @property
+        def positions(self) -> np.ndarray: ...
+        @property
+        def scales(self) -> np.ndarray: ...
+        @property
+        def rotations(self) -> np.ndarray: ...
+        @property
+        def opacities(self) -> np.ndarray: ...
+        @property
+        def sh0(self) -> np.ndarray: ...
+        @property
+        def inverse_covariance(self) -> np.ndarray: ...
+        def color(self, index: int, direction: Sequence[float]) -> List[float]: ...
+        def transformed(
+            self,
+            scale: float,
+            rotation: Tuple[float, float, float, float],
+            translation: Tuple[float, float, float],
+        ) -> "GaussianSplatCloud": ...
+        def save(self, path: str) -> None: ...
+        def write_page_store(self, path: str, page_capacity: int = ...) -> Dict[str, int]: ...
+        def __len__(self) -> int: ...
+else:
+    GaussianSplatCloud = _resolve_cloud_class()
 
 
 def load_gaussian_splats(path: PathLike) -> "GaussianSplatCloud":
@@ -331,9 +375,7 @@ def _is_page_store(path: str) -> bool:
 def _as_items(value: Any) -> List[Any]:
     if value is None:
         return []
-    if isinstance(value, (list, tuple)):
-        return list(value)
-    return [value]
+    return list(value) if isinstance(value, (list, tuple)) else [value]
 
 
 def _resolve_splats(splats: Any) -> Tuple[Optional[Any], List[str]]:
@@ -490,16 +532,14 @@ def _point_array_kwargs(
     take the same in-memory cloud, so the contract is checked once, here.
     """
     if point_positions is None:
-        if point_colors is not None:
-            raise ValueError("point_colors was given without point_positions")
+        _reject_if(point_colors is not None, "point_colors was given without point_positions")
         return {}
     pos = np.asarray(point_positions, dtype=np.float32)
     if pos.ndim != 2 or pos.shape[1] != 3 or pos.shape[0] < 1:
         raise ValueError(
             f"point_positions must be (N, 3) with N >= 1, got shape {pos.shape}"
         )
-    if not np.isfinite(pos).all():
-        raise ValueError("point_positions must be finite world coordinates")
+    _reject_if(not np.isfinite(pos).all(), "point_positions must be finite world coordinates")
     out: Dict[str, Any] = {"point_positions": pos}
     if point_colors is not None:
         col = np.asarray(point_colors)
@@ -522,8 +562,7 @@ def _env_kwargs(
 ) -> Dict[str, Any]:
     """Validate the HDRI environment arguments into native-call kwargs."""
     if env_map is None:
-        if env_rotation_deg:
-            raise ValueError("env_rotation_deg was given without env_map")
+        _reject_if(env_rotation_deg, "env_rotation_deg was given without env_map")
         return {}
     path = os.fspath(env_map)
     ext = os.path.splitext(path)[1].lower()
@@ -532,6 +571,148 @@ def _env_kwargs(
     if not os.path.isfile(path):
         raise FileNotFoundError(f"env_map not found: {path}")
     return {"env_map": path, "env_rotation_deg": float(env_rotation_deg)}
+
+
+def _validate_fused_dimensions(samples: int, width: int, height: int) -> None:
+    if samples < 1:
+        raise ValueError(f"samples must be >= 1, got {samples}")
+    if width < 1 or height < 1:
+        raise ValueError(f"width and height must be >= 1, got {width}x{height}")
+
+
+def _fused_sampling(samples: int, samples_per_frame: Optional[int]) -> Tuple[int, int]:
+    spp = min(int(samples), 4) if samples_per_frame is None else int(samples_per_frame)
+    if not 1 <= spp <= 64:
+        raise ValueError(f"samples_per_frame must be in 1..=64, got {spp}")
+    return spp, int(math.ceil(samples / spp))
+
+
+def _fused_tile_kwargs(tile: Optional[Tuple[int, int]], width: int, height: int) -> Dict[str, int]:
+    if tile is None:
+        return {}
+    tw, th = (int(v) for v in tile)
+    if not (1 <= tw <= width and 1 <= th <= height):
+        raise ValueError(f"tile {tw}x{th} must be at least 1x1 and fit the {width}x{height} image")
+    return dict(tile_width=tw, tile_height=th)
+
+
+def _fused_native_options(options: Mapping[str, Any]) -> Dict[str, Any]:
+    """Normalize the scalar options shared by the two fused render entry points."""
+    return {
+        "sky_turbidity": float(options["sky_turbidity"]),
+        "sky_ground_albedo": float(options["sky_ground_albedo"]),
+        "sky_intensity": float(options["sky_intensity"]),
+        "kappa": float(options["kappa"]),
+        "lidar_radius": float(options["lidar_radius"]),
+        "lidar_opacity": float(options["lidar_opacity"]),
+        "ibl_occlusion_distance": float(options["ibl_occlusion_distance"]),
+        "sun_angular_radius_deg": float(options["sun_angular_radius_deg"]),
+        "splat_self_bias_sigmas": float(options["splat_self_bias_sigmas"]),
+        "lidar_self_bias_radii": float(options["lidar_self_bias_radii"]),
+        "terrain_smooth_normals": bool(options["terrain_smooth_normals"]),
+        "lidar_surfels": bool(options["lidar_surfels"]),
+        "brdf": str(options["brdf"]),
+        "roughness": float(options["roughness"]),
+        "metallic": float(options["metallic"]),
+        "fog_density": float(options["fog_density"]),
+        "fog_height_falloff": float(options["fog_height_falloff"]),
+        "page_capacity": int(options["page_capacity"]),
+        "splat_page_size": None if options["splat_page_size"] is None else int(options["splat_page_size"]),
+        "splat_slots": int(options["splat_slots"]),
+        "point_slots": int(options["point_slots"]),
+        "policy": str(options["policy"]),
+        "aovs": bool(options["return_aovs"]),
+        "certificate": _certificate_arg(options["certificate"]),
+        "cache": None,
+    }
+
+
+SplatsInput = Union[GaussianSplatCloud, PathLike, Sequence[Union[GaussianSplatCloud, PathLike]], None]
+PointCloudInput = Union[
+    PathLike,
+    FusedPointCloud,
+    Mapping[str, Any],
+    Sequence[Union[PathLike, FusedPointCloud, Mapping[str, Any]]],
+    None,
+]
+TerrainInput = Union[np.ndarray, FusedTerrain, Mapping[str, Any], None]
+CameraInput = Union[FusedCamera, Mapping[str, Any]]
+
+
+if TYPE_CHECKING:
+    from typing import TypedDict
+    from typing_extensions import Unpack
+
+    class _FusedReferenceOptions(TypedDict, total=False):
+        splats: SplatsInput
+        pointcloud: PointCloudInput
+        terrain: TerrainInput
+        samples: int
+        width: int
+        height: int
+        kappa: float
+        lidar_radius: float
+        lidar_opacity: float
+        lidar_surfels: bool
+        page_capacity: int
+        splat_page_size: Optional[int]
+        certificate: Union[bool, PathLike]
+        cache: Optional[str]
+
+
+    class _FusedRenderOptions(_FusedReferenceOptions, total=False):
+        point_positions: Optional[np.ndarray]
+        point_colors: Optional[np.ndarray]
+        samples_per_frame: Optional[int]
+        sky_turbidity: float
+        sky_ground_albedo: float
+        sky_intensity: float
+        env_map: Optional[PathLike]
+        env_rotation_deg: float
+        ibl_occlusion_distance: float
+        sun_angular_radius_deg: float
+        splat_self_bias_sigmas: float
+        lidar_self_bias_radii: float
+        terrain_smooth_normals: bool
+        tile: Optional[Tuple[int, int]]
+        brdf: str
+        roughness: float
+        metallic: float
+        fog_density: float
+        fog_height_falloff: float
+        splat_slots: int
+        point_slots: int
+        policy: Literal['exact', 'progressive']
+
+
+@overload
+def render_fused(
+    *,
+    camera: CameraInput,
+    seed: int = ...,
+    exposure: float = ...,
+    sun_azimuth_deg: float = ...,
+    sun_elevation_deg: float = ...,
+    sun_intensity: float = ...,
+    sun_color: Tuple[float, float, float] = ...,
+    return_aovs: Literal[False] = ...,
+    **options: Unpack[_FusedRenderOptions],
+) -> np.ndarray: ...
+
+
+@overload
+def render_fused(
+    *,
+    camera: CameraInput,
+    seed: int = ...,
+    exposure: float = ...,
+    sun_azimuth_deg: float = ...,
+    sun_elevation_deg: float = ...,
+    sun_intensity: float = ...,
+    sun_color: Tuple[float, float, float] = ...,
+    return_aovs: Literal[True],
+    **options: Unpack[_FusedRenderOptions],
+) -> FusedRenderResult: ...
 
 
 def render_fused(
@@ -676,28 +857,15 @@ def render_fused(
     from ._cache_policy import report_cache_bypass
     report_cache_bypass(cache, "splat.render_fused")
     native = _native("render_fused")
-    if samples < 1:
-        raise ValueError(f"samples must be >= 1, got {samples}")
-    if width < 1 or height < 1:
-        raise ValueError(f"width and height must be >= 1, got {width}x{height}")
+    _validate_fused_dimensions(samples, width, height)
     cam = _resolve_camera(camera)
     env_kwargs = _env_kwargs(env_map, env_rotation_deg)
     arrays_kwargs: Dict[str, Any] = _point_array_kwargs(point_positions, point_colors)
     scene, resolved_terrain = _scene_kwargs(
         splats, pointcloud, terrain, has_points=point_positions is not None
     )
-    spp = min(int(samples), 4) if samples_per_frame is None else int(samples_per_frame)
-    if not 1 <= spp <= 64:
-        raise ValueError(f"samples_per_frame must be in 1..=64, got {spp}")
-    frames = int(math.ceil(samples / spp))
-    tile_kwargs: Dict[str, int] = {}
-    if tile is not None:
-        tw, th = (int(v) for v in tile)
-        if not (1 <= tw <= width and 1 <= th <= height):
-            raise ValueError(
-                f"tile {tw}x{th} must be at least 1x1 and fit the {width}x{height} image"
-            )
-        tile_kwargs = dict(tile_width=tw, tile_height=th)
+    spp, frames = _fused_sampling(samples, samples_per_frame)
+    tile_kwargs = _fused_tile_kwargs(tile, width, height)
     out = native(
         cam_origin=cam.origin,
         cam_look_at=cam.look_at,
@@ -716,31 +884,7 @@ def render_fused(
         sun_elevation_deg=float(sun_elevation_deg),
         sun_intensity=float(sun_intensity),
         sun_color=tuple(float(v) for v in sun_color),
-        sky_turbidity=float(sky_turbidity),
-        sky_ground_albedo=float(sky_ground_albedo),
-        sky_intensity=float(sky_intensity),
-        kappa=float(kappa),
-        lidar_radius=float(lidar_radius),
-        lidar_opacity=float(lidar_opacity),
-        ibl_occlusion_distance=float(ibl_occlusion_distance),
-        sun_angular_radius_deg=float(sun_angular_radius_deg),
-        splat_self_bias_sigmas=float(splat_self_bias_sigmas),
-        lidar_self_bias_radii=float(lidar_self_bias_radii),
-        terrain_smooth_normals=bool(terrain_smooth_normals),
-        lidar_surfels=bool(lidar_surfels),
-        brdf=str(brdf),
-        roughness=float(roughness),
-        metallic=float(metallic),
-        fog_density=float(fog_density),
-        fog_height_falloff=float(fog_height_falloff),
-        page_capacity=int(page_capacity),
-        splat_page_size=None if splat_page_size is None else int(splat_page_size),
-        splat_slots=int(splat_slots),
-        point_slots=int(point_slots),
-        policy=str(policy),
-        aovs=bool(return_aovs),
-        certificate=_certificate_arg(certificate),
-        cache=None,
+        **_fused_native_options(locals()),
         **tile_kwargs,
         **arrays_kwargs,
         **env_kwargs,
@@ -790,11 +934,11 @@ class FusedView:
 
 def render_fused_sequence(
     *,
-    splats: Any = None,
-    pointcloud: Any = None,
-    point_positions: Any = None,
-    point_colors: Any = None,
-    terrain: Any = None,
+    splats: SplatsInput = None,
+    pointcloud: PointCloudInput = None,
+    point_positions: Optional[np.ndarray] = None,
+    point_colors: Optional[np.ndarray] = None,
+    terrain: TerrainInput = None,
     views: Sequence[FusedView],
     samples: int = 64,
     samples_per_frame: Optional[int] = None,
@@ -824,7 +968,7 @@ def render_fused_sequence(
     splat_page_size: Optional[int] = None,
     splat_slots: int = 96,
     point_slots: int = 96,
-    policy: str = "exact",
+    policy: Literal['exact', 'progressive'] = "exact",
     return_aovs: bool = False,
     certificate: "bool | str | os.PathLike[str]" = False,
     cache: Optional[str] = None,
@@ -846,13 +990,9 @@ def render_fused_sequence(
     from ._cache_policy import report_cache_bypass
     report_cache_bypass(cache, "splat.render_fused_sequence")
     native = _native("render_fused_sequence")
-    if samples < 1:
-        raise ValueError(f"samples must be >= 1, got {samples}")
-    if width < 1 or height < 1:
-        raise ValueError(f"width and height must be >= 1, got {width}x{height}")
+    _validate_fused_dimensions(samples, width, height)
     views = list(views)
-    if not views:
-        raise ValueError("render_fused_sequence needs at least one view")
+    _reject_if(not views, "render_fused_sequence needs at least one view")
     native_views = []
     for index, view in enumerate(views):
         if not isinstance(view, FusedView):
@@ -877,18 +1017,8 @@ def render_fused_sequence(
     )
     env_kwargs = _env_kwargs(env_map, env_rotation_deg)
     arrays_kwargs: Dict[str, Any] = _point_array_kwargs(point_positions, point_colors)
-    spp = min(int(samples), 4) if samples_per_frame is None else int(samples_per_frame)
-    if not 1 <= spp <= 64:
-        raise ValueError(f"samples_per_frame must be in 1..=64, got {spp}")
-    frames = int(math.ceil(samples / spp))
-    tile_kwargs: Dict[str, int] = {}
-    if tile is not None:
-        tw, th = (int(v) for v in tile)
-        if not (1 <= tw <= width and 1 <= th <= height):
-            raise ValueError(
-                f"tile {tw}x{th} must be at least 1x1 and fit the {width}x{height} image"
-            )
-        tile_kwargs = dict(tile_width=tw, tile_height=th)
+    spp, frames = _fused_sampling(samples, samples_per_frame)
+    tile_kwargs = _fused_tile_kwargs(tile, width, height)
     outs = native(
         views=native_views,
         width=int(width),
@@ -898,31 +1028,7 @@ def render_fused_sequence(
         terrain_albedo=(
             resolved_terrain.albedo if resolved_terrain is not None else (0.5, 0.5, 0.5)
         ),
-        sky_turbidity=float(sky_turbidity),
-        sky_ground_albedo=float(sky_ground_albedo),
-        sky_intensity=float(sky_intensity),
-        kappa=float(kappa),
-        lidar_radius=float(lidar_radius),
-        lidar_opacity=float(lidar_opacity),
-        ibl_occlusion_distance=float(ibl_occlusion_distance),
-        sun_angular_radius_deg=float(sun_angular_radius_deg),
-        splat_self_bias_sigmas=float(splat_self_bias_sigmas),
-        lidar_self_bias_radii=float(lidar_self_bias_radii),
-        terrain_smooth_normals=bool(terrain_smooth_normals),
-        lidar_surfels=bool(lidar_surfels),
-        brdf=str(brdf),
-        roughness=float(roughness),
-        metallic=float(metallic),
-        fog_density=float(fog_density),
-        fog_height_falloff=float(fog_height_falloff),
-        page_capacity=int(page_capacity),
-        splat_page_size=None if splat_page_size is None else int(splat_page_size),
-        splat_slots=int(splat_slots),
-        point_slots=int(point_slots),
-        policy=str(policy),
-        aovs=bool(return_aovs),
-        certificate=_certificate_arg(certificate),
-        cache=None,
+        **_fused_native_options(locals()),
         **tile_kwargs,
         **arrays_kwargs,
         **env_kwargs,
@@ -933,10 +1039,10 @@ def render_fused_sequence(
 
 def render_fused_reference(
     *,
-    splats: Any = None,
-    pointcloud: Any = None,
-    terrain: Any = None,
-    camera: Any,
+    splats: SplatsInput = None,
+    pointcloud: PointCloudInput = None,
+    terrain: TerrainInput = None,
+    camera: CameraInput,
     region: Tuple[Sequence[float], Sequence[float]],
     samples: int = 64,
     width: int = 512,
@@ -1025,6 +1131,4 @@ def shadow_iou(fused: np.ndarray, reference: np.ndarray, valid: Optional[np.ndar
     if valid.shape != fused.shape:
         raise ValueError(f"valid mask shape {valid.shape} does not match {fused.shape}")
     union = int(np.count_nonzero((fused | reference) & valid))
-    if union == 0:
-        return 0.0
-    return int(np.count_nonzero(fused & reference & valid)) / union
+    return 0.0 if union == 0 else int(np.count_nonzero(fused & reference & valid)) / union

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from io import BytesIO as _BytesIO
 from pathlib import Path
 from typing import List, Optional, Tuple, Dict, Any
 from typing import Protocol as _Protocol
@@ -71,11 +72,7 @@ class OctreeBounds:
     max: Tuple[float, float, float]
 
     def center(self) -> Tuple[float, float, float]:
-        return (
-            (self.min[0] + self.max[0]) / 2,
-            (self.min[1] + self.max[1]) / 2,
-            (self.min[2] + self.max[2]) / 2,
-        )
+        return _octree.midpoint(self.min, self.max)
 
     def size(self) -> Tuple[float, float, float]:
         return (
@@ -122,6 +119,60 @@ class PointData:
         return len(self.positions)
 
 
+def _las_version(stream, format_name: str) -> tuple[int, int]:
+    if stream.read(4) != b"LASF":
+        raise ValueError(f"Not a valid {format_name} file")
+    stream.seek(24)
+    return int.from_bytes(stream.read(1), "little"), int.from_bytes(stream.read(1), "little")
+
+
+def _las_doubles(stream, count: int) -> list:
+    return [np.frombuffer(stream.read(8), dtype=np.float64)[0] for _ in range(count)]
+
+
+def _native_point_reader(symbol: str, caller: str):
+    from ._native import get_native_module
+
+    native = get_native_module()
+    if native is None:
+        raise RuntimeError(f"{caller} requires the compiled native extension")
+    reader = getattr(native, symbol, None)
+    if reader is None:
+        raise RuntimeError(f"native {symbol} is unavailable")
+    return reader
+
+
+def _las_point_header(stream, version: tuple[int, int], *, include_point_offset: bool) -> dict:
+    stream.seek(94)
+    header_size = int.from_bytes(stream.read(2), "little")
+    if include_point_offset:
+        stream.seek(96)
+        point_data_offset = int.from_bytes(stream.read(4), "little")
+
+    stream.seek(104)
+    point_format = int.from_bytes(stream.read(1), "little")
+    record_length = int.from_bytes(stream.read(2), "little")
+    stream.seek(107)
+    count = int.from_bytes(stream.read(4), "little")
+    major, minor = version
+    if major >= 1 and minor >= 4 and header_size >= 375:
+        stream.seek(247)
+        count = int.from_bytes(stream.read(8), "little")
+
+    header = {"point_count": count, "point_format": point_format, "point_record_length": record_length}
+    if include_point_offset:
+        header["point_data_offset"] = point_data_offset
+    stream.seek(131)
+    header["scale"] = _las_doubles(stream, 3)
+    header["offset"] = _las_doubles(stream, 3)
+    stream.seek(179)
+    # LAS stores the maximum followed by the minimum for each axis.
+    bounds = _las_doubles(stream, 6)
+    header["min_bounds"] = bounds[1::2]
+    header["max_bounds"] = bounds[::2]
+    return header
+
+
 class LazDataset:
     """Simple LAZ/LAS dataset handle (non-hierarchical)."""
 
@@ -134,79 +185,15 @@ class LazDataset:
     def _load(self):
         """Load LAS header."""
         with open(self.path, "rb") as f:
-            magic = f.read(4)
-            if magic != b"LASF":
-                raise ValueError("Not a valid LAS file")
-
-            # Version: bytes 24-25
-            f.seek(24)
-            version_major = int.from_bytes(f.read(1), "little")
-            version_minor = int.from_bytes(f.read(1), "little")
-            self._version = f"{version_major}.{version_minor}"
-
-            # Header size at offset 94
-            f.seek(94)
-            header_size = int.from_bytes(f.read(2), "little")
-
-            # Point data offset at offset 96
-            f.seek(96)
-            point_data_offset = int.from_bytes(f.read(4), "little")
-
-            # Point format at offset 104
-            f.seek(104)
-            point_format = int.from_bytes(f.read(1), "little")
-            point_record_length = int.from_bytes(f.read(2), "little")
-
-            # Legacy point count at offset 107 (LAS 1.0-1.3)
-            f.seek(107)
-            legacy_point_count = int.from_bytes(f.read(4), "little")
-
-            # For LAS 1.4, use 8-byte count at offset 247
-            if version_major >= 1 and version_minor >= 4 and header_size >= 375:
-                f.seek(247)
-                point_count = int.from_bytes(f.read(8), "little")
-            else:
-                point_count = legacy_point_count
-
-            # Scale factors at offset 131
-            f.seek(131)
-            scale = [
-                np.frombuffer(f.read(8), dtype=np.float64)[0],
-                np.frombuffer(f.read(8), dtype=np.float64)[0],
-                np.frombuffer(f.read(8), dtype=np.float64)[0],
-            ]
-
-            # Offsets at offset 155
-            offset = [
-                np.frombuffer(f.read(8), dtype=np.float64)[0],
-                np.frombuffer(f.read(8), dtype=np.float64)[0],
-                np.frombuffer(f.read(8), dtype=np.float64)[0],
-            ]
-
-            # Bounds: max_x, min_x, max_y, min_y, max_z, min_z at offset 179
-            f.seek(179)
-            max_x = np.frombuffer(f.read(8), dtype=np.float64)[0]
-            min_x = np.frombuffer(f.read(8), dtype=np.float64)[0]
-            max_y = np.frombuffer(f.read(8), dtype=np.float64)[0]
-            min_y = np.frombuffer(f.read(8), dtype=np.float64)[0]
-            max_z = np.frombuffer(f.read(8), dtype=np.float64)[0]
-            min_z = np.frombuffer(f.read(8), dtype=np.float64)[0]
-
+            version = _las_version(f, "LAS")
+            self._version = f"{version[0]}.{version[1]}"
             self._header = {
                 "version": self._version,
-                "point_count": point_count,
-                "point_format": point_format,
-                "point_record_length": point_record_length,
-                "point_data_offset": point_data_offset,
-                "scale": scale,
-                "offset": offset,
-                "min_bounds": [min_x, min_y, min_z],
-                "max_bounds": [max_x, max_y, max_z],
+                **_las_point_header(f, version, include_point_offset=True),
             }
-
             self._root_bounds = OctreeBounds(
-                min=(min_x, min_y, min_z),
-                max=(max_x, max_y, max_z),
+                min=tuple(self._header["min_bounds"]),
+                max=tuple(self._header["max_bounds"]),
             )
 
     @property
@@ -243,7 +230,31 @@ class LazDataset:
         return []  # No hierarchy
 
 
-class CopcDataset:
+class _IndexedDataset:
+    _root_bounds: Optional[OctreeBounds]
+    _hierarchy: Dict[str, Any]
+
+    @property
+    def node_count(self) -> int:
+        return len(self._hierarchy)
+
+    @property
+    def bounds(self) -> Optional[OctreeBounds]:
+        return self._root_bounds
+
+    def children(self, key: OctreeKey) -> List[OctreeNode]:
+        """Get child nodes."""
+        return _octree.child_nodes(key, self._hierarchy, self._node_for_key)
+
+    def _bounds_for_key(self, key: OctreeKey) -> OctreeBounds:
+        """Compute bounds for a key."""
+        return _octree.bounds_for_key(self._root_bounds, key)
+
+    def _node_for_key(self, key: OctreeKey) -> OctreeNode:
+        raise NotImplementedError
+
+
+class CopcDataset(_IndexedDataset):
     """COPC dataset handle."""
 
     def __init__(self, path: Path):
@@ -258,64 +269,8 @@ class CopcDataset:
     def _load(self):
         """Load COPC header and hierarchy."""
         with open(self.path, "rb") as f:
-            magic = f.read(4)
-            if magic != b"LASF":
-                raise ValueError("Not a valid LAS/COPC file")
-
-            # Version
-            f.seek(24)
-            version_major = int.from_bytes(f.read(1), "little")
-            version_minor = int.from_bytes(f.read(1), "little")
-
-            # Header size
-            f.seek(94)
-            header_size = int.from_bytes(f.read(2), "little")
-
-            f.seek(104)
-            point_format = int.from_bytes(f.read(1), "little")
-            point_record_length = int.from_bytes(f.read(2), "little")
-
-            # Legacy point count (LAS 1.0-1.3)
-            f.seek(107)
-            legacy_point_count = int.from_bytes(f.read(4), "little")
-
-            # For LAS 1.4+, use 8-byte count
-            if version_major >= 1 and version_minor >= 4 and header_size >= 375:
-                f.seek(247)
-                point_count = int.from_bytes(f.read(8), "little")
-            else:
-                point_count = legacy_point_count
-
-            f.seek(131)
-            scale = [
-                np.frombuffer(f.read(8), dtype=np.float64)[0],
-                np.frombuffer(f.read(8), dtype=np.float64)[0],
-                np.frombuffer(f.read(8), dtype=np.float64)[0],
-            ]
-
-            offset = [
-                np.frombuffer(f.read(8), dtype=np.float64)[0],
-                np.frombuffer(f.read(8), dtype=np.float64)[0],
-                np.frombuffer(f.read(8), dtype=np.float64)[0],
-            ]
-
-            f.seek(179)
-            max_x = np.frombuffer(f.read(8), dtype=np.float64)[0]
-            min_x = np.frombuffer(f.read(8), dtype=np.float64)[0]
-            max_y = np.frombuffer(f.read(8), dtype=np.float64)[0]
-            min_y = np.frombuffer(f.read(8), dtype=np.float64)[0]
-            max_z = np.frombuffer(f.read(8), dtype=np.float64)[0]
-            min_z = np.frombuffer(f.read(8), dtype=np.float64)[0]
-
-            self._header = {
-                "point_count": point_count,
-                "point_format": point_format,
-                "point_record_length": point_record_length,
-                "scale": scale,
-                "offset": offset,
-                "min_bounds": [min_x, min_y, min_z],
-                "max_bounds": [max_x, max_y, max_z],
-            }
+            version = _las_version(f, "LAS/COPC")
+            self._header = _las_point_header(f, version, include_point_offset=False)
 
             # Read COPC VLR
             f.seek(375)
@@ -327,24 +282,21 @@ class CopcDataset:
                 content_size = int.from_bytes(vlr_header[20:22], "little")
                 content = f.read(content_size)
 
-                center = [
-                    np.frombuffer(content[0:8], dtype=np.float64)[0],
-                    np.frombuffer(content[8:16], dtype=np.float64)[0],
-                    np.frombuffer(content[16:24], dtype=np.float64)[0],
-                ]
-                halfsize = np.frombuffer(content[24:32], dtype=np.float64)[0]
+                values = _BytesIO(content)
+                center = _las_doubles(values, 3)
+                halfsize, spacing = _las_doubles(values, 2)
 
                 self._info = {
                     "center": center,
                     "halfsize": halfsize,
-                    "spacing": np.frombuffer(content[32:40], dtype=np.float64)[0],
+                    "spacing": spacing,
                     "root_hier_offset": int.from_bytes(content[40:48], "little"),
                     "root_hier_size": int.from_bytes(content[48:56], "little"),
                 }
 
                 self._root_bounds = OctreeBounds(
-                    min=(center[0] - halfsize, center[1] - halfsize, center[2] - halfsize),
-                    max=(center[0] + halfsize, center[1] + halfsize, center[2] + halfsize),
+                    min=tuple(value - halfsize for value in center),
+                    max=tuple(value + halfsize for value in center),
                 )
 
                 self._load_hierarchy_pages(f)
@@ -387,14 +339,6 @@ class CopcDataset:
     def total_points(self) -> int:
         return self._header.get("point_count", 0)
 
-    @property
-    def node_count(self) -> int:
-        return len(self._hierarchy)
-
-    @property
-    def bounds(self) -> Optional[OctreeBounds]:
-        return self._root_bounds
-
     def root_node(self) -> OctreeNode:
         """Get root node."""
         key = OctreeKey.root()
@@ -403,10 +347,6 @@ class CopcDataset:
         bounds = self._root_bounds or OctreeBounds((0, 0, 0), (1, 1, 1))
         spacing = self._info.get("spacing", 1.0)
         return OctreeNode(key=key, bounds=bounds, point_count=point_count, spacing=spacing)
-
-    def children(self, key: OctreeKey) -> List[OctreeNode]:
-        """Get child nodes."""
-        return _octree.child_nodes(key, self._hierarchy, self._node_for_key)
 
     def _node_for_key(self, key: OctreeKey) -> OctreeNode:
         entry = self._hierarchy[str(key)]
@@ -417,21 +357,9 @@ class CopcDataset:
             spacing=self._info.get("spacing", 1.0) / (2 ** key.depth),
         )
 
-    def _bounds_for_key(self, key: OctreeKey) -> OctreeBounds:
-        """Compute bounds for a key."""
-        return _octree.bounds_for_key(self._root_bounds, key)
-
     def read_points(self, key: OctreeKey | None = None, budget: int | None = None) -> PointData:
         """Read decoded points for a COPC node through the native decoder."""
-        from ._native import get_native_module
-
-        native = get_native_module()
-        if native is None:
-            raise RuntimeError("CopcDataset.read_points requires the compiled native extension")
-        fn = getattr(native, "copc_read_node_points", None)
-        if fn is None:
-            raise RuntimeError("native copc_read_node_points is unavailable")
-
+        fn = _native_point_reader("copc_read_node_points", "CopcDataset.read_points")
         node_key = key or OctreeKey.root()
         result = fn(
             str(self.path),
@@ -453,7 +381,7 @@ class CopcDataset:
         )
 
 
-class EptDataset:
+class EptDataset(_IndexedDataset):
     """EPT dataset handle."""
 
     def __init__(self, path: Path):
@@ -499,14 +427,6 @@ class EptDataset:
     def total_points(self) -> int:
         return self._info.get("points", 0)
 
-    @property
-    def node_count(self) -> int:
-        return len(self._hierarchy)
-
-    @property
-    def bounds(self) -> Optional[OctreeBounds]:
-        return self._root_bounds
-
     def root_node(self) -> OctreeNode:
         """Get root node."""
         key = OctreeKey.root()
@@ -515,10 +435,6 @@ class EptDataset:
         span = self._info.get("span", 128)
         spacing = bounds.size()[0] / span
         return OctreeNode(key=key, bounds=bounds, point_count=point_count, spacing=spacing)
-
-    def children(self, key: OctreeKey) -> List[OctreeNode]:
-        """Get child nodes."""
-        return _octree.child_nodes(key, self._hierarchy, self._node_for_key)
 
     def _node_for_key(self, key: OctreeKey) -> OctreeNode:
         bounds = self._bounds_for_key(key)
@@ -529,10 +445,6 @@ class EptDataset:
             spacing=bounds.size()[0] / self._info.get("span", 128),
         )
 
-    def _bounds_for_key(self, key: OctreeKey) -> OctreeBounds:
-        """Compute bounds for a key."""
-        return _octree.bounds_for_key(self._root_bounds, key)
-
 
 def open_laz(path: str | Path) -> LazDataset:
     """Open a LAZ/LAS file (non-hierarchical)."""
@@ -541,15 +453,7 @@ def open_laz(path: str | Path) -> LazDataset:
 
 def read_laz_point_attributes(path: str | Path, sample_count: int = 3) -> Dict[str, Any]:
     """Read native LAS/LAZ sample attributes including intensity and classification."""
-    from ._native import get_native_module
-
-    native = get_native_module()
-    if native is None:
-        raise RuntimeError("read_laz_point_attributes requires the compiled native extension")
-    fn = getattr(native, "read_laz_point_attributes", None)
-    if fn is None:
-        raise RuntimeError("native read_laz_point_attributes is unavailable")
-
+    fn = _native_point_reader("read_laz_point_attributes", "read_laz_point_attributes")
     result = dict(fn(str(path), int(sample_count)))
     result["coords"] = np.asarray(result["coords"], dtype=np.float64).reshape((-1, 3))
     result["intensities"] = np.asarray(result["intensities"], dtype=np.uint16)
@@ -586,13 +490,7 @@ def open_pointcloud(path: str | Path) -> LazDataset | CopcDataset | EptDataset:
     
     if name == "ept.json":
         return open_ept(path)
-    elif name.endswith(".copc.laz"):
-        return open_copc(path)
-    elif name.endswith(".laz") or name.endswith(".las"):
-        return open_laz(path)
-    else:
-        # Try to auto-detect
-        return open_laz(path)
+    return open_copc(path) if name.endswith(".copc.laz") else open_laz(path)
 
 
 @dataclass
@@ -683,11 +581,7 @@ class PointCloudRenderer:
         bounds: OctreeBounds,
         camera_pos: Tuple[float, float, float],
     ) -> float:
-        center = bounds.center()
-        dx = center[0] - camera_pos[0]
-        dy = center[1] - camera_pos[1]
-        dz = center[2] - camera_pos[2]
-        distance = np.sqrt(dx*dx + dy*dy + dz*dz)
+        distance = _distance_to_center(bounds, camera_pos)
         radius = bounds.radius()
 
         if distance < radius:
@@ -700,12 +594,16 @@ class PointCloudRenderer:
         bounds: OctreeBounds,
         camera_pos: Tuple[float, float, float],
     ) -> float:
-        center = bounds.center()
-        dx = center[0] - camera_pos[0]
-        dy = center[1] - camera_pos[1]
-        dz = center[2] - camera_pos[2]
-        distance = max(np.sqrt(dx*dx + dy*dy + dz*dz), 0.001)
+        distance = max(_distance_to_center(bounds, camera_pos), 0.001)
         radius = bounds.radius()
 
         sse_factor = self.viewport_height / (2.0 * np.tan(self.fov_y / 2.0))
         return (radius / distance) * sse_factor
+
+
+def _distance_to_center(bounds: OctreeBounds, position: Tuple[float, float, float]) -> float:
+    center = bounds.center()
+    dx = center[0] - position[0]
+    dy = center[1] - position[1]
+    dz = center[2] - position[2]
+    return np.sqrt(dx * dx + dy * dy + dz * dz)

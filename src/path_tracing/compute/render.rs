@@ -1,3 +1,4 @@
+use crate::core::error::OrError as _;
 use super::*;
 
 impl PathTracerGPU {
@@ -36,13 +37,9 @@ impl PathTracerGPU {
             AovKind::Emission,
             AovKind::Visibility,
         ] {
-            if (aov_mask & (1u32 << kind.binding_index())) == 0 {
-                continue;
-            }
-            let texture = resources
-                .aov_frames
-                .get_texture(kind)
-                .ok_or_else(|| RenderError::Readback("Missing AOV texture".into()))?;
+            continue_if!((aov_mask & (1u32 << kind.binding_index())) == 0);
+            let texture = resources.aov_frames.get_texture(kind)
+                .or_message(RenderError::Readback, "Missing AOV texture")?;
             out.insert(kind, readback::read_aov(kind, texture, width, height)?);
         }
 

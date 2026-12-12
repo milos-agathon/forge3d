@@ -2,9 +2,7 @@
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use super::cog_reader::CogHeightReader;
 
@@ -49,9 +47,7 @@ impl PyCogDataset {
                 .thread_name("forge3d-cog-io")
                 .enable_all()
                 .build()
-                .map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to create tokio runtime: {}", e))
-                })?,
+                .map_err(crate::core::error::runtime_context("Failed to create tokio runtime"))?,
         );
         let reader_runtime = runtime.clone();
         let reader = runtime
@@ -124,19 +120,16 @@ impl PyCogDataset {
         let tile_height = ifd.tile_height as usize;
 
         let expected_len = tile_width * tile_height;
-        if heights.len() != expected_len {
-            return Err(PyRuntimeError::new_err(format!(
+        reject_if!(heights.len() != expected_len =>
+            PyRuntimeError::new_err(format!(
                 "Unexpected tile size: got {}, expected {}",
                 heights.len(),
                 expected_len
             )));
-        }
 
         let arr =
             numpy::PyArray2::from_vec2_bound(py, &vec_to_2d(&heights, tile_height, tile_width))
-                .map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to create numpy array: {}", e))
-                })?;
+                .map_err(crate::core::error::runtime_context("Failed to create numpy array"))?;
 
         Ok(arr)
     }
@@ -195,53 +188,38 @@ impl PyCogDataset {
             .map_err(|error| {
                 PyRuntimeError::new_err(format!("Failed to read COG coverage window: {error:?}"))
             })?;
-        let rows = covered
-            .coverage
-            .chunks_exact(width as usize)
-            .map(|row| row.to_vec())
-            .collect::<Vec<_>>();
-        numpy::PyArray2::from_vec2_bound(py, &rows)
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        let rows =
+            crate::util::map_vec(covered.coverage.chunks_exact(width as usize), |row| row.to_vec());
+        numpy::PyArray2::from_vec2_bound(py, &rows).map_err(crate::core::error::runtime_error)
     }
 
     /// Get cache statistics.
     pub fn stats(&self) -> HashMap<String, f64> {
         let stats = self.reader.cache_stats();
         let mut map = HashMap::new();
-        map.insert("cache_hits".to_string(), stats.hits as f64);
-        map.insert("cache_misses".to_string(), stats.misses as f64);
-        map.insert("cache_evictions".to_string(), stats.evictions as f64);
-        map.insert(
-            "memory_used_bytes".to_string(),
-            stats.memory_used_bytes as f64,
-        );
-        map.insert(
-            "memory_budget_bytes".to_string(),
-            stats.memory_budget_bytes as f64,
-        );
-        map.insert(
-            "byte_cache_used_bytes".to_string(),
-            stats.byte_cache_used_bytes as f64,
-        );
-        map.insert(
-            "byte_cache_budget_bytes".to_string(),
-            stats.byte_cache_budget_bytes as f64,
-        );
-        map.insert(
-            "disk_cache_used_bytes".to_string(),
-            stats.disk_cache_used_bytes as f64,
-        );
-        map.insert(
-            "disk_cache_budget_bytes".to_string(),
-            stats.disk_cache_budget_bytes as f64,
-        );
+        for (key, value) in [
+            ("cache_hits", stats.hits as f64),
+            ("cache_misses", stats.misses as f64),
+            ("cache_evictions", stats.evictions as f64),
+            ("memory_used_bytes", stats.memory_used_bytes as f64),
+            ("memory_budget_bytes", stats.memory_budget_bytes as f64),
+            ("byte_cache_used_bytes", stats.byte_cache_used_bytes as f64),
+            (
+                "byte_cache_budget_bytes",
+                stats.byte_cache_budget_bytes as f64,
+            ),
+            ("disk_cache_used_bytes", stats.disk_cache_used_bytes as f64),
+            (
+                "disk_cache_budget_bytes",
+                stats.disk_cache_budget_bytes as f64,
+            ),
+        ] {
+            map.insert(key.to_string(), value);
+        }
 
         let total = stats.hits + stats.misses;
-        let hit_rate = if total > 0 {
-            stats.hits as f64 / total as f64 * 100.0
-        } else {
-            0.0
-        };
+        let hit_rate = select_value!(total > 0 =>
+            stats.hits as f64 / total as f64 * 100.0; otherwise 0.0);
         map.insert("hit_rate_percent".to_string(), hit_rate);
 
         map
@@ -257,14 +235,18 @@ impl PyCogDataset {
             .ok_or_else(|| PyRuntimeError::new_err(format!("IFD level {} not found", level)))?;
 
         let mut map = HashMap::new();
-        map.insert("width".to_string(), ifd.width);
-        map.insert("height".to_string(), ifd.height);
-        map.insert("tile_width".to_string(), ifd.tile_width);
-        map.insert("tile_height".to_string(), ifd.tile_height);
-        map.insert("tiles_across".to_string(), ifd.tiles_across);
-        map.insert("tiles_down".to_string(), ifd.tiles_down);
-        map.insert("bits_per_sample".to_string(), ifd.bits_per_sample as u32);
-        map.insert("compression".to_string(), ifd.compression as u32);
+        for (key, value) in [
+            ("width", ifd.width),
+            ("height", ifd.height),
+            ("tile_width", ifd.tile_width),
+            ("tile_height", ifd.tile_height),
+            ("tiles_across", ifd.tiles_across),
+            ("tiles_down", ifd.tiles_down),
+            ("bits_per_sample", ifd.bits_per_sample as u32),
+            ("compression", ifd.compression as u32),
+        ] {
+            map.insert(key.to_string(), value);
+        }
         map.insert("tile_count".to_string(), ifd.tile_count() as u32);
 
         Ok(map)
@@ -277,11 +259,8 @@ fn vec_to_2d(data: &[f32], rows: usize, cols: usize) -> Vec<Vec<f32>> {
     for row in 0..rows {
         let start = row * cols;
         let end = (start + cols).min(data.len());
-        if start < data.len() {
-            result.push(data[start..end].to_vec());
-        } else {
-            result.push(vec![0.0; cols]);
-        }
+        apply_if!(start < data.len() =>
+            result.push(data[start..end].to_vec()); otherwise result.push(vec![0.0; cols]));
     }
     result
 }

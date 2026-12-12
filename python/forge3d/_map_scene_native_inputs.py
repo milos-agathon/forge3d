@@ -13,8 +13,7 @@ from ._rgba_composite import RgbaLayer
 
 def vector_batches(recipe, projected):
     from . import map_scene as ms
-    from ._map_scene_projection import TerrainProjector
-    from ._map_scene_render import _ring_contains
+    from ._map_scene_projection import TerrainProjector, _nearest_stroke_depth, _projected_polygon_mask
 
     width, height = recipe.output.width, recipe.output.height
     layers = [layer for layer in projected.layers if isinstance(layer, ms.VectorOverlay)]
@@ -73,23 +72,14 @@ def vector_batches(recipe, projected):
             if len(xx) and projected is not recipe:
                 geometry = feature['geometry']
                 kind, coords = geometry['type'], geometry['coordinates']
-                distance = np.full(len(xx), np.inf)
                 offset_x = np.zeros(len(xx))
                 offset_y = np.zeros(len(xx))
-                stroke_depth = np.ones(len(xx))
                 if kind in ('Polygon', 'MultiPolygon'):
                     if surface_uv is None:
                         surface_uv = projector.params.unproject_terrain_depth(
                             terrain_depth, shared_frame=projector.shared_frame)
                     uv = surface_uv[yy, xx]
-                    polygons = (feature.get('_terrain_polygons_uv') if kind == 'MultiPolygon'
-                                else [feature['_terrain_rings_uv']])
-                    inside = np.zeros(len(xx), dtype=bool)
-                    for rings in polygons:
-                        mask = _ring_contains(rings[0], uv[:, 0], uv[:, 1])
-                        for ring in rings[1:]:
-                            mask &= ~_ring_contains(ring, uv[:, 0], uv[:, 1])
-                        inside |= mask
+                    inside = _projected_polygon_mask(feature, kind, uv)
                     if np.ptp(projector.heightmap) == 0.0:
                         # A plane maps polygon rings by an exact homography.
                         # Keep the already authored coverage (including holes);
@@ -101,19 +91,7 @@ def vector_batches(recipe, projected):
                 else:
                     inside = np.ones(len(xx), dtype=bool)
                     paths = [[coords]] if kind == 'Point' else [coords]
-                px, py = xx + 0.5, yy + 0.5
-                for path in paths:
-                    segments = zip(path, path[1:]) if len(path) > 1 else [(path[0], path[0])]
-                    for a, b in segments:
-                        dx, dy = b[0]-a[0], b[1]-a[1]
-                        length2 = dx*dx + dy*dy
-                        t = np.clip(((px-a[0])*dx+(py-a[1])*dy)/length2, 0, 1) if length2 else np.zeros(len(xx))
-                        d = (px-a[0]-t*dx)**2 + (py-a[1]-t*dy)**2
-                        nearest = d < distance
-                        distance[nearest] = d[nearest]
-                        offset_x[nearest] = (px-a[0]-t*dx)[nearest]
-                        offset_y[nearest] = (py-a[1]-t*dy)[nearest]
-                        stroke_depth[nearest] = a[2]+t[nearest]*(b[2]-a[2])
+                distance, stroke_depth = _nearest_stroke_depth(paths, xx, yy, (offset_x, offset_y))
                 if kind in ('Polygon', 'MultiPolygon'):
                     line_width = feature.get('_projected_width_px', ms._render_resolve_line_width_px(
                         layer, ms._render_paint(layer, 'line'), recipe, width, height))

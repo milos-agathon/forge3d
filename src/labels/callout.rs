@@ -3,42 +3,28 @@
 //! Provides callout boxes with rounded corners, background fill,
 //! and pointer/arrow geometry connecting to anchor points.
 
-/// Callout box style configuration.
-#[derive(Debug, Clone)]
-pub struct CalloutStyle {
-    /// Background color as RGBA.
-    pub background_color: [f32; 4],
-    /// Border color as RGBA.
-    pub border_color: [f32; 4],
-    /// Border width in pixels.
-    pub border_width: f32,
-    /// Corner radius in pixels.
-    pub corner_radius: f32,
-    /// Padding inside the box in pixels.
-    pub padding: f32,
-    /// Pointer/arrow size in pixels.
-    pub pointer_size: f32,
-    /// Shadow offset (x, y) in pixels.
-    pub shadow_offset: [f32; 2],
-    /// Shadow blur radius.
-    pub shadow_blur: f32,
-    /// Shadow color as RGBA.
-    pub shadow_color: [f32; 4],
-}
-
-impl Default for CalloutStyle {
-    fn default() -> Self {
-        Self {
-            background_color: [1.0, 1.0, 1.0, 0.95],
-            border_color: [0.2, 0.2, 0.2, 1.0],
-            border_width: 1.0,
-            corner_radius: 4.0,
-            padding: 8.0,
-            pointer_size: 8.0,
-            shadow_offset: [2.0, 2.0],
-            shadow_blur: 4.0,
-            shadow_color: [0.0, 0.0, 0.0, 0.3],
-        }
+settings_with_defaults! {
+    /// Callout box style configuration.
+    #[derive(Debug, Clone)]
+    pub struct CalloutStyle {
+        /// Background color as RGBA.
+        pub background_color: [f32; 4] = [1.0, 1.0, 1.0, 0.95],
+        /// Border color as RGBA.
+        pub border_color: [f32; 4] = [0.2, 0.2, 0.2, 1.0],
+        /// Border width in pixels.
+        pub border_width: f32 = 1.0,
+        /// Corner radius in pixels.
+        pub corner_radius: f32 = 4.0,
+        /// Padding inside the box in pixels.
+        pub padding: f32 = 8.0,
+        /// Pointer/arrow size in pixels.
+        pub pointer_size: f32 = 8.0,
+        /// Shadow offset (x, y) in pixels.
+        pub shadow_offset: [f32; 2] = [2.0, 2.0],
+        /// Shadow blur radius.
+        pub shadow_blur: f32 = 4.0,
+        /// Shadow color as RGBA.
+        pub shadow_color: [f32; 4] = [0.0, 0.0, 0.0, 0.3],
     }
 }
 
@@ -155,20 +141,18 @@ pub fn generate_rounded_rect_vertices(
         [x, y + height],         // Bottom-left
     ];
 
-    for (i, corner) in corners.iter().enumerate() {
-        vertices.push(CalloutVertex {
-            position: *corner,
-            color,
-            uv: match i {
-                0 => [-1.0, -1.0],
-                1 => [1.0, -1.0],
-                2 => [1.0, 1.0],
-                3 => [-1.0, 1.0],
-                _ => [0.0, 0.0],
-            },
-            corner_radius: r,
-        });
-    }
+    push_each!(vertices, for (i, corner) in corners.iter().enumerate() => CalloutVertex {
+        position: *corner,
+        color,
+        uv: match i {
+            0 => [-1.0, -1.0],
+            1 => [1.0, -1.0],
+            2 => [1.0, 1.0],
+            3 => [-1.0, 1.0],
+            _ => [0.0, 0.0],
+        },
+        corner_radius: r,
+    });
 
     // Two triangles for the quad
     indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
@@ -187,9 +171,7 @@ pub fn generate_pointer_vertices(
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
 
-    if direction == PointerDirection::None {
-        return (vertices, indices);
-    }
+    return_if!(direction == PointerDirection::None => (vertices, indices));
 
     let half_base = size * 0.6;
 
@@ -323,11 +305,7 @@ pub fn auto_pointer_direction(
     let dy = anchor[1] - box_center_y;
 
     if dx.abs() > dy.abs() {
-        if dx > 0.0 {
-            PointerDirection::Right
-        } else {
-            PointerDirection::Left
-        }
+        select_value!(dx > 0.0 => PointerDirection::Right; otherwise PointerDirection::Left)
     } else if dy > 0.0 {
         PointerDirection::Down
     } else {
@@ -342,16 +320,12 @@ pub fn calculate_box_position(
     offset: [f32; 2],
     pointer_size: f32,
 ) -> ([f32; 2], PointerDirection) {
-    let dir = if offset[1] < 0.0 {
-        PointerDirection::Down
-    } else if offset[1] > 0.0 {
-        PointerDirection::Up
-    } else if offset[0] < 0.0 {
-        PointerDirection::Right
-    } else if offset[0] > 0.0 {
-        PointerDirection::Left
-    } else {
-        PointerDirection::None
+    let dir = select_value! {
+        offset[1] < 0.0 => PointerDirection::Down,
+        offset[1] > 0.0 => PointerDirection::Up,
+        offset[0] < 0.0 => PointerDirection::Right,
+        offset[0] > 0.0 => PointerDirection::Left;
+        otherwise PointerDirection::None,
     };
 
     let box_x = anchor[0] + offset[0] - box_size[0] / 2.0;

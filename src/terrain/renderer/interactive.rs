@@ -1,11 +1,14 @@
+use crate::core::{error::OrError as _, gpu_types::{QueueUpload as _, DeviceSetup as _}};
 use super::*;
-use crate::core::gbuffer::GBuffer;
-use crate::core::resource_tracker::{
-    tracked_create_buffer_init, tracked_create_texture, TrackedBuffer, TrackedTexture,
+use crate::core::{
+    gbuffer::GBuffer,
+    gpu_types::layout::compute::unfilterable_texture_2d as sampled,
+    resource_tracker::{tracked_sampled_texel, TrackedBuffer, TrackedTexture},
+    screen_space_effects::{CameraParams, ScreenSpaceEffect, ScreenSpaceEffectsManager},
 };
-use crate::core::screen_space_effects::{
-    CameraParams, ScreenSpaceEffect, ScreenSpaceEffectsManager,
-};
+use crate::terrain::render_params::TerrainRenderParams;
+use glam::{Mat4, Vec3};
+use wgpu::Device;
 
 #[derive(Clone, Copy)]
 pub(super) enum ComposePass {
@@ -97,19 +100,6 @@ pub(super) struct ConcordiaFrame {
     composition_encoded: bool,
 }
 
-fn sampled(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
 fn texture_extent(texture: &wgpu::Texture) -> [u32; 3] {
     [
         texture.width(),
@@ -118,108 +108,48 @@ fn texture_extent(texture: &wgpu::Texture) -> [u32; 3] {
     ]
 }
 
-fn hdr_texture(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-    label: &str,
-) -> Result<TrackedTexture> {
-    Ok(tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        },
+fn hdr_texture(device: &Device, width: u32, height: u32, label: &str) -> Result<TrackedTexture> {
+    Ok(device.tracked_storage_target_transfer(
+        label, [width, height], wgpu::TextureFormat::Rgba16Float,
     )?)
 }
 
 impl ConcordiaFrame {
-    pub(super) fn new(
-        scene: &TerrainScene,
-        params: &crate::terrain::render_params::TerrainRenderParams,
-    ) -> Result<Self> {
+    pub(super) fn new(scene: &TerrainScene, params: &TerrainRenderParams) -> Result<Self> {
+        use crate::core::gpu_types::{descriptor, layout};
         let (width, height) = params.size_px;
         let device = scene.device.as_ref();
-        if device.limits().max_bind_groups < 8 {
-            return Err(anyhow!("CONCORDIA terrain/atmosphere bindings require eight bind groups; the device granted {}",device.limits().max_bind_groups));
-        }
+        reject_if!(device.limits().max_bind_groups < 8 =>
+            anyhow!("CONCORDIA terrain/atmosphere bindings require eight bind groups; the device granted {}",device.limits().max_bind_groups));
         let queue = scene.queue.as_ref();
-        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("concordia.frame.layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+        let frame_layout = device.bind_group_layout(
+            "concordia.frame.layout",
+            &[
+                layout::uniform(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                ),
+                layout::filterable_texture_2d(
+                    1,
+                    wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                ),
+                layout::filtering_sampler(
+                    2,
+                    wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                ),
             ],
-        });
-        let frame_uniform = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("concordia.frame.uniform"),
-                contents: bytemuck::bytes_of(&FrameUniforms::zeroed()),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        );
+        let frame_uniform = device
+            .tracked_updatable_uniform("concordia.frame.uniform", &FrameUniforms::zeroed())?;
         let mut cloud = crate::core::cloud_shadows::CloudShadowRenderer::new(
             device,
             crate::core::cloud_shadows::CloudShadowQuality::Medium,
         )?;
         cloud.create_bind_group(device);
-        let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("concordia.frame.bind_group"),
-            layout: &frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame_uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(cloud.shadow_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(cloud.shadow_sampler()),
-                },
-            ],
-        });
+        let frame_bind_group = device.bind_buffer_texture(
+            "concordia.frame.bind_group", &frame_layout,
+            &frame_uniform, cloud.shadow_view(), cloud.shadow_sampler(),
+        );
         let geometry_pipeline = scene.create_concordia_pipeline(params, &frame_layout)?;
         let mut post_entries = vec![
             wgpu::BindGroupLayoutEntry {
@@ -251,61 +181,35 @@ impl ConcordiaFrame {
             sampled(3),
             sampled(4),
         ];
-        post_entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 5,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::WriteOnly,
-                format: wgpu::TextureFormat::Rgba16Float,
-                view_dimension: wgpu::TextureViewDimension::D2,
-            },
-            count: None,
-        });
-        let atmosphere_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("concordia.atmosphere.layout"),
-            entries: &post_entries,
-        });
-        let empty = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("concordia.unused.layout"),
-            entries: &[],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("concordia.atmosphere.pipeline_layout"),
-            bind_group_layouts: &[
-                &empty,
-                &empty,
-                &empty,
-                &empty,
-                &scene.fog_bind_group_layout,
-                &empty,
-                &empty,
-                &atmosphere_layout,
-            ],
-            push_constant_ranges: &[],
-        });
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "concordia.atmosphere.shader",
-            &shaders::atmosphere_source()?,
+        post_entries.push(layout::compute::write_only_texture_2d(
+            5,
+            wgpu::TextureFormat::Rgba16Float,
+        ));
+        let atmosphere_layout =
+            device.bind_group_layout("concordia.atmosphere.layout", &post_entries);
+        let empty = device.bind_group_layout("concordia.unused.layout", &[]);
+        let layout = device.pipeline_layout("concordia.atmosphere.pipeline_layout", &[
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+            &scene.fog_bind_group_layout,
+            &empty,
+            &empty,
+            &atmosphere_layout,
+        ]);
+        let shader = device.registered_shader(
+            "concordia.atmosphere.shader", &shaders::atmosphere_source()?,
         );
-        let atmosphere_empty_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("concordia.atmosphere.unused"),
-            layout: &empty,
-            entries: &[],
-        });
-        let atmosphere_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("concordia.atmosphere.pipeline"),
-                layout: Some(&layout),
-                module: &shader,
-                entry_point: "cs_concordia_atmosphere",
-            },
+        let atmosphere_empty_group = device.bind_group("concordia.atmosphere.unused", &empty, &[]);
+        let atmosphere_pipeline = device.compute_entry(
+            "concordia.atmosphere.pipeline",
+            &layout,
+            &shader,
+            "cs_concordia_atmosphere",
         );
         let mut effects = ScreenSpaceEffectsManager::new_linear_depth(device, width, height)?;
-        if effects.hzb.is_none() {
-            return Err(anyhow!("CONCORDIA requires the native depth pyramid"));
-        }
+        reject_if!(effects.hzb.is_none() => anyhow!("CONCORDIA requires the native depth pyramid"));
         let settings = &params.decoded().screen_space;
         if settings.ssao_enabled {
             effects.enable_effect(device, ScreenSpaceEffect::SSAO)?;
@@ -318,9 +222,7 @@ impl ConcordiaFrame {
                     0.5 * height as f32 / (params.fov_y_deg.to_radians() * 0.5).tan();
             });
         }
-        if settings.ssgi_enabled {
-            effects.enable_effect(device, ScreenSpaceEffect::SSGI)?;
-        }
+        apply_if!(settings.ssgi_enabled => effects.enable_effect(device, ScreenSpaceEffect::SSGI)?);
         if settings.ssr_enabled {
             effects.enable_effect(device, ScreenSpaceEffect::SSR)?;
             let ssr = crate::render::params::SsrParams {
@@ -333,102 +235,37 @@ impl ConcordiaFrame {
         taa.set_enabled(settings.taa_enabled);
         taa.set_history_weight(1.0 - settings.temporal_alpha);
         let mut entries: Vec<_> = (0..6).map(sampled).collect();
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 8,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Uint,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        });
-        let surface_kind = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("concordia.surface_kind"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Uint,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
+        entries.push(layout::uint_texture_2d(8, wgpu::ShaderStages::COMPUTE));
+        let surface_kind = device.tracked_sampled_readback_target(
+            "concordia.surface_kind", [width, height], wgpu::TextureFormat::R8Uint,
         )?;
         let surface_kind_view = surface_kind.create_view(&Default::default());
         effects.configure_concordia_gtao(device)?;
-        if settings.ssao_enabled && params.decoded().height_ao.enabled {
-            effects.set_ssao_contact_kind(device, surface_kind.create_view(&Default::default()))?;
-        }
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 6,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        });
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 7,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::WriteOnly,
-                format: wgpu::TextureFormat::Rgba16Float,
-                view_dimension: wgpu::TextureViewDimension::D2,
-            },
-            count: None,
-        });
-        let compose_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("concordia.compose.layout"),
-            entries: &entries,
-        });
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "concordia.compose.shader",
-            include_str!("../../shaders/concordia_compose.wgsl"),
+        apply_if!(settings.ssao_enabled && params.decoded().height_ao.enabled =>
+            effects.set_ssao_contact_kind(device, surface_kind.create_view(&Default::default()))?);
+        entries.push(layout::compute::uniform(6));
+        entries.push(layout::compute::write_only_texture_2d(7, wgpu::TextureFormat::Rgba16Float));
+        let compose_layout = device.bind_group_layout("concordia.compose.layout", &entries);
+        let shader = device.registered_shader(
+            "concordia.compose.shader", include_str!("../../shaders/concordia_compose.wgsl"),
         );
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("concordia.compose.pipeline_layout"),
-            bind_group_layouts: &[&compose_layout],
-            push_constant_ranges: &[],
-        });
+        let layout = device.pipeline_layout("concordia.compose.pipeline_layout", &[&compose_layout]);
         let pipeline = |entry: &str| {
             crate::core::shader_registry::create_compute_pipeline_scoped(
                 device,
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&layout),
-                    module: &shader,
-                    entry_point: entry,
-                },
+                &descriptor::compute_pipeline(entry, Some(&layout), &shader, entry),
             )
         };
         let ao_pipeline = pipeline("combine_ao");
         let gi_pipeline = pipeline("add_gi");
         let ssr_pipeline = pipeline("add_reflections");
         let fog_pipeline = pipeline("composite_fog");
-        let froxels = if params.decoded().volumetrics.enabled {
-            Some(fog::FroxelState::new(scene, params, &frame_layout)?)
-        } else {
-            None
-        };
-        let compose_uniform = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("concordia.compose.uniform"),
-                contents: bytemuck::bytes_of(&ComposeUniforms::zeroed()),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let froxels = option_if!(
+            params.decoded().volumetrics.enabled =>
+                fog::FroxelState::new(scene, params, &frame_layout)?,
+        );
+        let compose_uniform = device
+            .tracked_updatable_uniform("concordia.compose.uniform", &ComposeUniforms::zeroed())?;
         let scratch = [
             hdr_texture(device, width, height, "concordia.hdr.0")?,
             hdr_texture(device, width, height, "concordia.hdr.1")?,
@@ -437,66 +274,30 @@ impl ConcordiaFrame {
             scratch[0].create_view(&Default::default()),
             scratch[1].create_view(&Default::default()),
         ];
-        let white = tracked_create_texture(
+        let white = tracked_sampled_texel(
             device,
-            &wgpu::TextureDescriptor {
-                label: Some("concordia.visibility.identity"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )?;
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &white,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+            queue,
+            "concordia.visibility.identity",
+            wgpu::TextureFormat::Rgba8Unorm,
             &[255u8; 4],
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
+        )?;
         let white_view = white.create_view(&Default::default());
         Ok(Self {
             settings_key: settings::key(params),
             height_ao_active: params.decoded().height_ao.enabled,
             height_ao_pipeline: {
                 let source = crate::shader_sources::concordia_height_ao()?;
-                let module = crate::core::shader_registry::create_labeled_shader_module(
+                let module = device.registered_shader("concordia.height_ao.shader", &source);
+                let layout = device.create_pipeline_layout(&descriptor::pipeline_layout(
+                    "concordia.height_ao.layout",
+                    &[&scene.heightfield_resources.height_ao_bind_group_layout],
+                ));
+                crate::core::shader_registry::try_create_compute_pipeline_for_entry(
                     device,
-                    "concordia.height_ao.shader",
-                    &source,
-                );
-                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("concordia.height_ao.layout"),
-                    bind_group_layouts: &[&scene.height_ao_bind_group_layout],
-                    push_constant_ranges: &[],
-                });
-                crate::core::shader_registry::try_create_compute_pipeline_scoped(
-                    device,
-                    &wgpu::ComputePipelineDescriptor {
-                        label: Some("concordia.height_ao.pipeline"),
-                        layout: Some(&layout),
-                        module: &module,
-                        entry_point: "main",
-                    },
+                    "concordia.height_ao.pipeline",
+                    Some(&layout),
+                    &module,
+                    "main",
                 )
                 .map_err(anyhow::Error::msg)?
             },
@@ -637,24 +438,16 @@ impl ConcordiaFrame {
             ],
         };
         self.current_uniforms = uniforms;
-        scene
-            .queue
-            .write_buffer(&self.frame_uniform, 0, bytemuck::bytes_of(&uniforms));
+        scene.queue.write_value(&self.frame_uniform, &uniforms);
         let settings = &params.decoded().screen_space;
-        scene.queue.write_buffer(
+        scene.queue.write_value(
             &self.compose_uniform,
-            0,
-            bytemuck::bytes_of(&ComposeUniforms {
+            &ComposeUniforms {
                 inv_view: view.inverse().to_cols_array_2d(),
                 inv_proj: proj.inverse().to_cols_array_2d(),
                 terrain_scale_bias: cloud_scale_bias,
-                weights: [
-                    settings.ssao_intensity,
-                    settings.ssgi_intensity,
-                    settings.ssr_intensity,
-                    0.0,
-                ],
-            }),
+                weights: field_values!(settings; ssao_intensity, ssgi_intensity, ssr_intensity; 0.0),
+            },
         );
         self.effects.update_camera(
             &scene.queue,
@@ -702,70 +495,40 @@ impl ConcordiaFrame {
         horizon: &wgpu::TextureView,
         effect: ComposePass,
     ) -> Result<()> {
+        use crate::core::gpu_types::{descriptor, binding};
         let output_index = 1 - self.current_scratch;
-        let entries = [
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(input),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(
-                    self.effects.ao_resolved_view().unwrap_or(&self.white_view),
-                ),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(horizon),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(
-                    if matches!(effect, ComposePass::Fog) {
-                        self.froxels
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("CONCORDIA fog requires initialized froxels"))?
-                            .view()
-                    } else {
-                        self.effects
-                            .ssgi_output_for_display_view()
-                            .unwrap_or(&self.white_view)
-                    },
-                ),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::TextureView(
-                    self.effects.ssr_final_view().unwrap_or(&self.white_view),
-                ),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: wgpu::BindingResource::TextureView(&self.gbuffer().depth_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: self.compose_uniform.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(&self.scratch_views[output_index]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: wgpu::BindingResource::TextureView(&self.surface_kind_view),
-            },
-        ];
-        let group = scene.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("concordia.compose.bind_group"),
-            layout: &self.compose_layout,
-            entries: &entries,
-        });
+        let entries = repeat_calls! { array using [function binding::texture];
+            (0, input),
+            (1, self.effects.ao_resolved_view().unwrap_or(&self.white_view)),
+            (2, horizon),
+            (
+                3,
+                if matches!(effect, ComposePass::Fog) {
+                    self.froxels
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("CONCORDIA fog requires initialized froxels"))?
+                        .view()
+                } else {
+                    self.effects
+                        .ssgi_output_for_display_view()
+                        .unwrap_or(&self.white_view)
+                },
+            ),
+            (4, self.effects.ssr_final_view().unwrap_or(&self.white_view)),
+            (5, &self.gbuffer().depth_view),
+            ; after [
+                binding::resource(6, self.compose_uniform.as_entire_binding()),
+                binding::texture(7, &self.scratch_views[output_index]),
+                binding::texture(8, &self.surface_kind_view)
+            ]
+        };
+        let group = scene.device.bind_group(
+            "concordia.compose.bind_group",
+            &self.compose_layout,
+            &entries,
+        );
         crate::core::shader_registry::record_shader_use("concordia.compose.shader");
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("concordia.compose"),
-            timestamp_writes: None,
-        });
+        let mut pass = encoder.begin_compute_pass(&descriptor::compute_pass("concordia.compose"));
         pass.set_pipeline(match effect {
             ComposePass::Ao => &self.ao_pipeline,
             ComposePass::Gi => &self.gi_pipeline,
@@ -788,55 +551,29 @@ impl ConcordiaFrame {
         encoder: &mut wgpu::CommandEncoder,
         input: &wgpu::TextureView,
     ) -> Result<wgpu::TextureView> {
+        use crate::core::gpu_types::{descriptor, binding};
         let index = 1 - self.current_scratch;
-        let group = scene.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("concordia.atmosphere.bind_group"),
-            layout: &self.atmosphere_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.frame_uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(self.cloud.shadow_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(self.cloud.shadow_sampler()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(input),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.gbuffer().depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&self.scratch_views[index]),
-                },
-            ],
-        });
-        let atmosphere = self
-            .atmosphere_group
-            .lock()
-            .map_err(|_| anyhow!("CONCORDIA atmosphere mutex poisoned"))?;
-        let atmosphere = atmosphere
-            .as_ref()
-            .ok_or_else(|| anyhow!("geometry did not supply the atmosphere resources"))?;
+        let group = binding::group!(
+            scene.device, "concordia.atmosphere.bind_group", &self.atmosphere_layout;
+            buffer 0 => self.frame_uniform,
+            texture 1 => self.cloud.shadow_view(),
+            sampler 2 => self.cloud.shadow_sampler(),
+            texture 3 => input,
+            texture 4 => &self.gbuffer().depth_view,
+            texture 5 => &self.scratch_views[index],
+        );
+        let atmosphere = self.atmosphere_group.lock()
+            .or_failure("CONCORDIA atmosphere mutex poisoned")?;
+        let atmosphere = atmosphere.as_ref()
+            .or_failure("geometry did not supply the atmosphere resources")?;
         crate::core::shader_registry::record_shader_use("concordia.atmosphere.shader");
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("concordia.atmosphere"),
-            timestamp_writes: None,
-        });
+        let mut pass =
+            encoder.begin_compute_pass(&descriptor::compute_pass("concordia.atmosphere"));
         pass.set_pipeline(&self.atmosphere_pipeline);
         for index in [0, 1, 2, 3, 5, 6] {
             pass.set_bind_group(index, &self.atmosphere_empty_group, &[]);
         }
-        pass.set_bind_group(4, atmosphere, &[]);
-        pass.set_bind_group(7, &group, &[]);
+        bind_groups!(pass; 4 => atmosphere, 7 => &group);
         let (width, height) = self.gbuffer().dimensions();
         pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         self.current_scratch = index;
@@ -856,12 +593,9 @@ pub(super) fn without_registration(mode: &str) -> &str {
 
 /// Screen mode uses full-tile orthographic XY framing and real shared depth.
 /// The legacy fullscreen UV clamp is deliberately not reproduced here.
-pub(crate) fn camera_matrices(
-    params: &crate::terrain::render_params::TerrainRenderParams,
-) -> (glam::Vec3, glam::Mat4, glam::Mat4) {
-    if !matches!(without_registration(&params.camera_mode), "screen" | SCREEN_GEOMETRY_MODE) {
-        return TerrainScene::build_camera_matrices(params);
-    }
+pub(crate) fn camera_matrices(params: &TerrainRenderParams) -> (Vec3, Mat4, Mat4) {
+    return_if!(!matches!(without_registration(&params.camera_mode), "screen" | SCREEN_GEOMETRY_MODE) =>
+        TerrainScene::build_camera_matrices(params));
     let half = params.terrain_span * 0.5;
     let range = params.decoded().clamp.height_range;
     let eye = glam::Vec3::new(

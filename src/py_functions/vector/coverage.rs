@@ -6,6 +6,7 @@ use crate::vector::coverage::{
 use numpy::PyArray1;
 use pyo3::types::{PyDict, PyList};
 use serde::{Deserialize, Serialize};
+use crate::core::error::RenderResult;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -65,9 +66,7 @@ pub(super) fn parse_coverage_scene(scene_json: &str) -> Result<CoverageGeometry,
     ingest_coverage_scene(input)
 }
 
-pub(super) fn ingest_coverage_scene(
-    input: CoverageSceneInput,
-) -> Result<CoverageGeometry, RenderError> {
+pub(super) fn ingest_coverage_scene(input: CoverageSceneInput) -> RenderResult<CoverageGeometry> {
     let mut builder = CoverageGeometryBuilder::new(input.width, input.height)?;
     for layer in input.layers {
         let quality = VectorQuality::parse(&layer.quality).ok_or_else(|| {
@@ -90,12 +89,9 @@ pub(super) fn ingest_coverage_scene(
             ))
         })?;
         let layer_id = builder.add_layer(layer.name, fill_rule, layer.color)?;
-        for polygon in layer.polygons {
-            builder.push_polygon(layer_id, &polygon.into_polygon())?;
-        }
-        if let Some(grid) = layer.polygon_grid {
-            grid.push_polygons(layer_id, &mut builder)?;
-        }
+        try_each!(polygon in layer.polygons =>
+            builder.push_polygon(layer_id, &polygon.into_polygon()));
+        apply_if!(let Some(grid) = layer.polygon_grid => grid.push_polygons(layer_id, &mut builder)?);
         for polyline in layer.polylines {
             if polyline.cap != "round" || polyline.join != "round" {
                 return Err(RenderError::Upload(format!(
@@ -133,21 +129,16 @@ impl CoveragePolylineInput {
 }
 
 impl CoverageGridInput {
-    fn push_polygons(
-        self,
-        layer: u32,
-        builder: &mut CoverageGeometryBuilder,
-    ) -> Result<(), RenderError> {
-        if self.columns == 0
-            || self.rows == 0
-            || !self
-                .cell_size
-                .into_iter()
-                .all(|size| size.is_finite() && size > 0.0)
-        {
-            return Err(RenderError::Upload(
-                "vector_coverage_grid: rows, columns, and cell sizes must be positive".into(),
-            ));
+    fn push_polygons(self, layer: u32, builder: &mut CoverageGeometryBuilder) -> RenderResult<()> {
+        reject_if! {
+            self.columns == 0
+                || self.rows == 0
+                || !self
+                    .cell_size
+                    .into_iter()
+                    .all(|size| size.is_finite() && size > 0.0) => RenderError::upload(
+                        "vector_coverage_grid: rows, columns, and cell sizes must be positive",
+                    ),
         }
         for row in 0..self.rows {
             for column in 0..self.columns {
@@ -174,13 +165,9 @@ impl CoverageGridInput {
 }
 
 fn points(values: Vec<[f32; 2]>) -> Vec<glam::Vec2> {
-    values
-        .into_iter()
-        .map(|[x, y]| glam::Vec2::new(x, y))
-        .collect()
+    crate::util::map_collect(values.into_iter(), |[x, y]| glam::Vec2::new(x, y))
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction(signature = (scene_json, include_coverage=false, include_records=false, certificate=None))]
 pub(crate) fn vector_render_analytic_py(
     py: Python<'_>,
@@ -218,14 +205,11 @@ pub(crate) fn vector_render_analytic_py(
         ])?;
         result.set_item("coverage", coverage)?;
     }
-    if include_records {
-        result.set_item("records", primitive_records_py(py, &geometry)?)?;
-    }
+    apply_if!(include_records => result.set_item("records", primitive_records_py(py, &geometry)?)?);
     result.set_item("report", report)?;
     Ok(result.into_py(py))
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn vector_coverage_primitives_py(
     py: Python<'_>,
@@ -233,24 +217,19 @@ pub(crate) fn vector_coverage_primitives_py(
 ) -> PyResult<Py<PyAny>> {
     let geometry = parse_coverage_scene(scene_json)?;
     let result = PyDict::new_bound(py);
-    result.set_item("width", geometry.width)?;
-    result.set_item("height", geometry.height)?;
-    result.set_item(
-        "fill_rules",
-        geometry
+    set_dict_fields!(result, geometry; width, height);
+    set_dict_fields!(result; items
+        "fill_rules" => geometry
             .layers
             .iter()
             .map(|layer| layer.fill_rule.as_str())
             .collect::<Vec<_>>(),
-    )?;
-    result.set_item(
-        "colors",
-        geometry
+        "colors" => geometry
             .layers
             .iter()
             .map(|layer| layer.color)
             .collect::<Vec<_>>(),
-    )?;
+    );
     result.set_item("records", primitive_records_py(py, &geometry)?)?;
     Ok(result.into_py(py))
 }
@@ -263,8 +242,7 @@ fn primitive_records_py<'py>(
     for record in &geometry.primitives {
         let value = PyDict::new_bound(py);
         value.set_item("kind", record.kind() as u32)?;
-        value.set_item("geometry", record.geometry)?;
-        value.set_item("bounds", record.bounds)?;
+        set_dict_fields!(value, record; geometry, bounds);
         value.set_item("layer", record.layer())?;
         value.set_item("winding", record.winding())?;
         value.set_item("stable_id", record.stable_id())?;
@@ -281,23 +259,13 @@ fn coverage_report_py<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let report = PyDict::new_bound(py);
     report.set_item("quality", "analytic")?;
-    report.set_item("width", geometry.width)?;
-    report.set_item("height", geometry.height)?;
+    set_dict_fields!(report, geometry; width, height);
     report.set_item("layer_count", geometry.layers.len())?;
-    report.set_item("primitive_count", output.stats.primitive_count)?;
-    report.set_item("line_count", output.stats.line_count)?;
-    report.set_item("arc_count", output.stats.arc_count)?;
-    report.set_item("tile_columns", output.stats.tile_columns)?;
-    report.set_item("tile_rows", output.stats.tile_rows)?;
-    report.set_item("tile_capacity", output.stats.tile_capacity)?;
-    report.set_item("measured_memberships", output.stats.measured_memberships)?;
-    report.set_item("written_memberships", output.stats.written_memberships)?;
-    report.set_item("populated_tiles", output.stats.populated_tiles)?;
-    report.set_item("active_pixel_count", output.stats.active_pixel_count)?;
-    report.set_item("resolve_pixel_count", output.stats.resolve_pixel_count)?;
-    report.set_item("dispatch_retries", output.stats.dispatch_retries)?;
-    report.set_item("allocation_bytes", output.stats.allocation_bytes)?;
-    report.set_item("wall_ms", output.stats.wall_ms)?;
+    set_dict_fields!(report, output.stats;
+        primitive_count, line_count, arc_count, tile_columns, tile_rows, tile_capacity,
+        measured_memberships, written_memberships, populated_tiles, active_pixel_count,
+        resolve_pixel_count, dispatch_retries, allocation_bytes, wall_ms,
+    );
     report.set_item("output_sha256", &output.stats.output_sha256)?;
     report.set_item("structured_errors", output.errors)?;
     report.set_item("execution_report_json", execution_report_json)?;
@@ -312,9 +280,7 @@ fn coverage_report_py<'py>(
         let stats = PyDict::new_bound(py);
         stats.set_item("name", &layer.name)?;
         stats.set_item("fill_rule", layer.fill_rule.as_str())?;
-        stats.set_item("minimum", minimum)?;
-        stats.set_item("maximum", maximum)?;
-        stats.set_item("mean", mean)?;
+        set_dict_fields!(stats; minimum, maximum, mean);
         stats.set_item(
             "nonzero_pixels",
             values.iter().filter(|&&value| value > 0.0).count(),

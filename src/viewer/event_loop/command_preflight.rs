@@ -4,11 +4,10 @@ use super::command_preflight_helpers::{
     distinct_value, point_repack_failpoint_blocks_publish, validate_points,
     validate_points_with_bound,
 };
-use crate::viewer::camera_controller::CoordRole;
-use crate::viewer::pointcloud::preflight_laz_bounds;
-use crate::viewer::terrain::ViewerTerrainScene;
-use crate::viewer::viewer_enums::ViewerCmd;
-use crate::viewer::Viewer;
+use crate::viewer::{
+    camera_controller::CoordRole, pointcloud::preflight_laz_bounds, terrain::ViewerTerrainScene,
+    viewer_enums::ViewerCmd, Viewer,
+};
 
 impl Viewer {
     pub(crate) fn preflight_command_batch(&self, commands: &[ViewerCmd]) -> Result<(), String> {
@@ -79,9 +78,8 @@ impl Viewer {
                     max_points,
                     ..
                 } => {
-                    if !point_size.is_finite() || *point_size <= 0.0 || *max_points == 0 {
-                        return Err("invalid point-cloud load parameters".to_string());
-                    }
+                    reject_if!(!point_size.is_finite() || *point_size <= 0.0 || *max_points == 0 =>
+                        "invalid point-cloud load parameters".to_string());
                     distinct_value(
                         &mut requested_point_path,
                         path.as_str(),
@@ -100,9 +98,7 @@ impl Viewer {
                     ..
                 } => {
                     point_camera_radius = radius.clamp(0.1, 100.0);
-                    if let Some(visible) = visible {
-                        point_present = point_loaded && *visible;
-                    }
+                    apply_if!(let Some(visible) = visible => point_present = point_loaded && *visible);
                 }
                 ViewerCmd::SetPointCloudParams {
                     visible: Some(visible),
@@ -129,22 +125,17 @@ impl Viewer {
                     scale,
                 } => {
                     object_transform_requested = true;
-                    if let Some(translation) = translation {
-                        object_translation = DVec3::from(*translation);
-                    }
-                    if let Some(rotation) = rotation_quat {
-                        object_rotation = glam::Quat::from_array(*rotation);
-                    }
-                    if let Some(scale) = scale {
-                        object_scale = Vec3::from(*scale);
-                    }
+                    apply_if!(let Some(translation) = translation =>
+                        object_translation = DVec3::from(*translation));
+                    apply_if!(let Some(rotation) = rotation_quat =>
+                        object_rotation = glam::Quat::from_array(*rotation));
+                    apply_if!(let Some(scale) = scale => object_scale = Vec3::from(*scale))
                 }
                 _ => {}
             }
         }
-        if let Some(target) = requested_terrain_target {
-            terrain_focus = Some(DVec3::from(target));
-        }
+        apply_if!(let Some(target) = requested_terrain_target =>
+            terrain_focus = Some(DVec3::from(target)));
 
         let focus = if terrain_present {
             let target =
@@ -157,17 +148,15 @@ impl Viewer {
         } else {
             general_eye
         };
-        if point_present
-            && commands
-                .iter()
-                .any(|command| matches!(command, ViewerCmd::SetPointCloudParams { .. }))
-            && point_repack_failpoint_blocks_publish(self, focus)
-        {
-            return Err(
+        reject_if!(
+            point_present
+                && commands
+                    .iter()
+                    .any(|command| matches!(command, ViewerCmd::SetPointCloudParams { .. }))
+                && point_repack_failpoint_blocks_publish(self, focus) =>
                 "point_cloud_repack_failpoint: point=before_anchor_publish; unchanged_state=true"
-                    .to_string(),
-            );
-        }
+                .to_string(),
+        );
         let mut anchor = self.camera_anchor;
         anchor.rebase_if_needed(focus);
 
@@ -199,19 +188,18 @@ impl Viewer {
             validate_points(&anchor, CoordRole::Eye, [general_eye])?;
             validate_points(&anchor, CoordRole::Target, [general_target])?;
         }
-        if let Some(cloud) = self.point_cloud.as_ref().filter(|_| point_present) {
-            validate_points(
-                &anchor,
-                CoordRole::Content,
-                cloud.source_points.iter().map(|point| point.position),
-            )?;
-        }
-        if let Some(scene) = self.terrain_viewer.as_ref() {
-            validate_points(
+        apply_if! {
+            let Some(cloud) = self.point_cloud.as_ref().filter(|_| point_present) =>
+                validate_points(
+                    &anchor,
+                    CoordRole::Content,
+                    cloud.source_points.iter().map(|point| point.position),
+                )?,
+            let Some(scene) = self.terrain_viewer.as_ref() => validate_points(
                 &anchor,
                 CoordRole::Content,
                 scene.all_vector_overlay_source_points(),
-            )?;
+            )?,
         }
         validate_points(
             &anchor,
@@ -233,9 +221,8 @@ impl Viewer {
                     validate_points(&anchor, CoordRole::Content, [bounds.min, bounds.max])?;
                 }
                 ViewerCmd::SetCamLookAt { eye, target, up } => {
-                    if !Vec3::from(*up).is_finite() {
-                        return Err("non_finite_world_coordinate: role=Up".to_string());
-                    }
+                    reject_if!(!Vec3::from(*up).is_finite() =>
+                        "non_finite_world_coordinate: role=Up".to_string());
                     validate_points(&anchor, CoordRole::Eye, [DVec3::from(*eye)])?;
                     validate_points(&anchor, CoordRole::Target, [DVec3::from(*target)])?;
                 }
@@ -246,15 +233,13 @@ impl Viewer {
                     fov_deg,
                     target,
                 } => {
-                    if ![*phi_deg, *theta_deg, *radius, *fov_deg]
-                        .into_iter()
-                        .all(f32::is_finite)
-                    {
-                        return Err("non_finite_terrain_camera".to_string());
+                    reject_if! {
+                        ![*phi_deg, *theta_deg, *radius, *fov_deg]
+                            .into_iter()
+                            .all(f32::is_finite) => "non_finite_terrain_camera".to_string(),
                     }
-                    if let Some(target) = target {
-                        validate_points(&anchor, CoordRole::Target, [DVec3::from(*target)])?;
-                    }
+                    apply_if!(let Some(target) = target =>
+                        validate_points(&anchor, CoordRole::Target, [DVec3::from(*target)])?);
                 }
                 ViewerCmd::SetTerrain {
                     target,
@@ -264,16 +249,12 @@ impl Viewer {
                     fov,
                     ..
                 } => {
-                    if [*radius, *phi, *theta, *fov]
+                    reject_if!([*radius, *phi, *theta, *fov]
                         .into_iter()
                         .flatten()
-                        .any(|value| !value.is_finite())
-                    {
-                        return Err("non_finite_terrain_camera".to_string());
-                    }
-                    if let Some(target) = target {
-                        validate_points(&anchor, CoordRole::Target, [DVec3::from(*target)])?;
-                    }
+                        .any(|value| !value.is_finite()) => "non_finite_terrain_camera".to_string());
+                    apply_if!(let Some(target) = target =>
+                        validate_points(&anchor, CoordRole::Target, [DVec3::from(*target)])?);
                 }
                 ViewerCmd::SetPointCloudParams {
                     point_size,
@@ -282,13 +263,11 @@ impl Viewer {
                     radius,
                     ..
                 } => {
-                    if [*point_size, *phi, *theta, *radius]
+                    reject_if!([*point_size, *phi, *theta, *radius]
                         .into_iter()
                         .flatten()
-                        .any(|value| !value.is_finite())
-                    {
-                        return Err("non_finite_point_cloud_camera".to_string());
-                    }
+                        .any(|value| !value.is_finite()) =>
+                        "non_finite_point_cloud_camera".to_string());
                 }
                 ViewerCmd::SetTransform {
                     translation,
@@ -301,12 +280,9 @@ impl Viewer {
                         .unwrap_or(self.object_rotation);
                     let scale = scale.map(Vec3::from).unwrap_or(self.object_scale);
                     validate_points(&anchor, CoordRole::Object, [translation])?;
-                    if !rotation.is_finite()
+                    reject_if!(!rotation.is_finite()
                         || rotation.length_squared() == 0.0
-                        || !scale.is_finite()
-                    {
-                        return Err("invalid_object_transform".to_string());
-                    }
+                        || !scale.is_finite() => "invalid_object_transform".to_string());
                 }
                 ViewerCmd::AddVectorOverlay { vertices, .. } => validate_points(
                     &anchor,

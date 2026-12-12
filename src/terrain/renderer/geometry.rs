@@ -11,8 +11,9 @@
 //! the procedural-grid proxy via `terrain_vertex_count`; the beauty, AOV, and
 //! offline accumulation passes all consume this provider.
 
+use crate::core::error::OrError as _;
 use super::*;
-use crate::core::resource_tracker::{tracked_create_buffer_init, TrackedBuffer};
+use crate::core::resource_tracker::{tracked_create_buffer_from_bytes, tracked_create_buffer_init, TrackedBuffer};
 use crate::terrain::clipmap::{
     gpu_lod::{
         ClipmapDrawInstance, GpuLodConfig, GpuLodDrawResources, GpuLodSelector,
@@ -20,6 +21,7 @@ use crate::terrain::clipmap::{
     },
     ClipmapConfig,
 };
+use crate::terrain::render_params::TerrainRenderParams;
 
 /// Cache key for the generated clipmap mesh. Regeneration only happens when
 /// the clipmap configuration, terrain span, or streaming center changes —
@@ -83,19 +85,15 @@ fn lod_selection_provenance(
     LodSelectionProvenance(hasher.finish())
 }
 
-fn chronos_morph_bits(
-    params: &crate::terrain::render_params::TerrainRenderParams,
-) -> Vec<(u32, u32)> {
+fn chronos_morph_bits(params: &TerrainRenderParams) -> Vec<(u32, u32)> {
     params
         .chronos_frame
         .as_ref()
         .map(|frame| {
-            frame
-                .state()
-                .ring_morphs
-                .iter()
-                .map(|morph| (morph.ring, morph.morph.to_bits()))
-                .collect()
+            crate::util::map_collect(
+                frame.state().ring_morphs.iter(),
+                |morph| (morph.ring, morph.morph.to_bits()),
+            )
         })
         .unwrap_or_default()
 }
@@ -133,10 +131,9 @@ impl ClipmapGeometryKey {
             height_range_bits: (height_range.0.to_bits(), height_range.1.to_bits()),
             height_curve_hash,
             z_scale_bits: z_scale.to_bits(),
-            readiness: readiness
-                .into_iter()
-                .map(|state| u8::from(state.fine_resident) | (u8::from(state.coarse_resident) << 1))
-                .collect(),
+            readiness: crate::util::map_collect(readiness.into_iter(), |state| {
+                u8::from(state.fine_resident) | (u8::from(state.coarse_resident) << 1)
+            }),
             globe_center_anchor_bits: globe_identity.map(|(center, anchor)| {
                 (center.to_array().map(f64::to_bits), anchor.to_array().map(f64::to_bits))
             }),
@@ -222,19 +219,18 @@ impl TerrainGeometryProvider {
         height_bounds: (f32, f32),
         first_instance: bool,
     ) -> Result<Option<EncodedLodDraw<'_>>> {
-        let Self::Clipmap {
-            lod_selector,
-            lod_resources,
-            cache_key,
-            #[cfg(feature = "enable-globe")]
-            lod_tiles,
-            #[cfg(feature = "enable-globe")]
-            globe_frame,
-            ..
-        } = self
-        else {
-            return Ok(None);
-        };
+        let_or! {
+            Self::Clipmap {
+                lod_selector,
+                lod_resources,
+                cache_key,
+                #[cfg(feature = "enable-globe")]
+                lod_tiles,
+                #[cfg(feature = "enable-globe")]
+                globe_frame,
+                ..
+            } = self => return Ok(None),
+        }
         let (eye, view, proj) = TerrainScene::build_camera_matrices(params);
         let view_proj = proj * view;
         let frustum_culling = params.culling != "none";
@@ -344,11 +340,7 @@ impl TerrainGeometryProvider {
                 pass.draw_indexed_indirect(indirect_buffer, u64::from(draw) * stride);
             }
         }
-        if multi_draw {
-            1
-        } else {
-            max_draw_count
-        }
+        select_value!(multi_draw => 1; otherwise max_draw_count)
     }
 }
 
@@ -364,9 +356,7 @@ pub(in crate::terrain::renderer) fn use_multi_draw_path(
     multi_draw_count: bool,
     first_instance: bool,
 ) -> bool {
-    if multi_draw_count && first_instance {
-        return true;
-    }
+    return_if!(multi_draw_count && first_instance => true);
     crate::core::degradation::record_degradation(
         "rendering_fallback",
         "terrain_multi_draw_indirect",
@@ -434,11 +424,8 @@ fn append_clipmap_lod_variant(
     lod: u32,
     globe_level: Option<&crate::terrain::clipmap::level::ClipmapLevel>,
 ) -> Result<crate::terrain::clipmap::level::MeshBounds, String> {
-    let resolution = if region_index == 0 {
-        config.center_resolution
-    } else {
-        config.ring_resolution
-    }
+    let resolution = select_value!(region_index == 0 =>
+        config.center_resolution; otherwise config.ring_resolution)
     .checked_shr(lod)
     .unwrap_or(0)
     .max(2);
@@ -466,12 +453,9 @@ fn append_clipmap_lod_variant(
         #[cfg(not(feature = "enable-globe"))]
         let (inner, outer) = config.ring_bounds(ring_index, base_cell_size, center);
         let (mut vertices, mut indices) = if globe_level.is_some() {
-            let lattice_lod = ring_index
-                .checked_add(lod)
-                .ok_or_else(|| "clipmap LOD variant lattice level overflow".to_string())?;
-            if lattice_lod >= 31 {
-                return Err("clipmap LOD variant lattice scale overflow".to_string());
-            }
+            let lattice_lod = ring_index.checked_add(lod)
+                .or_string_error("clipmap LOD variant lattice level overflow")?;
+            reject_if!(lattice_lod >= 31 => "clipmap LOD variant lattice scale overflow".to_string());
             crate::terrain::clipmap::ring::make_ring_with_cell_size(
                 ring_index,
                 inner,
@@ -523,9 +507,7 @@ fn append_clipmap_lod_variant(
         indices.extend(skirt_indices);
         (vertices, indices)
     };
-    if let Some(level) = globe_level {
-        level.rebase_globe_vertices(&mut vertices)?;
-    }
+    apply_if!(let Some(level) = globe_level => level.rebase_globe_vertices(&mut vertices)?);
     let vertex_start = mesh.vertices.len() as u32;
     let index_start = mesh.indices.len() as u32;
     for index in &mut indices {
@@ -576,38 +558,16 @@ fn partition_region_indices(
             .min(glam::UVec2::splat(HZB_CHUNKS_PER_AXIS - 1));
         buckets[(cell.y * HZB_CHUNKS_PER_AXIS + cell.x) as usize].extend_from_slice(triangle);
     }
-    buckets
-        .into_iter()
-        .map(|indices| {
-            let index_start = mesh.indices.len() as u32;
-            mesh.indices.extend(indices);
-            crate::terrain::clipmap::level::MeshBounds {
-                vertex_start: region.vertex_start,
-                vertex_count: region.vertex_count,
-                index_start,
-                index_count: mesh.indices.len() as u32 - index_start,
-            }
-        })
-        .collect()
-}
-
-fn indexed_bounds(
-    mesh: &crate::terrain::clipmap::ClipmapMesh,
-    region: crate::terrain::clipmap::level::MeshBounds,
-) -> (glam::Vec2, glam::Vec2) {
-    mesh.indices[region.index_start as usize..(region.index_start + region.index_count) as usize]
-        .iter()
-        .map(|&index| {
-            let position = mesh.vertices[index as usize].position;
-            glam::Vec2::new(position[0], position[1])
-        })
-        .fold(
-            (
-                glam::Vec2::splat(f32::INFINITY),
-                glam::Vec2::splat(f32::NEG_INFINITY),
-            ),
-            |(min, max), p| (min.min(p), max.max(p)),
-        )
+    crate::util::map_collect(buckets.into_iter(), |indices| {
+        let index_start = mesh.indices.len() as u32;
+        mesh.indices.extend(indices);
+        crate::terrain::clipmap::level::MeshBounds {
+            vertex_start: region.vertex_start,
+            vertex_count: region.vertex_count,
+            index_start,
+            index_count: mesh.indices.len() as u32 - index_start,
+        }
+    })
 }
 
 fn indexed_bounds_3d(
@@ -708,11 +668,8 @@ fn curved_normalized_bounds(
                 .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &value| {
                     (lo.min(value), hi.max(value))
                 });
-            if lut_min.is_finite() && lut_max.is_finite() {
-                (mix(t_min, lut_min), mix(t_max, lut_max))
-            } else {
-                (0.0, 1.0)
-            }
+            select_value!(lut_min.is_finite() && lut_max.is_finite() =>
+                (mix(t_min, lut_min), mix(t_max, lut_max)); otherwise (0.0, 1.0))
         }
         _ => (t_min, t_max),
     }
@@ -725,10 +682,8 @@ fn height_curve_hash(params: &crate::terrain::render_params::TerrainRenderParams
     params.height_curve_mode.hash(&mut hasher);
     params.height_curve_strength.to_bits().hash(&mut hasher);
     params.height_curve_power.to_bits().hash(&mut hasher);
-    if let Some(lut) = params.height_curve_lut.as_ref() {
-        lut.iter()
-            .for_each(|value| value.to_bits().hash(&mut hasher));
-    }
+    apply_if!(let Some(lut) = params.height_curve_lut.as_ref() =>
+        lut.iter().for_each(|value| value.to_bits().hash(&mut hasher)));
     hasher.finish()
 }
 
@@ -742,10 +697,11 @@ impl TerrainScene {
     pub(in crate::terrain::renderer) fn prepare_geometry(
         &mut self,
         params: &crate::terrain::render_params::TerrainRenderParams,
-        heightmap: &[f32],
-        height_dims: (u32, u32),
-        height_data_hash: u64,
+        height_inputs: &super::draw::UploadedHeightInputs,
     ) -> Result<()> {
+        let heightmap = height_inputs.heightmap_data.as_slice();
+        let height_dims = (height_inputs.width, height_inputs.height);
+        let height_data_hash = height_inputs.terrain_data_hash;
         let Some(config) = clipmap_camera_config(&params.camera_mode) else {
             self.geometry_provider = Some(TerrainGeometryProvider::Grid {
                 vertex_count: self.terrain_vertex_count(params, height_dims)?,
@@ -760,23 +716,20 @@ impl TerrainScene {
         #[cfg(not(feature = "enable-globe"))]
         let globe_identity = None;
         let terrain_span = params.terrain_span.max(1.0);
-        let readiness = (0..config.ring_count)
-            .map(|ring_index| {
-                if matches!(self.height_detail_blend_override, Some(blend) if blend <= 0.0) {
-                    return crate::terrain::clipmap::geomorph::TileReadiness {
-                        fine_resident: false,
-                        coarse_resident: false,
-                    };
-                }
-                self.height_streaming
-                    .as_ref()
-                    .map(|streaming| streaming.streamer.ring_readiness(ring_index))
-                    .unwrap_or(crate::terrain::clipmap::geomorph::TileReadiness {
-                        fine_resident: true,
-                        coarse_resident: true,
-                    })
-            })
-            .collect::<Vec<_>>();
+        let readiness = crate::util::map_vec(0..config.ring_count, |ring_index| {
+            return_if!(matches!(self.height_detail_blend_override, Some(blend) if blend <= 0.0) =>
+                crate::terrain::clipmap::geomorph::TileReadiness {
+                    fine_resident: false,
+                    coarse_resident: false,
+                });
+            self.height_streaming
+                .as_ref()
+                .map(|streaming| streaming.streamer.ring_readiness(ring_index))
+                .unwrap_or(crate::terrain::clipmap::geomorph::TileReadiness {
+                    fine_resident: true,
+                    coarse_resident: true,
+                })
+        });
         let cache_key = ClipmapGeometryKey::new(
             &config,
             terrain_span,
@@ -835,9 +788,7 @@ impl TerrainScene {
         if let Some(chronos_frame) = params.chronos_frame.as_ref() {
             let ring_morphs = &chronos_frame.state().ring_morphs;
             for vertex in &mut mesh.vertices {
-                if vertex.is_skirt() {
-                    continue;
-                }
+                continue_if!(vertex.is_skirt());
                 let factor = ring_morphs
                     .iter()
                     .find(|morph| morph.ring == vertex.ring_index())
@@ -849,14 +800,13 @@ impl TerrainScene {
         let seam_regions = std::iter::once(mesh.center_bounds)
             .chain(mesh.ring_bounds.iter().copied())
             .collect::<Vec<_>>();
-        let mut seam_summary = crate::terrain::clipmap::geomorph::SeamAnalysis {
-            boundary_vertex_count: 0,
-            depth_sample_count: 0,
-            max_gap: 0.0,
-            avg_gap: 0.0,
-            t_junction_count: 0,
-            crack_count: 0,
-            seams_valid: true,
+        let mut seam_summary = record_fields! { crate::terrain::clipmap::geomorph::SeamAnalysis;
+            (value 0; boundary_vertex_count, depth_sample_count)
+            (value 0.0; max_gap, avg_gap)
+            (value 0; t_junction_count, crack_count)
+            (fields
+                seams_valid: true,
+            )
         };
         for pair in seam_regions.windows(2) {
             let inner = pair[0];
@@ -899,8 +849,8 @@ impl TerrainScene {
             .chain(mesh.ring_bounds.iter().copied())
             .collect();
         let variant_count = config.ring_count.max(1);
-        self.terrain_minmax_pyramid = if params.culling == "hzb_two_phase" {
-            Some(
+        self.terrain_minmax_pyramid = option_if!(
+            params.culling == "hzb_two_phase" =>
                 crate::path_tracing::hybrid_compute::terrain_heightfield::TerrainMinMaxPyramid::from_heightfield(
                     self.device.as_ref(),
                     self.queue.as_ref(),
@@ -908,10 +858,7 @@ impl TerrainScene {
                     height_dims.0,
                     height_dims.1,
                 )?,
-            )
-        } else {
-            None
-        };
+        );
         let minmax = self
             .terrain_minmax_pyramid
             .as_ref()
@@ -929,58 +876,44 @@ impl TerrainScene {
         // `rebase_globe_vertices` places them from that centre. Passing the
         // camera-relative render centre here would apply the centre offset
         // twice and shift every coarse variant away from its base region.
-        let variant_center = if globe_level.is_some() {
-            glam::Vec2::ZERO
-        } else {
-            center
-        };
+        let variant_center = select_value!(globe_level.is_some() =>
+            glam::Vec2::ZERO; otherwise center);
         for (region_index, region) in regions.iter().copied().enumerate() {
             let mut variants = vec![region];
-            for variant in 0..variant_count {
-                if variant != 0 {
-                    variants.push(
-                        append_clipmap_lod_variant(
-                            &mut mesh,
-                            &config,
-                            variant_center,
-                            terrain_span,
-                            region_index,
-                            variant,
-                            globe_level,
-                        )
-                        .map_err(|error| anyhow!("clipmap LOD variant generation failed: {error}"))?,
-                    );
-                }
+            push_each! {
+                variants, for variant in 0..variant_count, if variant != 0 =>
+                    append_clipmap_lod_variant(
+                        &mut mesh,
+                        &config,
+                        variant_center,
+                        terrain_span,
+                        region_index,
+                        variant,
+                        globe_level,
+                    )
+                    .map_err(|error| anyhow!("clipmap LOD variant generation failed: {error}"))?,
             }
             let variant_chunks: Vec<Vec<_>> = if chunked {
-                variants
-                    .iter()
-                    .map(|&variant| partition_region_indices(&mut mesh, variant))
-                    .collect()
+                crate::util::map_collect(variants.iter(), |&variant| {
+                    partition_region_indices(&mut mesh, variant)
+                })
             } else {
                 variants.iter().map(|&variant| vec![variant]).collect()
             };
             for chunk_index in 0..variant_chunks[0].len() {
                 let base_chunk = variant_chunks[0][chunk_index];
-                if base_chunk.index_count == 0 {
-                    continue;
-                }
-                let (mut bounds_min, mut bounds_max) = indexed_bounds(&mesh, base_chunk);
+                continue_if!(base_chunk.index_count == 0);
                 let (mut globe_bounds_min, mut globe_bounds_max) =
                     indexed_bounds_3d(&mesh, base_chunk);
                 for chunks in &variant_chunks {
-                    let selected = if chunks[chunk_index].index_count == 0 {
-                        base_chunk
-                    } else {
-                        chunks[chunk_index]
-                    };
-                    let (variant_min, variant_max) = indexed_bounds(&mesh, selected);
-                    bounds_min = bounds_min.min(variant_min);
-                    bounds_max = bounds_max.max(variant_max);
-                    let (variant_min_3d, variant_max_3d) = indexed_bounds_3d(&mesh, selected);
-                    globe_bounds_min = globe_bounds_min.min(variant_min_3d);
-                    globe_bounds_max = globe_bounds_max.max(variant_max_3d);
+                    let selected = select_value!(chunks[chunk_index].index_count == 0 =>
+                        base_chunk; otherwise chunks[chunk_index]);
+                    let (variant_min, variant_max) = indexed_bounds_3d(&mesh, selected);
+                    globe_bounds_min = globe_bounds_min.min(variant_min);
+                    globe_bounds_max = globe_bounds_max.max(variant_max);
                 }
+                let bounds_min = globe_bounds_min.truncate();
+                let bounds_max = globe_bounds_max.truncate();
                 let lod = region_index.saturating_sub(1) as u32;
                 let mut tile = TileInfo::new(
                     lod,
@@ -1032,11 +965,8 @@ impl TerrainScene {
                 tile.tile_id = lod_tiles.len() as u32;
                 for chunks in &variant_chunks {
                     let selected = chunks[chunk_index];
-                    let selected = if selected.index_count == 0 {
-                        base_chunk
-                    } else {
-                        selected
-                    };
+                    let selected = select_value!(selected.index_count == 0 =>
+                        base_chunk; otherwise selected);
                     draw_templates.push(IndirectDrawTemplate {
                         index_count: selected.index_count,
                         first_index: selected.index_start,
@@ -1069,13 +999,11 @@ impl TerrainScene {
             },
         )?;
         let fallback_instance = ClipmapDrawInstance::identity(lod_tiles[0].tile_id, 0);
-        let fallback_instance_buffer = tracked_create_buffer_init(
+        let fallback_instance_buffer = tracked_create_buffer_from_bytes(
             self.device.as_ref(),
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.clipmap.fallback_instance"),
-                contents: bytemuck::bytes_of(&fallback_instance),
-                usage: wgpu::BufferUsages::VERTEX,
-            },
+            "terrain.clipmap.fallback_instance",
+            bytemuck::bytes_of(&fallback_instance),
+            wgpu::BufferUsages::VERTEX,
         )?;
         let lod_config = GpuLodConfig {
             viewport_width: params.size_px.0,
@@ -1137,25 +1065,14 @@ impl TerrainScene {
         submitted_tiles: Option<&[TileInfo]>,
     ) -> Result<()> {
         // Any refresh supersedes a previously deferred frame.
-        *self
-            .pending_cpu_visibility_oracle
-            .lock()
-            .map_err(|_| anyhow!("terrain pending CPU visibility oracle mutex poisoned"))? = None;
-        let mut oracle = self
-            .cpu_visibility_oracle
-            .lock()
-            .map_err(|_| anyhow!("terrain CPU visibility oracle mutex poisoned"))?;
-        if params.shading != "visibility" {
-            *oracle = None;
-            return Ok(());
-        }
+        *lock_scene_resource!(self, pending_cpu_visibility_oracle)? = None;
+        let mut oracle = lock_scene_resource!(self, cpu_visibility_oracle)?;
+        exit_if!(params.shading != "visibility" => *oracle = None; return Ok(()));
         // Frustum draws consume the compute shader's compact indirect list.
         // The exact list is only available after submission, so do not publish
         // a CPU-recomputed oracle in the interim.
-        if params.culling == "frustum" && submitted_tiles.is_none() {
-            *oracle = None;
-            return Ok(());
-        }
+        exit_if!(params.culling == "frustum" && submitted_tiles.is_none() =>
+            *oracle = None; return Ok(()));
         let Some(TerrainGeometryProvider::Clipmap {
             lod_config,
             cpu_mesh,
@@ -1204,10 +1121,7 @@ impl TerrainScene {
             None => {
                 // The exact selection is still in flight. Defer the oracle to
                 // the first CPU query instead of blocking this frame.
-                *self
-                    .pending_cpu_visibility_oracle
-                    .lock()
-                    .map_err(|_| anyhow!("terrain pending CPU visibility oracle mutex poisoned"))? =
+                *lock_scene_resource!(self, pending_cpu_visibility_oracle)? =
                     expected.map(|provenance| super::visibility_buffer::PendingCpuVisibilityOracle {
                         params: params.clone(),
                         heightmap,
@@ -1222,14 +1136,8 @@ impl TerrainScene {
     /// Build the CPU oracle for a deferred frame once its exact submitted GPU
     /// tile selection completes. Waits only for already-submitted GPU work;
     /// the oracle stays absent if that frame's selection never arrives.
-    pub(in crate::terrain::renderer) fn resolve_pending_cpu_visibility_oracle(
-        &self,
-    ) -> Result<()> {
-        let Some(pending) = self
-            .pending_cpu_visibility_oracle
-            .lock()
-            .map_err(|_| anyhow!("terrain pending CPU visibility oracle mutex poisoned"))?
-            .take()
+    pub(in crate::terrain::renderer) fn resolve_pending_cpu_visibility_oracle(&self) -> Result<()> {
+        let Some(pending) = lock_scene_resource!(self, pending_cpu_visibility_oracle)?.take()
         else {
             return Ok(());
         };
@@ -1249,24 +1157,19 @@ impl TerrainScene {
         &self,
         expected: Option<LodSelectionProvenance>,
     ) -> Result<Option<crate::terrain::clipmap::gpu_lod::LodSelectionResult>> {
-        let Some(TerrainGeometryProvider::Clipmap { lod_resources, .. }) =
-            self.geometry_provider.as_ref()
-        else {
-            return Ok(None);
-        };
+        let_or! {
+            Some(TerrainGeometryProvider::Clipmap { lod_resources, .. }) = self.geometry_provider.as_ref() =>
+                return Ok(None),
+        }
         loop {
-            let Some(completed) = lod_resources
-                .try_read_selection(self.device.as_ref())
-                .map_err(anyhow::Error::msg)?
-            else {
-                return Ok(None);
-            };
-            let Some(expected) = expected else {
-                continue;
-            };
-            if let Some(selection) = completed.into_selection_for(expected) {
-                return Ok(Some(selection));
+            let_or! {
+                Some(completed) = lod_resources
+                    .try_read_selection(self.device.as_ref())
+                    .map_err(anyhow::Error::msg)? => return Ok(None),
+                Some(expected) = expected => continue,
             }
+            apply_if!(let Some(selection) = completed.into_selection_for(expected) =>
+                return Ok(Some(selection)));
             // A completed selection from a different camera/geometry/height
             // frame is drained explicitly and must never be rebuilt using the
             // current frame's inputs.
@@ -1276,9 +1179,8 @@ impl TerrainScene {
     pub(in crate::terrain::renderer) fn geometry_provider(
         &self,
     ) -> Result<&TerrainGeometryProvider> {
-        self.geometry_provider
-            .as_ref()
-            .ok_or_else(|| anyhow!("terrain geometry provider not prepared for this frame"))
+        self.geometry_provider.as_ref()
+            .or_failure("terrain geometry provider not prepared for this frame")
     }
 }
 

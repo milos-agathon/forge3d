@@ -14,18 +14,20 @@ const MIN_NEAR_PLANE: f32 = 0.05;
 const MIN_DISTANCE_EPS: f32 = 0.001;
 const TEXEL_EPS: f32 = 1.0e-6;
 
-/// CPU representation of the CSM configuration used by the bindings layer
-#[derive(Debug, Clone)]
-pub struct CpuCsmConfig {
-    pub cascade_count: u32,
-    pub shadow_map_size: u32,
-    pub max_shadow_distance: f32,
-    pub pcf_kernel_size: u32,
-    pub depth_bias: f32,
-    pub slope_bias: f32,
-    pub peter_panning_offset: f32,
-    pub enable_evsm: bool,
-    pub debug_mode: u32,
+settings_with_defaults! {
+    /// CPU representation of the CSM configuration used by the bindings layer
+    #[derive(Debug, Clone)]
+    pub struct CpuCsmConfig {
+        pub cascade_count: u32 = 3,
+        pub shadow_map_size: u32 = 2048,
+        pub max_shadow_distance: f32 = 200.0,
+        pub pcf_kernel_size: u32 = 3,
+        pub depth_bias: f32 = 0.005,
+        pub slope_bias: f32 = 0.01,
+        pub peter_panning_offset: f32 = 0.001,
+        pub enable_evsm: bool = false,
+        pub debug_mode: u32 = 0,
+    }
 }
 
 impl CpuCsmConfig {
@@ -56,62 +58,31 @@ impl CpuCsmConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.cascade_count < MIN_CASCADE_COUNT || self.cascade_count > MAX_CASCADE_COUNT {
-            return Err(format!(
-                "cascade_count must be between {} and {}",
-                MIN_CASCADE_COUNT, MAX_CASCADE_COUNT
-            ));
-        }
+        reject_if! {
+            self.cascade_count < MIN_CASCADE_COUNT || self.cascade_count > MAX_CASCADE_COUNT =>
+                format!("cascade_count must be between {MIN_CASCADE_COUNT} and {MAX_CASCADE_COUNT}"),
 
-        if self.shadow_map_size < MIN_SHADOW_MAP_SIZE || self.shadow_map_size > MAX_SHADOW_MAP_SIZE
-        {
-            return Err(format!(
-                "shadow_map_size must be between {} and {}",
-                MIN_SHADOW_MAP_SIZE, MAX_SHADOW_MAP_SIZE
-            ));
-        }
+            self.shadow_map_size < MIN_SHADOW_MAP_SIZE || self.shadow_map_size > MAX_SHADOW_MAP_SIZE =>
+                format!(
+                    "shadow_map_size must be between {MIN_SHADOW_MAP_SIZE} and {MAX_SHADOW_MAP_SIZE}"
+                ),
 
-        if !matches!(self.pcf_kernel_size, 1 | 3 | 5 | 7) {
-            return Err("pcf_kernel_size must be 1, 3, 5, or 7".to_string());
-        }
+            !matches!(self.pcf_kernel_size, 1 | 3 | 5 | 7) =>
+                "pcf_kernel_size must be 1, 3, 5, or 7".to_string(),
 
-        if self.max_shadow_distance <= 0.0 {
-            return Err("max_shadow_distance must be positive".to_string());
-        }
+            self.max_shadow_distance <= 0.0 => "max_shadow_distance must be positive".to_string(),
 
-        if self.depth_bias < 0.0 {
-            return Err("depth_bias must be non-negative".to_string());
-        }
+            self.depth_bias < 0.0 => "depth_bias must be non-negative".to_string(),
 
-        if self.slope_bias < 0.0 {
-            return Err("slope_bias must be non-negative".to_string());
-        }
+            self.slope_bias < 0.0 => "slope_bias must be non-negative".to_string(),
 
-        if self.peter_panning_offset < 0.0 {
-            return Err("peter_panning_offset must be non-negative".to_string());
-        }
+            self.peter_panning_offset < 0.0 =>
+                "peter_panning_offset must be non-negative".to_string(),
 
-        if self.debug_mode > 2 {
-            return Err("debug_mode must be 0, 1, or 2".to_string());
+            self.debug_mode > 2 => "debug_mode must be 0, 1, or 2".to_string(),
         }
 
         Ok(())
-    }
-}
-
-impl Default for CpuCsmConfig {
-    fn default() -> Self {
-        Self {
-            cascade_count: 3,
-            shadow_map_size: 2048,
-            max_shadow_distance: 200.0,
-            pcf_kernel_size: 3,
-            depth_bias: 0.005,
-            slope_bias: 0.01,
-            peter_panning_offset: 0.001,
-            enable_evsm: false,
-            debug_mode: 0,
-        }
     }
 }
 
@@ -172,17 +143,13 @@ impl CpuCsmState {
 
     pub fn set_light_direction(&mut self, direction: [f32; 3]) {
         let v = Vec3::from(direction);
-        self.light_direction = if v.length_squared() <= 1.0e-6 {
-            Vec3::new(0.0, -1.0, 0.0)
-        } else {
-            v.normalize()
-        };
+        self.light_direction = select_value!(v.length_squared() <= 1.0e-6 =>
+            Vec3::new(0.0, -1.0, 0.0); otherwise v.normalize());
     }
 
     pub fn set_pcf_kernel(&mut self, kernel_size: u32) -> Result<(), String> {
-        if !matches!(kernel_size, 1 | 3 | 5 | 7) {
-            return Err("pcf_kernel_size must be 1, 3, 5, or 7".to_string());
-        }
+        reject_if!(!matches!(kernel_size, 1 | 3 | 5 | 7) =>
+            "pcf_kernel_size must be 1, 3, 5, or 7".to_string());
         self.config.pcf_kernel_size = kernel_size;
         Ok(())
     }
@@ -193,25 +160,17 @@ impl CpuCsmState {
         slope_bias: f32,
         peter_panning_offset: f32,
     ) -> Result<(), String> {
-        if depth_bias < 0.0 {
-            return Err("depth_bias must be non-negative".to_string());
+        reject_if! {
+            depth_bias < 0.0 => "depth_bias must be non-negative".to_string(),
+            slope_bias < 0.0 => "slope_bias must be non-negative".to_string(),
+            peter_panning_offset < 0.0 => "peter_panning_offset must be non-negative".to_string(),
         }
-        if slope_bias < 0.0 {
-            return Err("slope_bias must be non-negative".to_string());
-        }
-        if peter_panning_offset < 0.0 {
-            return Err("peter_panning_offset must be non-negative".to_string());
-        }
-        self.config.depth_bias = depth_bias;
-        self.config.slope_bias = slope_bias;
-        self.config.peter_panning_offset = peter_panning_offset;
+        assign_fields!(self.config; locals => depth_bias, slope_bias, peter_panning_offset);
         Ok(())
     }
 
     pub fn set_debug_mode(&mut self, mode: u32) -> Result<(), String> {
-        if mode > 2 {
-            return Err("debug_mode must be 0, 1, or 2".to_string());
-        }
+        reject_if!(mode > 2 => "debug_mode must be 0, 1, or 2".to_string());
         self.config.debug_mode = mode;
         Ok(())
     }
@@ -221,10 +180,7 @@ impl CpuCsmState {
     }
 
     pub fn cascade_info(&self) -> Vec<(f32, f32, f32)> {
-        self.cascades
-            .iter()
-            .map(|c| (c.near, c.far, c.texel_size))
-            .collect()
+        crate::util::map_collect(self.cascades.iter(), |c| (c.near, c.far, c.texel_size))
     }
 
     pub fn validate_peter_panning(&self) -> bool {
@@ -237,20 +193,17 @@ impl CpuCsmState {
         let splits = practical_split_scheme(near, far, self.config.cascade_count);
         let inv_map_size = 1.0 / self.config.shadow_map_size as f32;
 
-        self.cascades = splits
-            .windows(2)
-            .map(|pair| {
-                let near = pair[0];
-                let far = pair[1];
-                let extent = (far - near).abs().max(MIN_DISTANCE_EPS);
-                let texel_size = (extent * inv_map_size).max(TEXEL_EPS);
-                CascadeInfo {
-                    near,
-                    far,
-                    texel_size,
-                }
-            })
-            .collect();
+        self.cascades = crate::util::map_collect(splits.windows(2), |pair| {
+            let near = pair[0];
+            let far = pair[1];
+            let extent = (far - near).abs().max(MIN_DISTANCE_EPS);
+            let texel_size = (extent * inv_map_size).max(TEXEL_EPS);
+            CascadeInfo {
+                near,
+                far,
+                texel_size,
+            }
+        });
     }
 }
 

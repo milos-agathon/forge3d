@@ -6,24 +6,21 @@
 //! predictor reconstruction, and final binary32 conversion. Dispatches are
 //! bounded to [`MAX_BATCH_PAGES`] so staging stays independent of DEM size.
 
+use crate::core::{error::OrError as _, gpu_types::{DeviceSetup as _, labeled_encoder, binding}};
+use crate::core::gpu::read_mapped_vec;
 use super::format::{ContainerHeader, ValidatedPage};
 use super::rans::{RansEncoded, RANS_L, SCALE};
 use super::{F3dzError, F3dzResult};
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, tracked_create_texture, TrackedBuffer,
+    tracked_create_buffer_from_bytes, tracked_readback_buffer, StorageBufferUsage, TrackedBuffer,
 };
-use futures_intrusive::channel::shared::oneshot_channel;
-use std::num::NonZeroU64;
-use std::time::{Duration, Instant};
-use wgpu::util::BufferInitDescriptor;
+use crate::util::{decode_chunks, get_u64};
+use std::{num::NonZeroU64, time::{Duration, Instant}};
 use wgpu::{
-    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages,
-    CommandEncoderDescriptor, ComputePassDescriptor, ComputePipeline, ComputePipelineDescriptor,
-    Device, Extent3d, PipelineLayoutDescriptor, Queue, ShaderStages, StorageTextureAccess, Texture,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
-    TextureViewDimension,
-};
+    BindGroup, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry, BindingType, BufferBindingType, BufferUsages,
+    ComputePassDescriptor, ComputePipeline,
+    Device, Queue, ShaderStages, Texture,
+    TextureFormat, TextureUsages, };
 
 /// A 512-page batch exposes enough independent entropy streams to saturate
 /// discrete GPUs while bounding worst-case staging below the enforced 512 MiB
@@ -66,18 +63,18 @@ pub struct F3dzGpuDecoder {
 
 impl F3dzGpuDecoder {
     pub fn new(device: &Device) -> F3dzResult<Self> {
+        use crate::core::gpu_types::layout;
         let limits = device.limits();
-        if limits.max_storage_buffers_per_shader_stage < 8 {
-            return Err(F3dzError::GpuUnavailable(format!(
+        reject_if! {
+            via F3dzError::GpuUnavailable;
+            limits.max_storage_buffers_per_shader_stage < 8 => format!(
                 "f3dz requires 8 storage buffers per compute stage, adapter exposes {}",
                 limits.max_storage_buffers_per_shader_stage
-            )));
-        }
-        if limits.max_compute_workgroup_storage_size < 4096 * 4 {
-            return Err(F3dzError::GpuUnavailable(format!(
+            ),
+            limits.max_compute_workgroup_storage_size < 4096 * 4 => format!(
                 "f3dz requires 16384 bytes of workgroup storage, adapter exposes {}",
                 limits.max_compute_workgroup_storage_size
-            )));
+            ),
         }
         let buffer_entry = |binding, read_only| BindGroupLayoutEntry {
             binding,
@@ -89,80 +86,37 @@ impl F3dzGpuDecoder {
             },
             count: None,
         };
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("f3dz.decode.bind-group-layout"),
-            entries: &[
-                buffer_entry(0, true),
-                buffer_entry(1, true),
-                buffer_entry(2, true),
-                buffer_entry(3, false),
-                buffer_entry(4, false),
-                buffer_entry(5, false),
-                buffer_entry(6, false),
-                buffer_entry(7, false),
-                BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::StorageTexture {
-                        access: StorageTextureAccess::WriteOnly,
-                        format: TextureFormat::R32Float,
-                        view_dimension: TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("f3dz.decode.pipeline-layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "f3dz.decode.shader",
-            include_str!("../../shaders/f3dz_decode.wgsl"),
+        let bind_group_layout = device.bind_group_layout("f3dz.decode.bind-group-layout", &[
+            buffer_entry(0, true),
+            buffer_entry(1, true),
+            buffer_entry(2, true),
+            buffer_entry(3, false),
+            buffer_entry(4, false),
+            buffer_entry(5, false),
+            buffer_entry(6, false),
+            buffer_entry(7, false),
+            layout::compute::write_only_texture_2d(8, TextureFormat::R32Float),
+        ]);
+        let layout = device.pipeline_layout("f3dz.decode.pipeline-layout", &[&bind_group_layout]);
+        let shader = device.registered_shader(
+            "f3dz.decode.shader", include_str!("../../shaders/f3dz_decode.wgsl"),
         );
-        let buffer_pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
-            device,
-            &ComputePipelineDescriptor {
-                label: Some("f3dz.decode.to-buffer"),
-                layout: Some(&layout),
-                module: &shader,
-                entry_point: "decode_to_buffer",
-            },
-        )
-        .map_err(gpu_error)?;
-        let atlas_pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
-            device,
-            &ComputePipelineDescriptor {
-                label: Some("f3dz.decode.to-atlas"),
-                layout: Some(&layout),
-                module: &shader,
-                entry_point: "decode_to_atlas",
-            },
-        )
-        .map_err(gpu_error)?;
-        let fast_buffer_pipeline =
-            crate::core::shader_registry::try_create_compute_pipeline_scoped(
+        let create_pipeline = |label, entry| {
+            crate::core::shader_registry::try_create_compute_pipeline_for_entry(
                 device,
-                &ComputePipelineDescriptor {
-                    label: Some("f3dz.decode.prefix-to-buffer"),
-                    layout: Some(&layout),
-                    module: &shader,
-                    entry_point: "decode_to_buffer_fast",
-                },
+                label,
+                Some(&layout),
+                &shader,
+                entry,
             )
-            .map_err(gpu_error)?;
-        let fast_atlas_pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
-            device,
-            &ComputePipelineDescriptor {
-                label: Some("f3dz.decode.prefix-to-atlas"),
-                layout: Some(&layout),
-                module: &shader,
-                entry_point: "decode_to_atlas_fast",
-            },
-        )
-        .map_err(gpu_error)?;
+            .map_err(gpu_error)
+        };
+        let buffer_pipeline = create_pipeline("f3dz.decode.to-buffer", "decode_to_buffer")?;
+        let atlas_pipeline = create_pipeline("f3dz.decode.to-atlas", "decode_to_atlas")?;
+        let fast_buffer_pipeline =
+            create_pipeline("f3dz.decode.prefix-to-buffer", "decode_to_buffer_fast")?;
+        let fast_atlas_pipeline =
+            create_pipeline("f3dz.decode.prefix-to-atlas", "decode_to_atlas_fast")?;
         Ok(Self {
             bind_group_layout,
             buffer_pipeline,
@@ -182,51 +136,21 @@ impl F3dzGpuDecoder {
     ) -> F3dzResult<(ContainerHeader, Vec<f32>)> {
         let prepared = prepare_stream(data)?;
         let output_len = checked_output_len(&prepared.header)?;
-        let output = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("f3dz.decode.output"),
-                size: byte_size(output_len)?,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )
+        let output = StorageBufferUsage::COPY_SRC
+            .allocate(device, "f3dz.decode.output", byte_size(output_len)?)
         .map_err(gpu_error)?;
-        let dummy_atlas = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("f3dz.decode.dummy-atlas"),
-                size: Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::R32Float,
-                usage: TextureUsages::STORAGE_BINDING,
-                view_formats: &[],
-            },
-        )
+        let dummy_atlas =
+            device.tracked_storage_texture("f3dz.decode.dummy-atlas", [1, 1], TextureFormat::R32Float)
         .map_err(gpu_error)?;
-        let dummy_view = dummy_atlas.create_view(&TextureViewDescriptor::default());
+        let dummy_view = dummy_atlas.default_view();
         for batch in &prepared.batches {
-            let pipeline = if batch.gpu_fast {
-                &self.fast_buffer_pipeline
-            } else {
-                &self.buffer_pipeline
-            };
+            let pipeline = select_value!(batch.gpu_fast =>
+                &self.fast_buffer_pipeline; otherwise &self.buffer_pipeline);
             self.dispatch_batch(device, queue, batch, &output, &dummy_view, pipeline)?;
         }
         let bytes = read_buffer(device, queue, &output, byte_size(output_len)?)?;
-        let values = bytes
-            .chunks_exact(4)
-            .map(|chunk| f32::from_bits(u32::from_le_bytes(chunk.try_into().unwrap())))
-            .collect();
-        if prepared.header.base_only() {
-            record_base_quality();
-        }
+        let values = decode_chunks(&bytes, f32::from_le_bytes).collect();
+        apply_if!(prepared.header.base_only() => record_base_quality());
         crate::core::certificate::record_f3dz_pages(
             prepared.header.epsilon,
             prepared.header.page_count,
@@ -247,23 +171,15 @@ impl F3dzGpuDecoder {
     ) -> F3dzResult<ContainerHeader> {
         let prepared = prepare_stream(data)?;
         let atlas_size = atlas.size();
-        if atlas.format() != TextureFormat::R32Float
-            || !atlas.usage().contains(TextureUsages::STORAGE_BINDING)
-        {
-            return Err(F3dzError::InvalidArgument(
-                "f3dz GPU atlas target must be R32Float with STORAGE_BINDING".to_string(),
-            ));
-        }
-        let end_x = origin
-            .0
-            .checked_add(prepared.header.width)
-            .ok_or_else(|| F3dzError::InvalidArgument("atlas x range overflow".to_string()))?;
-        let end_y = origin
-            .1
-            .checked_add(prepared.header.height)
-            .ok_or_else(|| F3dzError::InvalidArgument("atlas y range overflow".to_string()))?;
-        if end_x > atlas_size.width || end_y > atlas_size.height {
-            return Err(F3dzError::InvalidArgument(format!(
+        reject_if!(atlas.format() != TextureFormat::R32Float
+            || !atlas.usage().contains(TextureUsages::STORAGE_BINDING) =>
+            F3dzError::argument("f3dz GPU atlas target must be R32Float with STORAGE_BINDING"));
+        let end_x = origin.0.checked_add(prepared.header.width)
+            .or_message(F3dzError::InvalidArgument, "atlas x range overflow")?;
+        let end_y = origin.1.checked_add(prepared.header.height)
+            .or_message(F3dzError::InvalidArgument, "atlas y range overflow")?;
+        reject_if!(end_x > atlas_size.width || end_y > atlas_size.height =>
+            F3dzError::InvalidArgument(format!(
                 "f3dz grid {}x{} at ({},{}) exceeds atlas {}x{}",
                 prepared.header.width,
                 prepared.header.height,
@@ -272,17 +188,9 @@ impl F3dzGpuDecoder {
                 atlas_size.width,
                 atlas_size.height
             )));
-        }
-        let atlas_view = atlas.create_view(&TextureViewDescriptor::default());
-        let dummy_output = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("f3dz.decode.dummy-output"),
-                size: 4,
-                usage: BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            },
-        )
+        let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_output = StorageBufferUsage::NO_COPY
+            .allocate(device, "f3dz.decode.dummy-output", 4)
         .map_err(gpu_error)?;
         for source_batch in &prepared.batches {
             let mut batch = source_batch.clone();
@@ -290,16 +198,11 @@ impl F3dzGpuDecoder {
                 descriptor[5] = origin.0;
                 descriptor[6] = origin.1;
             }
-            let pipeline = if batch.gpu_fast {
-                &self.fast_atlas_pipeline
-            } else {
-                &self.atlas_pipeline
-            };
+            let pipeline = select_value!(batch.gpu_fast =>
+                &self.fast_atlas_pipeline; otherwise &self.atlas_pipeline);
             self.dispatch_batch(device, queue, &batch, &dummy_output, &atlas_view, pipeline)?;
         }
-        if prepared.header.base_only() {
-            record_base_quality();
-        }
+        apply_if!(prepared.header.base_only() => record_base_quality());
         crate::core::certificate::record_f3dz_pages(
             prepared.header.epsilon,
             prepared.header.page_count,
@@ -317,24 +220,13 @@ impl F3dzGpuDecoder {
         atlas_view: &wgpu::TextureView,
         pipeline: &ComputePipeline,
     ) -> F3dzResult<()> {
-        let compressed = init_u32_buffer(
-            device,
-            "f3dz.decode.compressed",
-            &batch.compressed,
-            BufferUsages::STORAGE,
-        )?;
-        let descriptors = init_u32_buffer(
-            device,
-            "f3dz.decode.descriptors",
-            &batch.descriptors,
-            BufferUsages::STORAGE,
-        )?;
-        let tables = init_u32_buffer(
-            device,
-            "f3dz.decode.tables",
-            &batch.tables,
-            BufferUsages::STORAGE,
-        )?;
+        use crate::core::gpu_types::descriptor;
+        repeat_calls! {
+            bind [function init_u32_buffer; before (device) after (BufferUsages::STORAGE) then (?)];
+            compressed => ("f3dz.decode.compressed", &batch.compressed),
+            descriptors => ("f3dz.decode.descriptors", &batch.descriptors),
+            tables => ("f3dz.decode.tables", &batch.tables),
+        };
         let byte_scratch = storage_buffer(device, "f3dz.decode.byte-scratch", batch.decoded_bytes)?;
         let q_scratch = storage_buffer(device, "f3dz.decode.q-scratch", batch.samples)?;
         let value_bits = storage_buffer(device, "f3dz.decode.value-bits", batch.samples)?;
@@ -357,30 +249,17 @@ impl F3dzGpuDecoder {
             &status,
             atlas_view,
         );
-        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("f3dz.decode.encoder"),
-        });
+        let mut encoder = labeled_encoder(device, "f3dz.decode.encoder");
         {
-            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("f3dz.decode.pass"),
-                timestamp_writes: None,
-            });
+            let mut pass =
+                encoder.begin_compute_pass(&descriptor::compute_pass("f3dz.decode.pass"));
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(batch.page_count as u32, 1, 1);
         }
         queue.submit(Some(encoder.finish()));
         let bytes = read_buffer(device, queue, &status, byte_size(batch.page_count)?)?;
-        for (page, raw) in bytes.chunks_exact(4).enumerate() {
-            let code = u32::from_le_bytes(raw.try_into().unwrap());
-            if code != 0 {
-                return Err(F3dzError::CorruptPage {
-                    page: batch.first_page + page,
-                    reason: format!("GPU decoder status=0x{code:08x}"),
-                });
-            }
-        }
-        Ok(())
+        check_status(&bytes, batch.first_page, "GPU decoder")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -397,24 +276,17 @@ impl F3dzGpuDecoder {
         status: &TrackedBuffer,
         atlas_view: &wgpu::TextureView,
     ) -> BindGroup {
-        device.create_bind_group(&BindGroupDescriptor {
-            label: Some("f3dz.decode.bind-group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                binding(0, compressed),
-                binding(1, descriptors),
-                binding(2, tables),
-                binding(3, byte_scratch),
-                binding(4, q_scratch),
-                binding(5, value_bits),
-                binding(6, output),
-                binding(7, status),
-                BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(atlas_view),
-                },
-            ],
-        })
+        device.bind_group("f3dz.decode.bind-group", &self.bind_group_layout, &[
+            binding(0, compressed),
+            binding(1, descriptors),
+            binding(2, tables),
+            binding(3, byte_scratch),
+            binding(4, q_scratch),
+            binding(5, value_bits),
+            binding(6, output),
+            binding(7, status),
+            binding::texture(8, atlas_view),
+        ])
     }
 }
 
@@ -441,56 +313,29 @@ pub fn decode_dem_gpu(data: &[u8]) -> F3dzResult<GpuDecodeResult> {
 /// the decode kernel is dispatched repeatedly against the same output buffer.
 /// Setup, upload, and readback are deliberately outside the timed interval.
 pub fn benchmark_decode_gpu(data: &[u8], iterations: u32) -> F3dzResult<GpuDecodeBenchmark> {
-    if iterations == 0 {
-        return Err(F3dzError::InvalidArgument(
-            "GPU benchmark iterations must be positive".to_string(),
-        ));
-    }
+    reject_if!(iterations == 0 =>
+        F3dzError::argument("GPU benchmark iterations must be positive"));
     let context = crate::core::gpu::try_ctx().map_err(gpu_error)?;
     ensure_hardware_adapter(context.software_fallback, &context.adapter.get_info())?;
     let device = context.device.as_ref();
     let queue = context.queue.as_ref();
-    if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-        return Err(F3dzError::GpuUnavailable(
-            "F3DZ throughput benchmark requires TIMESTAMP_QUERY".to_string(),
-        ));
-    }
+    reject_if!(!device.features().contains(wgpu::Features::TIMESTAMP_QUERY) =>
+        F3dzError::gpu("F3DZ throughput benchmark requires TIMESTAMP_QUERY"));
     let decoder = F3dzGpuDecoder::new(device)?;
     let prepared = prepare_stream(data)?;
     let output_len = checked_output_len(&prepared.header)?;
     let output = storage_buffer(device, "f3dz.bench.output", output_len)?;
-    let dummy_atlas = tracked_create_texture(
-        device,
-        &TextureDescriptor {
-            label: Some("f3dz.bench.dummy-atlas"),
-            size: Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::R32Float,
-            usage: TextureUsages::STORAGE_BINDING,
-            view_formats: &[],
-        },
-    )
+    let dummy_atlas =
+        device.tracked_storage_texture("f3dz.bench.dummy-atlas", [1, 1], TextureFormat::R32Float)
     .map_err(gpu_error)?;
-    let atlas_view = dummy_atlas.create_view(&TextureViewDescriptor::default());
+    let atlas_view = dummy_atlas.default_view();
     let timestamp_query = device.create_query_set(&wgpu::QuerySetDescriptor {
         label: Some("f3dz.bench.timestamps"),
         ty: wgpu::QueryType::Timestamp,
         count: 2,
     });
-    let timestamp_resolve = tracked_create_buffer(
-        device,
-        &BufferDescriptor {
-            label: Some("f3dz.bench.timestamp-resolve"),
-            size: 2 * std::mem::size_of::<u64>() as u64,
-            usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        },
+    let timestamp_resolve = device.tracked_query_resolve(
+        "f3dz.bench.timestamp-resolve", 2 * std::mem::size_of::<u64>() as u64,
     )
     .map_err(gpu_error)?;
     struct BenchBatch {
@@ -509,24 +354,12 @@ pub fn benchmark_decode_gpu(data: &[u8], iterations: u32) -> F3dzResult<GpuDecod
     }
     let mut resources = Vec::with_capacity(prepared.batches.len());
     for batch in &prepared.batches {
-        let compressed = init_u32_buffer(
-            device,
-            "f3dz.bench.compressed",
-            &batch.compressed,
-            BufferUsages::STORAGE,
-        )?;
-        let descriptors = init_u32_buffer(
-            device,
-            "f3dz.bench.descriptors",
-            &batch.descriptors,
-            BufferUsages::STORAGE,
-        )?;
-        let tables = init_u32_buffer(
-            device,
-            "f3dz.bench.tables",
-            &batch.tables,
-            BufferUsages::STORAGE,
-        )?;
+        repeat_calls! {
+            bind [function init_u32_buffer; before (device) after (BufferUsages::STORAGE) then (?)];
+            compressed => ("f3dz.bench.compressed", &batch.compressed),
+            descriptors => ("f3dz.bench.descriptors", &batch.descriptors),
+            tables => ("f3dz.bench.tables", &batch.tables),
+        };
         let byte_scratch = storage_buffer(device, "f3dz.bench.byte-scratch", batch.decoded_bytes)?;
         let q_scratch = storage_buffer(device, "f3dz.bench.q-scratch", batch.samples)?;
         let value_bits = storage_buffer(device, "f3dz.bench.value-bits", batch.samples)?;
@@ -548,24 +381,21 @@ pub fn benchmark_decode_gpu(data: &[u8], iterations: u32) -> F3dzResult<GpuDecod
             &status,
             &atlas_view,
         );
-        resources.push(BenchBatch {
-            _compressed: compressed,
-            _descriptors: descriptors,
-            _tables: tables,
-            _byte_scratch: byte_scratch,
-            _q_scratch: q_scratch,
-            _value_bits: value_bits,
-            status,
-            bind_group,
-            first_page: batch.first_page,
-            page_count: batch.page_count,
-            gpu_fast: batch.gpu_fast,
-            gpu_direct: batch.gpu_direct,
+        resources.push(record_fields! { BenchBatch;
+            (fields
+                _compressed: compressed,
+                _descriptors: descriptors,
+                _tables: tables,
+                _byte_scratch: byte_scratch,
+                _q_scratch: q_scratch,
+                _value_bits: value_bits,
+                status,
+                bind_group,
+            )
+            (from batch; first_page, page_count, gpu_fast, gpu_direct)
         });
     }
-    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-        label: Some("f3dz.bench.encoder"),
-    });
+    let mut encoder = labeled_encoder(device, "f3dz.bench.encoder");
     {
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("f3dz.bench.pass"),
@@ -576,11 +406,8 @@ pub fn benchmark_decode_gpu(data: &[u8], iterations: u32) -> F3dzResult<GpuDecod
             }),
         });
         for batch in &resources {
-            let pipeline = if batch.gpu_fast {
-                &decoder.fast_buffer_pipeline
-            } else {
-                &decoder.buffer_pipeline
-            };
+            let pipeline = select_value!(batch.gpu_fast =>
+                &decoder.fast_buffer_pipeline; otherwise &decoder.buffer_pipeline);
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &batch.bind_group, &[]);
             for _ in 0..iterations {
@@ -599,25 +426,14 @@ pub fn benchmark_decode_gpu(data: &[u8], iterations: u32) -> F3dzResult<GpuDecod
         &timestamp_resolve,
         2 * std::mem::size_of::<u64>() as u64,
     )?;
-    let begin = u64::from_le_bytes(timestamp_bytes[0..8].try_into().unwrap());
-    let end = u64::from_le_bytes(timestamp_bytes[8..16].try_into().unwrap());
-    if begin == 0 || end < begin {
-        return Err(F3dzError::GpuUnavailable(format!(
-            "invalid F3DZ GPU timestamps: begin={begin} end={end}"
-        )));
-    }
+    let begin = get_u64(&timestamp_bytes, 0);
+    let end = get_u64(&timestamp_bytes, 8);
+    reject_if!(begin == 0 || end < begin =>
+        F3dzError::GpuUnavailable(format!("invalid F3DZ GPU timestamps: begin={begin} end={end}")));
     let elapsed_seconds = (end - begin) as f64 * f64::from(queue.get_timestamp_period()) / 1.0e9;
     for batch in &resources {
         let status_bytes = read_buffer(device, queue, &batch.status, byte_size(batch.page_count)?)?;
-        for (page, raw) in status_bytes.chunks_exact(4).enumerate() {
-            let code = u32::from_le_bytes(raw.try_into().unwrap());
-            if code != 0 {
-                return Err(F3dzError::CorruptPage {
-                    page: batch.first_page + page,
-                    reason: format!("GPU benchmark decoder status=0x{code:08x}"),
-                });
-            }
-        }
+        check_status(&status_bytes, batch.first_page, "GPU benchmark decoder")?;
     }
     let pixels_per_iteration = output_len as u64;
     let gigapixels_per_second =
@@ -653,10 +469,7 @@ fn ensure_hardware_adapter(software_fallback: bool, adapter: &wgpu::AdapterInfo)
 }
 
 fn binding(binding: u32, buffer: &TrackedBuffer) -> BindGroupEntry<'_> {
-    BindGroupEntry {
-        binding,
-        resource: buffer.as_entire_binding(),
-    }
+    binding::resource(binding, buffer.as_entire_binding())
 }
 
 fn init_u32_buffer(
@@ -667,28 +480,24 @@ fn init_u32_buffer(
 ) -> F3dzResult<TrackedBuffer> {
     let fallback = [0u32];
     let values = if values.is_empty() { &fallback } else { values };
-    tracked_create_buffer_init(
-        device,
-        &BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::cast_slice(values),
-            usage,
-        },
-    )
+    tracked_create_buffer_from_bytes(device, label, bytemuck::cast_slice(values), usage)
     .map_err(gpu_error)
 }
 
 fn storage_buffer(device: &Device, label: &'static str, words: usize) -> F3dzResult<TrackedBuffer> {
-    tracked_create_buffer(
-        device,
-        &BufferDescriptor {
-            label: Some(label),
-            size: byte_size(words.max(1))?,
-            usage: BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        },
-    )
+    StorageBufferUsage::NO_COPY.allocate(device, label, byte_size(words.max(1))?)
     .map_err(gpu_error)
+}
+
+fn check_status(bytes: &[u8], first_page: usize, operation: &str) -> F3dzResult<()> {
+    for (page, code) in decode_chunks(bytes, u32::from_le_bytes).enumerate() {
+        reject_if!(code != 0 =>
+            F3dzError::CorruptPage {
+                page: first_page + page,
+                reason: format!("{operation} status=0x{code:08x}"),
+            });
+    }
+    Ok(())
 }
 
 fn read_buffer(
@@ -697,33 +506,18 @@ fn read_buffer(
     source: &TrackedBuffer,
     size: u64,
 ) -> F3dzResult<Vec<u8>> {
-    let readback = tracked_create_buffer(
-        device,
-        &BufferDescriptor {
-            label: Some("f3dz.decode.readback"),
-            size,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )
+    let readback = tracked_readback_buffer(device, "f3dz.decode.readback", size)
     .map_err(gpu_error)?;
-    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-        label: Some("f3dz.decode.readback-encoder"),
-    });
+    let mut encoder = labeled_encoder(device, "f3dz.decode.readback-encoder");
     encoder.copy_buffer_to_buffer(source, 0, &readback, 0, size);
     queue.submit(Some(encoder.finish()));
     let slice = readback.slice(..size);
-    let (sender, receiver) = oneshot_channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
+    let receiver = crate::core::gpu::map_read_oneshot(&slice);
     crate::core::gpu::wait_for_device_idle(&device);
     pollster::block_on(receiver.receive())
-        .ok_or_else(|| F3dzError::GpuUnavailable("GPU readback was cancelled".to_string()))?
+        .ok_or_else(|| F3dzError::gpu("GPU readback was cancelled"))?
         .map_err(|error| F3dzError::GpuUnavailable(format!("GPU readback failed: {error}")))?;
-    let bytes = slice.get_mapped_range().to_vec();
-    readback.unmap();
-    Ok(bytes)
+    Ok(read_mapped_vec(&readback, &slice))
 }
 
 fn wait_for_queue(device: &Device, queue: &Queue, timeout: Duration) -> F3dzResult<()> {
@@ -737,18 +531,15 @@ fn wait_for_queue(device: &Device, queue: &Queue, timeout: Duration) -> F3dzResu
         match receiver.try_recv() {
             Ok(()) => return Ok(()),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                return Err(F3dzError::GpuUnavailable(
-                    "F3DZ benchmark completion callback disconnected".to_string(),
-                ));
+                return Err(F3dzError::gpu("F3DZ benchmark completion callback disconnected"));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
-        if started.elapsed() >= timeout {
-            return Err(F3dzError::GpuUnavailable(format!(
+        reject_if!(started.elapsed() >= timeout =>
+            F3dzError::GpuUnavailable(format!(
                 "F3DZ benchmark exceeded {:.0}-second GPU timeout",
                 timeout.as_secs_f64()
             )));
-        }
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -817,15 +608,13 @@ fn prepare_page(
         reason,
     })?;
     let base = parse_layer(page.base_layer, sample_count, absolute_page)?;
-    let enhancement = if page.enhancement_layer.is_empty() {
-        None
-    } else {
-        Some(parse_layer(
+    let enhancement = option_if!(
+        unless page.enhancement_layer.is_empty() => parse_layer(
             page.enhancement_layer,
             sample_count,
             absolute_page,
-        )?)
-    };
+        )?,
+    );
 
     let mut descriptor = [0u32; DESC_STRIDE];
     descriptor[0] = u32::from(entry.width);
@@ -845,23 +634,16 @@ fn prepare_page(
     descriptor[34] = page.base_scale;
     descriptor[35] = batch.samples as u32;
     descriptor[36] = page.enhancement_scale;
-    descriptor[37] = if entry.gpu_direct() {
-        2
-    } else {
-        u32::from(entry.gpu_fast())
-    };
+    descriptor[37] = select_value!(entry.gpu_direct() => 2; otherwise u32::from(entry.gpu_fast()));
     descriptor[38] = sample_count as u32;
     descriptor[39] = entry.nan_count;
     pack_layer(&base, 15, &mut descriptor, batch)?;
-    if let Some(enhancement) = enhancement {
-        pack_layer(&enhancement, 24, &mut descriptor, batch)?;
-    }
+    apply_if!(let Some(enhancement) = enhancement =>
+        pack_layer(&enhancement, 24, &mut descriptor, batch)?);
     batch.descriptors[local_page * DESC_STRIDE..(local_page + 1) * DESC_STRIDE]
         .copy_from_slice(&descriptor);
-    batch.samples = batch
-        .samples
-        .checked_add(sample_count)
-        .ok_or_else(|| F3dzError::InvalidHeader("batch sample count overflow".into()))?;
+    batch.samples = batch.samples.checked_add(sample_count)
+        .or_message(F3dzError::InvalidHeader, "batch sample count overflow")?;
     batch.gpu_fast &= entry.gpu_fast();
     batch.gpu_direct &= entry.gpu_direct();
     Ok(())
@@ -877,9 +659,8 @@ fn parse_layer(data: &[u8], sample_count: usize, page: usize) -> F3dzResult<Prep
             page,
             reason: error.to_string(),
         })?;
-    let maximum = sample_count
-        .checked_mul(5)
-        .ok_or_else(|| F3dzError::InvalidHeader("escape byte count overflow".into()))?;
+    let maximum = sample_count.checked_mul(5)
+        .or_message(F3dzError::InvalidHeader, "escape byte count overflow")?;
     if consumed != data.len()
         || !(1..=maximum).contains(&(rans.decoded_len as usize))
         || rans.states.iter().any(|&state| state < RANS_L)
@@ -930,10 +711,8 @@ fn pack_layer(
     descriptor[field + 6] = layer.rans.lanes[1].len() as u32;
     descriptor[field + 7] = table_offset as u32;
     descriptor[field + 8] = batch.decoded_bytes as u32;
-    batch.decoded_bytes = batch
-        .decoded_bytes
-        .checked_add(layer.rans.decoded_len as usize)
-        .ok_or_else(|| F3dzError::InvalidHeader("batch byte scratch overflow".into()))?;
+    batch.decoded_bytes = batch.decoded_bytes.checked_add(layer.rans.decoded_len as usize)
+        .or_message(F3dzError::InvalidHeader, "batch byte scratch overflow")?;
     Ok(())
 }
 
@@ -945,30 +724,25 @@ fn validate_plane(plane: [i32; 3], width: u16, height: u16) -> Result<(), String
             let x_term = i64::from(plane[0]) * x;
             let xy = x_term + i64::from(plane[1]) * y;
             let result = xy + i64::from(plane[2]);
-            if i32::try_from(x_term).is_err()
+            reject_if!(i32::try_from(x_term).is_err()
                 || i32::try_from(xy).is_err()
-                || i32::try_from(result).is_err()
-            {
-                return Err("plane predictor arithmetic exceeds GPU i32".to_string());
-            }
+                || i32::try_from(result).is_err() =>
+                "plane predictor arithmetic exceeds GPU i32".to_string());
         }
     }
     Ok(())
 }
 
 fn checked_output_len(header: &ContainerHeader) -> F3dzResult<usize> {
-    (header.width as usize)
-        .checked_mul(header.height as usize)
-        .ok_or_else(|| F3dzError::InvalidHeader("DEM element count overflow".to_string()))
+    (header.width as usize).checked_mul(header.height as usize)
+        .or_message(F3dzError::InvalidHeader, "DEM element count overflow")
 }
 
 fn byte_size(words: usize) -> F3dzResult<u64> {
     u64::try_from(
-        words
-            .checked_mul(4)
-            .ok_or_else(|| F3dzError::InvalidHeader("GPU buffer size overflow".to_string()))?,
+        words.checked_mul(4).or_message(F3dzError::InvalidHeader, "GPU buffer size overflow")?,
     )
-    .map_err(|_| F3dzError::InvalidHeader("GPU buffer exceeds u64".to_string()))
+    .map_err(|_| F3dzError::header("GPU buffer exceeds u64"))
 }
 
 fn record_base_quality() {

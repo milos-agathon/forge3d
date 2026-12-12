@@ -28,29 +28,19 @@ fn mesh_cpu_from_py(
 ) -> PyResult<MeshCPU> {
     let v = vertices.as_array();
     let i = indices.as_array();
-    if v.shape()[1] != 3 {
-        return Err(PyValueError::new_err("vertices must have shape (N, 3)"));
-    }
-    if i.shape()[1] != 3 {
-        return Err(PyValueError::new_err("indices must have shape (M, 3)"));
-    }
-    if v.shape()[0] == 0 {
-        return Err(PyValueError::new_err("vertices must not be empty"));
-    }
-    if i.shape()[0] == 0 {
-        return Err(PyValueError::new_err(
-            "indices must contain at least one triangle",
-        ));
+    reject_if! {
+        via PyValueError::new_err;
+        v.shape()[1] != 3 => "vertices must have shape (N, 3)",
+        i.shape()[1] != 3 => "indices must have shape (M, 3)",
+        v.shape()[0] == 0 => "vertices must not be empty",
+        i.shape()[0] == 0 => "indices must contain at least one triangle",
     }
 
     let mut verts = Vec::with_capacity(v.shape()[0]);
     for row in v.rows() {
         let point = [row[0], row[1], row[2]];
-        if !point.iter().all(|value| value.is_finite()) {
-            return Err(PyValueError::new_err(
-                "vertices must contain only finite coordinates",
-            ));
-        }
+        reject_if!(!point.iter().all(|value| value.is_finite()) =>
+            PyValueError::new_err("vertices must contain only finite coordinates"));
         verts.push(point);
     }
 
@@ -58,13 +48,8 @@ fn mesh_cpu_from_py(
     let mut triangles = Vec::with_capacity(i.shape()[0]);
     for row in i.rows() {
         let triangle = [row[0], row[1], row[2]];
-        for &index in &triangle {
-            if index as usize >= vertex_count {
-                return Err(PyValueError::new_err(
-                    "indices must reference vertices inside the vertices array",
-                ));
-            }
-        }
+        reject_if!(for &index in &triangle; index as usize >= vertex_count =>
+                PyValueError::new_err("indices must reference vertices inside the vertices array"));
         triangles.push(triangle);
     }
 
@@ -80,109 +65,84 @@ fn bvh_cpu_from_py(
     mesh: &MeshCPU,
 ) -> PyResult<BvhCPU> {
     let node_bytes = nodes.as_slice()?;
-    if node_bytes.is_empty() {
-        return Err(PyValueError::new_err("nodes must not be empty"));
-    }
-    if node_bytes.len() % BVH_NODE_BYTES != 0 {
-        return Err(PyValueError::new_err(format!(
-            "nodes must be a multiple of {BVH_NODE_BYTES} bytes, got {}",
-            node_bytes.len()
-        )));
+    reject_if! {
+        via PyValueError::new_err;
+        node_bytes.is_empty() => "nodes must not be empty",
+        node_bytes.len() % BVH_NODE_BYTES != 0 =>
+            format!("nodes must be a multiple of {BVH_NODE_BYTES} bytes, got {}", node_bytes.len()),
     }
     let node_count = node_bytes.len() / BVH_NODE_BYTES;
 
     let triangle_count = mesh.triangle_count();
     let tri = tri_indices.as_slice()?;
-    if tri.len() as u32 != triangle_count {
-        return Err(PyValueError::new_err(format!(
+    reject_if!(tri.len() as u32 != triangle_count =>
+        PyValueError::new_err(format!(
             "tri_indices must have {triangle_count} entries, got {}",
             tri.len()
         )));
-    }
     // A true permutation is required: duplicates would upload one triangle twice
     // and drop another, with every index still in range.
     let mut seen = vec![false; triangle_count as usize];
     for &index in tri {
-        if index >= triangle_count {
-            return Err(PyValueError::new_err(
-                "tri_indices must only reference triangles inside the mesh",
-            ));
-        }
-        if std::mem::replace(&mut seen[index as usize], true) {
-            return Err(PyValueError::new_err(
+        reject_if! {
+            via PyValueError::new_err;
+            index >= triangle_count => "tri_indices must only reference triangles inside the mesh",
+            std::mem::replace(&mut seen[index as usize], true) =>
                 "tri_indices must be a permutation without duplicate triangles",
-            ));
         }
     }
 
     // `pod_read_unaligned` reads the exact `#[repr(C)]` fields, so this file
     // never restates the node byte offsets.
     let mut parsed = Vec::with_capacity(node_count);
-    for chunk in node_bytes.chunks_exact(BVH_NODE_BYTES) {
-        parsed.push(bytemuck::pod_read_unaligned::<BvhNode>(chunk));
-    }
+    push_each!(parsed, for chunk in node_bytes.chunks_exact(BVH_NODE_BYTES) =>
+        bytemuck::pod_read_unaligned::<BvhNode>(chunk));
 
     let mut referenced = vec![false; node_count];
     for (index, node) in parsed.iter().enumerate() {
-        if !node.aabb_min.iter().all(|value| value.is_finite())
-            || !node.aabb_max.iter().all(|value| value.is_finite())
-        {
-            return Err(PyValueError::new_err(format!(
-                "node {index} has a non-finite bounding box"
-            )));
+        reject_if! {
+            !node.aabb_min.iter().all(|value| value.is_finite())
+                || !node.aabb_max.iter().all(|value| value.is_finite()) =>
+                PyValueError::new_err(format!("node {index} has a non-finite bounding box")),
         }
         if node.is_leaf() {
             let end = u64::from(node.left) + u64::from(node.right);
-            if end > u64::from(triangle_count) {
-                return Err(PyValueError::new_err(format!(
+            reject_if!(end > u64::from(triangle_count) =>
+                PyValueError::new_err(format!(
                     "leaf node {index} covers triangles {}..{} outside {triangle_count}",
                     node.left, end
                 )));
-            }
         } else {
             for child in [node.left, node.right] {
-                if child as usize >= node_count {
-                    return Err(PyValueError::new_err(format!(
+                reject_if!(child as usize >= node_count =>
+                    PyValueError::new_err(format!(
                         "internal node {index} references child {child} outside {node_count}"
                     )));
-                }
                 referenced[child as usize] = true;
             }
         }
     }
 
     let roots: Vec<usize> = (0..node_count).filter(|&index| !referenced[index]).collect();
-    if roots.len() != 1 {
-        return Err(PyValueError::new_err(format!(
-            "BVH must have exactly one root node, found {}",
-            roots.len()
-        )));
-    }
+    reject_if!(roots.len() != 1 =>
+        PyValueError::new_err(format!("BVH must have exactly one root node, found {}", roots.len())));
 
     let mut visited = vec![false; node_count];
     let mut stack = vec![roots[0]];
     visited[roots[0]] = true;
     while let Some(index) = stack.pop() {
         let node = &parsed[index];
-        if node.is_leaf() {
-            continue;
-        }
+        continue_if!(node.is_leaf());
         for child in [node.left, node.right] {
             let child = child as usize;
-            if visited[child] {
-                return Err(PyValueError::new_err(
-                    "BVH contains a cycle or a node with two parents",
-                ));
-            }
+            reject_if!(visited[child] =>
+                PyValueError::new_err("BVH contains a cycle or a node with two parents"));
             visited[child] = true;
             stack.push(child);
         }
     }
-    if let Some(missing) = visited.iter().position(|&seen| !seen) {
-        return Err(PyValueError::new_err(format!(
-            "node {missing} is not reachable from the root"
-        )));
-    }
+    apply_if!(let Some(missing) = visited.iter().position(|&seen| !seen) =>
+        return Err(PyValueError::new_err(format!("node {missing} is not reachable from the root"))));
 
     // This BVH is only an upload input: `build_mesh_atlas` reads `nodes`,
     // `tri_indices` and `node_count`, never the build statistics. Fill the two
@@ -208,8 +168,11 @@ fn bvh_cpu_from_py(
 #[pyclass(module = "forge3d._forge3d", name = "GpuMeshHandle")]
 pub struct GpuMeshHandle {
     atlas: MeshAtlas,
+    #[pyo3(get)]
     vertex_count: u32,
+    #[pyo3(get)]
     triangle_count: u32,
+    #[pyo3(get)]
     node_count: u32,
 }
 
@@ -222,21 +185,6 @@ impl GpuMeshHandle {
             + self.atlas.index_buffer.size()
             + self.atlas.bvh_buffer.size()
             + self.atlas.descs_buffer.size()
-    }
-
-    #[getter]
-    fn vertex_count(&self) -> u32 {
-        self.vertex_count
-    }
-
-    #[getter]
-    fn triangle_count(&self) -> u32 {
-        self.triangle_count
-    }
-
-    #[getter]
-    fn node_count(&self) -> u32 {
-        self.node_count
     }
 
     fn __repr__(&self) -> String {
@@ -263,13 +211,11 @@ pub(crate) fn mesh_build_bvh_cpu(
     method: &str,
     max_leaf_size: u32,
 ) -> PyResult<PyObject> {
-    if !method.eq_ignore_ascii_case("median") {
-        return Err(PyValueError::new_err(format!(
+    reject_if! {
+        !method.eq_ignore_ascii_case("median") => PyValueError::new_err(format!(
             "unsupported BVH method '{method}'; only 'median' is supported"
-        )));
-    }
-    if max_leaf_size == 0 {
-        return Err(PyValueError::new_err("max_leaf_size must be at least 1"));
+        )),
+        max_leaf_size == 0 => PyValueError::new_err("max_leaf_size must be at least 1"),
     }
 
     let mesh = mesh_cpu_from_py(&vertices, &indices)?;
@@ -288,28 +234,21 @@ pub(crate) fn mesh_build_bvh_cpu(
     dict.set_item("method", "median")?;
     dict.set_item("triangle_count", stats.triangle_count)?;
     dict.set_item("node_count", bvh.node_count())?;
-    dict.set_item("leaf_count", stats.leaf_count)?;
-    dict.set_item("internal_count", stats.internal_count)?;
-    dict.set_item("max_depth", stats.max_depth)?;
-    dict.set_item("avg_leaf_size", stats.avg_leaf_size)?;
-    dict.set_item("build_time_ms", stats.build_time_ms)?;
-    dict.set_item("memory_usage_bytes", stats.memory_usage_bytes)?;
-    dict.set_item(
-        "world_aabb_min",
-        vec![
-            bvh.world_aabb.min[0],
-            bvh.world_aabb.min[1],
-            bvh.world_aabb.min[2],
-        ],
-    )?;
-    dict.set_item(
-        "world_aabb_max",
-        vec![
-            bvh.world_aabb.max[0],
-            bvh.world_aabb.max[1],
-            bvh.world_aabb.max[2],
-        ],
-    )?;
+    set_dict_fields!(dict, stats;
+        leaf_count, internal_count, max_depth, avg_leaf_size, build_time_ms, memory_usage_bytes
+    );
+    set_dict_fields!(dict; items
+        "world_aabb_min" => vec![
+                bvh.world_aabb.min[0],
+                bvh.world_aabb.min[1],
+                bvh.world_aabb.min[2],
+            ],
+        "world_aabb_max" => vec![
+                bvh.world_aabb.max[0],
+                bvh.world_aabb.max[1],
+                bvh.world_aabb.max[2],
+            ],
+    );
     dict.set_item("tri_indices", PyArray1::from_vec_bound(py, bvh.tri_indices.clone()))?;
     dict.set_item("nodes", PyArray1::<u8>::from_vec_bound(py, node_bytes))?;
     Ok(dict.into())

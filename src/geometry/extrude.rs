@@ -9,19 +9,12 @@ use crate::vector::extrusion as vector_extrusion;
 
 use super::{GeometryError, GeometryResult, MeshBuffers};
 
-/// Options controlling polygon extrusion.
-#[derive(Debug, Clone, Copy)]
-pub struct ExtrudeOptions {
-    pub height: f32,
-    pub cap_uv_scale: f32,
-}
-
-impl Default for ExtrudeOptions {
-    fn default() -> Self {
-        Self {
-            height: 1.0,
-            cap_uv_scale: 1.0,
-        }
+settings_with_defaults! {
+    /// Options controlling polygon extrusion.
+    #[derive(Debug, Clone, Copy)]
+    pub struct ExtrudeOptions {
+        pub height: f32 = 1.0,
+        pub cap_uv_scale: f32 = 1.0,
     }
 }
 
@@ -37,20 +30,11 @@ pub fn extrude_polygon_with_options(
     points: &[[f32; 2]],
     options: ExtrudeOptions,
 ) -> GeometryResult<MeshBuffers> {
-    if points.len() < 3 {
-        return Err(GeometryError::new(
-            "Polygon extrusion requires at least three vertices",
-        ));
-    }
-
-    if !options.height.is_finite() {
-        return Err(GeometryError::new("Extrusion height must be finite"));
-    }
-
-    if options.height.abs() <= f32::EPSILON {
-        return Err(GeometryError::new(
-            "Extrusion height must be non-zero to generate volume",
-        ));
+    reject_if! {
+        via GeometryError::new;
+        points.len() < 3 => "Polygon extrusion requires at least three vertices",
+        !options.height.is_finite() => "Extrusion height must be finite",
+        options.height.abs() <= f32::EPSILON => "Extrusion height must be non-zero to generate volume",
     }
 
     let polygon: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
@@ -58,20 +42,12 @@ pub fn extrude_polygon_with_options(
     let (positions, indices, normals, uvs) =
         vector_extrusion::extrude_polygon(&polygon, options.height);
 
-    if positions.is_empty() || indices.is_empty() {
-        return Err(GeometryError::new(
+    reject_if! {
+        via GeometryError::new;
+        positions.is_empty() || indices.is_empty() =>
             "Extrusion produced no geometry, check input winding and height",
-        ));
-    }
-
-    if normals.len() != positions.len() {
-        return Err(GeometryError::new(
-            "Extrusion produced mismatched normal count",
-        ));
-    }
-
-    if uvs.len() != positions.len() {
-        return Err(GeometryError::new("Extrusion produced mismatched UV count"));
+        normals.len() != positions.len() => "Extrusion produced mismatched normal count",
+        uvs.len() != positions.len() => "Extrusion produced mismatched UV count",
     }
 
     let mut mesh = MeshBuffers::with_capacity(positions.len(), indices.len());

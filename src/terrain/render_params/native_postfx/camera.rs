@@ -1,26 +1,25 @@
-#[cfg(feature = "extension-module")]
-#[derive(Clone)]
-pub struct DofSettingsNative {
-    pub enabled: bool,
-    pub f_stop: f32,
-    pub focus_distance: f32,
-    pub focal_length: f32,
-    pub tilt_pitch: f32,
-    pub tilt_yaw: f32,
-    pub method: DofMethodNative,
-    pub quality: DofQualityNative,
-    pub show_coc: bool,
-    pub debug_mode: u32,
+settings_with_defaults! {
+    #[derive(Clone)]
+    pub struct DofSettingsNative {
+        pub enabled: bool = false,
+        pub f_stop: f32 = 5.6,
+        pub focus_distance: f32 = 100.0,
+        pub focal_length: f32 = 50.0,
+        pub tilt_pitch: f32 = 0.0,
+        pub tilt_yaw: f32 = 0.0,
+        pub method: DofMethodNative = DofMethodNative::Gather,
+        pub quality: DofQualityNative = DofQualityNative::Medium,
+        pub show_coc: bool = false,
+        pub debug_mode: u32 = 0,
+    }
 }
 
-#[cfg(feature = "extension-module")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DofMethodNative {
     Gather,
     Separable,
 }
 
-#[cfg(feature = "extension-module")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DofQualityNative {
     Low,
@@ -29,25 +28,6 @@ pub enum DofQualityNative {
     Ultra,
 }
 
-#[cfg(feature = "extension-module")]
-impl Default for DofSettingsNative {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            f_stop: 5.6,
-            focus_distance: 100.0,
-            focal_length: 50.0,
-            tilt_pitch: 0.0,
-            tilt_yaw: 0.0,
-            method: DofMethodNative::Gather,
-            quality: DofQualityNative::Medium,
-            show_coc: false,
-            debug_mode: 0,
-        }
-    }
-}
-
-#[cfg(feature = "extension-module")]
 impl DofSettingsNative {
     pub fn aperture(&self) -> f32 {
         1.0 / self.f_stop.max(0.1)
@@ -58,36 +38,20 @@ impl DofSettingsNative {
     }
 }
 
-#[cfg(feature = "extension-module")]
-#[derive(Clone)]
-pub struct MotionBlurSettingsNative {
-    pub enabled: bool,
-    pub samples: u32,
-    pub shutter_open: f32,
-    pub shutter_close: f32,
-    pub cam_phi_delta: f32,
-    pub cam_theta_delta: f32,
-    pub cam_radius_delta: f32,
-    pub seed: Option<u64>,
-}
-
-#[cfg(feature = "extension-module")]
-impl Default for MotionBlurSettingsNative {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            samples: 8,
-            shutter_open: 0.0,
-            shutter_close: 0.5,
-            cam_phi_delta: 0.0,
-            cam_theta_delta: 0.0,
-            cam_radius_delta: 0.0,
-            seed: None,
-        }
+settings_with_defaults! {
+    #[derive(Clone)]
+    pub struct MotionBlurSettingsNative {
+        pub enabled: bool = false,
+        pub samples: u32 = 8,
+        pub shutter_open: f32 = 0.0,
+        pub shutter_close: f32 = 0.5,
+        pub cam_phi_delta: f32 = 0.0,
+        pub cam_theta_delta: f32 = 0.0,
+        pub cam_radius_delta: f32 = 0.0,
+        pub seed: Option<u64> = None,
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl MotionBlurSettingsNative {
     pub fn has_camera_motion(&self) -> bool {
         self.cam_phi_delta.abs() > 0.001
@@ -108,32 +72,18 @@ impl MotionBlurSettingsNative {
     }
 }
 
-#[cfg(feature = "extension-module")]
-#[derive(Clone)]
-pub struct LensEffectsSettingsNative {
-    pub enabled: bool,
-    pub distortion: f32,
-    pub chromatic_aberration: f32,
-    pub vignette_strength: f32,
-    pub vignette_radius: f32,
-    pub vignette_softness: f32,
-}
-
-#[cfg(feature = "extension-module")]
-impl Default for LensEffectsSettingsNative {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            distortion: 0.0,
-            chromatic_aberration: 0.0,
-            vignette_strength: 0.0,
-            vignette_radius: 0.7,
-            vignette_softness: 0.3,
-        }
+settings_with_defaults! {
+    #[derive(Clone)]
+    pub struct LensEffectsSettingsNative {
+        pub enabled: bool = false,
+        pub distortion: f32 = 0.0,
+        pub chromatic_aberration: f32 = 0.0,
+        pub vignette_strength: f32 = 0.0,
+        pub vignette_radius: f32 = 0.7,
+        pub vignette_softness: f32 = 0.3,
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl LensEffectsSettingsNative {
     pub fn has_any_effect(&self) -> bool {
         self.distortion.abs() > 0.001

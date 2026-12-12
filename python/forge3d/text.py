@@ -2,21 +2,43 @@
 
 from __future__ import annotations
 
+import numpy as np
+import numpy.typing as npt
+
 from pathlib import Path
 import hashlib
-from typing import Mapping, Sequence
+from typing import Mapping, Sequence, TYPE_CHECKING, Any
 
 from ._native import get_native_module, get_native_symbol
 
 
 class TextShapingError(ValueError):
-    def __init__(self, message: str, diagnostics: list[dict]):
+    def __init__(self, message: str, diagnostics: list[dict[str, Any]]) -> None:
         super().__init__(message)
-        self.diagnostics = diagnostics
+        self.diagnostics: list[dict[str, Any]] = diagnostics
 
 
 # Exported types retain their import-time identities.
-ShapedText = get_native_symbol("ShapedText", object)
+if TYPE_CHECKING:
+    class ShapedText:
+        @property
+        def text(self) -> str: ...
+        @property
+        def size(self) -> float: ...
+        def to_dict(
+            self, line_ranges: Sequence[tuple[int, int]] | None = ...
+        ) -> dict[str, Any]: ...
+        def svg_path(
+            self,
+            line_ranges: Sequence[tuple[int, int]] | None = ...,
+            precision: int = ...,
+            positioned_glyphs: Sequence[Mapping[str, Any]] | None = ...,
+        ) -> str: ...
+        def outline_bounds(
+            self, line_ranges: Sequence[tuple[int, int]] | None = ...
+        ) -> tuple[float, float, float, float] | None: ...
+else:
+    ShapedText = get_native_symbol("ShapedText", object)
 
 
 def shape(
@@ -62,9 +84,9 @@ def rasterize_shaped_run(
     height: int,
     origin: tuple[float, float] = (0.0, 0.0),
     line_ranges: Sequence[tuple[int, int]] | None = None,
-    positioned_glyphs: Sequence[Mapping] | None = None,
+    positioned_glyphs: Sequence[Mapping[str, Any]] | None = None,
     halo_width: float = 0.0,
-):
+) -> npt.NDArray[np.float32]:
     _native = get_native_module()
     return _native.rasterize_shaped_run(
         shaped, width, height, origin, line_ranges,
@@ -76,7 +98,7 @@ def rasterize_shaped_run(
 def rasterize_svg_path(
     path_data: str, width: int, height: int,
     origin: tuple[float, float] = (0.0, 0.0), halo_width: float = 0.0,
-):
+) -> npt.NDArray[np.float32]:
     """Rasterize absolute M/L/Q/C/Z outline paths, including a round halo."""
     _native = get_native_module()
     return _native.rasterize_svg_path(path_data, width, height, origin, halo_width)
@@ -90,7 +112,7 @@ def bake_msdf_atlas(
     padding: int = 4,
     *,
     channels: int = 3,
-):
+) -> dict[str, Any]:
     if channels not in (3, 4):
         raise ValueError("MSDF atlas channels must be 3 or 4")
     _native = get_native_module()

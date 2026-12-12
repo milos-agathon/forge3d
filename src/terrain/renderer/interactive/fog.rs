@@ -1,4 +1,6 @@
+use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _, texture_usage};
 use super::*;
+use crate::core::resource_tracker::tracked_updatable_uniform_buffer;
 
 pub(super) struct FroxelState {
     resources: crate::viewer::init::FogResources,
@@ -14,6 +16,7 @@ impl FroxelState {
         params: &crate::terrain::render_params::TerrainRenderParams,
         frame_layout: &wgpu::BindGroupLayout,
     ) -> Result<Self> {
+        use crate::core::gpu_types::extent_2d;
         let source = super::shaders::froxel_source()?;
         let resources = crate::viewer::init::create_shared_fog_resources(
             &scene.device,
@@ -22,31 +25,15 @@ impl FroxelState {
             &source,
             frame_layout,
         )?;
-        let dummy = tracked_create_texture(
-            &scene.device,
-            &wgpu::TextureDescriptor {
-                label: Some("concordia.froxel.unused"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D3,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        let dummy = crate::core::resource_tracker::tracked_single_level_texture(
+            &scene.device, "concordia.froxel.unused", extent_2d(1, 1), wgpu::TextureDimension::D3,
+            wgpu::TextureFormat::Rgba16Float, texture_usage::SAMPLED_STORAGE,
         )?;
         // FogCsmUniforms: header(20 floats), four 20-float cascades, tail(8).
-        let csm = tracked_create_buffer_init(
+        let csm = tracked_updatable_uniform_buffer(
             &scene.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("concordia.froxel.csm"),
-                contents: bytemuck::cast_slice(&[0.0f32; 108]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
+            "concordia.froxel.csm",
+            bytemuck::cast_slice(&[0.0f32; 108]),
         )?;
         Ok(Self {
             resources,
@@ -65,6 +52,7 @@ impl FroxelState {
         frame_index: u32,
         camera_matrices: (glam::Vec3, glam::Mat4, glam::Mat4),
     ) -> Result<()> {
+        use crate::core::gpu_types::{descriptor, binding};
         let fog = &self.resources;
         let decoded = params.decoded();
         let vol = &decoded.volumetrics;
@@ -102,11 +90,7 @@ impl FroxelState {
             absorption: vol.absorption,
             sun_direction: decoded.light.direction,
             sun_intensity: decoded.light.intensity
-                * if vol.light_shafts {
-                    vol.shaft_intensity
-                } else {
-                    1.0
-                },
+                * select_value!(vol.light_shafts => vol.shaft_intensity; otherwise 1.0),
             ambient_color: decoded.fog.inscatter.map(|value| value * vol.scattering),
             temporal_alpha: 0.0,
             use_shadows: u32::from(vol.use_shadows && decoded.shadow.enabled),
@@ -114,24 +98,15 @@ impl FroxelState {
             _pad0: vol.base_height.to_bits(),
             ..Zeroable::zeroed()
         };
-        scene
-            .queue
-            .write_buffer(&fog.fog_camera, 0, bytemuck::bytes_of(&camera));
-        scene
-            .queue
-            .write_buffer(&fog.fog_params, 0, bytemuck::bytes_of(&uniforms));
+        scene.queue.write_value(&fog.fog_camera, &camera);
+        scene.queue.write_value(&fog.fog_params, &uniforms);
         let source_csm = &scene.csm_renderer.uniforms;
         let mut csm = Vec::with_capacity(108);
         csm.extend(source_csm.light_direction);
         csm.extend(source_csm.light_view);
         for cascade in &source_csm.cascades {
             csm.extend(cascade.light_view_proj.iter().flatten().copied());
-            csm.extend([
-                cascade.far_distance,
-                cascade.near_distance,
-                cascade.texel_size,
-                0.0,
-            ]);
+            csm.extend(field_values!(cascade; far_distance, near_distance, texel_size; 0.0));
         }
         csm.extend([
             f32::from_bits(source_csm.cascade_count),
@@ -143,88 +118,31 @@ impl FroxelState {
             0.0,
             0.0,
         ]);
-        scene
-            .queue
-            .write_buffer(&self.csm, 0, bytemuck::cast_slice(&csm));
-        let bg0 = scene.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("concordia.froxel.inputs"),
-            layout: &fog.fog_bgl0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: fog.fog_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: fog.fog_camera.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(depth),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&fog.fog_depth_sampler),
-                },
-            ],
-        });
+        scene.queue.write_slice(&self.csm, &csm);
+        let bg0 = scene.device.bind_group("concordia.froxel.inputs", &fog.fog_bgl0, &[
+            binding::resource(0, fog.fog_params.as_entire_binding()),
+            binding::resource(1, fog.fog_camera.as_entire_binding()),
+            binding::texture(2, depth),
+            binding::sampler(3, &fog.fog_depth_sampler),
+        ]);
         let shadow = scene.csm_renderer.shadow_texture_view();
-        let bg1 = scene.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("concordia.froxel.shadows"),
-            layout: &fog.fog_bgl1,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&shadow),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&scene.csm_renderer.shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.csm.as_entire_binding(),
-                },
-            ],
-        });
-        let bg2 = scene.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("concordia.froxel.output"),
-            layout: &fog.fog_bgl2,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&fog.fog_output_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&fog.fog_history_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&fog.fog_history_sampler),
-                },
-            ],
-        });
+        let bg1 = scene.device.bind_group("concordia.froxel.shadows", &fog.fog_bgl1, &[
+            binding::texture(0, &shadow),
+            binding::sampler(1, &scene.csm_renderer.shadow_sampler),
+            binding::resource(2, self.csm.as_entire_binding()),
+        ]);
+        let bg2 = scene.device.bind_group("concordia.froxel.output", &fog.fog_bgl2, &[
+            binding::texture(0, &fog.fog_output.view),
+            binding::texture(1, &fog.fog_history.view),
+            binding::sampler(2, &fog.fog_history_sampler),
+        ]);
         let dummy = self.dummy.create_view(&Default::default());
         let make_bg3 = |storage: &wgpu::TextureView, sampled: &wgpu::TextureView| {
-            scene.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("concordia.froxel.volume"),
-                layout: &fog.fog_bgl3,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(storage),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(sampled),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&fog.froxel_sampler),
-                    },
-                ],
-            })
+            scene.device.bind_group("concordia.froxel.volume", &fog.fog_bgl3, &[
+                binding::texture(0, storage),
+                binding::texture(1, sampled),
+                binding::sampler(2, &fog.froxel_sampler),
+            ])
         };
         let build = make_bg3(&fog.froxel_view, &dummy);
         let apply = make_bg3(&dummy, &fog.froxel_view);
@@ -248,17 +166,11 @@ impl FroxelState {
                 ),
             ),
         ] {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("concordia.froxel"),
-                timestamp_writes: None,
-            });
+            let mut pass =
+                encoder.begin_compute_pass(&descriptor::compute_pass("concordia.froxel"));
             crate::core::shader_registry::record_shader_use("concordia.froxel.shader");
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bg0, &[]);
-            pass.set_bind_group(1, &bg1, &[]);
-            pass.set_bind_group(2, &bg2, &[]);
-            pass.set_bind_group(3, volume, &[]);
-            pass.set_bind_group(4, frame_group, &[]);
+            bind_groups!(pass; 0 => &bg0, 1 => &bg1, 2 => &bg2, 3 => volume, 4 => frame_group);
             pass.dispatch_workgroups(groups.0, groups.1, groups.2);
         }
         Ok(())
@@ -266,10 +178,10 @@ impl FroxelState {
 
     pub(super) fn resource_sizes(&self) -> serde_json::Value {
         serde_json::json!({"volume":texture_extent(&self.resources._froxel_tex),
-            "apply":texture_extent(&self.resources.fog_output)})
+            "apply":texture_extent(&self.resources.fog_output.texture)})
     }
 
     pub(super) fn view(&self) -> &wgpu::TextureView {
-        &self.resources.fog_output_view
+        &self.resources.fog_output.view
     }
 }

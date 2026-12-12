@@ -90,42 +90,18 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Marker implemented only by bodies in the compile-time datum registry.
-pub trait BodyTag: sealed::Sealed + Copy + core::fmt::Debug + 'static {
-    const BODY: &'static Body;
-    const BODY_FIXED_AUTHORITY: &'static str;
-    const BODY_FIXED_CODE: u32;
-    const BODY_FIXED_NAME: &'static str;
-}
+geographic_tags! {
+    /// Marker implemented only by bodies in the compile-time datum registry.
+    pub trait BodyTag {
+        const BODY: &'static Body;
+        const BODY_FIXED_AUTHORITY: &'static str;
+        const BODY_FIXED_CODE: u32;
+        const BODY_FIXED_NAME: &'static str;
+    }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Earth {}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Moon {}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mars {}
-
-impl sealed::Sealed for Earth {}
-impl sealed::Sealed for Moon {}
-impl sealed::Sealed for Mars {}
-
-impl BodyTag for Earth {
-    const BODY: &'static Body = &EARTH;
-    const BODY_FIXED_AUTHORITY: &'static str = "EPSG";
-    const BODY_FIXED_CODE: u32 = 4978;
-    const BODY_FIXED_NAME: &'static str = "Earth-centred, Earth-fixed";
-}
-impl BodyTag for Moon {
-    const BODY: &'static Body = &MOON;
-    const BODY_FIXED_AUTHORITY: &'static str = "FORGE3D";
-    const BODY_FIXED_CODE: u32 = 301;
-    const BODY_FIXED_NAME: &'static str = "Moon-centred, Moon-fixed";
-}
-impl BodyTag for Mars {
-    const BODY: &'static Body = &MARS;
-    const BODY_FIXED_AUTHORITY: &'static str = "FORGE3D";
-    const BODY_FIXED_CODE: u32 = 499;
-    const BODY_FIXED_NAME: &'static str = "Mars-centred, Mars-fixed";
+    Earth(&EARTH, "EPSG", 4978, "Earth-centred, Earth-fixed");
+    Moon(&MOON, "FORGE3D", 301, "Moon-centred, Moon-fixed");
+    Mars(&MARS, "FORGE3D", 499, "Mars-centred, Mars-fixed");
 }
 
 #[cfg(test)]

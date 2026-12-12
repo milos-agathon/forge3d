@@ -29,56 +29,45 @@ const REPORT_KEYS: [&str; 20] = [
     "aerial_perspective_rgba",
 ];
 
-/// Immutable native handoff for an exact tracked AETHER LUT payload.
-#[pyclass(module = "forge3d._forge3d", name = "AtmosphereLutHandle", frozen)]
-#[derive(Clone)]
-pub struct PyAtmosphereLutHandle {
-    handle: CoreAtmosphereLutHandle,
+crate::core::record_with_constructor! {
+    /// Immutable native handoff for an exact tracked AETHER LUT payload.
+    #[pyclass(module = "forge3d._forge3d", name = "AtmosphereLutHandle", frozen)]
+    #[derive(Clone)]
+    pub struct PyAtmosphereLutHandle {
+        handle: CoreAtmosphereLutHandle,
+    }
+    pub(crate) fn new(fields);
 }
 
 impl PyAtmosphereLutHandle {
-    pub(crate) fn new(handle: CoreAtmosphereLutHandle) -> Self {
-        Self { handle }
-    }
-
     pub(crate) fn core_handle(&self) -> &CoreAtmosphereLutHandle {
         &self.handle
     }
 
     fn dimensions_dict(py: Python<'_>, dimensions: LutDimensions) -> PyResult<PyObject> {
         let dict = PyDict::new_bound(py);
-        dict.set_item(
-            "transmittance",
-            [
-                dimensions.transmittance_mu,
-                dimensions.transmittance_height,
-                1,
-            ],
-        )?;
-        dict.set_item(
-            "single_scattering",
-            [
-                dimensions.scattering_mu_view,
-                dimensions.scattering_mu_sun,
-                dimensions.scattering_height * dimensions.scattering_nu,
-            ],
-        )?;
-        dict.set_item(
-            "multiple_scattering",
-            [
-                dimensions.scattering_mu_view,
-                dimensions.scattering_mu_sun,
-                dimensions.scattering_height * dimensions.scattering_nu,
-            ],
-        )?;
-        dict.set_item(
-            "aerial_perspective",
-            [
-                dimensions.aerial_distance,
-                dimensions.aerial_mu_view,
-                dimensions.aerial_height,
-            ],
-        )?;
+        set_dict_fields!(dict; items
+            "transmittance" => [
+                    dimensions.transmittance_mu,
+                    dimensions.transmittance_height,
+                    1,
+                ],
+            "single_scattering" => [
+                    dimensions.scattering_mu_view,
+                    dimensions.scattering_mu_sun,
+                    dimensions.scattering_height * dimensions.scattering_nu,
+                ],
+            "multiple_scattering" => [
+                    dimensions.scattering_mu_view,
+                    dimensions.scattering_mu_sun,
+                    dimensions.scattering_height * dimensions.scattering_nu,
+                ],
+            "aerial_perspective" => [
+                    dimensions.aerial_distance,
+                    dimensions.aerial_mu_view,
+                    dimensions.aerial_height,
+                ],
+        );
         Ok(dict.into_py(py))
     }
 
@@ -122,9 +111,7 @@ impl PyAtmosphereLutHandle {
 
     fn as_dict_impl(&self, py: Python<'_>) -> PyResult<PyObject> {
         let dict = PyDict::new_bound(py);
-        for key in REPORT_KEYS {
-            dict.set_item(key, self.value_for_key(py, key)?)?;
-        }
+        try_each!(key in REPORT_KEYS => dict.set_item(key, self.value_for_key(py, key)?));
         Ok(dict.into_py(py))
     }
 }

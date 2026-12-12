@@ -11,30 +11,23 @@ mod context;
 mod filter;
 pub(super) use filter::GlyphFilter;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Glyph {
-    pub id: GlyphId,
-    pub cluster: u32,
-    pub component_clusters: Vec<u32>,
-    features: Vec<Tag>,
-    pub(super) origin: u64,
+crate::core::record_with_constructor! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct Glyph {
+        pub id: GlyphId,
+        pub cluster: u32,
+    }
+    => defaults {
+        pub component_clusters: Vec<u32> = vec![cluster],
+        features: Vec<Tag> = Vec::new(),
+        pub(super) origin: u64 = 0,
+    }
+    pub fn new(fields);
 }
 
 impl Glyph {
-    pub fn new(id: GlyphId, cluster: u32) -> Self {
-        Self {
-            id,
-            cluster,
-            component_clusters: vec![cluster],
-            features: Vec::new(),
-            origin: 0,
-        }
-    }
-
     pub fn enable_feature(&mut self, feature: Tag) {
-        if !self.features.contains(&feature) {
-            self.features.push(feature);
-        }
+        apply_if!(!self.features.contains(&feature) => self.features.push(feature))
     }
 
     pub fn allows_feature(&self, feature: Tag) -> bool {
@@ -54,20 +47,18 @@ fn is_masked_feature(feature: Tag) -> bool {
     .any(|tag| feature == Tag::from_bytes(tag))
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GsubLookup {
-    pub index: u16,
-    pub features: Vec<Tag>,
+crate::core::record_with_constructor! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct GsubLookup {
+        pub index: u16,
+    }
+    => defaults {
+        pub features: Vec<Tag> = Vec::new(),
+    }
+    pub fn unmasked(fields);
 }
 
 impl GsubLookup {
-    pub fn unmasked(index: u16) -> Self {
-        Self {
-            index,
-            features: Vec::new(),
-        }
-    }
-
     pub fn for_feature(index: u16, feature: Tag) -> Self {
         Self {
             index,
@@ -108,34 +99,28 @@ fn apply_gsub_with_data(
 ) -> Result<(), TextError> {
     let mut next_origin = buffer.iter().map(|glyph| glyph.origin).max().unwrap_or(0) + 1;
     for glyph in buffer.iter_mut() {
-        if glyph.origin == 0 {
-            glyph.origin = next_origin;
-            next_origin += 1;
-        }
+        apply_if!(all glyph.origin == 0; glyph.origin = next_origin, next_origin += 1);
     }
     let table = face
         .tables()
         .gsub
         .ok_or(TextError::MalformedOpenType("GSUB"))?;
     for selected in selection {
-        if let Some(data) = data {
-            validate_lookup_types(data, &[selected.index], script)?;
-        }
+        apply_if!(let Some(data) = data => validate_lookup_types(data, &[selected.index], script)?);
         let lookup = table
             .lookups
             .get(selected.index)
             .ok_or(TextError::MalformedOpenType("GSUB LookupList"))?;
         let mut position = 0;
         while position < buffer.len() {
-            if !selected.features.is_empty()
-                && !selected
-                    .features
-                    .iter()
-                    .any(|&feature| buffer[position].allows_feature(feature))
-            {
-                position += 1;
-                continue;
-            }
+            exit_if!(
+                !selected.features.is_empty()
+                    && !selected
+                        .features
+                        .iter()
+                        .any(|&feature| buffer[position].allows_feature(feature)) => position += 1;
+                continue,
+            );
             let changed = apply_lookup_at(
                 face,
                 data,
@@ -159,35 +144,22 @@ fn validate_lookup_types(data: &[u8], selection: &[u16], script: Tag) -> Result<
     let count = usize::from(reader.u16(list)?);
     reader.slice_at(list + 2, count * 2)?;
     for &index in selection {
-        if usize::from(index) >= count {
-            return Err(TextError::MalformedOpenType("GSUB LookupList"));
-        }
+        reject_if!(usize::from(index) >= count => TextError::MalformedOpenType("GSUB LookupList"));
         let lookup = list + usize::from(reader.u16(list + 2 + usize::from(index) * 2)?);
         let lookup_type = reader.u16(lookup)?;
-        if !matches!(lookup_type, 1 | 2 | 3 | 4 | 6 | 7) {
-            return Err(TextError::UnsupportedLookup {
-                table: "GSUB",
-                lookup_type,
-                script,
-            });
-        }
+        reject_if!(!matches!(lookup_type, 1 | 2 | 3 | 4 | 6 | 7) =>
+            TextError::UnsupportedLookup { table: "GSUB", lookup_type, script });
         if lookup_type == 7 {
             let subtable_count = usize::from(reader.u16(lookup + 4)?);
             reader.slice_at(lookup + 6, subtable_count * 2)?;
             for subtable in 0..subtable_count {
                 let offset = usize::from(reader.u16(lookup + 6 + subtable * 2)?);
                 let extension = lookup + offset;
-                if reader.u16(extension)? != 1 {
-                    return Err(TextError::MalformedOpenType("GSUB extension"));
-                }
+                reject_if!(reader.u16(extension)? != 1 =>
+                    TextError::MalformedOpenType("GSUB extension"));
                 let nested = reader.u16(extension + 2)?;
-                if !matches!(nested, 1 | 2 | 3 | 4 | 6) {
-                    return Err(TextError::UnsupportedLookup {
-                        table: "GSUB",
-                        lookup_type: nested,
-                        script,
-                    });
-                }
+                reject_if!(!matches!(nested, 1 | 2 | 3 | 4 | 6) =>
+                    TextError::UnsupportedLookup { table: "GSUB", lookup_type: nested, script });
                 let target = extension
                     .checked_add(reader.u32(extension + 4)? as usize)
                     .ok_or(TextError::MalformedOpenType("GSUB extension"))?;
@@ -209,27 +181,20 @@ pub(super) fn apply_lookup_at(
     script: Tag,
     depth: u8,
 ) -> Result<usize, TextError> {
-    if depth == 16 {
-        return Err(TextError::MalformedOpenType("GSUB recursion"));
-    }
+    reject_if!(depth == 16 => TextError::MalformedOpenType("GSUB recursion"));
     if depth > 0 {
-        if let Some(data) = data {
-            validate_lookup_types(data, &[lookup_index], script)?;
-        }
+        apply_if!(let Some(data) = data => validate_lookup_types(data, &[lookup_index], script)?)
     }
     let filter = GlyphFilter::new(face, lookup);
-    if buffer
-        .get(position)
-        .is_none_or(|glyph| filter.ignored(glyph))
-    {
-        return Ok(0);
+    return_if! {
+        buffer
+            .get(position)
+            .is_none_or(|glyph| filter.ignored(glyph)) => Ok(0),
     }
     for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
-        if let Some(count) = apply::apply_subtable(
+        apply_if!(let Some(count) = apply::apply_subtable(
             face, data, table, filter, subtable, buffer, position, script, depth,
-        )? {
-            return Ok(count);
-        }
+        )? => return Ok(count));
     }
     Ok(0)
 }

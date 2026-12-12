@@ -4,14 +4,11 @@
 //! realistic environment-based lighting using cubemap textures and roughness-based
 //! mip sampling for physically-based rendering.
 
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::gpu_types::{QueueUpload as _, DeviceSetup as _};
+use crate::core::{error::RenderResult, resource_tracker::TrackedTexture};
 use glam::Vec3;
 use std::f32::consts::PI;
-use wgpu::{
-    Device, Extent3d, ImageCopyTexture, ImageDataLayout, Origin3d, Queue, TextureAspect,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-};
+use wgpu::{Device, Queue, TextureFormat};
 
 /// Environment map data structure
 #[derive(Debug, Clone)]
@@ -22,23 +19,14 @@ pub struct EnvironmentMap {
     pub mip_levels: u32,
 }
 
-/// Environment mapping configuration
-#[derive(Debug, Clone)]
-pub struct EnvMapConfig {
-    pub roughness_levels: u32,
-    pub irradiance_size: u32,
-    pub specular_size: u32,
-    pub sample_count: u32,
-}
-
-impl Default for EnvMapConfig {
-    fn default() -> Self {
-        Self {
-            roughness_levels: 8,
-            irradiance_size: 32,
-            specular_size: 128,
-            sample_count: 1024,
-        }
+settings_with_defaults! {
+    /// Environment mapping configuration
+    #[derive(Debug, Clone)]
+    pub struct EnvMapConfig {
+        pub roughness_levels: u32 = 8,
+        pub irradiance_size: u32 = 32,
+        pub specular_size: u32 = 128,
+        pub sample_count: u32 = 1024,
     }
 }
 
@@ -68,24 +56,20 @@ impl EnvironmentMap {
     pub fn create_test_envmap(size: u32) -> Self {
         let mut data = Vec::with_capacity((size * size * 3) as usize);
 
-        for y in 0..size {
-            for x in 0..size {
-                // Convert to spherical coordinates
-                let u = x as f32 / size as f32;
-                let v = y as f32 / size as f32;
+        for (y, x) in crate::util::grid_indices(0..size, 0..size) {
+            // Convert to spherical coordinates
+            let u = x as f32 / size as f32;
+            let v = y as f32 / size as f32;
 
-                let phi = u * 2.0 * PI; // Longitude
-                let theta = v * PI; // Latitude
+            let phi = u * 2.0 * PI; // Longitude
+            let theta = v * PI; // Latitude
 
-                // Create gradient-based environment
-                let r = (theta / PI).powf(0.5);
-                let g = ((phi + theta) / (3.0 * PI)).sin().abs();
-                let b = (1.0 - r * g).max(0.1);
+            // Create gradient-based environment
+            let r = (theta / PI).powf(0.5);
+            let g = ((phi + theta) / (3.0 * PI)).sin().abs();
+            let b = (1.0 - r * g).max(0.1);
 
-                data.push(r);
-                data.push(g);
-                data.push(b);
-            }
+            push_each!(data; r, g, b);
         }
 
         Self::new(size, size, data).unwrap()
@@ -121,28 +105,24 @@ impl EnvironmentMap {
     pub fn generate_irradiance_map(&self, output_size: u32, sample_count: u32) -> EnvironmentMap {
         let mut irradiance_data = Vec::with_capacity((output_size * output_size * 3) as usize);
 
-        for y in 0..output_size {
-            for x in 0..output_size {
-                // Convert pixel to direction
-                let u = x as f32 / output_size as f32;
-                let v = y as f32 / output_size as f32;
+        for (y, x) in crate::util::grid_indices(0..output_size, 0..output_size) {
+            // Convert pixel to direction
+            let u = x as f32 / output_size as f32;
+            let v = y as f32 / output_size as f32;
 
-                let phi = u * 2.0 * PI;
-                let theta = v * PI;
+            let phi = u * 2.0 * PI;
+            let theta = v * PI;
 
-                let direction = Vec3::new(
-                    theta.sin() * phi.cos(),
-                    theta.cos(),
-                    theta.sin() * phi.sin(),
-                );
+            let direction = Vec3::new(
+                theta.sin() * phi.cos(),
+                theta.cos(),
+                theta.sin() * phi.sin(),
+            );
 
-                // Compute irradiance by integrating hemisphere
-                let irradiance = self.compute_irradiance(direction, sample_count);
+            // Compute irradiance by integrating hemisphere
+            let irradiance = self.compute_irradiance(direction, sample_count);
 
-                irradiance_data.push(irradiance.x);
-                irradiance_data.push(irradiance.y);
-                irradiance_data.push(irradiance.z);
-            }
+            push_each!(irradiance_data; irradiance.x, irradiance.y, irradiance.z);
         }
 
         EnvironmentMap::new(output_size, output_size, irradiance_data).unwrap()
@@ -159,11 +139,8 @@ impl EnvironmentMap {
             let sample_dir = sample_cosine_hemisphere(u1, u2);
 
             // Transform to world space aligned with normal
-            let tangent = if normal.y.abs() < 0.9 {
-                Vec3::Y.cross(normal).normalize()
-            } else {
-                Vec3::X.cross(normal).normalize()
-            };
+            let tangent = select_value!(normal.y.abs() < 0.9 =>
+                Vec3::Y.cross(normal).normalize(); otherwise Vec3::X.cross(normal).normalize());
             let bitangent = normal.cross(tangent);
 
             let world_sample =
@@ -177,11 +154,7 @@ impl EnvironmentMap {
             weight += cos_theta;
         }
 
-        if weight > 0.0 {
-            irradiance / weight * PI
-        } else {
-            Vec3::new(0.5, 0.7, 1.0)
-        }
+        select_value!(weight > 0.0 => irradiance / weight * PI; otherwise Vec3::new(0.5, 0.7, 1.0))
     }
 
     /// Generate prefiltered environment map for specular reflections
@@ -193,29 +166,25 @@ impl EnvironmentMap {
     ) -> EnvironmentMap {
         let mut filtered_data = Vec::with_capacity((output_size * output_size * 3) as usize);
 
-        for y in 0..output_size {
-            for x in 0..output_size {
-                // Convert pixel to reflection direction
-                let u = x as f32 / output_size as f32;
-                let v = y as f32 / output_size as f32;
+        for (y, x) in crate::util::grid_indices(0..output_size, 0..output_size) {
+            // Convert pixel to reflection direction
+            let u = x as f32 / output_size as f32;
+            let v = y as f32 / output_size as f32;
 
-                let phi = u * 2.0 * PI;
-                let theta = v * PI;
+            let phi = u * 2.0 * PI;
+            let theta = v * PI;
 
-                let reflection_dir = Vec3::new(
-                    theta.sin() * phi.cos(),
-                    theta.cos(),
-                    theta.sin() * phi.sin(),
-                );
+            let reflection_dir = Vec3::new(
+                theta.sin() * phi.cos(),
+                theta.cos(),
+                theta.sin() * phi.sin(),
+            );
 
-                // Prefilter for given roughness
-                let filtered_color =
-                    self.prefilter_specular(reflection_dir, roughness, sample_count);
+            // Prefilter for given roughness
+            let filtered_color =
+                self.prefilter_specular(reflection_dir, roughness, sample_count);
 
-                filtered_data.push(filtered_color.x);
-                filtered_data.push(filtered_color.y);
-                filtered_data.push(filtered_color.z);
-            }
+            push_each!(filtered_data; filtered_color.x, filtered_color.y, filtered_color.z);
         }
 
         EnvironmentMap::new(output_size, output_size, filtered_data).unwrap()
@@ -232,10 +201,9 @@ impl EnvironmentMap {
             let half_vector = sample_ggx_hemisphere(u1, u2, roughness);
 
             // Transform to world space
-            let tangent = if reflection_dir.y.abs() < 0.9 {
-                Vec3::Y.cross(reflection_dir).normalize()
-            } else {
-                Vec3::X.cross(reflection_dir).normalize()
+            let tangent = select_value! {
+                reflection_dir.y.abs() < 0.9 => Vec3::Y.cross(reflection_dir).normalize();
+                otherwise Vec3::X.cross(reflection_dir).normalize(),
             };
             let bitangent = reflection_dir.cross(tangent);
 
@@ -253,31 +221,16 @@ impl EnvironmentMap {
             }
         }
 
-        if total_weight > 0.0 {
-            filtered_color / total_weight
-        } else {
-            self.sample(reflection_dir)
-        }
+        select_value!(total_weight > 0.0 =>
+            filtered_color / total_weight; otherwise self.sample(reflection_dir))
     }
 
     /// Upload environment map to GPU texture
     pub fn upload_to_gpu(&self, device: &Device, queue: &Queue) -> RenderResult<TrackedTexture> {
-        let texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("environment_map"),
-                size: Extent3d {
-                    width: self.width,
-                    height: self.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1, // Only base mip; downsample chain not wired.
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba32Float, // HDR format
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        // Only base mip; downsample chain not wired.
+        // HDR format
+        let texture = device.tracked_sampled_upload(
+            "environment_map", [self.width, self.height], TextureFormat::Rgba32Float,
         )?;
 
         // Convert RGB to RGBA
@@ -290,24 +243,10 @@ impl EnvironmentMap {
         }
 
         // Upload texture data
-        queue.write_texture(
-            ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-                aspect: TextureAspect::All,
-            },
-            bytemuck::cast_slice(&rgba_data),
-            ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(self.width * 4 * 4), // 4 components * 4 bytes per f32
-                rows_per_image: Some(self.height),
-            },
-            Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
+        // 4 components * 4 bytes per f32
+        queue.write_image_2d(
+            &texture, bytemuck::cast_slice(&rgba_data),
+            self.width * 4 * 4, self.width, self.height,
         );
 
         Ok(texture)

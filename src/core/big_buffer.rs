@@ -4,12 +4,12 @@
 //! to reduce bind group churn when rendering many objects. Uses 64-byte
 //! alignment and provides RAII allocation management.
 
+use crate::core::{error::OrError as _, memory_tracker::ResourceRegistry};
 use super::error::RenderError;
-use crate::core::memory_tracker::ResourceRegistry;
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
-use wgpu::{Buffer, BufferAddress, BufferDescriptor, BufferUsages, Device};
+use super::memory_tracker::free_blocks;
+use crate::core::resource_tracker::{StorageBufferUsage, TrackedBuffer};
+use std::{collections::HashMap, sync::{Arc, Mutex, Weak}};
+use wgpu::{Buffer, BufferAddress, Device};
 
 /// Size of each allocation block in bytes (64-byte aligned for WGSL std140)
 pub const BIG_BUFFER_BLOCK_SIZE: u64 = 64;
@@ -33,9 +33,8 @@ pub struct BigBufferBlock {
 impl Drop for BigBufferBlock {
     fn drop(&mut self) {
         if let Some(allocator) = self.allocator.upgrade() {
-            if let Ok(mut allocator) = allocator.lock() {
-                allocator.deallocate_block(self.offset);
-            }
+            apply_if!(let Ok(mut allocator) = allocator.lock() =>
+                allocator.deallocate_block(self.offset));
         }
     }
 }
@@ -66,26 +65,8 @@ impl BigBufferAllocator {
             / BIG_BUFFER_BLOCK_SIZE as u32)
             * BIG_BUFFER_BLOCK_SIZE as u32;
 
-        // Find first fit
-        for i in 0..self.free_blocks.len() {
-            let (offset, block_size) = self.free_blocks[i];
-            if block_size >= aligned_size {
-                // Remove this free block
-                self.free_blocks.remove(i);
-
-                // If there's leftover space, add it back as a free block
-                if block_size > aligned_size {
-                    let remaining_offset = offset + aligned_size;
-                    let remaining_size = block_size - aligned_size;
-                    self.free_blocks.push((remaining_offset, remaining_size));
-                    // Keep free blocks sorted by offset
-                    self.free_blocks.sort_by_key(|&(o, _)| o);
-                }
-
-                self.allocated_blocks.insert(offset, aligned_size);
-                return Ok((offset, aligned_size));
-            }
-        }
+        exit_if!(let Some(offset) = free_blocks::allocate(&mut self.free_blocks, aligned_size) =>
+            self.allocated_blocks.insert(offset, aligned_size); return Ok((offset, aligned_size)));
 
         Err(RenderError::Upload(format!(
             "BigBuffer allocation failed: requested {} bytes (aligned to {}), {} bytes available",
@@ -97,38 +78,8 @@ impl BigBufferAllocator {
 
     /// Deallocate a block at the given offset
     fn deallocate_block(&mut self, offset: u32) {
-        if let Some(size) = self.allocated_blocks.remove(&offset) {
-            // Add back to free blocks
-            self.free_blocks.push((offset, size));
-            // Sort by offset
-            self.free_blocks.sort_by_key(|&(o, _)| o);
-            // Merge adjacent free blocks
-            self.merge_free_blocks();
-        }
-    }
-
-    /// Merge adjacent free blocks to reduce fragmentation
-    fn merge_free_blocks(&mut self) {
-        if self.free_blocks.is_empty() {
-            return;
-        }
-
-        let mut merged = Vec::new();
-        let mut current = self.free_blocks[0];
-
-        for &(offset, size) in &self.free_blocks[1..] {
-            if current.0 + current.1 == offset {
-                // Adjacent blocks, merge them
-                current.1 += size;
-            } else {
-                // Not adjacent, add current to merged and start new current
-                merged.push(current);
-                current = (offset, size);
-            }
-        }
-        merged.push(current);
-
-        self.free_blocks = merged;
+        apply_if!(let Some(size) = self.allocated_blocks.remove(&offset) =>
+            free_blocks::release(&mut self.free_blocks, offset, size));
     }
 
     /// Get total free bytes
@@ -154,12 +105,10 @@ impl BigBuffer {
         size: u32,
         _registry: Option<&ResourceRegistry>,
     ) -> Result<Self, RenderError> {
-        if size == 0 || size > BIG_BUFFER_MAX_SIZE as u32 {
-            return Err(RenderError::Upload(format!(
-                "BigBuffer size must be between 1 and {} bytes, got {}",
-                BIG_BUFFER_MAX_SIZE, size
+        reject_if!(size == 0 || size > BIG_BUFFER_MAX_SIZE as u32 =>
+            RenderError::Upload(format!(
+                "BigBuffer size must be between 1 and {BIG_BUFFER_MAX_SIZE} bytes, got {size}"
             )));
-        }
 
         // Ensure size is aligned to BIG_BUFFER_BLOCK_SIZE
         let aligned_size = ((size + BIG_BUFFER_BLOCK_SIZE as u32 - 1)
@@ -169,15 +118,8 @@ impl BigBuffer {
         // `tracked_create_buffer` records this allocation in the global registry
         // and ledger (superseding the legacy `_registry` accounting, which had no
         // matching free on drop).
-        let buffer = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("BigBuffer"),
-                size: aligned_size as BufferAddress,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )?;
+        let buffer = StorageBufferUsage::COPY_SRC_DST
+            .allocate(device, "BigBuffer", aligned_size as BufferAddress)?;
 
         let allocator = Arc::new(Mutex::new(BigBufferAllocator::new(aligned_size)));
 
@@ -190,10 +132,8 @@ impl BigBuffer {
 
     /// Allocate a block for per-object data
     pub fn allocate_block(&self, size: u32) -> Result<BigBufferBlock, RenderError> {
-        let mut allocator = self
-            .allocator
-            .lock()
-            .map_err(|_| RenderError::Upload("BigBuffer allocator lock poisoned".to_string()))?;
+        let mut allocator = self.allocator.lock()
+            .or_message(RenderError::Upload, "BigBuffer allocator lock poisoned")?;
 
         let (offset, actual_size) = allocator.allocate_block(size)?;
         let index = offset / BIG_BUFFER_BLOCK_SIZE as u32;
@@ -206,14 +146,12 @@ impl BigBuffer {
         })
     }
 
-    /// Get the underlying GPU buffer
-    pub fn buffer(&self) -> &Buffer {
-        &self.buffer
-    }
+    field_getters! {
+        /// Get the underlying GPU buffer
+        pub fn buffer(&self) -> &Buffer = &buffer;
 
-    /// Get buffer size in bytes
-    pub fn size(&self) -> u32 {
-        self.size
+        /// Get buffer size in bytes
+        pub fn size(&self) -> u32 = size;
     }
 
     /// Get memory usage statistics

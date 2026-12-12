@@ -6,13 +6,20 @@ use crate::p5::ssr::SsrScenePreset;
 use crate::renderer::readback::read_texture_tight;
 use half::f16;
 
+#[track_caller]
+pub(super) fn decode_rgba16_rgb(bytes: &[u8], off: usize) -> [f32; 3] {
+    [
+        f16::from_le_bytes([bytes[off], bytes[off + 1]]).to_f32(),
+        f16::from_le_bytes([bytes[off + 2], bytes[off + 3]]).to_f32(),
+        f16::from_le_bytes([bytes[off + 4], bytes[off + 5]]).to_f32(),
+    ]
+}
+
 /// Convert RGBA16F bytes to per-pixel luminance values
 pub fn rgba16_to_luma(bytes: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(bytes.len() / 8);
     for chunk in bytes.chunks_exact(8) {
-        let r = f16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
-        let g = f16::from_le_bytes([chunk[2], chunk[3]]).to_f32();
-        let b = f16::from_le_bytes([chunk[4], chunk[5]]).to_f32();
+        let [r, g, b] = decode_rgba16_rgb(chunk, 0);
         let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         out.push(luma);
     }
@@ -33,46 +40,30 @@ pub fn read_texture_rgba16_to_rgb_f32(
     let mut out = vec![[0.0f32; 3]; (w as usize) * (h as usize)];
     for (i, rgb) in out.iter_mut().enumerate() {
         let off = i * 8;
-        let r = f16::from_le_bytes([bytes[off], bytes[off + 1]]).to_f32();
-        let g = f16::from_le_bytes([bytes[off + 2], bytes[off + 3]]).to_f32();
-        let b = f16::from_le_bytes([bytes[off + 4], bytes[off + 5]]).to_f32();
-        rgb[0] = r;
-        rgb[1] = g;
-        rgb[2] = b;
+        *rgb = decode_rgba16_rgb(&bytes, off);
     }
     Ok(out)
 }
 
 /// Compute maximum Delta-E between two RGBA16F byte buffers
 pub fn compute_max_delta_e(a: &[u8], b: &[u8]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
+    return_if!(a.len() != b.len() || a.is_empty() => 0.0);
     let mut max_de = 0.0f32;
     for (chunk_a, chunk_b) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
-        let ra = f16::from_le_bytes([chunk_a[0], chunk_a[1]]).to_f32();
-        let ga = f16::from_le_bytes([chunk_a[2], chunk_a[3]]).to_f32();
-        let ba = f16::from_le_bytes([chunk_a[4], chunk_a[5]]).to_f32();
-
-        let rb = f16::from_le_bytes([chunk_b[0], chunk_b[1]]).to_f32();
-        let gb = f16::from_le_bytes([chunk_b[2], chunk_b[3]]).to_f32();
-        let bb = f16::from_le_bytes([chunk_b[4], chunk_b[5]]).to_f32();
+        let [ra, ga, ba] = decode_rgba16_rgb(chunk_a, 0);
+        let [rb, gb, bb] = decode_rgba16_rgb(chunk_b, 0);
 
         let (l1, a1, b1) = rgb_to_lab(ra, ga, ba);
         let (l2, a2, b2) = rgb_to_lab(rb, gb, bb);
         let delta = ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt();
-        if delta > max_de {
-            max_de = delta;
-        }
+        apply_if!(delta > max_de => max_de = delta)
     }
     max_de
 }
 
 /// Compute mean absolute difference between two byte buffers
 pub fn mean_abs_diff(a: &[u8], b: &[u8]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
+    return_if!(a.len() != b.len() || a.is_empty() => 0.0);
     let mut sum = 0.0f32;
     for (&xa, &xb) in a.iter().zip(b.iter()) {
         let da = xa as f32 / 255.0;
@@ -85,20 +76,12 @@ pub fn mean_abs_diff(a: &[u8], b: &[u8]) -> f32 {
 /// Convert sRGB u8 channel to linear
 pub fn srgb_u8_to_linear(channel: u8) -> f32 {
     let c = channel as f32 / 255.0;
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+    crate::core::color_composite::srgb_to_linear(c)
 }
 
 /// Convert sRGB u8 triplet to linear RGB
 pub fn srgb_triplet_to_linear(px: &[u8]) -> [f32; 3] {
-    [
-        srgb_u8_to_linear(px[0]),
-        srgb_u8_to_linear(px[1]),
-        srgb_u8_to_linear(px[2]),
-    ]
+    [0, 1, 2].map(|i| srgb_u8_to_linear(px[i]))
 }
 
 /// Compute Delta-E between two linear RGB colors
@@ -150,20 +133,16 @@ pub fn compute_undershoot_fraction(
     let mut count = 0u32;
     let mut undershoot = 0u32;
     let eps = 0.01f32;
-    for y in roi_y0..roi_y1 {
-        for x in roi_x0..roi_x1 {
-            let idx = ((y as usize * w + x as usize) * 4) as usize;
-            let rl = srgb_u8_to_linear(reference[idx]) * 0.2126
-                + srgb_u8_to_linear(reference[idx + 1]) * 0.7152
-                + srgb_u8_to_linear(reference[idx + 2]) * 0.0722;
-            let sl = srgb_u8_to_linear(ssr[idx]) * 0.2126
-                + srgb_u8_to_linear(ssr[idx + 1]) * 0.7152
-                + srgb_u8_to_linear(ssr[idx + 2]) * 0.0722;
-            if sl > rl + eps {
-                undershoot += 1;
-            }
-            count += 1;
-        }
+    for (y, x) in crate::util::grid_indices(roi_y0..roi_y1, roi_x0..roi_x1) {
+        let idx = ((y as usize * w + x as usize) * 4) as usize;
+        let rl = srgb_u8_to_linear(reference[idx]) * 0.2126
+            + srgb_u8_to_linear(reference[idx + 1]) * 0.7152
+            + srgb_u8_to_linear(reference[idx + 2]) * 0.0722;
+        let sl = srgb_u8_to_linear(ssr[idx]) * 0.2126
+            + srgb_u8_to_linear(ssr[idx + 1]) * 0.7152
+            + srgb_u8_to_linear(ssr[idx + 2]) * 0.0722;
+        apply_if!(sl > rl + eps => undershoot += 1);
+        count += 1;
     }
     if count == 0 {
         0.0
@@ -197,11 +176,7 @@ pub fn rgb_to_lab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
 fn lab_pivot(t: f32) -> f32 {
     const EPSILON: f32 = 0.008856;
     const KAPPA: f32 = 903.3;
-    if t > EPSILON {
-        t.cbrt()
-    } else {
-        (KAPPA * t + 16.0) / 116.0
-    }
+    select_value!(t > EPSILON => t.cbrt(); otherwise (KAPPA * t + 16.0) / 116.0)
 }
 
 /// Compute SSIM (Structural Similarity Index) between two luminance buffers
@@ -232,9 +207,6 @@ pub fn compute_ssim(a: &[f32], b: &[f32]) -> f32 {
 
     let numerator = (2.0 * mean_a * mean_b + C1) * (2.0 * cov + C2);
     let denominator = (mean_a.powi(2) + mean_b.powi(2) + C1) * (var_a + var_b + C2);
-    if denominator.abs() < f32::EPSILON {
-        1.0
-    } else {
-        (numerator / denominator).clamp(-1.0, 1.0)
-    }
+    select_value!(denominator.abs() < f32::EPSILON =>
+        1.0; otherwise (numerator / denominator).clamp(-1.0, 1.0))
 }

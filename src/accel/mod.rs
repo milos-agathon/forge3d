@@ -137,3 +137,57 @@ pub fn refit_bvh(
 ) -> Result<()> {
     builder.refit(handle, triangles)
 }
+
+/// A subtree's bounding box and range in the builders' reordered primitive index array.
+struct BuildRange<B> {
+    bounds: B,
+    first: u32,
+    count: u32,
+    depth: u32,
+}
+
+impl<B> BuildRange<B> {
+    fn root(bounds: B, count: u32) -> Self {
+        Self {
+            bounds,
+            first: 0,
+            count,
+            depth: 0,
+        }
+    }
+
+    fn children(
+        &self,
+        indices: &mut [u32],
+        max_leaf_size: u32,
+        choose_split: impl FnOnce(&[u32], &B) -> Option<(usize, f32)>,
+        centroid: impl Fn(usize) -> [f32; 3],
+        bounds: impl Fn(&[u32]) -> B,
+    ) -> Option<[Self; 2]> {
+        return_if!(self.count <= max_leaf_size || self.depth > 64 => None);
+        let range = &mut indices[self.first as usize..(self.first + self.count) as usize];
+        let (axis, position) = choose_split(range, &self.bounds)?;
+        let mut left = 0;
+        let mut right = range.len();
+        while left < right {
+            if centroid(range[left] as usize)[axis] < position {
+                left += 1;
+            } else {
+                right -= 1;
+                range.swap(left, right);
+            }
+        }
+        let (left, right) = range.split_at(left);
+        return_if!(left.is_empty() || right.is_empty() => None);
+        let child = |first, indices: &[u32]| Self {
+            bounds: bounds(indices),
+            first,
+            count: indices.len() as u32,
+            depth: self.depth + 1,
+        };
+        Some([
+            child(self.first, left),
+            child(self.first + left.len() as u32, right),
+        ])
+    }
+}

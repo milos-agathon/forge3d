@@ -1,14 +1,14 @@
 use super::config::MosaicConfig;
-use super::util::{copy_rows_with_padding, padded_bytes_per_row};
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
-use crate::terrain::tiling::TileId;
-use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
-use wgpu::{
-    Extent3d, ImageCopyTexture, ImageDataLayout, Origin3d, Queue, Sampler, SamplerDescriptor,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
+use super::util::{
+    mosaic_sampler, mosaic_texture, padded_bytes_per_row, padded_rows, tile_destination,
 };
+use crate::core::error::RenderResult;
+use crate::core::resource_tracker::TrackedTexture;
+use crate::core::texture_layout::image_data_layout;
+use super::residency::first_free_slot;
+use crate::terrain::tiling::{touch_lru, TileId};
+use std::collections::{HashMap, VecDeque};
+use wgpu::{Queue, Sampler, TextureFormat, TextureUsages, TextureView};
 
 // E3: Color mosaic for RGBA8 overlays/basemaps
 #[derive(Debug)]
@@ -34,42 +34,15 @@ impl ColorMosaic {
         } else {
             TextureFormat::Rgba8Unorm
         };
-        let texture = tracked_create_texture(
+        let texture = mosaic_texture(
             device,
-            &TextureDescriptor {
-                label: Some("terrain-color-mosaic-rgba8"),
-                size: Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+            "terrain-color-mosaic-rgba8",
+            (w, h),
+            format,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
         )?;
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("terrain-color-mosaic-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: if filter_linear {
-                wgpu::FilterMode::Linear
-            } else {
-                wgpu::FilterMode::Nearest
-            },
-            min_filter: if filter_linear {
-                wgpu::FilterMode::Linear
-            } else {
-                wgpu::FilterMode::Nearest
-            },
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let sampler = mosaic_sampler(device, "terrain-color-mosaic-sampler", filter_linear);
         Ok(Self {
             texture,
             view,
@@ -95,88 +68,44 @@ impl ColorMosaic {
                 expected
             ));
         }
-        // Similar slot management as HeightMosaic
-        let (sx, sy) = if let Some(slot) = self.slot_map.get(&id).copied() {
+        // Use the same free-slot scan order as the height mosaic.
+        let (sx, sy) = if let Some(slot) = self.slot_of(&id) {
             slot
         } else {
-            // find first free slot
             let cap = (self.config.tiles_x * self.config.tiles_y) as usize;
-            if self.slot_map.len() >= cap {
-                if let Some(evicted) = self.lru.pop_front() {
-                    let victim_slot = if let Some((ex, ey)) = self.slot_map.remove(&evicted) {
-                        (ex, ey)
-                    } else if let Some((any_id, &(ex, ey))) = self.slot_map.iter().next() {
-                        let any_id = *any_id;
-                        let _ = self.slot_map.remove(&any_id);
-                        (ex, ey)
-                    } else {
-                        return Err("No slots to evict".into());
-                    };
-                    self.slot_map.insert(id, victim_slot);
-                    self.lru.push_back(id);
-                    victim_slot
-                } else if let Some((any_id, &(ex, ey))) = self.slot_map.iter().next() {
-                    let any_id = *any_id;
-                    let _ = self.slot_map.remove(&any_id);
-                    self.slot_map.insert(id, (ex, ey));
-                    self.lru.push_back(id);
-                    (ex, ey)
-                } else {
-                    return Err("No slots and empty LRU".into());
-                }
+            let slot = if self.slot_map.len() < cap {
+                first_free_slot(self.config.tiles_x, self.config.tiles_y, &self.slot_map)
+                    .ok_or_else(|| "No free slot found".to_string())?
             } else {
-                let mut chosen: Option<(u32, u32)> = None;
-                'outer: for y in 0..self.config.tiles_y {
-                    for x in 0..self.config.tiles_x {
-                        let occ = self.slot_map.values().any(|&(ax, ay)| ax == x && ay == y);
-                        if !occ {
-                            chosen = Some((x, y));
-                            break 'outer;
+                let oldest = self.lru.pop_front();
+                oldest
+                    .and_then(|key| self.slot_map.remove(&key))
+                    .or_else(|| {
+                        let key = *self.slot_map.keys().next()?;
+                        self.slot_map.remove(&key)
+                    })
+                    .ok_or_else(|| {
+                        if oldest.is_some() {
+                            "No slots to evict"
+                        } else {
+                            "No slots and empty LRU"
                         }
-                    }
-                }
-                let (x, y) = chosen.ok_or_else(|| "No free slot found".to_string())?;
-                self.slot_map.insert(id, (x, y));
-                self.lru.push_back(id);
-                (x, y)
-            }
+                        .to_string()
+                    })?
+            };
+            self.slot_map.insert(id, slot);
+            self.lru.push_back(id);
+            slot
         };
-        let offset_x = sx * self.config.tile_size_px;
-        let offset_y = sy * self.config.tile_size_px;
+        let origin = self.config.tile_origin(sx, sy);
         let row_bytes = 4 * self.config.tile_size_px; // RGBA8 bytes per row
         let padded_bpr = padded_bytes_per_row(row_bytes);
-        let bytes_ref: Cow<[u8]> = if padded_bpr != row_bytes {
-            Cow::Owned(copy_rows_with_padding(
-                rgba_data,
-                row_bytes as usize,
-                padded_bpr as usize,
-                self.config.tile_size_px as usize,
-            ))
-        } else {
-            Cow::Borrowed(rgba_data)
-        };
+        let bytes = padded_rows(rgba_data, row_bytes, padded_bpr, px);
         queue.write_texture(
-            ImageCopyTexture {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: Origin3d {
-                    x: offset_x,
-                    y: offset_y,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytes_ref.as_ref(),
-            ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_bpr.try_into().unwrap()),
-                rows_per_image: Some(self.config.tile_size_px.try_into().unwrap()),
-            },
-            Extent3d {
-                width: self.config.tile_size_px,
-                height: self.config.tile_size_px,
-                depth_or_array_layers: 1,
-            },
+            tile_destination(&self.texture, origin),
+            &bytes,
+            image_data_layout(padded_bpr, self.config.tile_size_px),
+            self.config.tile_extent(),
         );
         Ok((sx, sy))
     }
@@ -187,7 +116,6 @@ impl ColorMosaic {
 
     pub fn mark_used(&mut self, id: TileId) {
         // Simple LRU update similar to HeightMosaic
-        self.lru.retain(|&t| t != id);
-        self.lru.push_back(id);
+        touch_lru(&mut self.lru, id);
     }
 }

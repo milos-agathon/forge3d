@@ -1,70 +1,36 @@
 //! Error types for 3D Tiles module
 
-use std::fmt;
-
 /// Result type for 3D Tiles operations
 pub type Tiles3dResult<T> = Result<T, Tiles3dError>;
 
 /// Errors that can occur during 3D Tiles operations
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Tiles3dError {
     /// IO error reading tileset or tile files
-    Io(std::io::Error),
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
     /// JSON parsing error
-    Json(serde_json::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
     /// Invalid tileset structure
+    #[error("Invalid tileset: {0}")]
     InvalidTileset(String),
     /// Invalid b3dm payload
+    #[error("Invalid b3dm: {0}")]
     InvalidB3dm(String),
     /// Invalid pnts payload
+    #[error("Invalid pnts: {0}")]
     InvalidPnts(String),
     /// Invalid glTF data
+    #[error("Invalid glTF: {0}")]
     InvalidGltf(String),
     /// Unsupported feature
+    #[error("Unsupported: {0}")]
     Unsupported(String),
     /// HTTP error for remote tilesets
+    #[error("HTTP error: {0}")]
     Http(String),
     /// Decoded content exceeds the configured resident cache budget.
+    #[error("Cache budget exceeded: tile needs {needed} bytes, budget is {budget} bytes")]
     CacheBudget { needed: usize, budget: usize },
-}
-
-impl fmt::Display for Tiles3dError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "IO error: {}", e),
-            Self::Json(e) => write!(f, "JSON error: {}", e),
-            Self::InvalidTileset(msg) => write!(f, "Invalid tileset: {}", msg),
-            Self::InvalidB3dm(msg) => write!(f, "Invalid b3dm: {}", msg),
-            Self::InvalidPnts(msg) => write!(f, "Invalid pnts: {}", msg),
-            Self::InvalidGltf(msg) => write!(f, "Invalid glTF: {}", msg),
-            Self::Unsupported(msg) => write!(f, "Unsupported: {}", msg),
-            Self::Http(msg) => write!(f, "HTTP error: {}", msg),
-            Self::CacheBudget { needed, budget } => write!(
-                f,
-                "Cache budget exceeded: tile needs {needed} bytes, budget is {budget} bytes"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for Tiles3dError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            Self::Json(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for Tiles3dError {
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<serde_json::Error> for Tiles3dError {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Json(e)
-    }
 }

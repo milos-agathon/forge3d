@@ -1,5 +1,7 @@
+use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _, texture_usage, labeled_encoder};
+use crate::core::gpu_types::descriptor::{cube_view_descriptor, labeled_view_descriptor, single_mip_array_view};
 use super::*;
-use crate::core::resource_tracker::tracked_create_texture;
+use crate::core::resource_tracker::tracked_single_level_texture;
 
 impl IBLRenderer {
     pub fn set_base_resolution(&mut self, base_resolution: u32) {
@@ -18,21 +20,12 @@ impl IBLRenderer {
         width: u32,
         height: u32,
     ) -> Result<(), String> {
-        if width == 0 || height == 0 {
-            return Err("HDR image dimensions must be positive".into());
-        }
+        use crate::core::gpu_types::descriptor;
+        reject_if!(width == 0 || height == 0 => "HDR image dimensions must be positive".into());
         let pixel_count = (width as usize) * (height as usize);
-        if hdr_data.len() != pixel_count * 3 && hdr_data.len() != pixel_count * 4 {
-            return Err(format!(
-                "HDR data length {} does not match width*height*{{3|4}}",
-                hdr_data.len()
-            ));
-        }
-        let channel_count = if hdr_data.len() == pixel_count * 4 {
-            4
-        } else {
-            3
-        };
+        reject_if!(hdr_data.len() != pixel_count * 3 && hdr_data.len() != pixel_count * 4 =>
+            format!("HDR data length {} does not match width*height*{{3|4}}", hdr_data.len()));
+        let channel_count = select_value!(hdr_data.len() == pixel_count * 4 => 4; otherwise 3);
 
         // Clamp dimensions to GPU limits
         let max_dim = device.limits().max_texture_dimension_2d;
@@ -79,11 +72,7 @@ impl IBLRenderer {
             texels.push(f16::from_f32(resized_data[src]).to_bits());
             texels.push(f16::from_f32(resized_data[src + 1]).to_bits());
             texels.push(f16::from_f32(resized_data[src + 2]).to_bits());
-            let alpha = if channel_count == 4 {
-                resized_data[src + 3]
-            } else {
-                1.0
-            };
+            let alpha = select_value!(channel_count == 4 => resized_data[src + 3]; otherwise 1.0);
             texels.push(f16::from_f32(alpha).to_bits());
         }
 
@@ -125,78 +114,27 @@ impl IBLRenderer {
             pad_image_rows(raw_bytes, resized_width, resized_height, 8)
         };
 
-        let equirect = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("ibl.environment.equirect"),
-                size: wgpu::Extent3d {
-                    width: final_width,
-                    height: final_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        let equirect = device.tracked_sampled_upload(
+            "ibl.environment.equirect", [final_width, final_height], wgpu::TextureFormat::Rgba16Float,
         )
         .map_err(|e| e.to_string())?;
 
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &equirect,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &padded,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(bpr),
-                rows_per_image: Some(final_height),
-            },
-            wgpu::Extent3d {
-                width: final_width,
-                height: final_height,
-                depth_or_array_layers: 1,
-            },
-        );
+        queue.write_image_2d(&equirect, &padded, bpr, final_width, final_height);
 
         let env_size = self.base_resolution;
-        let cubemap = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("ibl.environment.cubemap"),
-                size: wgpu::Extent3d {
-                    width: env_size,
-                    height: env_size,
-                    depth_or_array_layers: CUBE_FACE_COUNT,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        let cubemap = tracked_single_level_texture(
+            device, "ibl.environment.cubemap",
+            crate::core::texture_layout::extent_3d(env_size, env_size, CUBE_FACE_COUNT),
+            wgpu::TextureDimension::D2, wgpu::TextureFormat::Rgba16Float,
+            texture_usage::SAMPLED_STORAGE_TRANSFER,
         )
         .map_err(|e| e.to_string())?;
 
-        let cubemap_view = cubemap.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("ibl.environment.cubemap.view"),
-            format: Some(wgpu::TextureFormat::Rgba16Float),
-            dimension: Some(wgpu::TextureViewDimension::Cube),
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(CUBE_FACE_COUNT),
-        });
+        let cubemap_view = cubemap.create_view(&cube_view_descriptor(
+            "ibl.environment.cubemap.view",
+            wgpu::TextureFormat::Rgba16Float,
+            Some(1),
+        ));
 
         self.uniforms.src_width = final_width;
         self.uniforms.src_height = final_height;
@@ -206,54 +144,26 @@ impl IBLRenderer {
         self.uniforms.roughness = 0.0;
         self.write_uniforms(queue);
 
-        let storage_view = cubemap.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("ibl.environment.cubemap.storage"),
-            format: Some(wgpu::TextureFormat::Rgba16Float),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(CUBE_FACE_COUNT),
-        });
+        let storage_view = cubemap.create_view(&single_mip_array_view(
+            "ibl.environment.cubemap.storage",
+            wgpu::TextureFormat::Rgba16Float,
+            CUBE_FACE_COUNT,
+        ));
 
-        let equirect_view = equirect.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("ibl.environment.equirect.view"),
-            ..Default::default()
-        });
+        let equirect_view = equirect.create_view(&labeled_view_descriptor(
+            "ibl.environment.equirect.view",
+        ));
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ibl.precompute.equirect.bind_group"),
-            layout: &self.equirect_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&equirect_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.equirect_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&storage_view),
-                },
-            ],
-        });
+        let bind_group = device.bind_buffer_texture_pair(
+            "ibl.precompute.equirect.bind_group", &self.equirect_layout,
+            &self.uniform_buffer, &equirect_view, &self.equirect_sampler, &storage_view,
+        );
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ibl.precompute.encoder.equirect"),
-        });
+        let mut encoder = labeled_encoder(device, "ibl.precompute.encoder.equirect");
 
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ibl.precompute.pass.equirect"),
-                timestamp_writes: None,
-            });
+            let mut pass = encoder
+                .begin_compute_pass(&descriptor::compute_pass("ibl.precompute.pass.equirect"));
             crate::core::shader_registry::record_shader_use("ibl.precompute.shader.equirect");
             pass.set_pipeline(&self.equirect_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
@@ -278,15 +188,11 @@ impl IBLRenderer {
     }
 
     pub fn initialize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
-        if self.environment_cubemap.is_none() {
-            self.create_default_environment(device, queue)?;
-        }
+        apply_if!(self.environment_cubemap.is_none() =>
+            self.create_default_environment(device, queue)?);
 
-        if self.try_load_cache(device, queue)? {
-            self.create_pbr_bind_group(device);
-            self.is_initialized = true;
-            return Ok(());
-        }
+        exit_if!(self.try_load_cache(device, queue)? =>
+            self.create_pbr_bind_group(device), self.is_initialized = true; return Ok(()));
 
         // Cache miss - building IBL resources
         info!(

@@ -1,6 +1,5 @@
 use super::*;
-use pyo3::types::PyDict;
-use pyo3::{PyObject, PyResult, Python};
+use pyo3::{types::PyDict, PyObject, PyResult, Python};
 
 impl Scene {
     pub(super) fn get_stats_impl(&self, py: Python<'_>) -> PyResult<PyObject> {
@@ -49,53 +48,23 @@ impl Scene {
         dict.set_item("frame_time_ms", 0.0)?;
 
         let mut passes: Vec<&str> = Vec::new();
-        if self.terrain_enabled {
-            passes.push("terrain");
-        }
-        if self.ssao_enabled {
-            passes.push("ssao");
-        }
-        if self.reflections_enabled {
-            passes.push("reflections");
-        }
-        if self.dof_enabled {
-            passes.push("dof");
-        }
-        if self.cloud_shadows_enabled {
-            passes.push("cloud_shadows");
-        }
-        if self.clouds_enabled {
-            passes.push("clouds");
-        }
-        if self.ground_plane_enabled {
-            passes.push("ground_plane");
-        }
-        if self.water_surface_enabled {
-            passes.push("water_surface");
-        }
-        if self.soft_light_radius_enabled {
-            passes.push("soft_light_radius");
-        }
-        if self.point_spot_lights_enabled {
-            passes.push("point_spot_lights");
-        }
-        if self.ltc_area_lights_enabled {
-            passes.push("ltc_area_lights");
-        }
-        if self.ibl_enabled {
-            passes.push("ibl");
-        }
-        if self.dual_source_oit_enabled {
-            passes.push("dual_source_oit");
-        }
-        if self.overlay_enabled {
-            passes.push("overlay");
-        }
-        if self.text_overlay_enabled {
-            passes.push("text_overlay");
-        }
-        if self.text3d_enabled {
-            passes.push("text3d");
+        apply_if! {
+            self.terrain_enabled => passes.push("terrain"),
+            self.ssao_enabled => passes.push("ssao"),
+            self.reflections_enabled => passes.push("reflections"),
+            self.dof_enabled => passes.push("dof"),
+            self.cloud_shadows_enabled => passes.push("cloud_shadows"),
+            self.clouds_enabled => passes.push("clouds"),
+            self.ground_plane_enabled => passes.push("ground_plane"),
+            self.water_surface_enabled => passes.push("water_surface"),
+            self.soft_light_radius_enabled => passes.push("soft_light_radius"),
+            self.point_spot_lights_enabled => passes.push("point_spot_lights"),
+            self.ltc_area_lights_enabled => passes.push("ltc_area_lights"),
+            self.ibl_enabled => passes.push("ibl"),
+            self.dual_source_oit_enabled => passes.push("dual_source_oit"),
+            self.overlay_enabled => passes.push("overlay"),
+            self.text_overlay_enabled => passes.push("text_overlay"),
+            self.text3d_enabled => passes.push("text3d"),
         }
 
         dict.set_item("passes_enabled", passes)?;

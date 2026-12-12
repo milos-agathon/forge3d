@@ -1,6 +1,7 @@
+use crate::core::error::{runtime_error, detailed_context, OrError as _, runtime_context};
 use super::super::*;
+use crate::core::resource_tracker::TrackedTexture;
 
-#[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "AovFrame")]
 pub struct AovFrame {
     gpu_generation: Option<Arc<crate::core::gpu::GpuGeneration>>,
@@ -27,107 +28,6 @@ pub struct AovFrame {
 }
 
 #[cfg(feature = "images")]
-fn extend_rgba_channels(
-    channels: &mut Vec<exr_write::ExrChannelData>,
-    prefix: &str,
-    data: &[f32],
-) -> anyhow::Result<()> {
-    let expected_pixels = data.len() / 4;
-    anyhow::ensure!(
-        data.len() == expected_pixels * 4,
-        "expected RGBA buffer for EXR export"
-    );
-    let mut r = Vec::with_capacity(expected_pixels);
-    let mut g = Vec::with_capacity(expected_pixels);
-    let mut b = Vec::with_capacity(expected_pixels);
-    let mut a = Vec::with_capacity(expected_pixels);
-    for px in data.chunks_exact(4) {
-        r.push(px[0]);
-        g.push(px[1]);
-        b.push(px[2]);
-        a.push(px[3]);
-    }
-    channels.extend([
-        exr_write::ExrChannelData {
-            name: format!("{prefix}.R"),
-            data: r,
-            quantize_linearly: false,
-        },
-        exr_write::ExrChannelData {
-            name: format!("{prefix}.G"),
-            data: g,
-            quantize_linearly: false,
-        },
-        exr_write::ExrChannelData {
-            name: format!("{prefix}.B"),
-            data: b,
-            quantize_linearly: false,
-        },
-        exr_write::ExrChannelData {
-            name: format!("{prefix}.A"),
-            data: a,
-            quantize_linearly: true,
-        },
-    ]);
-    Ok(())
-}
-
-#[cfg(feature = "images")]
-fn extend_rgb_channels(
-    channels: &mut Vec<exr_write::ExrChannelData>,
-    prefix: &str,
-    data: &[f32],
-    suffixes: [&str; 3],
-    quantize_linearly: bool,
-) -> anyhow::Result<()> {
-    let expected_pixels = data.len() / 4;
-    anyhow::ensure!(
-        data.len() == expected_pixels * 4,
-        "expected RGBA buffer for EXR export"
-    );
-    let mut c0 = Vec::with_capacity(expected_pixels);
-    let mut c1 = Vec::with_capacity(expected_pixels);
-    let mut c2 = Vec::with_capacity(expected_pixels);
-    for px in data.chunks_exact(4) {
-        c0.push(px[0]);
-        c1.push(px[1]);
-        c2.push(px[2]);
-    }
-    channels.extend([
-        exr_write::ExrChannelData {
-            name: format!("{prefix}.{}", suffixes[0]),
-            data: c0,
-            quantize_linearly,
-        },
-        exr_write::ExrChannelData {
-            name: format!("{prefix}.{}", suffixes[1]),
-            data: c1,
-            quantize_linearly,
-        },
-        exr_write::ExrChannelData {
-            name: format!("{prefix}.{}", suffixes[2]),
-            data: c2,
-            quantize_linearly,
-        },
-    ]);
-    Ok(())
-}
-
-#[cfg(feature = "images")]
-fn extend_scalar_channel(
-    channels: &mut Vec<exr_write::ExrChannelData>,
-    prefix: &str,
-    data: &[f32],
-    suffix: &str,
-) {
-    channels.push(exr_write::ExrChannelData {
-        name: format!("{prefix}.{suffix}"),
-        data: data.to_vec(),
-        quantize_linearly: true,
-    });
-}
-
-#[cfg(feature = "images")]
 fn build_terrain_exr_channels(
     beauty: &[f32],
     albedo: Option<&[f32]>,
@@ -135,18 +35,13 @@ fn build_terrain_exr_channels(
     depth: Option<&[f32]>,
     media: [Option<&[f32]>; 4],
 ) -> anyhow::Result<Vec<exr_write::ExrChannelData>> {
-    let mut channels = Vec::new();
-    extend_rgba_channels(&mut channels, "beauty", beauty)?;
-
-    if let Some(rgba) = albedo {
-        extend_rgb_channels(&mut channels, "albedo", rgba, ["R", "G", "B"], false)?;
+    let mut channels = exr_write::rgba_channels::<4>("beauty", beauty)?;
+    for (name, values) in [("albedo", albedo), ("normal", normal)] {
+        apply_if!(let Some(rgba) = values =>
+            channels.extend(exr_write::rgba_channels::<3>(name, rgba)?));
     }
-    if let Some(rgba) = normal {
-        extend_rgb_channels(&mut channels, "normal", rgba, ["X", "Y", "Z"], true)?;
-    }
-    if let Some(values) = depth {
-        extend_scalar_channel(&mut channels, "depth", values, "Z");
-    }
+    apply_if!(let Some(values) = depth =>
+        channels.extend(exr_write::scalar_channels("depth", values)?));
     for (name, values) in [
         "transmittance",
         "in_scatter",
@@ -156,15 +51,13 @@ fn build_terrain_exr_channels(
     .into_iter()
     .zip(media)
     {
-        if let Some(rgba) = values {
-            extend_rgb_channels(&mut channels, name, rgba, ["R", "G", "B"], false)?;
-        }
+        apply_if!(let Some(rgba) = values =>
+            channels.extend(exr_write::rgba_channels::<3>(name, rgba)?));
     }
 
     Ok(channels)
 }
 
-#[cfg(feature = "extension-module")]
 impl AovFrame {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -205,20 +98,7 @@ impl AovFrame {
         }
     }
 
-    pub(crate) fn with_gpu_generation(
-        mut self,
-        generation: Option<Arc<crate::core::gpu::GpuGeneration>>,
-    ) -> Self {
-        self.gpu_generation = generation;
-        self
-    }
-
-    pub(crate) fn check_gpu_generation(&self) -> crate::core::error::RenderResult<()> {
-        if let Some(generation) = &self.gpu_generation {
-            generation.check_handle()?;
-        }
-        Ok(())
-    }
+    frame_access!();
 
     pub(crate) fn with_visibility_depth(
         mut self,
@@ -228,18 +108,12 @@ impl AovFrame {
         self
     }
 
-    pub(crate) fn with_building_ids(
-        mut self,
-        ids: Option<crate::core::resource_tracker::TrackedTexture>,
-    ) -> Self {
+    pub(crate) fn with_building_ids(mut self, ids: Option<TrackedTexture>) -> Self {
         self.building_ids = ids;
         self
     }
 
-    pub(crate) fn with_interactive_surface_kind(
-        mut self,
-        kind: crate::core::resource_tracker::TrackedTexture,
-    ) -> Self {
+    pub(crate) fn with_interactive_surface_kind(mut self, kind: TrackedTexture) -> Self {
         self.interactive_surface_kind = Some(kind);
         self
     }
@@ -255,51 +129,23 @@ impl AovFrame {
         device: &Arc<wgpu::Device>,
         source: [u8; 32],
     ) -> Option<Arc<crate::core::resource_tracker::TrackedTexture>> {
-        if Arc::ptr_eq(&self.device, device) && self.class_history_source == Some(source) {
-            return self.class_indices.clone();
-        }
+        return_if!(Arc::ptr_eq(&self.device, device) && self.class_history_source == Some(source) =>
+            self.class_indices.clone());
         None
     }
 
     fn read_texture_rgba_f32(&self, texture: &wgpu::Texture) -> anyhow::Result<Vec<f32>> {
         self.check_gpu_generation()?;
-        crate::core::hdr::read_hdr_texture(
-            &self.device,
-            &self.queue,
-            texture,
-            self.width,
-            self.height,
-            wgpu::TextureFormat::Rgba16Float,
-        )
+        self.read_hdr(texture, wgpu::TextureFormat::Rgba16Float)
         .map_err(anyhow::Error::msg)
     }
 
-    fn read_albedo_data(&self) -> anyhow::Result<Vec<f32>> {
-        let texture = self
-            .albedo_texture
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Albedo AOV not available"))?;
-        self.read_texture_rgba_f32(texture)
-    }
-
-    fn read_normal_data(&self) -> anyhow::Result<Vec<f32>> {
-        let texture = self
-            .normal_texture
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Normal AOV not available"))?;
-        self.read_texture_rgba_f32(texture)
-    }
-
     fn read_depth_data(&self) -> anyhow::Result<Vec<f32>> {
-        let texture = self
-            .depth_texture
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Depth AOV not available"))?;
-        let rgba = self.read_texture_rgba_f32(texture)?;
+        let rgba = self.read_rgba_aov(self.depth_texture.as_ref(), "Depth")?;
         Ok(rgba.chunks_exact(4).map(|px| px[0]).collect())
     }
 
-    pub(crate) fn read_media_data(
+    fn read_rgba_aov(
         &self,
         texture: Option<&crate::core::resource_tracker::TrackedTexture>,
         name: &str,
@@ -311,16 +157,14 @@ impl AovFrame {
 
     pub(crate) fn rgba_to_rgb_array(&self, rgba: &[f32]) -> anyhow::Result<ndarray::Array3<f32>> {
         let mut rgb = Vec::with_capacity((self.width * self.height * 3) as usize);
-        for px in rgba.chunks_exact(4) {
-            rgb.extend_from_slice(&px[..3]);
-        }
+        extend_slices!(rgb, for px in rgba.chunks_exact(4) => &px[..3]);
         ndarray::Array3::from_shape_vec((self.height as usize, self.width as usize, 3), rgb)
-            .map_err(|_| anyhow::anyhow!("failed to reshape RGBA buffer into RGB array"))
+            .or_failure("failed to reshape RGBA buffer into RGB array")
     }
 
     pub(crate) fn read_all_media_rgb(&self) -> anyhow::Result<[ndarray::Array3<f32>; 4]> {
         let read = |texture, name| {
-            self.read_media_data(texture, name)
+            self.read_rgba_aov(texture, name)
                 .and_then(|rgba| self.rgba_to_rgb_array(&rgba))
         };
         Ok([
@@ -333,19 +177,17 @@ impl AovFrame {
 
     /// Read the actual integrated GPU multiple-scatter luminance (alpha).
     pub(crate) fn read_in_scatter_multiple_luminance(&self) -> anyhow::Result<ndarray::Array2<f32>> {
-        let rgba = self.read_media_data(self.in_scatter_texture.as_ref(), "In-scatter")?;
+        let rgba = self.read_rgba_aov(self.in_scatter_texture.as_ref(), "In-scatter")?;
         let values: Vec<f32> = rgba.chunks_exact(4).map(|pixel| pixel[3]).collect();
         anyhow::ensure!(values.iter().all(|v| v.is_finite() && *v >= 0.0),
             "multiple-scatter GPU readback must be finite and nonnegative");
         ndarray::Array2::from_shape_vec((self.height as usize, self.width as usize), values)
-            .map_err(|_| anyhow::anyhow!("failed to reshape multiple-scatter luminance"))
+            .or_failure("failed to reshape multiple-scatter luminance")
     }
 
     pub(crate) fn media_diagnostics_value(&self) -> anyhow::Result<serde_json::Value> {
         serde_json::from_str(
-            self.media_diagnostics_json
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("media diagnostics are unavailable"))?,
+            self.media_diagnostics_json.as_deref().or_failure("media diagnostics are unavailable")?,
         )
         .map_err(anyhow::Error::from)
     }
@@ -363,10 +205,10 @@ impl AovFrame {
 
     fn write_png_bytes(&self, path: &str, data: &[u8]) -> PyResult<()> {
         image_write::write_png_rgba8(Path::new(path), data, self.width, self.height)
-            .map_err(|err| PyRuntimeError::new_err(format!("failed to write PNG: {err:#}")))
+            .map_err(detailed_context("failed to write PNG"))
     }
 
-    fn media_array<'py>(
+    fn rgb_array<'py>(
         &self,
         py: Python<'py>,
         texture: Option<&crate::core::resource_tracker::TrackedTexture>,
@@ -374,30 +216,46 @@ impl AovFrame {
     ) -> PyResult<&'py numpy::PyArray3<f32>> {
         self.check_gpu_generation()?;
         let rgba = py
-            .allow_threads(|| self.read_media_data(texture, name))
-            .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
-        let arr = self
-            .rgba_to_rgb_array(&rgba)
-            .map_err(|err| PyRuntimeError::new_err(format!("reshape failed: {err:#}")))?;
+            .allow_threads(|| self.read_rgba_aov(texture, name))
+            .map_err(detailed_context("readback failed"))?;
+        let arr = self.rgba_to_rgb_array(&rgba).map_err(detailed_context("reshape failed"))?;
         Ok(arr.into_pyarray_bound(py).into_gil_ref())
     }
 
-    fn save_media(
-        &self,
-        path: &str,
-        texture: Option<&crate::core::resource_tracker::TrackedTexture>,
-        name: &str,
-    ) -> PyResult<()> {
+    fn save_rgb(&self, path: &str, texture: Option<&TrackedTexture>, name: &str) -> PyResult<()> {
         self.check_gpu_generation()?;
         let rgba = self
-            .read_media_data(texture, name)
-            .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
+            .read_rgba_aov(texture, name).map_err(detailed_context("readback failed"))?;
         let png = self.encode_rgb_png(rgba.chunks_exact(4).map(|px| [px[0], px[1], px[2]]));
         self.write_png_bytes(path, &png)
     }
 }
 
-#[cfg(feature = "extension-module")]
+macro_rules! aov_presence {
+    ($($getter:ident => $texture:ident),+ $(,)?) => {
+        #[pymethods]
+        impl AovFrame {
+            $(
+                #[getter]
+                fn $getter(&self) -> bool {
+                    self.$texture.is_some()
+                }
+            )+
+        }
+    };
+}
+
+aov_presence! {
+    has_albedo => albedo_texture,
+    has_normal => normal_texture,
+    has_depth => depth_texture,
+    has_transmittance => transmittance_texture,
+    has_in_scatter => in_scatter_texture,
+    has_cloud_shadow => cloud_shadow_texture,
+    has_optical_depth => optical_depth_texture,
+    has_source_id => source_id_texture,
+}
+
 #[pymethods]
 impl AovFrame {
     #[new]
@@ -409,42 +267,7 @@ impl AovFrame {
 
     #[getter]
     fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
-    #[getter]
-    fn has_albedo(&self) -> bool {
-        self.albedo_texture.is_some()
-    }
-
-    #[getter]
-    fn has_normal(&self) -> bool {
-        self.normal_texture.is_some()
-    }
-
-    #[getter]
-    fn has_depth(&self) -> bool {
-        self.depth_texture.is_some()
-    }
-
-    #[getter]
-    fn has_transmittance(&self) -> bool {
-        self.transmittance_texture.is_some()
-    }
-
-    #[getter]
-    fn has_in_scatter(&self) -> bool {
-        self.in_scatter_texture.is_some()
-    }
-
-    #[getter]
-    fn has_cloud_shadow(&self) -> bool {
-        self.cloud_shadow_texture.is_some()
-    }
-
-    #[getter]
-    fn has_optical_depth(&self) -> bool {
-        self.optical_depth_texture.is_some()
+        self.dimensions()
     }
 
     #[getter]
@@ -459,11 +282,6 @@ impl AovFrame {
             .transpose()
     }
 
-    #[getter]
-    fn has_source_id(&self) -> bool {
-        self.source_id_texture.is_some()
-    }
-
     /// Internal same-frame terrain and scene device depths, before/after scatter.
     fn _visibility_depth<'py>(
         &self,
@@ -473,9 +291,8 @@ impl AovFrame {
         Bound<'py, numpy::PyArray2<f32>>,
     )> {
         self.check_gpu_generation()?;
-        let textures = self.visibility_depth.as_ref().ok_or_else(|| {
-            PyRuntimeError::new_err("Visibility requires single-sample, unscaled AOV rendering")
-        })?;
+        let textures = self.visibility_depth.as_ref()
+            .or_runtime_error("Visibility requires single-sample, unscaled AOV rendering")?;
         let mut arrays = Vec::new();
         for texture in textures {
             let bytes = py
@@ -489,15 +306,13 @@ impl AovFrame {
                         wgpu::TextureFormat::Depth32Float,
                         "terrain.visibility.readback",
                     )
-                })
-                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-            let data = bytes
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                .collect();
+                }).map_err(runtime_error)?;
+            let data = crate::util::map_collect(bytes.chunks_exact(4), |b| {
+                f32::from_le_bytes(b.try_into().unwrap())
+            });
             let array =
                 ndarray::Array2::from_shape_vec((self.height as usize, self.width as usize), data)
-                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+                    .map_err(runtime_error)?;
             arrays.push(array.into_pyarray_bound(py));
         }
         let scene = arrays.pop().unwrap();
@@ -510,9 +325,7 @@ impl AovFrame {
         py: Python<'py>,
     ) -> PyResult<Option<Bound<'py, numpy::PyArray2<u8>>>> {
         self.check_gpu_generation()?;
-        let Some(texture) = self.interactive_surface_kind.as_ref() else {
-            return Ok(None);
-        };
+        let_or!(Some(texture) = self.interactive_surface_kind.as_ref() => return Ok(None));
         let data = py
             .allow_threads(|| {
                 crate::core::texture_readback::read_texture_sync(
@@ -524,8 +337,7 @@ impl AovFrame {
                     wgpu::TextureFormat::R8Uint,
                     "concordia.export.surface_kind.readback",
                 )
-            })
-            .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+            }).map_err(runtime_error)?;
         let array = ndarray::Array2::from_shape_vec((self.height as usize, self.width as usize), data)
             .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
         Ok(Some(array.into_pyarray_bound(py)))
@@ -534,9 +346,8 @@ impl AovFrame {
     /// Co-written categorical palette indices, with zero for nodata/background.
     fn _class_indices<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray2<u32>>> {
         self.check_gpu_generation()?;
-        let texture = self.class_indices.as_ref().ok_or_else(|| {
-            PyRuntimeError::new_err("Categorical identity is unavailable for this frame")
-        })?;
+        let texture = self.class_indices.as_ref()
+            .or_runtime_error("Categorical identity is unavailable for this frame")?;
         if self.class_history_source.is_some() {
             let mut data = self.read_identity_data(py, texture)?;
             for index in &mut data {
@@ -553,7 +364,7 @@ impl AovFrame {
 
         self.check_gpu_generation()?;
         let (texture, source) = self.class_indices.as_ref().zip(self.class_history_source)
-            .ok_or_else(|| PyRuntimeError::new_err("Categorical history is unavailable for this frame"))?;
+            .or_runtime_error("Categorical history is unavailable for this frame")?;
         let data = self.read_identity_data(py, texture)?;
         let mut digest = Sha256::new();
         digest.update(self.width.to_le_bytes());
@@ -568,14 +379,12 @@ impl AovFrame {
     /// C01 internal co-written batch IDs: 0 terrain/sky, batch index + 1 otherwise.
     fn _building_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray2<u32>>> {
         self.check_gpu_generation()?;
-        let texture = self.building_ids.as_ref().ok_or_else(|| {
-            PyRuntimeError::new_err("Building identity was not requested for this frame")
-        })?;
+        let texture = self.building_ids.as_ref()
+            .or_runtime_error("Building identity was not requested for this frame")?;
         self.read_identity_texture(py, texture)
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl AovFrame {
     fn read_identity_texture<'py>(
         &self,
@@ -595,8 +404,7 @@ impl AovFrame {
                     self.width,
                     self.height,
                 )
-            })
-            .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+            }).map_err(runtime_error)
     }
 
     fn identity_array<'py>(
@@ -606,12 +414,11 @@ impl AovFrame {
     ) -> PyResult<Bound<'py, numpy::PyArray2<u32>>> {
         let array =
             ndarray::Array2::from_shape_vec((self.height as usize, self.width as usize), data)
-                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+                .map_err(runtime_error)?;
         Ok(array.into_pyarray_bound(py))
     }
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl AovFrame {
     /// VERITAS: per-pixel VT source-id map as a `(H, W)` uint32 array.
@@ -619,11 +426,9 @@ impl AovFrame {
     /// stable ids recorded in the provenance manifest's `source_table`.
     fn source_id<'py>(&self, py: Python<'py>) -> PyResult<&'py numpy::PyArray2<u32>> {
         self.check_gpu_generation()?;
-        let texture = self.source_id_texture.as_ref().ok_or_else(|| {
-            PyRuntimeError::new_err(
-                "Source-id AOV not available (enable AovSettings.source_id before rendering)",
-            )
-        })?;
+        let texture = self.source_id_texture.as_ref().or_runtime_error(
+            "Source-id AOV not available (enable AovSettings.source_id before rendering)",
+        )?;
         let data = py
             .allow_threads(|| {
                 crate::core::hdr::read_r32uint_texture(
@@ -633,81 +438,56 @@ impl AovFrame {
                     self.width,
                     self.height,
                 )
-            })
-            .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err}")))?;
+            }).map_err(runtime_context("readback failed"))?;
         let arr =
             ndarray::Array2::from_shape_vec((self.height as usize, self.width as usize), data)
-                .map_err(|_| {
-                    PyRuntimeError::new_err("failed to reshape source-id buffer into numpy array")
-                })?;
+                .or_runtime_error("failed to reshape source-id buffer into numpy array")?;
         Ok(arr.into_pyarray_bound(py).into_gil_ref())
     }
 
     fn albedo<'py>(&self, py: Python<'py>) -> PyResult<&'py numpy::PyArray3<f32>> {
-        self.check_gpu_generation()?;
-        let rgba = py
-            .allow_threads(|| self.read_albedo_data())
-            .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
-        let arr = self
-            .rgba_to_rgb_array(&rgba)
-            .map_err(|err| PyRuntimeError::new_err(format!("reshape failed: {err:#}")))?;
-        Ok(arr.into_pyarray_bound(py).into_gil_ref())
+        self.rgb_array(py, self.albedo_texture.as_ref(), "Albedo")
     }
 
     fn normal<'py>(&self, py: Python<'py>) -> PyResult<&'py numpy::PyArray3<f32>> {
-        self.check_gpu_generation()?;
-        let rgba = py
-            .allow_threads(|| self.read_normal_data())
-            .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
-        let arr = self
-            .rgba_to_rgb_array(&rgba)
-            .map_err(|err| PyRuntimeError::new_err(format!("reshape failed: {err:#}")))?;
-        Ok(arr.into_pyarray_bound(py).into_gil_ref())
+        self.rgb_array(py, self.normal_texture.as_ref(), "Normal")
     }
 
     fn depth<'py>(&self, py: Python<'py>) -> PyResult<&'py numpy::PyArray2<f32>> {
         self.check_gpu_generation()?;
         let data = py
-            .allow_threads(|| self.read_depth_data())
-            .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
+            .allow_threads(|| self.read_depth_data()).map_err(detailed_context("readback failed"))?;
         let arr =
             ndarray::Array2::from_shape_vec((self.height as usize, self.width as usize), data)
-                .map_err(|_| {
-                    PyRuntimeError::new_err("failed to reshape depth buffer into numpy array")
-                })?;
+                .or_runtime_error("failed to reshape depth buffer into numpy array")?;
         Ok(arr.into_pyarray_bound(py).into_gil_ref())
     }
 
     fn transmittance<'py>(&self, py: Python<'py>) -> PyResult<&'py numpy::PyArray3<f32>> {
-        self.media_array(py, self.transmittance_texture.as_ref(), "Transmittance")
+        self.rgb_array(py, self.transmittance_texture.as_ref(), "Transmittance")
     }
 
     fn in_scatter<'py>(&self, py: Python<'py>) -> PyResult<&'py numpy::PyArray3<f32>> {
-        self.media_array(py, self.in_scatter_texture.as_ref(), "In-scatter")
+        self.rgb_array(py, self.in_scatter_texture.as_ref(), "In-scatter")
     }
 
     fn cloud_shadow<'py>(&self, py: Python<'py>) -> PyResult<&'py numpy::PyArray3<f32>> {
-        self.media_array(py, self.cloud_shadow_texture.as_ref(), "Cloud-shadow")
+        self.rgb_array(py, self.cloud_shadow_texture.as_ref(), "Cloud-shadow")
     }
 
     fn optical_depth<'py>(&self, py: Python<'py>) -> PyResult<&'py numpy::PyArray3<f32>> {
-        self.media_array(py, self.optical_depth_texture.as_ref(), "Optical-depth")
+        self.rgb_array(py, self.optical_depth_texture.as_ref(), "Optical-depth")
     }
 
     fn save_albedo(&self, path: &str) -> PyResult<()> {
-        self.check_gpu_generation()?;
-        let rgba = self
-            .read_albedo_data()
-            .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
-        let png = self.encode_rgb_png(rgba.chunks_exact(4).map(|px| [px[0], px[1], px[2]]));
-        self.write_png_bytes(path, &png)
+        self.save_rgb(path, self.albedo_texture.as_ref(), "Albedo")
     }
 
     fn save_normal(&self, path: &str) -> PyResult<()> {
         self.check_gpu_generation()?;
         let rgba = self
-            .read_normal_data()
-            .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
+            .read_rgba_aov(self.normal_texture.as_ref(), "Normal")
+            .map_err(detailed_context("readback failed"))?;
         let png = self.encode_rgb_png(
             rgba.chunks_exact(4)
                 .map(|px| [px[0] * 0.5 + 0.5, px[1] * 0.5 + 0.5, px[2] * 0.5 + 0.5]),
@@ -717,64 +497,56 @@ impl AovFrame {
 
     fn save_depth(&self, path: &str) -> PyResult<()> {
         self.check_gpu_generation()?;
-        let depth = self
-            .read_depth_data()
-            .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
+        let depth = self.read_depth_data().map_err(detailed_context("readback failed"))?;
         let png = self.encode_rgb_png(depth.iter().copied().map(|value| [value, value, value]));
         self.write_png_bytes(path, &png)
     }
 
     fn save_transmittance(&self, path: &str) -> PyResult<()> {
-        self.save_media(path, self.transmittance_texture.as_ref(), "Transmittance")
+        self.save_rgb(path, self.transmittance_texture.as_ref(), "Transmittance")
     }
 
     fn save_in_scatter(&self, path: &str) -> PyResult<()> {
-        self.save_media(path, self.in_scatter_texture.as_ref(), "In-scatter")
+        self.save_rgb(path, self.in_scatter_texture.as_ref(), "In-scatter")
     }
 
     fn save_cloud_shadow(&self, path: &str) -> PyResult<()> {
-        self.save_media(path, self.cloud_shadow_texture.as_ref(), "Cloud-shadow")
+        self.save_rgb(path, self.cloud_shadow_texture.as_ref(), "Cloud-shadow")
     }
 
     fn save_optical_depth(&self, path: &str) -> PyResult<()> {
-        self.save_media(path, self.optical_depth_texture.as_ref(), "Optical-depth")
+        self.save_rgb(path, self.optical_depth_texture.as_ref(), "Optical-depth")
     }
 
     fn save_all(&self, output_dir: &str, base_name: &str) -> PyResult<()> {
         self.check_gpu_generation()?;
         let dir = Path::new(output_dir);
-        std::fs::create_dir_all(dir)
-            .map_err(|e| PyRuntimeError::new_err(format!("failed to create directory: {e}")))?;
+        std::fs::create_dir_all(dir).map_err(runtime_context("failed to create directory"))?;
 
-        if self.albedo_texture.is_some() {
-            let path = dir.join(format!("{}_albedo.png", base_name));
-            self.save_albedo(path.to_str().unwrap())?;
-        }
-        if self.normal_texture.is_some() {
-            let path = dir.join(format!("{}_normal.png", base_name));
-            self.save_normal(path.to_str().unwrap())?;
-        }
-        if self.depth_texture.is_some() {
-            let path = dir.join(format!("{}_depth.png", base_name));
-            self.save_depth(path.to_str().unwrap())?;
-        }
-        for (name, present) in [
-            ("transmittance", self.transmittance_texture.is_some()),
-            ("in_scatter", self.in_scatter_texture.is_some()),
-            ("cloud_shadow", self.cloud_shadow_texture.is_some()),
-            ("optical_depth", self.optical_depth_texture.is_some()),
-        ] {
+        type Save = fn(&AovFrame, &str) -> PyResult<()>;
+        let surfaces: [(&str, bool, Save); 3] = [
+            ("albedo", self.has_albedo(), Self::save_albedo),
+            ("normal", self.has_normal(), Self::save_normal),
+            ("depth", self.has_depth(), Self::save_depth),
+        ];
+        for (name, present, save) in surfaces {
             if present {
                 let path = dir.join(format!("{base_name}_{name}.png"));
-                let path = path.to_str().ok_or_else(|| {
-                    PyRuntimeError::new_err("media AOV output path must be valid UTF-8")
-                })?;
-                match name {
-                    "transmittance" => self.save_transmittance(path)?,
-                    "in_scatter" => self.save_in_scatter(path)?,
-                    "cloud_shadow" => self.save_cloud_shadow(path)?,
-                    _ => self.save_optical_depth(path)?,
-                }
+                save(self, path.to_str().unwrap())?;
+            }
+        }
+        let media: [(&str, bool, Save); 4] = [
+            ("transmittance", self.has_transmittance(), Self::save_transmittance),
+            ("in_scatter", self.has_in_scatter(), Self::save_in_scatter),
+            ("cloud_shadow", self.has_cloud_shadow(), Self::save_cloud_shadow),
+            ("optical_depth", self.has_optical_depth(), Self::save_optical_depth),
+        ];
+        for (name, present, save) in media {
+            if present {
+                let path = dir.join(format!("{base_name}_{name}.png"));
+                let path = path.to_str()
+                    .or_runtime_error("media AOV output path must be valid UTF-8")?;
+                save(self, path)?;
             }
         }
         Ok(())
@@ -784,46 +556,17 @@ impl AovFrame {
     fn save_exr(&self, path: &str, beauty_frame: &crate::Frame) -> PyResult<()> {
         self.check_gpu_generation()?;
         beauty_frame.check_gpu_generation()?;
-        if beauty_frame.dimensions() != (self.width, self.height) {
-            return Err(PyValueError::new_err(format!(
+        reject_if!(beauty_frame.dimensions() != (self.width, self.height) =>
+            PyValueError::new_err(format!(
                 "beauty frame size {:?} does not match AOV size {:?}",
                 beauty_frame.dimensions(),
                 (self.width, self.height)
             )));
-        }
 
-        let beauty = beauty_frame
-            .read_rgba_f32()
-            .map_err(|err| PyRuntimeError::new_err(format!("beauty readback failed: {err:#}")))?;
+        let beauty = beauty_frame.read_rgba_f32()
+            .map_err(detailed_context("beauty readback failed"))?;
 
-        let albedo = self
-            .albedo_texture
-            .as_ref()
-            .map(|texture| {
-                self.read_texture_rgba_f32(texture).map_err(|err| {
-                    PyRuntimeError::new_err(format!("albedo readback failed: {err:#}"))
-                })
-            })
-            .transpose()?;
-        let normal = self
-            .normal_texture
-            .as_ref()
-            .map(|texture| {
-                self.read_texture_rgba_f32(texture).map_err(|err| {
-                    PyRuntimeError::new_err(format!("normal readback failed: {err:#}"))
-                })
-            })
-            .transpose()?;
-        let depth = self
-            .depth_texture
-            .as_ref()
-            .map(|_| {
-                self.read_depth_data().map_err(|err| {
-                    PyRuntimeError::new_err(format!("depth readback failed: {err:#}"))
-                })
-            })
-            .transpose()?;
-        let read_media = |texture: Option<&crate::core::resource_tracker::TrackedTexture>,
+        let read_rgba = |texture: Option<&crate::core::resource_tracker::TrackedTexture>,
                           name: &str|
          -> PyResult<Option<Vec<f32>>> {
             texture
@@ -834,10 +577,19 @@ impl AovFrame {
                 })
                 .transpose()
         };
-        let transmittance = read_media(self.transmittance_texture.as_ref(), "transmittance")?;
-        let in_scatter = read_media(self.in_scatter_texture.as_ref(), "in_scatter")?;
-        let cloud_shadow = read_media(self.cloud_shadow_texture.as_ref(), "cloud_shadow")?;
-        let optical_depth = read_media(self.optical_depth_texture.as_ref(), "optical_depth")?;
+        let albedo = read_rgba(self.albedo_texture.as_ref(), "albedo")?;
+        let normal = read_rgba(self.normal_texture.as_ref(), "normal")?;
+        let depth = self
+            .depth_texture
+            .as_ref()
+            .map(|_| {
+                self.read_depth_data().map_err(detailed_context("depth readback failed"))
+            })
+            .transpose()?;
+        let transmittance = read_rgba(self.transmittance_texture.as_ref(), "transmittance")?;
+        let in_scatter = read_rgba(self.in_scatter_texture.as_ref(), "in_scatter")?;
+        let cloud_shadow = read_rgba(self.cloud_shadow_texture.as_ref(), "cloud_shadow")?;
+        let optical_depth = read_rgba(self.optical_depth_texture.as_ref(), "optical_depth")?;
         let channels = build_terrain_exr_channels(
             &beauty,
             albedo.as_deref(),
@@ -849,11 +601,10 @@ impl AovFrame {
                 cloud_shadow.as_deref(),
                 optical_depth.as_deref(),
             ],
-        )
-        .map_err(|err| PyRuntimeError::new_err(format!("EXR channel build failed: {err:#}")))?;
+        ).map_err(detailed_context("EXR channel build failed"))?;
 
         exr_write::write_exr_f32_channels(Path::new(path), self.width, self.height, channels)
-            .map_err(|err| PyRuntimeError::new_err(format!("failed to write EXR: {err:#}")))?;
+            .map_err(detailed_context("failed to write EXR"))?;
         Ok(())
     }
 

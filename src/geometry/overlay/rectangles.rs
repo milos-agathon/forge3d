@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{BooleanOp, MultiPolygon, OverlayError, Point, Segment};
+use super::{BooleanOp, EdgeKey, MultiPolygon, OverlayError, Point, PointKey, Segment};
 
 #[derive(Clone, Copy)]
 struct Bounds {
@@ -14,17 +14,13 @@ struct Bounds {
 
 fn bounds(value: &MultiPolygon) -> Option<Bounds> {
     let polygon = value.0.first()?;
-    if value.0.len() != 1 || !polygon.holes.is_empty() || polygon.exterior.len() != 5 {
-        return None;
-    }
+    return_if!(value.0.len() != 1 || !polygon.holes.is_empty() || polygon.exterior.len() != 5 => None);
     let ring = &polygon.exterior;
-    if ring.first() != ring.last()
+    return_if!(ring.first() != ring.last()
         || ring
             .windows(2)
-            .any(|edge| edge[0] == edge[1] || (edge[0].x != edge[1].x && edge[0].y != edge[1].y))
-    {
-        return None;
-    }
+            .any(|edge| edge[0] == edge[1] || (edge[0].x != edge[1].x && edge[0].y != edge[1].y)) =>
+        None);
     let min_x = ring.iter().map(|point| point.x).reduce(f64::min)?;
     let max_x = ring.iter().map(|point| point.x).reduce(f64::max)?;
     let min_y = ring.iter().map(|point| point.y).reduce(f64::min)?;
@@ -35,16 +31,14 @@ fn bounds(value: &MultiPolygon) -> Option<Bounds> {
         Point::new(max_x, max_y),
         Point::new(min_x, max_y),
     ];
-    if corners.iter().all(|corner| ring[..4].contains(corner)) {
-        Some(Bounds {
+    option_if!(
+        corners.iter().all(|corner| ring[..4].contains(corner)) => Bounds {
             min_x,
             min_y,
             max_x,
             max_y,
-        })
-    } else {
-        None
-    }
+        },
+    )
 }
 
 fn contains(bounds: Bounds, x: f64, y: f64) -> bool {
@@ -81,36 +75,9 @@ fn disjoint_result(left: Bounds, right: Bounds) -> MultiPolygon {
     MultiPolygon(values.into_iter().map(rectangle).collect())
 }
 
-fn coordinate_key(value: f64) -> u64 {
-    if value == 0.0 {
-        0
-    } else {
-        value.to_bits()
-    }
-}
-
-type PointKey = (u64, u64);
-type EdgeKey = (PointKey, PointKey);
-
-fn point_key(point: Point) -> PointKey {
-    (coordinate_key(point.x), coordinate_key(point.y))
-}
-
-fn edge_key(segment: Segment) -> EdgeKey {
-    let start = point_key(segment.start);
-    let end = point_key(segment.end);
-    if start <= end {
-        (start, end)
-    } else {
-        (end, start)
-    }
-}
-
 fn toggle(edges: &mut BTreeMap<EdgeKey, Segment>, segment: Segment) {
-    let key = edge_key(segment);
-    if edges.remove(&key).is_none() {
-        edges.insert(key, segment);
-    }
+    let key = segment.undirected_key(PointKey::without_signed_zero);
+    apply_if!(edges.remove(&key).is_none() => edges.insert(key, segment))
 }
 
 pub(super) fn try_overlay(
@@ -124,29 +91,22 @@ pub(super) fn try_overlay(
         || right.max_x < left.min_x
         || left.max_y < right.min_y
         || right.max_y < left.min_y;
-    if strictly_disjoint {
-        return Some(Ok(match operation {
+    return_if!(strictly_disjoint =>
+        Some(Ok(match operation {
             BooleanOp::Union | BooleanOp::SymmetricDifference => disjoint_result(left, right),
             BooleanOp::Intersection => MultiPolygon::default(),
             BooleanOp::Difference => MultiPolygon(vec![rectangle(left)]),
-        }));
-    }
+        })));
     if operation == BooleanOp::Union {
-        if contains_bounds(left, right) {
-            return Some(Ok(MultiPolygon(vec![rectangle(left)])));
-        }
-        if contains_bounds(right, left) {
-            return Some(Ok(MultiPolygon(vec![rectangle(right)])));
-        }
+        return_if!(contains_bounds(left, right) => Some(Ok(MultiPolygon(vec![rectangle(left)]))));
+        return_if!(contains_bounds(right, left) => Some(Ok(MultiPolygon(vec![rectangle(right)]))));
     }
     if operation == BooleanOp::Intersection {
         let min_x = left.min_x.max(right.min_x);
         let min_y = left.min_y.max(right.min_y);
         let max_x = left.max_x.min(right.max_x);
         let max_y = left.max_y.min(right.max_y);
-        if min_x >= max_x || min_y >= max_y {
-            return Some(Ok(MultiPolygon::default()));
-        }
+        return_if!(min_x >= max_x || min_y >= max_y => Some(Ok(MultiPolygon::default())));
         return Some(Ok(MultiPolygon(vec![rectangle(Bounds {
             min_x,
             min_y,
@@ -174,24 +134,12 @@ pub(super) fn try_overlay(
             let bottom_right = Point::new(x[1], y[0]);
             let top_right = Point::new(x[1], y[1]);
             let top_left = Point::new(x[0], y[1]);
-            for segment in [
-                Segment {
-                    start: bottom_left,
-                    end: bottom_right,
-                },
-                Segment {
-                    start: bottom_right,
-                    end: top_right,
-                },
-                Segment {
-                    start: top_right,
-                    end: top_left,
-                },
-                Segment {
-                    start: top_left,
-                    end: bottom_left,
-                },
-            ] {
+            for segment in repeat_calls! { array using [record Segment; fields (start, end)];
+                (bottom_left, bottom_right),
+                (bottom_right, top_right),
+                (top_right, top_left),
+                (top_left, bottom_left),
+            } {
                 toggle(&mut edges, segment);
             }
         }

@@ -1,8 +1,7 @@
+use crate::core::gpu_types::{QueueUpload as _, DeviceSetup as _};
 use super::*;
-use crate::core::overlays::OverlayRenderer;
-use crate::core::resource_tracker::AllocationOwner;
+use crate::core::{overlays::OverlayRenderer, resource_tracker::AllocationOwner};
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl Scene {
     pub fn set_raster_overlay(
@@ -22,9 +21,7 @@ impl Scene {
             height_view: self.height_view.as_ref(),
         }
         .set_raster_overlay(image, alpha, offset_xy, scale)?;
-        if self.overlay_renderer.is_some() {
-            self.overlay_enabled = true;
-        }
+        apply_if!(self.overlay_renderer.is_some() => self.overlay_enabled = true);
         Ok(())
     }
 
@@ -55,9 +52,7 @@ impl Scene {
     pub fn enable_altitude_overlay(&mut self, alpha: Option<f32>) -> PyResult<()> {
         if let Some(ref mut ov) = self.overlay_renderer {
             ov.set_altitude_enabled(true);
-            if let Some(a) = alpha {
-                ov.set_altitude_alpha(a);
-            }
+            apply_if!(let Some(a) = alpha => ov.set_altitude_alpha(a));
             let g = self.gpu_generation.checked_lease()?;
             ov.upload_uniforms(&g.queue);
         }
@@ -153,44 +148,8 @@ impl RasterOverlayTarget<'_> {
         scale: Option<f32>,
     ) -> PyResult<()> {
         let _allocation_scope = self.allocation_owner.activate();
-        // Validate input array (HxWx3 or HxWx4, uint8)
-        let (h, w, c, data) = if let Ok(arr) = image.extract::<numpy::PyReadonlyArray3<u8>>() {
-            let shape = arr.shape();
-            if shape.len() != 3 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "overlay image must be HxWxC uint8",
-                ));
-            }
-            let h = shape[0] as u32;
-            let w = shape[1] as u32;
-            let c = shape[2] as u32;
-            if c != 3 && c != 4 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "overlay channels must be 3 or 4",
-                ));
-            }
-            (h, w, c, arr.as_array().to_owned().into_raw_vec())
-        } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "Expected numpy uint8 array HxWxC",
-            ));
-        };
-
-        // Convert to RGBA8
-        let mut rgba: Vec<u8> = Vec::with_capacity((h * w * 4) as usize);
-        if c == 4 {
-            rgba = data;
-        } else {
-            // c == 3
-            let mut idx = 0usize;
-            while idx < data.len() {
-                rgba.push(data[idx]);
-                rgba.push(data[idx + 1]);
-                rgba.push(data[idx + 2]);
-                rgba.push(255);
-                idx += 3;
-            }
-        }
+        let (h, w, c, data) = ImageInput::Overlay("overlay image must be HxWxC uint8").read(image)?;
+        let rgba = rgba8_pixels(h, w, c, data);
 
         // Source bytes are straight sRGB. Compatibility shaders consume the
         // bytes as displayed. The linear compositor samples premultiplied
@@ -205,51 +164,12 @@ impl RasterOverlayTarget<'_> {
             (wgpu::TextureFormat::Rgba8Unorm, 4, rgba.as_slice())
         };
         let g = self.gpu;
-        let tex = crate::core::resource_tracker::tracked_create_texture(
-            &g.device,
-            &wgpu::TextureDescriptor {
-                label: Some("scene-overlay-rgba8"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )?;
+        let tex = g.device.tracked_sampled_upload("scene-overlay-rgba8", [w, h], format)?;
         let row_bytes = w * bytes_per_texel;
         let padded_bpr = crate::core::gpu::align_copy_bpr(row_bytes);
-        let mut padded = vec![0u8; (padded_bpr * h) as usize];
-        for y in 0..h as usize {
-            let s = y * row_bytes as usize;
-            let d = y * padded_bpr as usize;
-            padded[d..d + row_bytes as usize].copy_from_slice(&bytes[s..s + row_bytes as usize]);
-        }
-        g.queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &padded,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(std::num::NonZeroU32::new(padded_bpr).unwrap().into()),
-                rows_per_image: Some(std::num::NonZeroU32::new(h).unwrap().into()),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let padded = crate::core::texture_layout::stage_image_rows(bytes, row_bytes, padded_bpr, h);
+        g.queue.write_image_2d(&tex, &padded, padded_bpr, w, h);
+        let view = tex.default_view();
 
         // Update overlay renderer state
         if let Some(ref mut ov) = self.renderer {
@@ -260,9 +180,7 @@ impl RasterOverlayTarget<'_> {
 
             // Set params
             ov.set_enabled(true);
-            if let Some(a) = alpha {
-                ov.set_overlay_alpha(a);
-            }
+            apply_if!(let Some(a) = alpha => ov.set_overlay_alpha(a));
             let (off_x, off_y) = offset_xy.unwrap_or((0, 0));
             let scale_v = scale.unwrap_or(1.0).max(1e-3);
             let sample_s = 1.0 / scale_v;

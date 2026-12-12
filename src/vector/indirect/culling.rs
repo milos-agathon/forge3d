@@ -1,8 +1,8 @@
+use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _, labeled_encoder};
 use super::{
     types::CullingUniforms, CullableInstance, CullingStats, IndirectDrawCommand, IndirectRenderer,
 };
-use crate::core::error::RenderError;
-use crate::core::gpu_timing::GpuTimingManager;
+use crate::core::{error::RenderError, gpu_timing::GpuTimingManager};
 use crate::vector::batch::Frustum;
 use glam::{Mat4, Vec3};
 
@@ -37,6 +37,7 @@ impl IndirectRenderer {
         instance_count: u32,
         mut timing_manager: Option<&mut GpuTimingManager>,
     ) -> Result<(), RenderError> {
+        use crate::core::gpu_types::descriptor;
         let mut frustum_planes = [[0.0f32; 4]; 6];
         for (i, plane) in frustum.planes.iter().enumerate() {
             frustum_planes[i] = [plane.x, plane.y, plane.z, plane.w];
@@ -60,58 +61,30 @@ impl IndirectRenderer {
             enable_occlusion_cull: 0,
         };
 
-        queue.write_buffer(
-            &self.culling_uniforms_buffer,
-            0,
-            bytemuck::cast_slice(&[uniforms]),
-        );
+        queue.write_slice(&self.culling_uniforms_buffer, &[uniforms]);
 
         let zero_counters: [u32; 4] = [0; 4];
-        queue.write_buffer(
-            &self.counter_buffer,
-            0,
-            bytemuck::cast_slice(&zero_counters),
-        );
+        queue.write_slice(&self.counter_buffer, &zero_counters);
 
         let bind_group_layout = device.create_bind_group_layout(&self.culling_bind_group_layout);
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vf.Vector.Indirect.CullingBindGroup"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.culling_uniforms_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.instances_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.draw_commands_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.counter_buffer.as_entire_binding(),
-                },
+        let bind_group = device.bind_buffers(
+            "vf.Vector.Indirect.CullingBindGroup", &bind_group_layout,
+            [
+                (0, &self.culling_uniforms_buffer),
+                (1, &self.instances_buffer),
+                (2, &self.draw_commands_buffer),
+                (3, &self.counter_buffer),
             ],
-        });
+        );
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vf.Vector.Indirect.CullingDispatch"),
-        });
+        let mut encoder = labeled_encoder(device, "vf.Vector.Indirect.CullingDispatch");
 
-        let timing_scope = if let Some(timer) = timing_manager.as_mut() {
-            Some(timer.begin_scope(&mut encoder, "vector_indirect_culling"))
-        } else {
-            None
-        };
+        let timing_scope = select_value!(let Some(timer) = timing_manager.as_mut() =>
+            Some(timer.begin_scope(&mut encoder, "vector_indirect_culling")); otherwise None);
 
         {
-            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("vf.Vector.Indirect.CullingPass"),
-                timestamp_writes: None,
-            });
+            let mut compute_pass = encoder
+                .begin_compute_pass(&descriptor::compute_pass("vf.Vector.Indirect.CullingPass"));
 
             compute_pass.set_pipeline(&self.culling_pipeline);
             compute_pass.set_bind_group(0, &bind_group, &[]);
@@ -123,9 +96,8 @@ impl IndirectRenderer {
 
         encoder.copy_buffer_to_buffer(&self.counter_buffer, 0, &self.readback_buffer, 0, 16);
 
-        if let (Some(timer), Some(scope_id)) = (timing_manager, timing_scope) {
-            timer.end_scope(&mut encoder, scope_id);
-        }
+        apply_if!(let (Some(timer), Some(scope_id)) = (timing_manager, timing_scope) =>
+            timer.end_scope(&mut encoder, scope_id));
 
         queue.submit(Some(encoder.finish()));
 
@@ -148,29 +120,23 @@ impl IndirectRenderer {
             let world_center = transform.transform_point3((aabb_min + aabb_max) * 0.5);
 
             let distance = (world_center - camera_pos).length();
-            if distance > max_distance {
-                continue;
-            }
+            continue_if!(distance > max_distance);
 
             let radius = (aabb_max - aabb_min).length() * 0.5;
             let mut inside_frustum = true;
 
             for plane in &frustum.planes {
                 let distance_to_plane = plane.dot(world_center.extend(1.0));
-                if distance_to_plane < -radius {
-                    inside_frustum = false;
-                    break;
-                }
+                exit_if!(distance_to_plane < -radius => inside_frustum = false; break)
             }
 
-            if inside_frustum {
+            apply_if!(inside_frustum =>
                 visible_commands.push(IndirectDrawCommand {
                     vertex_count: self.get_vertex_count_for_type(instance.primitive_type),
                     instance_count: 1,
                     first_vertex: 0,
                     first_instance: i as u32,
-                });
-            }
+                }));
         }
 
         visible_commands

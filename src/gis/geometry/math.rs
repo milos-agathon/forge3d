@@ -3,7 +3,7 @@ use once_cell::sync::Lazy;
 use crate::geo::geodesic::{polygon_perimeter_area, polyline_length, Geodesic};
 use crate::gis::error::{GisError, GisResult};
 
-use super::model::{Coord, Geometry, EPSILON, INVALID_GEOMETRY};
+use super::model::{Coord, Geometry, EPSILON};
 
 static WGS84_GEODESIC: Lazy<Geodesic> = Lazy::new(Geodesic::wgs84);
 
@@ -22,16 +22,8 @@ pub(super) fn geodesic_polygon_area(rings: &[Vec<Coord>]) -> GisResult<f64> {
     for (index, ring) in rings.iter().enumerate() {
         let pts: Vec<(f64, f64)> = ring.iter().map(|c| (c.x, c.y)).collect();
         let (_, area) = polygon_perimeter_area(&WGS84_GEODESIC, &pts);
-        if area <= EPSILON {
-            return Err(GisError::InvalidGeometry(format!(
-                "{INVALID_GEOMETRY}: polygon ring has zero area"
-            )));
-        }
-        if index == 0 {
-            total += area;
-        } else {
-            total -= area;
-        }
+        reject_if!(area <= EPSILON => GisError::invalid_geometry("polygon ring has zero area"));
+        apply_if!(index == 0 => total += area; otherwise total -= area);
     }
     Ok(total.max(0.0))
 }
@@ -82,68 +74,40 @@ pub(super) fn unwrap_dateline(geometries: &mut [Geometry]) -> bool {
         }
         changed
     }
-    fn unwrap_geometry(geometry: &mut Geometry) -> bool {
-        fn unwrap_all<'a>(items: impl IntoIterator<Item = &'a mut Vec<Coord>>) -> bool {
-            let mut changed = false;
-            for item in items {
-                changed |= unwrap_points(item);
-            }
-            changed
-        }
-        match geometry {
-            Geometry::Empty | Geometry::Point(_) | Geometry::MultiPoint(_) => false,
-            Geometry::LineString(ps) => unwrap_points(ps),
-            Geometry::MultiLineString(lines) | Geometry::Polygon(lines) => unwrap_all(lines),
-            Geometry::MultiPolygon(polys) => {
-                let mut changed = false;
-                for rings in polys {
-                    changed |= unwrap_all(rings);
-                }
-                changed
-            }
-            Geometry::Collection(items) => {
-                let mut changed = false;
-                for item in items {
-                    changed |= unwrap_geometry(item);
-                }
-                changed
-            }
-        }
-    }
     let mut changed = false;
     for geometry in geometries {
-        changed |= unwrap_geometry(geometry);
+        visit_sequences(geometry, &mut |_| {}, &mut |path| {
+            changed |= unwrap_points(path)
+        });
     }
     changed
 }
 
-/// Apply `f` to every vertex longitude of a geometry in place. The single
-/// recursive traversal shared by every whole-geometry longitude rewrite.
-fn for_each_lon(geometry: &mut Geometry, f: &mut impl FnMut(&mut f64)) {
-    fn points(points: &mut [Coord], f: &mut impl FnMut(&mut f64)) {
-        for p in points {
-            f(&mut p.x);
-        }
-    }
+/// Visit independent points separately from connected lines and polygon rings.
+/// Longitude unwrapping needs each path boundary and skips disconnected points.
+fn visit_sequences(
+    geometry: &mut Geometry,
+    points: &mut impl FnMut(&mut [Coord]),
+    path: &mut impl FnMut(&mut [Coord]),
+) {
     match geometry {
         Geometry::Empty => {}
-        Geometry::Point(p) => f(&mut p.x),
-        Geometry::MultiPoint(ps) | Geometry::LineString(ps) => points(ps, f),
+        Geometry::Point(p) => points(std::slice::from_mut(p)),
+        Geometry::MultiPoint(ps) => points(ps),
+        Geometry::LineString(line) => path(line),
         Geometry::MultiLineString(lines) | Geometry::Polygon(lines) => {
             for line in lines {
-                points(line, f);
+                path(line);
             }
         }
-        Geometry::MultiPolygon(polys) => {
-            for rings in polys {
-                for ring in rings {
-                    points(ring, f);
-                }
+        Geometry::MultiPolygon(polygons) => {
+            for ring in polygons.iter_mut().flatten() {
+                path(ring);
             }
         }
         Geometry::Collection(items) => {
             for item in items {
-                for_each_lon(item, f);
+                visit_sequences(item, points, path);
             }
         }
     }
@@ -154,15 +118,18 @@ fn for_each_lon(geometry: &mut Geometry, f: &mut impl FnMut(&mut f64)) {
 /// downstream pair-unwrap can re-detect (and split) an antimeridian crossing
 /// instead of receiving an already-split, multi-sheet mask.
 pub(super) fn wrap_geometry_lons(geometry: &mut Geometry) {
-    for_each_lon(geometry, &mut |x| *x = wrap_lon(*x));
+    fn wrap_points(points: &mut [Coord]) {
+        for p in points {
+            p.x = wrap_lon(p.x);
+        }
+    }
+    visit_sequences(geometry, &mut wrap_points, &mut wrap_points);
 }
 
 /// Mean outer-ring longitude of one polygonal part.
 fn part_mean_lon(rings: &[Vec<Coord>]) -> Option<f64> {
     let outer = rings.first()?;
-    if outer.is_empty() {
-        return None;
-    }
+    return_if!(outer.is_empty() => None);
     Some(outer.iter().map(|c| c.x).sum::<f64>() / outer.len() as f64)
 }
 
@@ -185,13 +152,9 @@ pub(super) fn first_part_mean_lon(geometry: &Geometry) -> Option<f64> {
 /// from the intersection. Returns true if any part moved.
 pub(super) fn align_parts_to_sheet(geometry: &mut Geometry, reference: f64) -> bool {
     fn align_part(rings: &mut [Vec<Coord>], reference: f64) -> bool {
-        let Some(mean) = part_mean_lon(rings) else {
-            return false;
-        };
+        let_or!(Some(mean) = part_mean_lon(rings) => return false);
         let delta = 360.0 * ((reference - mean) / 360.0).round();
-        if delta == 0.0 {
-            return false;
-        }
+        return_if!(delta == 0.0 => false);
         for ring in rings {
             for p in ring.iter_mut() {
                 p.x += delta;
@@ -215,27 +178,17 @@ pub(super) fn align_parts_to_sheet(geometry: &mut Geometry, reference: f64) -> b
 /// Normalize a longitude back into (-180, 180].
 pub(super) fn wrap_lon(x: f64) -> f64 {
     let r = (x + 180.0).rem_euclid(360.0) - 180.0;
-    if r == -180.0 {
-        180.0
-    } else {
-        r
-    }
+    select_value!(r == -180.0 => 180.0; otherwise r)
 }
 
 pub(super) fn polygon_area(rings: &[Vec<Coord>]) -> GisResult<f64> {
     let mut total = 0.0;
     for (index, ring) in rings.iter().enumerate() {
         let area = ring_signed_area_and_centroid(ring)
-            .ok_or_else(|| {
-                GisError::InvalidGeometry(format!("{INVALID_GEOMETRY}: polygon ring has zero area"))
-            })?
+            .ok_or_else(|| GisError::invalid_geometry("polygon ring has zero area"))?
             .0
             .abs();
-        if index == 0 {
-            total += area;
-        } else {
-            total -= area;
-        }
+        apply_if!(index == 0 => total += area; otherwise total -= area);
     }
     Ok(total.max(0.0))
 }
@@ -266,9 +219,7 @@ pub(super) fn ring_signed_area_and_centroid(ring: &[Coord]) -> Option<(f64, Coor
         cy_sum += (segment[0].y + segment[1].y) * cross;
     }
     let signed_area = cross_sum * 0.5;
-    if signed_area.abs() <= EPSILON {
-        return None;
-    }
+    return_if!(signed_area.abs() <= EPSILON => None);
     Some((
         signed_area,
         Coord {
@@ -282,12 +233,8 @@ pub(super) fn ring_self_intersects(ring: &[Coord]) -> bool {
     let segment_count = ring.len().saturating_sub(1);
     for i in 0..segment_count {
         for j in (i + 1)..segment_count {
-            if j == i + 1 || (i == 0 && j + 1 == segment_count) {
-                continue;
-            }
-            if segments_intersect(ring[i], ring[i + 1], ring[j], ring[j + 1]) {
-                return true;
-            }
+            continue_if!(j == i + 1 || (i == 0 && j + 1 == segment_count));
+            return_if!(segments_intersect(ring[i], ring[i + 1], ring[j], ring[j + 1]) => true);
         }
     }
     false
@@ -299,9 +246,7 @@ fn segments_intersect(a: Coord, b: Coord, c: Coord, d: Coord) -> bool {
     let o3 = orientation(c, d, a);
     let o4 = orientation(c, d, b);
 
-    if o1 * o2 < -EPSILON && o3 * o4 < -EPSILON {
-        return true;
-    }
+    return_if!(o1 * o2 < -EPSILON && o3 * o4 < -EPSILON => true);
     (o1.abs() <= EPSILON && on_segment(a, c, b))
         || (o2.abs() <= EPSILON && on_segment(a, d, b))
         || (o3.abs() <= EPSILON && on_segment(c, a, d))

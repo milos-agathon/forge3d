@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::resource_tracker::{TrackedBuffer, TrackedTexture};
+use crate::core::resource_tracker::TrackedTexture;
 
 mod accessors;
 mod constructor;
@@ -7,55 +7,55 @@ mod controls;
 mod resize;
 mod runtime;
 
+fn trace_size(width: u32, height: u32, half_res: bool) -> (u32, u32) {
+    select_value!(half_res => ((width / 2).max(1), (height / 2).max(1)); otherwise (width, height))
+}
+
+enum TraceTarget {
+    Hit,
+    Radiance,
+    History,
+    Filtered,
+}
+
+impl TraceTarget {
+    fn allocate(
+        self,
+        device: &Device,
+        (width, height): (u32, u32),
+    ) -> RenderResult<EffectTexture> {
+        let sampled = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC;
+        let storage = sampled | TextureUsages::STORAGE_BINDING;
+        let (label, usage) = match self {
+            Self::Hit => ("ssgi_hit", storage),
+            Self::Radiance => ("ssgi_texture", storage),
+            Self::History => ("ssgi_history", sampled | TextureUsages::COPY_DST),
+            Self::Filtered => ("ssgi_filtered", storage | TextureUsages::COPY_DST),
+        };
+        allocate_effect_texture(
+            device,
+            label,
+            width,
+            height,
+            TextureFormat::Rgba16Float,
+            usage,
+        ).map(EffectTexture::from)
+    }
+}
+
 /// SSGI renderer
 pub struct SsgiRenderer {
     settings: SsgiSettings,
-    settings_buffer: TrackedBuffer,
-    camera_buffer: TrackedBuffer,
+    buffers: constructor::ConstructorBuffers,
     frame_index: u32,
 
     // Pipelines
     concordia_projection: bool,
-    trace_pipeline: ComputePipeline,
-    trace_bind_group_layout: BindGroupLayout,
-    shade_pipeline: ComputePipeline,
-    shade_bind_group_layout: BindGroupLayout,
-    temporal_pipeline: ComputePipeline,
-    temporal_bind_group_layout: BindGroupLayout,
-    upsample_pipeline: ComputePipeline,
-    upsample_bind_group_layout: BindGroupLayout,
-    composite_pipeline: ComputePipeline,
-    composite_bind_group_layout: BindGroupLayout,
+    pipelines: constructor::ConstructorPipelines,
+    layouts: constructor::ConstructorLayouts,
 
-    // Output and temporal textures
-    // ssgi_hit       : Rgba16Float half-res hit buffer (xy = hit UV in [0,1], z = travelled
-    //                   distance in view units, w = hit mask in {0,1}).
-    ssgi_hit: TrackedTexture,
-    ssgi_hit_view: TextureView,
-    // ssgi_texture   : Rgba16Float half-res GI radiance (rgb = diffuse bounce light in
-    //                   linear HDR units, a unused/1.0).
-    ssgi_texture: TrackedTexture,
-    ssgi_view: TextureView,
-    // ssgi_history   : Rgba16Float previous-frame GI radiance used for temporal resolve.
-    ssgi_history: TrackedTexture,
-    ssgi_history_view: TextureView,
+    targets: constructor::ViewportTextures,
     history_valid: bool,
-    // ssgi_filtered  : Rgba16Float temporally filtered GI radiance (same layout as
-    //                   ssgi_texture).
-    ssgi_filtered: TrackedTexture,
-    ssgi_filtered_view: TextureView,
-    // Full-resolution upscaled output for half-res mode
-    // ssgi_upscaled  : Rgba16Float full-res GI radiance after edge-aware upsample.
-    ssgi_upscaled: TrackedTexture,
-    ssgi_upscaled_view: TextureView,
-    // Composited material (material + SSGI)
-    // ssgi_composited: Rgba8Unorm material buffer + SSGI diffuse contribution, used for
-    //                   P5 visualization and metrics (not the main HDR lighting buffer).
-    _ssgi_composited: TrackedTexture,
-    ssgi_composited_view: TextureView,
-    composite_uniform: TrackedBuffer,
-    scene_history: [TrackedTexture; 2],
-    scene_history_views: [TextureView; 2],
     scene_history_index: usize,
     scene_history_ready: bool,
     scene_color_override: Option<TextureView>,
@@ -81,33 +81,18 @@ pub(crate) use resize::PreparedSsgiTargets;
 
 impl SsgiRenderer {
     pub(crate) fn configure_concordia_projection(&mut self, device: &Device) -> RenderResult<()> {
-        {
-            let source = super::concordia_reconstruction(
-                include_str!("../../shaders/ssgi/trace.wgsl"),
-                "uCam",
-                "reconstruct_view_position",
-            )?;
-            let module = crate::core::shader_registry::create_labeled_shader_module(
-                device,
-                "concordia.ssgi.trace",
-                &source,
-            );
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("concordia.ssgi.trace.layout"),
-                bind_group_layouts: &[&self.trace_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-            self.trace_pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
-                device,
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("concordia.ssgi.trace.pipeline"),
-                    layout: Some(&layout),
-                    module: &module,
-                    entry_point: "cs_trace",
-                },
-            )
-            .map_err(crate::core::error::RenderError::Render)?;
-        }
+        let source = super::concordia_reconstruction(
+            include_str!("../../shaders/ssgi/trace.wgsl"),
+            "uCam",
+            "reconstruct_view_position",
+        )?;
+        self.pipelines.trace_pipeline = super::concordia_effect_pipeline(
+            device,
+            "concordia.ssgi.trace",
+            &self.layouts.trace_bind_group_layout,
+            &source,
+            "cs_trace",
+        )?;
         self.concordia_projection = true;
         Ok(())
     }

@@ -57,9 +57,8 @@ impl TileCache {
             self.access_counter += 1;
             entry.last_access = self.access_counter;
 
-            if let Some(pos) = self.lru_queue.iter().position(|&id| id == *tile_id) {
-                self.lru_queue.remove(pos);
-            }
+            apply_if!(let Some(pos) = self.lru_queue.iter().position(|&id| id == *tile_id) =>
+                self.lru_queue.remove(pos));
             self.lru_queue.push_front(*tile_id);
 
             self.stats.hits += 1;
@@ -79,15 +78,12 @@ impl TileCache {
         &mut self,
         tile_id: TileId,
     ) -> Option<(AtlasSlot, Vec<TileId>)> {
-        if self.is_resident(&tile_id) {
-            return self.access_tile(&tile_id).map(|slot| (slot, Vec::new()));
-        }
+        return_if!(self.is_resident(&tile_id) =>
+            self.access_tile(&tile_id).map(|slot| (slot, Vec::new())));
 
         let mut evicted = Vec::new();
         while self.resident_tiles.len() >= self.capacity {
-            let Some(evicted_tile) = self.evict_lru_tile() else {
-                return None;
-            };
+            let_or!(Some(evicted_tile) = self.evict_lru_tile() => return None);
             evicted.push(evicted_tile);
         }
 
@@ -117,9 +113,7 @@ impl TileCache {
         while remaining > 0 {
             remaining -= 1;
 
-            let Some(lru_tile_id) = self.lru_queue.pop_back() else {
-                break;
-            };
+            let_or!(Some(lru_tile_id) = self.lru_queue.pop_back() => break);
 
             if let Some(entry) = self.resident_tiles.get(&lru_tile_id) {
                 if entry.ref_count == 0 {
@@ -154,9 +148,7 @@ impl TileCache {
 
     pub fn release(&mut self, tile_id: &TileId) -> bool {
         if let Some(entry) = self.resident_tiles.get_mut(tile_id) {
-            if entry.ref_count > 0 {
-                entry.ref_count -= 1;
-            }
+            apply_if!(entry.ref_count > 0 => entry.ref_count -= 1);
             true
         } else {
             false
@@ -165,9 +157,8 @@ impl TileCache {
 
     pub fn evict_tile(&mut self, tile_id: &TileId) -> bool {
         if let Some(entry) = self.resident_tiles.remove(tile_id) {
-            if let Some(pos) = self.lru_queue.iter().position(|&id| id == *tile_id) {
-                self.lru_queue.remove(pos);
-            }
+            apply_if!(let Some(pos) = self.lru_queue.iter().position(|&id| id == *tile_id) =>
+                self.lru_queue.remove(pos));
 
             self.atlas_allocator.deallocate(entry.atlas_slot);
             self.stats.evictions += 1;
@@ -191,9 +182,7 @@ impl TileCache {
     }
 
     pub fn reset_stats(&mut self) {
-        self.stats.hits = 0;
-        self.stats.misses = 0;
-        self.stats.evictions = 0;
+        assign_fields!(self.stats; value 0 => hits, misses, evictions);
     }
 
     pub fn resident_count(&self) -> usize {

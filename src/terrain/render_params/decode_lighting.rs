@@ -1,44 +1,39 @@
+use crate::core::error::{OrError as _, value_error};
 use super::parse::*;
 use super::*;
 
+// Use the Python attribute path for both lookup and validation diagnostics.
+macro_rules! setting_attr {
+    ($parse:ident, $settings:ident.$field:ident) => {
+        $parse(
+            $settings.getattr(stringify!($field))?.as_gil_ref(),
+            concat!(stringify!($settings), ".", stringify!($field)),
+        )
+    };
+}
+
 pub(super) fn parse_light_settings(light: &Bound<'_, PyAny>) -> PyResult<LightSettingsNative> {
-    let light_type: String = light.getattr("light_type")?.extract()?;
-    let azimuth = to_finite_f32(
-        light.getattr("azimuth_deg")?.as_gil_ref(),
-        "light.azimuth_deg",
-    )?;
-    let elevation = to_finite_f32(
-        light.getattr("elevation_deg")?.as_gil_ref(),
-        "light.elevation_deg",
-    )?;
-    let intensity =
-        to_finite_f32(light.getattr("intensity")?.as_gil_ref(), "light.intensity")?.max(0.0);
+    // The input contract still requires a string for every light type.
+    let _light_type: String = extract_attr(light, "light_type")?;
+    let azimuth = setting_attr!(to_finite_f32, light.azimuth_deg)?;
+    let elevation = setting_attr!(to_finite_f32, light.elevation_deg)?;
+    let intensity = setting_attr!(to_finite_f32, light.intensity)?.max(0.0);
     let color: Vec<f32> = light
         .getattr("color")?
-        .extract()
-        .map_err(|_| PyValueError::new_err("light.color must be a sequence of three floats"))?;
-    if color.len() != 3 {
-        return Err(PyValueError::new_err(
-            "light.color must contain exactly three components",
-        ));
-    }
+        .extract().or_value_error("light.color must be a sequence of three floats")?;
+    reject_if!(
+        color.len() != 3 => PyValueError::new_err("light.color must contain exactly three components")
+    );
 
     let azimuth_rad = azimuth.to_radians();
     let elevation_rad = elevation.to_radians();
     let cos_el = elevation_rad.cos();
     let sin_el = elevation_rad.sin();
-    let direction = match light_type.as_str() {
-        "Directional" | "directional" => normalize_direction(
-            cos_el * azimuth_rad.cos(),
-            cos_el * azimuth_rad.sin(),
-            sin_el,
-        ),
-        _ => normalize_direction(
-            cos_el * azimuth_rad.cos(),
-            cos_el * azimuth_rad.sin(),
-            sin_el,
-        ),
-    };
+    let direction = normalize_direction(
+        cos_el * azimuth_rad.cos(),
+        cos_el * azimuth_rad.sin(),
+        sin_el,
+    );
 
     Ok(LightSettingsNative {
         direction,
@@ -51,60 +46,39 @@ pub(super) fn parse_triplanar_settings(
     triplanar: &Bound<'_, PyAny>,
 ) -> PyResult<TriplanarSettingsNative> {
     Ok(TriplanarSettingsNative {
-        scale: to_finite_f32(triplanar.getattr("scale")?.as_gil_ref(), "triplanar.scale")?,
-        blend_sharpness: to_finite_f32(
-            triplanar.getattr("blend_sharpness")?.as_gil_ref(),
-            "triplanar.blend_sharpness",
-        )?,
-        normal_strength: to_finite_f32(
-            triplanar.getattr("normal_strength")?.as_gil_ref(),
-            "triplanar.normal_strength",
-        )?,
+        scale: setting_attr!(to_finite_f32, triplanar.scale)?,
+        blend_sharpness: setting_attr!(to_finite_f32, triplanar.blend_sharpness)?,
+        normal_strength: setting_attr!(to_finite_f32, triplanar.normal_strength)?,
     })
 }
 
 pub(super) fn parse_pom_settings(pom: &Bound<'_, PyAny>) -> PyResult<PomSettingsNative> {
     Ok(PomSettingsNative {
-        enabled: pom.getattr("enabled")?.extract()?,
-        scale: to_finite_f32(pom.getattr("scale")?.as_gil_ref(), "pom.scale")?,
-        min_steps: pom.getattr("min_steps")?.extract::<i64>()? as u32,
-        max_steps: pom.getattr("max_steps")?.extract::<i64>()? as u32,
-        refine_steps: pom.getattr("refine_steps")?.extract::<i64>()? as u32,
-        shadow: pom.getattr("shadow")?.extract()?,
-        occlusion: pom.getattr("occlusion")?.extract()?,
+        enabled: extract_attr(pom, "enabled")?,
+        scale: setting_attr!(to_finite_f32, pom.scale)?,
+        min_steps: extract_attr::<i64>(pom, "min_steps")? as u32,
+        max_steps: extract_attr::<i64>(pom, "max_steps")? as u32,
+        refine_steps: extract_attr::<i64>(pom, "refine_steps")? as u32,
+        shadow: extract_attr(pom, "shadow")?,
+        occlusion: extract_attr(pom, "occlusion")?,
     })
 }
 
 pub(super) fn parse_lod_settings(lod: &Bound<'_, PyAny>) -> PyResult<LodSettingsNative> {
     Ok(LodSettingsNative {
-        level: lod.getattr("level")?.extract::<i64>()? as i32,
-        bias: to_finite_f32(lod.getattr("bias")?.as_gil_ref(), "lod.bias")?,
-        lod0_bias: to_finite_f32(lod.getattr("lod0_bias")?.as_gil_ref(), "lod.lod0_bias")?,
+        level: extract_attr::<i64>(lod, "level")? as i32,
+        bias: setting_attr!(to_finite_f32, lod.bias)?,
+        lod0_bias: setting_attr!(to_finite_f32, lod.lod0_bias)?,
     })
 }
 
 pub(super) fn parse_clamp_settings(clamp: &Bound<'_, PyAny>) -> PyResult<ClampSettingsNative> {
     Ok(ClampSettingsNative {
-        height_range: tuple_to_f32_pair(
-            clamp.getattr("height_range")?.as_gil_ref(),
-            "clamp.height_range",
-        )?,
-        slope_range: tuple_to_f32_pair(
-            clamp.getattr("slope_range")?.as_gil_ref(),
-            "clamp.slope_range",
-        )?,
-        ambient_range: tuple_to_f32_pair(
-            clamp.getattr("ambient_range")?.as_gil_ref(),
-            "clamp.ambient_range",
-        )?,
-        shadow_range: tuple_to_f32_pair(
-            clamp.getattr("shadow_range")?.as_gil_ref(),
-            "clamp.shadow_range",
-        )?,
-        occlusion_range: tuple_to_f32_pair(
-            clamp.getattr("occlusion_range")?.as_gil_ref(),
-            "clamp.occlusion_range",
-        )?,
+        height_range: setting_attr!(tuple_to_f32_pair, clamp.height_range)?,
+        slope_range: setting_attr!(tuple_to_f32_pair, clamp.slope_range)?,
+        ambient_range: setting_attr!(tuple_to_f32_pair, clamp.ambient_range)?,
+        shadow_range: setting_attr!(tuple_to_f32_pair, clamp.shadow_range)?,
+        occlusion_range: setting_attr!(tuple_to_f32_pair, clamp.occlusion_range)?,
     })
 }
 
@@ -112,34 +86,13 @@ pub(super) fn parse_sampling_settings(
     sampling: &Bound<'_, PyAny>,
 ) -> PyResult<SamplingSettingsNative> {
     Ok(SamplingSettingsNative {
-        mag_filter: parse_filter_mode(
-            &sampling.getattr("mag_filter")?.extract::<String>()?,
-            "sampling.mag_filter",
-        )?,
-        min_filter: parse_filter_mode(
-            &sampling.getattr("min_filter")?.extract::<String>()?,
-            "sampling.min_filter",
-        )?,
-        mip_filter: parse_filter_mode(
-            &sampling.getattr("mip_filter")?.extract::<String>()?,
-            "sampling.mip_filter",
-        )?,
-        anisotropy: sampling
-            .getattr("anisotropy")?
-            .extract::<i64>()?
-            .clamp(1, 16) as u32,
-        address_u: parse_address_mode(
-            &sampling.getattr("address_u")?.extract::<String>()?,
-            "sampling.address_u",
-        )?,
-        address_v: parse_address_mode(
-            &sampling.getattr("address_v")?.extract::<String>()?,
-            "sampling.address_v",
-        )?,
-        address_w: parse_address_mode(
-            &sampling.getattr("address_w")?.extract::<String>()?,
-            "sampling.address_w",
-        )?,
+        mag_filter: parse_filter_mode(sampling, "mag_filter")?,
+        min_filter: parse_filter_mode(sampling, "min_filter")?,
+        mip_filter: parse_filter_mode(sampling, "mip_filter")?,
+        anisotropy: extract_attr::<i64>(sampling, "anisotropy")?.clamp(1, 16) as u32,
+        address_u: parse_address_mode(sampling, "address_u")?,
+        address_v: parse_address_mode(sampling, "address_v")?,
+        address_w: parse_address_mode(sampling, "address_w")?,
     })
 }
 
@@ -155,9 +108,7 @@ fn validate_pcss_controls(
         ("pcss_filter_radius", pcss_filter_radius, true),
         ("light_size", light_size, false),
     ] {
-        if !value.is_finite() {
-            return Err(PyValueError::new_err(format!("{name} must be finite")));
-        }
+        reject_if!(!value.is_finite() => PyValueError::new_err(format!("{name} must be finite")));
         if value < 0.0 || (!allow_zero && value == 0.0) {
             let operator = if allow_zero { ">=" } else { ">" };
             return Err(PyValueError::new_err(format!(
@@ -169,36 +120,26 @@ fn validate_pcss_controls(
 }
 
 fn validate_shadow_dimensions(resolution: i64, cascades: i64) -> PyResult<(u32, u32)> {
-    let resolution = u32::try_from(resolution)
-        .map_err(|_| PyValueError::new_err("resolution must fit in u32"))?;
+    let resolution = u32::try_from(resolution).or_value_error("resolution must fit in u32")?;
     let cascades =
         u32::try_from(cascades).map_err(|_| PyValueError::new_err("cascades must fit in u32"))?;
-    crate::shadows::validate_shadow_dimensions(resolution, cascades)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    crate::shadows::validate_shadow_dimensions(resolution, cascades).map_err(value_error)?;
     Ok((resolution, cascades))
 }
 
 pub(super) fn parse_shadow_settings(shadows: &Bound<'_, PyAny>) -> PyResult<ShadowSettingsNative> {
     let softness = shadows.getattr("softness")?.extract().unwrap_or(0.01);
-    let pcss_light_radius = shadows
-        .getattr("pcss_light_radius")
+    let pcss_light_radius = extract_attr(shadows, "pcss_light_radius")
         .ok()
-        .and_then(|value| value.extract().ok())
         .unwrap_or(0.0);
-    let pcss_blocker_radius = shadows
-        .getattr("pcss_blocker_radius")
+    let pcss_blocker_radius = extract_attr(shadows, "pcss_blocker_radius")
         .ok()
-        .and_then(|value| value.extract().ok())
         .unwrap_or(crate::shadows::DEFAULT_PCSS_BLOCKER_RADIUS_TEXELS);
-    let pcss_filter_radius = shadows
-        .getattr("pcss_filter_radius")
+    let pcss_filter_radius = extract_attr(shadows, "pcss_filter_radius")
         .ok()
-        .and_then(|value| value.extract().ok())
         .unwrap_or(crate::shadows::DEFAULT_PCSS_FILTER_RADIUS_TEXELS);
-    let light_size = shadows
-        .getattr("light_size")
+    let light_size = extract_attr(shadows, "light_size")
         .ok()
-        .and_then(|value| value.extract().ok())
         .unwrap_or(crate::shadows::DEFAULT_PCSS_LIGHT_SIZE);
     validate_pcss_controls(
         pcss_light_radius,
@@ -207,8 +148,8 @@ pub(super) fn parse_shadow_settings(shadows: &Bound<'_, PyAny>) -> PyResult<Shad
         light_size,
     )?;
     let (resolution, cascades) = validate_shadow_dimensions(
-        shadows.getattr("resolution")?.extract::<i64>()?,
-        shadows.getattr("cascades")?.extract::<i64>()?,
+        extract_attr::<i64>(shadows, "resolution")?,
+        extract_attr::<i64>(shadows, "cascades")?,
     )?;
     Ok(ShadowSettingsNative {
         enabled: shadows.getattr("enabled")?.extract().unwrap_or(true),

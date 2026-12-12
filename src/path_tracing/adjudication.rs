@@ -10,62 +10,16 @@
 // scene-bound spatial pass before shading from its resolved reservoir.
 // RELEVANT FILES: src/path_tracing/wavefront/render.rs, src/path_tracing/reference_scene.rs
 
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, TrackedBuffer,
-};
-use crate::path_tracing::reference_scene::ReferenceSceneDesc;
-use crate::path_tracing::wavefront::WavefrontScheduler;
-use bytemuck::{Pod, Zeroable};
+use crate::core::{gpu_types::DeviceSetup as _, error::{RenderError, RenderResult}};
+use crate::core::{gpu::read_mapped_vec, resource_tracker::{StorageBufferUsage, TrackedBuffer}};
+use crate::path_tracing::compute::readback::{map_idle_readback, stage_readback};
+use crate::path_tracing::{reference_scene::ReferenceSceneDesc, wavefront::WavefrontScheduler};
+use super::{splitmix32, WavefrontUniforms};
 use std::sync::Arc;
 use wgpu::{Device, Queue};
 
-/// Uniforms layout shared by every wavefront kernel (pt_raygen.wgsl et al.).
-/// 96 bytes; identical field placement to `compute_types::Uniforms`, but the
-/// 4th u32 is `spp` in the wavefront kernels (aov_flags in the megakernel).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct WavefrontUniforms {
-    width: u32,
-    height: u32,
-    frame_index: u32,
-    spp: u32,
-    cam_origin: [f32; 3],
-    cam_fov_y: f32,
-    cam_right: [f32; 3],
-    cam_aspect: f32,
-    cam_up: [f32; 3],
-    cam_exposure: f32,
-    cam_forward: [f32; 3],
-    seed_hi: u32,
-    seed_lo: u32,
-    // The ReSTIR temporal/spatial shaders share the hybrid kernel's camera
-    // block (128-byte struct); the other wavefront shaders read only the
-    // first 96 bytes. Single-pass pinhole values keep the legacy paths:
-    // full sensor == render, no offset, camera_flags 0.
-    camera_model: u32,
-    full_width: u32,
-    full_height: u32,
-    pixel_offset_x: u32,
-    pixel_offset_y: u32,
-    ortho_half_height: f32,
-    camera_flags: u32,
-    sensor_rect: [f32; 4],
-}
-
-fn storage_buffer(
-    device: &Device,
-    label: &str,
-    contents: &[u8],
-) -> Result<TrackedBuffer, RenderError> {
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        },
-    )
+fn storage_buffer(device: &Device, label: &str, contents: &[u8]) -> RenderResult<TrackedBuffer> {
+    StorageBufferUsage::COPY_DST.initialize(device, label, contents)
 }
 
 /// Render the linear-HDR path-traced reference: mean radiance over
@@ -92,11 +46,8 @@ pub fn render_pt_reference(
     spp_frames: u32,
     mut timing: Option<&mut crate::core::gpu_timing::OneShotTiming>,
 ) -> Result<Vec<f32>, RenderError> {
-    if width == 0 || height == 0 || spp_frames == 0 {
-        return Err(RenderError::Render(
-            "adjudication PT reference requires non-zero width/height/spp".into(),
-        ));
-    }
+    reject_if!(width == 0 || height == 0 || spp_frames == 0 =>
+        RenderError::render("adjudication PT reference requires non-zero width/height/spp"));
 
     let mut scheduler = WavefrontScheduler::new(device.clone(), queue.clone(), width, height)
         .map_err(|e| RenderError::Render(format!("wavefront scheduler init: {e}")))?;
@@ -169,11 +120,8 @@ pub fn render_pt_reference(
         .init_restir_scene_spatial_bind_group(&area_lights_buffer, &dir_lights_buffer)
         .map_err(|e| RenderError::Render(format!("restir scene-spatial bind group: {e}")))?;
     debug_assert!(scheduler.restir_scene_bound());
-    if !scheduler.restir_scene_bound() {
-        return Err(RenderError::Render(
-            "restir scene-spatial bind group not bound".into(),
-        ));
-    }
+    reject_if!(!scheduler.restir_scene_bound() =>
+        RenderError::render("restir scene-spatial bind group not bound"));
 
     let scene_bind_group = scheduler
         .create_scene_bind_group(
@@ -190,17 +138,8 @@ pub fn render_pt_reference(
     // --- Accumulation target (vec4<f32> per pixel, zero-initialized) ---
     let px_count = (width as usize) * (height as usize);
     let accum_bytes = (px_count * std::mem::size_of::<[f32; 4]>()) as u64;
-    let accum_buffer = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("adjudication-accum-hdr"),
-            size: accum_bytes,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )?;
+    let accum_buffer = StorageBufferUsage::COPY_SRC_DST
+        .allocate(device, "adjudication-accum-hdr", accum_bytes)?;
     let accum_bind_group = scheduler.create_accum_bind_group(&accum_buffer);
 
     // --- Camera uniforms exactly as pt_raygen.wgsl consumes them ---
@@ -228,14 +167,7 @@ pub fn render_pt_reference(
         camera_flags: 0,
         sensor_rect: [0.0, 0.0, 1.0, 1.0],
     };
-    let uniforms_buffer = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("adjudication-uniforms"),
-            contents: bytemuck::bytes_of(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        },
-    )?;
+    let uniforms_buffer = device.tracked_updatable_uniform("adjudication-uniforms", &uniforms)?;
 
     // --- Accumulate frames ---
     // Per-frame seed decorrelation. pt_raygen derives
@@ -245,13 +177,6 @@ pub fn render_pt_reference(
     // (splitmix32-style) additionally decorrelates the raygen jitter and
     // Russian-roulette streams across frames, so the accumulated per-pixel
     // mean converges to the scene's full light-transport integral.
-    fn splitmix32(mut x: u32) -> u32 {
-        x = x.wrapping_add(0x9E37_79B9);
-        let mut z = x;
-        z = (z ^ (z >> 16)).wrapping_mul(0x21F0_AAAD);
-        z = (z ^ (z >> 15)).wrapping_mul(0x735A_2D97);
-        z ^ (z >> 15)
-    }
     for frame in 0..spp_frames {
         uniforms.frame_index = frame;
         uniforms.seed_hi = splitmix32(desc.seed_hi ^ frame);
@@ -284,43 +209,27 @@ pub fn render_pt_reference(
                  a multi-bounce path-traced reference requires >= 2"
             )));
         }
-        if frame % 64 == 63 {
-            crate::core::gpu::wait_for_device_idle(&device);
-        }
+        apply_if!(frame % 64 == 63 => crate::core::gpu::wait_for_device_idle(&device))
     }
 
-    if scheduler.restir_spatial_dispatches() != spp_frames {
-        return Err(RenderError::Render(
-            "adjudication requires one spatial dispatch per frame".into(),
-        ));
-    }
+    reject_if!(scheduler.restir_spatial_dispatches() != spp_frames =>
+        RenderError::render("adjudication requires one spatial dispatch per frame"));
 
     // --- Readback through a tracked host-visible staging buffer ---
     // `tracked_create_buffer` records the host-visible allocation in the global
     // ledger and releases it when `staging` is dropped below.
-    let staging = tracked_create_buffer(
+    let (staging, _) = stage_readback(
         device,
-        &wgpu::BufferDescriptor {
-            label: Some("adjudication-accum-readback"),
-            size: accum_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+        queue,
+        ("adjudication-accum-readback", "adjudication-accum-copy"),
+        accum_bytes,
+        |encoder, staging| {
+            encoder.copy_buffer_to_buffer(&accum_buffer, 0, staging, 0, accum_bytes);
         },
     )?;
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("adjudication-accum-copy"),
-    });
-    encoder.copy_buffer_to_buffer(&accum_buffer, 0, &staging, 0, accum_bytes);
-    queue.submit(std::iter::once(encoder.finish()));
 
-    let slice = staging.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    crate::core::gpu::wait_for_device_idle(&device);
-    let hdr_sum: Vec<f32> = {
-        let data = slice.get_mapped_range();
-        bytemuck::cast_slice::<u8, f32>(&data).to_vec()
-    };
-    staging.unmap();
+    let slice = map_idle_readback(device, &staging);
+    let hdr_sum: Vec<f32> = read_mapped_vec(&staging, &slice);
     drop(staging);
 
     // Mean over frames; force alpha to 1 (the accum alpha channel is a ReSTIR
@@ -336,6 +245,8 @@ pub fn render_pt_reference(
     Ok(hdr)
 }
 
+#[cfg(test)]
+use crate::core::resource_tracker::tracked_create_buffer;
 #[cfg(test)]
 mod tests {
     #[test]
@@ -392,26 +303,14 @@ fn stress_accumulation() {
                 entry_point: "stress_accumulation",
             },
         );
-        let result = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("shadow-stress-result"),
-                size: 16,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )
-        .unwrap();
-        let readback = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("shadow-stress-readback"),
-                size: 16,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )
-        .unwrap();
+        repeat_calls! { bind [function tracked_create_buffer; before (device) then (.unwrap())];
+            result => (
+                &crate::core::gpu_types::unmapped_buffer_descriptor("shadow-stress-result", 16, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
+            ),
+            readback => (
+                &crate::core::gpu_types::unmapped_buffer_descriptor("shadow-stress-readback", 16, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            ),
+        };
         let groups: Vec<_> = (0..4)
             .map(|group| {
                 let entries = [wgpu::BindGroupEntry {
@@ -486,26 +385,15 @@ fn transport_probe() {
                     entry_point: "transport_probe",
                 },
             );
-            let output = super::tracked_create_buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("transport-probe-output"),
-                    size: 16,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                },
-            )
-            .unwrap();
-            let readback = super::tracked_create_buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("transport-probe-readback"),
-                    size: 16,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                },
-            )
-            .unwrap();
+            repeat_calls! {
+                bind [function super::tracked_create_buffer; before (device) then (.unwrap())];
+                output => (
+                    &crate::core::gpu_types::unmapped_buffer_descriptor("transport-probe-output", 16, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
+                ),
+                readback => (
+                    &crate::core::gpu_types::unmapped_buffer_descriptor("transport-probe-readback", 16, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
+                ),
+            };
             let groups: Vec<_> = (0..4)
                 .map(|index| {
                     let entries = [wgpu::BindGroupEntry {
@@ -556,8 +444,7 @@ fn transport_probe() {
         desc.cam_origin = [0.0, 1.0, 0.0];
         desc.cam_look_at = [0.0, 0.0, 0.0];
         desc.cam_up = [0.0, 0.0, -1.0];
-        desc.fov_y_deg = 0.0;
-        desc.sun_intensity = 0.0;
+        assign_fields!(desc; value 0.0 => fov_y_deg, sun_intensity);
         desc.ambient_color = [1.0; 3];
         desc.sky_color = [0.0; 3];
         for sphere in desc.spheres.iter_mut().take(3) {

@@ -1,26 +1,15 @@
 use super::types::*;
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{tracked_create_buffer_init, TrackedBuffer};
-use crate::path_tracing::alias_table::AliasTable;
-use crate::path_tracing::lighting::{GpuAreaLight, GpuDirectionalLight};
+use crate::core::error::{RenderError, RenderResult};
+use crate::core::resource_tracker::{StorageBufferUsage, TrackedBuffer};
+use crate::path_tracing::{alias_table::AliasTable, lighting::{GpuAreaLight, GpuDirectionalLight}};
 use std::f32::consts::PI;
-use wgpu::{BufferUsages, Device};
+use wgpu::Device;
 
 /// Create a GPU storage buffer of `Reservoir` elements initialized to default
-pub fn create_reservoir_buffer(
-    device: &Device,
-    count: usize,
-) -> Result<TrackedBuffer, RenderError> {
+pub fn create_reservoir_buffer(device: &Device, count: usize) -> RenderResult<TrackedBuffer> {
     let data = vec![Reservoir::default(); count.max(1)];
     let bytes = bytemuck::cast_slice(&data);
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("restir-reservoir-buffer"),
-            contents: bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-        },
-    )
+    StorageBufferUsage::COPY_SRC_DST.initialize(device, "restir-reservoir-buffer", bytes)
 }
 
 /// Create a GPU storage buffer with provided `LightSample` elements
@@ -29,28 +18,15 @@ pub fn create_light_samples_buffer(
     samples: &[LightSample],
 ) -> Result<TrackedBuffer, RenderError> {
     let bytes = bytemuck::cast_slice(samples);
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("restir-light-samples-buffer"),
-            contents: bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        },
-    )
+    StorageBufferUsage::COPY_DST.initialize(device, "restir-light-samples-buffer", bytes)
 }
 
 /// Create an empty light samples buffer (0 elements)
 pub fn empty_light_samples_buffer(device: &Device) -> Result<TrackedBuffer, RenderError> {
     // Allocate 64 bytes (minimum one WGSL LightSample with vec3 padding) to satisfy binding size
     let zeros: [u32; 16] = [0; 16];
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("restir-light-samples-buffer"),
-            contents: bytemuck::cast_slice(&zeros),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        },
-    )
+    StorageBufferUsage::COPY_DST
+        .initialize(device, "restir-light-samples-buffer", bytemuck::cast_slice(&zeros))
 }
 
 /// Create a GPU storage buffer with AliasEntry items for light sampling on GPU
@@ -59,28 +35,15 @@ pub fn create_alias_entries_buffer(
     entries: &[crate::path_tracing::alias_table::AliasEntry],
 ) -> Result<TrackedBuffer, RenderError> {
     let bytes = bytemuck::cast_slice(entries);
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("restir-alias-entries-buffer"),
-            contents: bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        },
-    )
+    StorageBufferUsage::COPY_DST.initialize(device, "restir-alias-entries-buffer", bytes)
 }
 
 /// Create an empty alias entries buffer (0 elements)
 pub fn empty_alias_entries_buffer(device: &Device) -> Result<TrackedBuffer, RenderError> {
     // Allocate at least 64 bytes to avoid small binding size issues
     let zeros: [u32; 16] = [0; 16];
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("restir-alias-entries-buffer"),
-            contents: bytemuck::cast_slice(&zeros),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        },
-    )
+    StorageBufferUsage::COPY_DST
+        .initialize(device, "restir-alias-entries-buffer", bytemuck::cast_slice(&zeros))
 }
 
 /// Build LightSample array and alias entries from area + directional lights, and upload to GPU buffers
@@ -101,11 +64,7 @@ pub fn build_light_samples_and_alias(
         let idx = i as u32;
         let lum = luminance(a.color);
         let area = PI * a.radius * a.radius;
-        let imp = if a.importance > 0.0 {
-            a.importance
-        } else {
-            1.0
-        };
+        let imp = select_value!(a.importance > 0.0 => a.importance; otherwise 1.0);
         let w = (a.intensity * lum * area * imp).max(0.0);
         weights.push(w);
 
@@ -127,11 +86,7 @@ pub fn build_light_samples_and_alias(
     for (i, d) in directional_lights.iter().enumerate() {
         let idx = i as u32;
         let lum = luminance(d.color);
-        let imp = if d.importance > 0.0 {
-            d.importance
-        } else {
-            1.0
-        };
+        let imp = select_value!(d.importance > 0.0 => d.importance; otherwise 1.0);
         let w = (d.intensity * lum * imp).max(0.0);
         weights.push(w);
 
@@ -150,13 +105,12 @@ pub fn build_light_samples_and_alias(
     }
 
     // If no lights, return empty buffers
-    if samples.is_empty() {
-        return Ok((
+    return_if!(samples.is_empty() =>
+        Ok((
             empty_light_samples_buffer(device)?,
             empty_alias_entries_buffer(device)?,
             empty_light_probs_buffer(device)?,
-        ));
-    }
+        )));
 
     let table = AliasTable::new(&weights);
     let light_buf = create_light_samples_buffer(device, &samples)?;
@@ -174,32 +128,16 @@ pub fn build_light_samples_and_alias(
 }
 
 /// Create GPU buffer for per-light probabilities
-pub fn create_light_probs_buffer(
-    device: &Device,
-    probs: &[f32],
-) -> Result<TrackedBuffer, RenderError> {
+pub fn create_light_probs_buffer(device: &Device, probs: &[f32]) -> RenderResult<TrackedBuffer> {
     let bytes = bytemuck::cast_slice(probs);
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("restir-light-probs-buffer"),
-            contents: bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        },
-    )
+    StorageBufferUsage::COPY_DST.initialize(device, "restir-light-probs-buffer", bytes)
 }
 
 pub fn empty_light_probs_buffer(device: &Device) -> Result<TrackedBuffer, RenderError> {
     // Allocate at least 64 bytes to avoid small binding size issues
     let zeros: [u32; 16] = [0; 16];
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("restir-light-probs-buffer"),
-            contents: bytemuck::cast_slice(&zeros),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        },
-    )
+    StorageBufferUsage::COPY_DST
+        .initialize(device, "restir-light-probs-buffer", bytemuck::cast_slice(&zeros))
 }
 
 /// Create diagnostics flags buffer for spatial reuse visualization (one u32 per pixel)
@@ -208,46 +146,22 @@ pub fn create_diag_flags_buffer(
     pixel_count: usize,
 ) -> Result<TrackedBuffer, RenderError> {
     let zeros: Vec<u32> = vec![0u32; pixel_count];
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("restir-diag-flags-buffer"),
-            contents: bytemuck::cast_slice(&zeros),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        },
-    )
+    StorageBufferUsage::COPY_DST
+        .initialize(device, "restir-diag-flags-buffer", bytemuck::cast_slice(&zeros))
 }
 
 /// Create debug AOV buffer (vec4 per pixel) for color-coded diagnostics
-pub fn create_debug_aov_buffer(
-    device: &Device,
-    pixel_count: usize,
-) -> Result<TrackedBuffer, RenderError> {
+pub fn create_debug_aov_buffer(device: &Device, pixel_count: usize) -> RenderResult<TrackedBuffer> {
     let zeros: Vec<[f32; 4]> = vec![[0.0, 0.0, 0.0, 0.0]; pixel_count];
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("restir-debug-aov-buffer"),
-            contents: bytemuck::cast_slice(&zeros),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-        },
-    )
+    StorageBufferUsage::COPY_SRC_DST
+        .initialize(device, "restir-debug-aov-buffer", bytemuck::cast_slice(&zeros))
 }
 
 /// Create ReSTIR G-buffer (vec4 per pixel): normal.xyz, roughness
-pub fn create_restir_gbuffer(
-    device: &Device,
-    pixel_count: usize,
-) -> Result<TrackedBuffer, RenderError> {
+pub fn create_restir_gbuffer(device: &Device, pixel_count: usize) -> RenderResult<TrackedBuffer> {
     let zeros: Vec<[f32; 4]> = vec![[0.0, 0.0, 1.0, 1.0]; pixel_count];
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("restir-gbuffer-nrm-rough"),
-            contents: bytemuck::cast_slice(&zeros),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-        },
-    )
+    StorageBufferUsage::COPY_SRC_DST
+        .initialize(device, "restir-gbuffer-nrm-rough", bytemuck::cast_slice(&zeros))
 }
 
 /// Create ReSTIR G-buffer for world position (vec4 per pixel): position.xyz, 1.0
@@ -256,12 +170,6 @@ pub fn create_restir_gbuffer_pos(
     pixel_count: usize,
 ) -> Result<TrackedBuffer, RenderError> {
     let zeros: Vec<[f32; 4]> = vec![[0.0, 0.0, 0.0, 1.0]; pixel_count];
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("restir-gbuffer-pos"),
-            contents: bytemuck::cast_slice(&zeros),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-        },
-    )
+    StorageBufferUsage::COPY_SRC_DST
+        .initialize(device, "restir-gbuffer-pos", bytemuck::cast_slice(&zeros))
 }

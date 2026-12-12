@@ -1,4 +1,6 @@
+use crate::core::gpu_types::{QueueUpload as _, DeviceSetup as _};
 use super::*;
+use crate::core::resource_tracker::StorageBufferUsage;
 
 impl WavefrontScheduler {
     pub fn set_restir_enabled(&mut self, enabled: bool) {
@@ -23,8 +25,7 @@ impl WavefrontScheduler {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), Box<dyn std::error::Error>> {
-        self.width = width;
-        self.height = height;
+        assign_fields!(self; locals => width, height);
         let queue_capacity = width * height * QUEUE_CAPACITY_SCALE;
         self.queue_buffers = QueueBuffers::new(&self.device, queue_capacity)?;
         self.restir_reservoirs =
@@ -47,60 +48,19 @@ impl WavefrontScheduler {
             create_restir_gbuffer_pos(&self.device, (width as usize) * (height as usize))?;
         self.restir_scene_spatial_bind_group = None;
         let mat_zero: Vec<u32> = vec![0u32; (width as usize) * (height as usize)];
-        self.restir_gbuffer_mat = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("restir-gbuffer-mat"),
-                contents: bytemuck::cast_slice(&mat_zero),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            },
-        )?;
+        self.restir_gbuffer_mat = StorageBufferUsage::COPY_SRC_DST
+            .initialize(&self.device, "restir-gbuffer-mat", bytemuck::cast_slice(&mat_zero))?;
         let px_count = (width as usize) * (height as usize);
         let aov_bytes: u64 = (px_count * std::mem::size_of::<[f32; 4]>()) as u64;
-        self.aov_albedo = tracked_create_buffer(
-            &self.device,
-            &wgpu::BufferDescriptor {
-                label: Some("aov-albedo"),
-                size: aov_bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        self.aov_depth = tracked_create_buffer(
-            &self.device,
-            &wgpu::BufferDescriptor {
-                label: Some("aov-depth"),
-                size: aov_bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        self.aov_normal = tracked_create_buffer(
-            &self.device,
-            &wgpu::BufferDescriptor {
-                label: Some("aov-normal"),
-                size: aov_bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        self.aov_albedo = StorageBufferUsage::COPY_SRC_DST
+            .allocate(&self.device, "aov-albedo", aov_bytes)?;
+        self.aov_depth = StorageBufferUsage::COPY_SRC_DST
+            .allocate(&self.device, "aov-depth", aov_bytes)?;
+        self.aov_normal = StorageBufferUsage::COPY_SRC_DST
+            .allocate(&self.device, "aov-normal", aov_bytes)?;
         let medium_init: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
-        self.medium_params = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("medium-params-uniform"),
-                contents: bytemuck::cast_slice(&medium_init),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        self.medium_params =
+            self.device.tracked_updatable_uniform("medium-params-uniform", &medium_init)?;
         Ok(())
     }
 
@@ -127,16 +87,14 @@ impl WavefrontScheduler {
 
     pub fn set_medium_params(&self, g: f32, sigma_t: f32, density: f32, enable: bool) {
         let val: [f32; 4] = [g, sigma_t, density, if enable { 1.0 } else { 0.0 }];
-        self.queue
-            .write_buffer(&self.medium_params, 0, bytemuck::cast_slice(&val));
+        self.queue.write_slice(&self.medium_params, &val);
     }
 
     pub fn set_environment_params(
         &self,
         environment: &crate::path_tracing::reference_scene::ReferenceEnvironmentRaw,
     ) {
-        self.queue
-            .write_buffer(&self.environment_params, 0, bytemuck::bytes_of(environment));
+        self.queue.write_value(&self.environment_params, environment);
     }
 
     pub fn set_hair_segments_buffer(&mut self, buffer: TrackedBuffer) {
@@ -150,8 +108,7 @@ impl WavefrontScheduler {
             0,
             u32::from(self.restir_enabled),
         ];
-        self.queue
-            .write_buffer(&self.restir_settings, 0, bytemuck::cast_slice(&val));
+        self.queue.write_slice(&self.restir_settings, &val);
     }
 
     pub fn set_qmc_mode(&self, mode: u32) {
@@ -172,12 +129,10 @@ impl WavefrontScheduler {
             .write_buffer(&self.restir_settings, 8, bytemuck::cast_slice(&[limit]));
     }
 
-    pub fn set_instances_buffer(&mut self, buffer: TrackedBuffer) {
-        self.instances_buffer = buffer;
-    }
+    field_setters! {
+        pub fn set_instances_buffer(&mut self, buffer: TrackedBuffer) => instances_buffer;
 
-    pub fn set_blas_descs_buffer(&mut self, buffer: TrackedBuffer) {
-        self.blas_descs = buffer;
+        pub fn set_blas_descs_buffer(&mut self, buffer: TrackedBuffer) => blas_descs;
     }
 
     /// Whether the ReSTIR scene-spatial bind group has been initialized

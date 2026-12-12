@@ -2,19 +2,21 @@
 // P0.2/M3: Separable Gaussian blur pass for VSM/EVSM/MSM moment maps
 // Applies two-pass blur (horizontal then vertical) to smooth moment statistics
 
-use crate::core::error::{RenderError, RenderResult};
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
+use crate::core::{error::{OrError as _, RenderError, RenderResult}, gpu_types::DeviceSetup as _};
+use super::moment_pass::{
+    dispatch_moments, moment_array_view, moment_bind_group, moment_bind_group_layout,
 };
+#[cfg(test)]
+use crate::core::resource_tracker::tracked_create_texture;
+use crate::core::resource_tracker::{tracked_empty_uniform_buffer, TrackedBuffer, TrackedTexture};
 use bytemuck::{Pod, Zeroable};
 use wgpu::{
-    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingResource, BindingType, BufferBindingType, BufferDescriptor,
-    BufferUsages, ComputePipeline, ComputePipelineDescriptor, Device, Extent3d,
-    PipelineLayoutDescriptor, Queue, ShaderStages, StorageTextureAccess, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
-    TextureViewDescriptor, TextureViewDimension,
+    BindGroup, BindGroupLayout, ComputePipeline, Device,
+    Queue, TextureDimension, TextureFormat,
+    TextureUsages, TextureView,
 };
+#[cfg(test)]
+use wgpu::Extent3d;
 
 pub const DEFAULT_MOMENT_BLUR_RADIUS: u32 = 3;
 pub const MAX_MOMENT_BLUR_RADIUS: u32 = 4;
@@ -51,94 +53,44 @@ pub struct ShadowBlurPass {
 impl ShadowBlurPass {
     /// Create a new shadow blur pass
     pub fn new(device: &Device) -> RenderResult<Self> {
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "shadow_blur_shader",
-            include_str!("../shaders/shadow_blur.wgsl"),
+        use crate::core::gpu_types::layout;
+        let shader = device.registered_shader(
+            "shadow_blur_shader", include_str!("../shaders/shadow_blur.wgsl"),
         );
 
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("shadow_blur_bind_group_layout"),
-            entries: &[
-                // Input texture (binding 0)
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: false },
-                        view_dimension: TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Output texture (binding 1)
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::StorageTexture {
-                        access: StorageTextureAccess::WriteOnly,
-                        format: TextureFormat::Rgba16Float,
-                        view_dimension: TextureViewDimension::D2Array,
-                    },
-                    count: None,
-                },
-                // Parameters uniform (binding 2)
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("shadow_blur_pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
+        let bind_group_layout = moment_bind_group_layout(
             device,
-            &ComputePipelineDescriptor {
-                label: Some("shadow_blur_pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: "cs_blur",
-            },
+            "shadow_blur_bind_group_layout",
+            layout::UNFILTERABLE_FLOAT,
+        );
+
+        let pipeline_layout = device.layout_for("shadow_blur_pipeline_layout", &bind_group_layout);
+
+        let pipeline = device.compute_entry(
+            "shadow_blur_pipeline",
+            &pipeline_layout,
+            &shader,
+            "cs_blur",
         );
 
         let create_params_buffer = |label| {
-            tracked_create_buffer(
-                device,
-                &BufferDescriptor {
-                    label: Some(label),
-                    size: std::mem::size_of::<BlurParams>() as u64,
-                    usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )
+            tracked_empty_uniform_buffer::<BlurParams>(device, label)
         };
         let params_buffers = [
             create_params_buffer("shadow_blur_horizontal_params")?,
             create_params_buffer("shadow_blur_vertical_params")?,
         ];
 
-        Ok(Self {
-            pipeline,
-            bind_group_layout,
-            params_buffers,
-            intermediate_texture: None,
-            intermediate_view: None,
-            moment_view: None,
-            bind_groups: None,
-            current_atlas_id: None,
-            current_size: 0,
-            current_cascades: 0,
+        Ok(record_fields! { Self;
+            (fields
+                pipeline,
+                bind_group_layout,
+                params_buffers,
+            )
+            (value None;
+                intermediate_texture, intermediate_view, moment_view, bind_groups, current_atlas_id,
+            )
+            (value 0; current_size, current_cascades)
         })
     }
 
@@ -149,38 +101,15 @@ impl ShadowBlurPass {
         size: u32,
         cascades: u32,
     ) -> RenderResult<()> {
-        if self.current_size == size && self.current_cascades == cascades {
-            return Ok(());
-        }
+        return_if!(self.current_size == size && self.current_cascades == cascades => Ok(()));
 
-        let texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("shadow_blur_intermediate"),
-                size: Extent3d {
-                    width: size,
-                    height: size,
-                    depth_or_array_layers: cascades,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba16Float,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
-                view_formats: &[],
-            },
+        let texture = device.tracked_sampled_storage(
+            "shadow_blur_intermediate",
+            (crate::core::texture_layout::extent_3d(size, size, cascades), TextureDimension::D2),
+            TextureFormat::Rgba16Float,
         )?;
 
-        let view = texture.create_view(&TextureViewDescriptor {
-            label: Some("shadow_blur_intermediate_view"),
-            format: Some(TextureFormat::Rgba16Float),
-            dimension: Some(TextureViewDimension::D2Array),
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(cascades),
-        });
+        let view = moment_array_view(&texture, "shadow_blur_intermediate_view", cascades);
 
         // Bind groups retain both the old intermediate and moment views.
         // Release every dependent handle before dropping the tracked owner.
@@ -208,97 +137,79 @@ impl ShadowBlurPass {
         technique: crate::lighting::types::ShadowTechnique,
         evsm_positive_exp: f32,
     ) -> RenderResult<()> {
-        if moment_texture.format() != TextureFormat::Rgba16Float {
-            return Err(RenderError::render(
+        reject_if! {
+            via RenderError::render;
+            moment_texture.format() != TextureFormat::Rgba16Float =>
                 "moment blur requires an Rgba16Float atlas",
-            ));
-        }
-        if moment_texture.dimension() != TextureDimension::D2 {
-            return Err(RenderError::render(
+            moment_texture.dimension() != TextureDimension::D2 =>
                 "moment blur requires a D2 texture or D2 array atlas",
-            ));
-        }
-        if moment_texture.sample_count() != 1 {
-            return Err(RenderError::render(
-                "moment blur requires a single-sampled atlas",
-            ));
+            moment_texture.sample_count() != 1 => "moment blur requires a single-sampled atlas",
         }
         let required_usage = TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING;
-        if !moment_texture.usage().contains(required_usage) {
-            return Err(RenderError::render(
+        reject_if! {
+            !moment_texture.usage().contains(required_usage) => RenderError::render(
                 "moment blur atlas requires TEXTURE_BINDING and STORAGE_BINDING usage",
-            ));
-        }
-        if shadow_map_size == 0 || cascade_count == 0 {
-            return Err(RenderError::render(
+            ),
+            shadow_map_size == 0 || cascade_count == 0 => RenderError::render(
                 "moment blur dimensions and cascade count must be nonzero",
-            ));
-        }
-        if cascade_count > 4 {
-            return Err(RenderError::render(
+            ),
+            cascade_count > 4 => RenderError::render(
                 "moment blur supports at most four cascades",
-            ));
-        }
-        if kernel_radius > MAX_MOMENT_BLUR_RADIUS {
-            return Err(RenderError::render(format!(
+            ),
+            kernel_radius > MAX_MOMENT_BLUR_RADIUS => RenderError::render(format!(
                 "moment blur radius {kernel_radius} exceeds maximum {MAX_MOMENT_BLUR_RADIUS}"
-            )));
-        }
-        if technique == crate::lighting::types::ShadowTechnique::EVSM
-            && (!evsm_positive_exp.is_finite() || evsm_positive_exp <= 0.0)
-        {
-            return Err(RenderError::render(
-                "EVSM moment blur exponent must be finite and greater than zero",
-            ));
-        }
-        if moment_texture.width() != shadow_map_size
-            || moment_texture.height() != shadow_map_size
-            || moment_texture.depth_or_array_layers() != cascade_count
-        {
-            return Err(RenderError::render(format!(
-                "moment blur atlas mismatch: texture={}x{}x{}, requested={}x{}x{}",
-                moment_texture.width(),
-                moment_texture.height(),
-                moment_texture.depth_or_array_layers(),
-                shadow_map_size,
-                shadow_map_size,
-                cascade_count
-            )));
+            )),
+            technique == crate::lighting::types::ShadowTechnique::EVSM
+                && (!evsm_positive_exp.is_finite() || evsm_positive_exp <= 0.0) =>
+                RenderError::render(
+                    "EVSM moment blur exponent must be finite and greater than zero",
+                ),
+            moment_texture.width() != shadow_map_size
+                || moment_texture.height() != shadow_map_size
+                || moment_texture.depth_or_array_layers() != cascade_count =>
+                RenderError::render(format!(
+                    "moment blur atlas mismatch: texture={}x{}x{}, requested={}x{}x{}",
+                    moment_texture.width(),
+                    moment_texture.height(),
+                    moment_texture.depth_or_array_layers(),
+                    shadow_map_size,
+                    shadow_map_size,
+                    cascade_count
+                )),
         }
         let evsm_positive_exp = super::clamp_evsm_exponent(evsm_positive_exp);
 
         self.ensure_intermediate_texture(device, shadow_map_size, cascade_count)?;
         self.ensure_bind_groups(device, moment_texture)?;
 
-        // Pass 1: Horizontal blur (moment -> intermediate)
-        self.execute_pass(
-            queue,
-            encoder,
-            [1.0, 0.0], // Horizontal
-            &self.params_buffers[0],
-            0,
-            kernel_radius,
-            technique,
-            evsm_positive_exp,
-            cascade_count,
-            shadow_map_size,
-            "shadow_blur_horizontal",
-        );
-
-        // Pass 2: Vertical blur (intermediate -> moment)
-        self.execute_pass(
-            queue,
-            encoder,
-            [0.0, 1.0], // Vertical
-            &self.params_buffers[1],
-            1,
-            kernel_radius,
-            technique,
-            evsm_positive_exp,
-            cascade_count,
-            shadow_map_size,
-            "shadow_blur_vertical",
-        );
+        let groups = self.bind_groups.as_ref().expect("bind groups prepared");
+        for (index, (label, direction)) in [
+            ("shadow_blur_horizontal", [1.0, 0.0]),
+            ("shadow_blur_vertical", [0.0, 1.0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let params = BlurParams {
+                direction,
+                kernel_radius,
+                cascade_count,
+                texture_size: shadow_map_size,
+                technique: technique.as_u32(),
+                evsm_positive_exp,
+                evsm_depth_sigma: 0.01,
+                _padding: [0; 4],
+            };
+            queue.write_buffer(&self.params_buffers[index], 0, bytemuck::bytes_of(&params));
+            dispatch_moments(
+                encoder,
+                label,
+                &self.pipeline,
+                &groups[index],
+                shadow_map_size,
+                cascade_count,
+            );
+        }
 
         Ok(())
     }
@@ -309,97 +220,33 @@ impl ShadowBlurPass {
         moment_texture: &TrackedTexture,
     ) -> RenderResult<()> {
         let atlas_id = moment_texture.ledger_id();
-        if self.current_atlas_id == Some(atlas_id) && self.bind_groups.is_some() {
-            return Ok(());
-        }
+        return_if!(self.current_atlas_id == Some(atlas_id) && self.bind_groups.is_some() => Ok(()));
 
-        let moment_view = moment_texture.create_view(&TextureViewDescriptor {
-            label: Some("shadow_blur_moment_view"),
-            format: Some(TextureFormat::Rgba16Float),
-            dimension: Some(TextureViewDimension::D2Array),
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(self.current_cascades),
-        });
-        let intermediate_view = self
-            .intermediate_view
-            .as_ref()
-            .ok_or_else(|| RenderError::render("moment blur intermediate is unavailable"))?;
-        let make_bind_group = |label, input: &TextureView, output: &TextureView, index: usize| {
-            device.create_bind_group(&BindGroupDescriptor {
-                label: Some(label),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::TextureView(input),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::TextureView(output),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: self.params_buffers[index].as_entire_binding(),
-                    },
-                ],
-            })
+        let moment_view = moment_array_view(
+            moment_texture,
+            "shadow_blur_moment_view",
+            self.current_cascades,
+        );
+        let intermediate_view = self.intermediate_view.as_ref()
+            .or_render_error("moment blur intermediate is unavailable")?;
+        repeat_calls! { bind [function moment_bind_group; before (device, &self.bind_group_layout)];
+            horizontal => (
+                "shadow_blur_horizontal",
+                &moment_view,
+                intermediate_view,
+                &self.params_buffers[0],
+            ),
+            vertical => (
+                "shadow_blur_vertical",
+                intermediate_view,
+                &moment_view,
+                &self.params_buffers[1],
+            ),
         };
-        let horizontal =
-            make_bind_group("shadow_blur_horizontal", &moment_view, intermediate_view, 0);
-        let vertical = make_bind_group("shadow_blur_vertical", intermediate_view, &moment_view, 1);
         self.moment_view = Some(moment_view);
         self.bind_groups = Some([horizontal, vertical]);
         self.current_atlas_id = Some(atlas_id);
         Ok(())
-    }
-
-    fn execute_pass(
-        &self,
-        queue: &Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        direction: [f32; 2],
-        params_buffer: &TrackedBuffer,
-        bind_group_index: usize,
-        kernel_radius: u32,
-        technique: crate::lighting::types::ShadowTechnique,
-        evsm_positive_exp: f32,
-        cascade_count: u32,
-        texture_size: u32,
-        label: &str,
-    ) {
-        // Update parameters
-        let params = BlurParams {
-            direction,
-            kernel_radius,
-            cascade_count,
-            texture_size,
-            technique: technique.as_u32(),
-            evsm_positive_exp,
-            evsm_depth_sigma: 0.01,
-            _padding: [0; 4],
-        };
-        queue.write_buffer(params_buffer, 0, bytemuck::cast_slice(&[params]));
-
-        // Dispatch compute shader
-        let workgroup_size = 8;
-        let dispatch_x = (texture_size + workgroup_size - 1) / workgroup_size;
-        let dispatch_y = (texture_size + workgroup_size - 1) / workgroup_size;
-
-        let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(label),
-            timestamp_writes: None,
-        });
-
-        compute_pass.set_pipeline(&self.pipeline);
-        compute_pass.set_bind_group(
-            0,
-            &self.bind_groups.as_ref().expect("bind groups prepared")[bind_group_index],
-            &[],
-        );
-        compute_pass.dispatch_workgroups(dispatch_x, dispatch_y, cascade_count);
     }
 }
 
@@ -410,23 +257,20 @@ mod tests {
     fn test_moment_texture(device: &Device, size: u32, cascades: u32) -> TrackedTexture {
         tracked_create_texture(
             device,
-            &TextureDescriptor {
-                label: Some("shadow_blur_test_moments"),
-                size: Extent3d {
+            &crate::core::gpu_types::single_level_texture_descriptor(
+                "shadow_blur_test_moments",
+                Extent3d {
                     width: size,
                     height: size,
                     depth_or_array_layers: cascades,
                 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba16Float,
-                usage: TextureUsages::TEXTURE_BINDING
+                TextureDimension::D2,
+                TextureFormat::Rgba16Float,
+                TextureUsages::TEXTURE_BINDING
                     | TextureUsages::STORAGE_BINDING
                     | TextureUsages::COPY_DST
                     | TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
+            ),
         )
         .expect("moment texture")
     }
@@ -440,7 +284,7 @@ mod tests {
     ) -> TrackedTexture {
         tracked_create_texture(
             device,
-            &TextureDescriptor {
+            &wgpu::TextureDescriptor {
                 label: Some("shadow_blur_invalid_moments"),
                 size: Extent3d {
                     width: 4,
@@ -562,9 +406,7 @@ mod tests {
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             panic!("blur pipeline raised a GPU validation error: {error}");
         }
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("shadow_blur_test"),
-        });
+        let mut encoder = crate::core::gpu_types::labeled_encoder(device, "shadow_blur_test");
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         blur.execute(
             device,
@@ -626,9 +468,8 @@ mod tests {
         let mut blur = ShadowBlurPass::new(device).expect("blur pass");
 
         for (cascades, size, radius) in [(0, 9, 2), (1, 0, 2), (5, 9, 2), (1, 9, 5)] {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("shadow_blur_invalid"),
-            });
+            let mut encoder =
+                crate::core::gpu_types::labeled_encoder(device, "shadow_blur_invalid");
             assert!(
                 blur.execute(
                     device,
@@ -646,9 +487,7 @@ mod tests {
             );
         }
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("shadow_blur_mismatch"),
-        });
+        let mut encoder = crate::core::gpu_types::labeled_encoder(device, "shadow_blur_mismatch");
         assert!(blur
             .execute(
                 device,
@@ -708,9 +547,8 @@ mod tests {
         ];
 
         for texture in &cases {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("shadow_blur_invalid_contract"),
-            });
+            let mut encoder =
+                crate::core::gpu_types::labeled_encoder(device, "shadow_blur_invalid_contract");
             assert!(blur
                 .execute(
                     device,
@@ -742,9 +580,10 @@ mod tests {
         let mut blur = ShadowBlurPass::new(device).expect("blur pass");
 
         for exponent in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("shadow_blur_invalid_evsm_exponent"),
-            });
+            let mut encoder = crate::core::gpu_types::labeled_encoder(
+                device,
+                "shadow_blur_invalid_evsm_exponent",
+            );
             assert!(
                 blur.execute(
                     device,
@@ -779,9 +618,8 @@ mod tests {
         let mut blur = ShadowBlurPass::new(device).expect("blur pass");
 
         let execute = |blur: &mut ShadowBlurPass, texture: &TrackedTexture| {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("shadow_blur_identity"),
-            });
+            let mut encoder =
+                crate::core::gpu_types::labeled_encoder(device, "shadow_blur_identity");
             blur.execute(
                 device,
                 queue,

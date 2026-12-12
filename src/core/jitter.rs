@@ -102,11 +102,7 @@ pub struct JitterState {
     pub offset: (f32, f32),
 }
 
-impl Default for JitterState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(JitterState => new());
 
 impl JitterState {
     /// Create a new jitter state with default settings.
@@ -135,9 +131,7 @@ impl JitterState {
 
     /// Advance to the next frame and compute new jitter offset.
     pub fn advance(&mut self) {
-        if self.enabled {
-            self.index = (self.index + 1) % self.sequence_length;
-        }
+        apply_if!(self.enabled => self.index = (self.index + 1) % self.sequence_length);
         self.refresh_offset();
     }
 

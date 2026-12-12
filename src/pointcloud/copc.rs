@@ -1,14 +1,13 @@
 //! COPC (Cloud Optimized Point Cloud) format support
 
-use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use crate::util::{bytes_at, get_u16, get_u32, get_u64};
+use std::{collections::HashMap, io::{Read, Seek, SeekFrom}, path::Path};
 
 use glam::DVec3;
 
 use super::copc_decode::decode_chunk;
 use super::error::{PointCloudError, PointCloudResult};
-use super::octree::{OctreeBounds, OctreeKey, OctreeNode};
+use super::octree::{child_nodes, OctreeBounds, OctreeKey, OctreeNode};
 
 /// COPC file header info
 #[derive(Debug, Clone)]
@@ -79,18 +78,8 @@ impl CopcDataset {
         let vlr_result = read_all_vlrs(&mut file, &header)?;
 
         let info = vlr_result.copc_info;
-        let root_bounds = OctreeBounds::new(
-            DVec3::new(
-                info.center[0] - info.halfsize,
-                info.center[1] - info.halfsize,
-                info.center[2] - info.halfsize,
-            ),
-            DVec3::new(
-                info.center[0] + info.halfsize,
-                info.center[1] + info.halfsize,
-                info.center[2] + info.halfsize,
-            ),
-        );
+        let center = DVec3::from_array(info.center);
+        let root_bounds = OctreeBounds::new(center - info.halfsize, center + info.halfsize);
 
         let mut dataset = Self {
             path,
@@ -110,56 +99,28 @@ impl CopcDataset {
         self.laz_vlr_data.is_some()
     }
 
-    fn load_root_hierarchy(&mut self) -> PointCloudResult<()> {
+    fn read_block(&self, offset: u64, size: usize) -> PointCloudResult<Vec<u8>> {
         let mut file = std::fs::File::open(&self.path)?;
-        file.seek(SeekFrom::Start(self.info.root_hier_offset))?;
-
-        let mut buf = vec![0u8; self.info.root_hier_size as usize];
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; size];
         file.read_exact(&mut buf)?;
-
-        self.parse_hierarchy_page(&buf)?;
-        Ok(())
+        Ok(buf)
     }
 
-    fn parse_hierarchy_page(&mut self, data: &[u8]) -> PointCloudResult<()> {
-        let entry_size = 32;
-        let count = data.len() / entry_size;
-
-        for i in 0..count {
-            let off = i * entry_size;
-            let d = i32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
-            let x =
-                i32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]);
-            let y =
-                i32::from_le_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]]);
-            let z = i32::from_le_bytes([
-                data[off + 12],
-                data[off + 13],
-                data[off + 14],
-                data[off + 15],
-            ]);
-            let file_offset = u64::from_le_bytes([
-                data[off + 16],
-                data[off + 17],
-                data[off + 18],
-                data[off + 19],
-                data[off + 20],
-                data[off + 21],
-                data[off + 22],
-                data[off + 23],
-            ]);
-            let byte_size = i32::from_le_bytes([
-                data[off + 24],
-                data[off + 25],
-                data[off + 26],
-                data[off + 27],
-            ]);
-            let point_count = i32::from_le_bytes([
-                data[off + 28],
-                data[off + 29],
-                data[off + 30],
-                data[off + 31],
-            ]);
+    fn load_root_hierarchy(&mut self) -> PointCloudResult<()> {
+        let data = self.read_block(
+            self.info.root_hier_offset,
+            self.info.root_hier_size as usize,
+        )?;
+        for entry in data.chunks_exact(32) {
+            let integer = |at: usize| i32::from_le_bytes(bytes_at(entry, at));
+            let d = integer(0);
+            let x = integer(4);
+            let y = integer(8);
+            let z = integer(12);
+            let file_offset = get_u64(entry, 16);
+            let byte_size = integer(24);
+            let point_count = integer(28);
 
             if d >= 0 && point_count > 0 {
                 let key = OctreeKey::new(d as u32, x as u32, y as u32, z as u32);
@@ -186,52 +147,21 @@ impl CopcDataset {
 
     /// Get child nodes for a key
     pub fn children(&self, key: &OctreeKey) -> Vec<OctreeNode> {
-        let mut children = Vec::new();
-        for octant in 0..8 {
-            let child_key = key.child(octant);
-            if let Some(entry) = self.hierarchy.get(&child_key) {
-                let bounds = self.bounds_for_key(&child_key);
-                let mut node = OctreeNode::new(child_key, bounds, entry.point_count as u64);
-                for o in 0..8 {
-                    let grandchild = node.key.child(o);
-                    if self.hierarchy.contains_key(&grandchild) {
-                        node.children.push(grandchild);
-                    }
-                }
-                children.push(node);
-            }
-        }
-        children
+        child_nodes(key, self.root_bounds, &self.hierarchy, |entry| {
+            u64::from(entry.point_count)
+        })
     }
 
     /// Every octree node that holds points, with its cell bounds. Unlike a
     /// `children` walk this also reaches nodes whose ancestors are empty.
     pub fn nodes(&self) -> Vec<OctreeNode> {
-        self.hierarchy
-            .iter()
-            .map(|(key, entry)| {
-                OctreeNode::new(
-                    key.clone(),
-                    self.bounds_for_key(key),
-                    entry.point_count as u64,
-                )
-            })
-            .collect()
-    }
-
-    fn bounds_for_key(&self, key: &OctreeKey) -> OctreeBounds {
-        let mut bounds = self.root_bounds;
-        let mut current = OctreeKey::root();
-
-        for d in 0..key.depth {
-            let shift = key.depth - d - 1;
-            let octant = (((key.x >> shift) & 1)
-                | (((key.y >> shift) & 1) << 1)
-                | (((key.z >> shift) & 1) << 2)) as u8;
-            bounds = bounds.child_bounds(octant);
-            current = current.child(octant);
-        }
-        bounds
+        crate::util::map_collect(self.hierarchy.iter(), |(key, entry)| {
+            OctreeNode::new(
+                key.clone(),
+                self.root_bounds.for_key(key),
+                entry.point_count as u64,
+            )
+        })
     }
 
     /// Read points for a node
@@ -241,12 +171,7 @@ impl CopcDataset {
             .get(key)
             .ok_or_else(|| PointCloudError::InvalidCopc("Node not in hierarchy".into()))?;
 
-        let mut file = std::fs::File::open(&self.path)?;
-        file.seek(SeekFrom::Start(entry.offset))?;
-
-        let mut chunk_data = vec![0u8; entry.byte_size as usize];
-        file.read_exact(&mut chunk_data)?;
-
+        let chunk_data = self.read_block(entry.offset, entry.byte_size as usize)?;
         decode_chunk(
             &chunk_data,
             entry.point_count,
@@ -261,13 +186,11 @@ impl CopcDataset {
     pub fn total_points(&self) -> u64 {
         self.header.point_count
     }
-    pub fn bounds(&self) -> OctreeBounds {
-        self.root_bounds
-    }
+    field_getters! {
+        pub fn bounds(&self) -> OctreeBounds = root_bounds;
 
-    /// Parsed LAS 1.4 public header of the file.
-    pub fn header(&self) -> &CopcHeader {
-        &self.header
+        /// Parsed LAS 1.4 public header of the file.
+        pub fn header(&self) -> &CopcHeader = &header;
     }
 }
 
@@ -275,46 +198,30 @@ impl CopcDataset {
 // Header & VLR reading
 // ---------------------------------------------------------------------------
 
+fn f64_at(data: &[u8], at: usize) -> f64 {
+    f64::from_le_bytes(bytes_at(data, at))
+}
+
+fn triple_at(data: &[u8], at: usize) -> [f64; 3] {
+    [at, at + 8, at + 16].map(|i| f64_at(data, i))
+}
+
 fn read_las_header<R: Read + Seek>(reader: &mut R) -> PointCloudResult<CopcHeader> {
     let mut buf = [0u8; 375];
     reader.read_exact(&mut buf)?;
 
-    if &buf[0..4] != b"LASF" {
-        return Err(PointCloudError::InvalidCopc("Not a LAS file".into()));
-    }
-
-    let num_vlrs = u32::from_le_bytes([buf[100], buf[101], buf[102], buf[103]]);
-    let point_format = buf[104];
-    let point_record_length = u16::from_le_bytes([buf[105], buf[106]]);
-    let point_count = u64::from_le_bytes([
-        buf[247], buf[248], buf[249], buf[250], buf[251], buf[252], buf[253], buf[254],
-    ]);
-
-    let scale = [
-        f64::from_le_bytes(buf[131..139].try_into().unwrap()),
-        f64::from_le_bytes(buf[139..147].try_into().unwrap()),
-        f64::from_le_bytes(buf[147..155].try_into().unwrap()),
-    ];
-    let offset = [
-        f64::from_le_bytes(buf[155..163].try_into().unwrap()),
-        f64::from_le_bytes(buf[163..171].try_into().unwrap()),
-        f64::from_le_bytes(buf[171..179].try_into().unwrap()),
-    ];
-    // LAS 1.4 public header: max X @179, min X @187, max Y @195, min Y @203,
-    // max Z @211, min Z @219.
-    let f = |at: usize| f64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
-    let max_bounds = [f(179), f(195), f(211)];
-    let min_bounds = [f(187), f(203), f(219)];
+    reject_if!(&buf[0..4] != b"LASF" => PointCloudError::InvalidCopc("Not a LAS file".into()));
 
     Ok(CopcHeader {
-        point_count,
-        point_format,
-        point_record_length,
-        scale,
-        offset,
-        min_bounds,
-        max_bounds,
-        num_vlrs,
+        num_vlrs: get_u32(&buf, 100),
+        point_format: buf[104],
+        point_record_length: get_u16(&buf, 105),
+        point_count: get_u64(&buf, 247),
+        scale: triple_at(&buf, 131),
+        offset: triple_at(&buf, 155),
+        // LAS 1.4 interleaves each axis's maximum and minimum.
+        max_bounds: [179, 195, 211].map(|at| f64_at(&buf, at)),
+        min_bounds: [187, 203, 219].map(|at| f64_at(&buf, at)),
     })
 }
 
@@ -335,8 +242,8 @@ fn read_all_vlrs<R: Read + Seek>(
         let user_id = std::str::from_utf8(&vlr_header[2..18])
             .unwrap_or("")
             .trim_end_matches('\0');
-        let record_id = u16::from_le_bytes([vlr_header[18], vlr_header[19]]);
-        let content_size = u16::from_le_bytes([vlr_header[20], vlr_header[21]]) as usize;
+        let record_id = get_u16(&vlr_header, 18);
+        let content_size = get_u16(&vlr_header, 20) as usize;
 
         let mut content = vec![0u8; content_size];
         reader.read_exact(&mut content)?;
@@ -358,24 +265,16 @@ fn read_all_vlrs<R: Read + Seek>(
 }
 
 fn parse_copc_info(content: &[u8]) -> PointCloudResult<CopcInfo> {
-    if content.len() < 72 {
-        return Err(PointCloudError::InvalidCopc(format!(
-            "COPC VLR too short: {} bytes (need 72)",
-            content.len(),
-        )));
-    }
+    reject_if!(content.len() < 72 =>
+        PointCloudError::InvalidCopc(format!("COPC VLR too short: {} bytes (need 72)", content.len(),)));
     Ok(CopcInfo {
-        center: [
-            f64::from_le_bytes(content[0..8].try_into().unwrap()),
-            f64::from_le_bytes(content[8..16].try_into().unwrap()),
-            f64::from_le_bytes(content[16..24].try_into().unwrap()),
-        ],
-        halfsize: f64::from_le_bytes(content[24..32].try_into().unwrap()),
-        spacing: f64::from_le_bytes(content[32..40].try_into().unwrap()),
-        root_hier_offset: u64::from_le_bytes(content[40..48].try_into().unwrap()),
-        root_hier_size: u64::from_le_bytes(content[48..56].try_into().unwrap()),
-        gpstime_minimum: f64::from_le_bytes(content[56..64].try_into().unwrap()),
-        gpstime_maximum: f64::from_le_bytes(content[64..72].try_into().unwrap()),
+        center: triple_at(content, 0),
+        halfsize: f64_at(content, 24),
+        spacing: f64_at(content, 32),
+        root_hier_offset: get_u64(content, 40),
+        root_hier_size: get_u64(content, 48),
+        gpstime_minimum: f64_at(content, 56),
+        gpstime_maximum: f64_at(content, 64),
     })
 }
 

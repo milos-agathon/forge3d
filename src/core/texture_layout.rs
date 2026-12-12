@@ -9,6 +9,27 @@ use wgpu::{
     Extent3d, ImageDataLayout, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
 };
 
+/// Image rows beginning at buffer offset zero, with the caller's row pitch.
+pub(crate) fn image_data_layout(bytes_per_row: u32, rows_per_image: u32) -> ImageDataLayout {
+    ImageDataLayout {
+        offset: 0,
+        bytes_per_row: Some(bytes_per_row),
+        rows_per_image: Some(rows_per_image),
+    }
+}
+
+pub(crate) const fn extent_2d(width: u32, height: u32) -> Extent3d {
+    extent_3d(width, height, 1)
+}
+
+pub(crate) const fn extent_3d(width: u32, height: u32, depth_or_array_layers: u32) -> Extent3d {
+    Extent3d {
+        width,
+        height,
+        depth_or_array_layers,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FormatLayout {
     pub block_width: u32,
@@ -96,11 +117,7 @@ pub(crate) fn resident_descriptor_size(desc: &TextureDescriptor<'_>) -> u64 {
 }
 
 pub(crate) fn resident_2d_size(width: u32, height: u32, format: TextureFormat) -> u64 {
-    FormatLayout::new(format).resident_level_size(Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
-    })
+    FormatLayout::new(format).resident_level_size(extent_2d(width, height))
 }
 
 /// Compatibility calculation for callers supplying their own square blocks.
@@ -131,6 +148,52 @@ pub(crate) fn record_2d_size(
         u64::from(bytes_per_pixel),
         if is_compressed { block_size } else { 1 },
     )
+}
+
+/// Copy the payload of each tight source row, leaving destination padding untouched.
+pub(crate) fn copy_texel_rows(
+    dst: &mut [u8],
+    src: &[u8],
+    row_bytes: usize,
+    pitch: usize,
+    rows: usize,
+) {
+    for row in 0..rows {
+        let from = row * row_bytes;
+        let to = row * pitch;
+        dst[to..to + row_bytes].copy_from_slice(&src[from..from + row_bytes]);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stage_image_rows(src: &[u8], row_bytes: u32, pitch: u32, height: u32) -> Vec<u8> {
+    let mut staged = vec![0; (pitch * height) as usize];
+    copy_texel_rows(
+        &mut staged,
+        src,
+        row_bytes as usize,
+        pitch as usize,
+        height as usize,
+    );
+    staged
+}
+
+#[cfg(all(feature = "extension-module", not(target_arch = "wasm32")))]
+pub(crate) fn pad_material_map_rows(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    pixel_bytes: usize,
+) -> (Vec<u8>, u32) {
+    let row_bytes = width as usize * pixel_bytes;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let pitch = ((row_bytes + align - 1) / align) * align;
+    if pitch == row_bytes {
+        return (pixels.to_vec(), row_bytes as u32);
+    }
+    let mut staged = vec![0; pitch * height as usize];
+    copy_texel_rows(&mut staged, pixels, row_bytes, pitch, height as usize);
+    (staged, pitch as u32)
 }
 
 pub(crate) fn align_copy_row(bytes_per_row: u32) -> Result<u32, &'static str> {
@@ -200,11 +263,7 @@ impl TransferLayout {
     }
 
     pub fn image_data_layout(self) -> ImageDataLayout {
-        ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(self.bytes_per_row),
-            rows_per_image: Some(self.rows_per_image),
-        }
+        image_data_layout(self.bytes_per_row, self.rows_per_image)
     }
 }
 

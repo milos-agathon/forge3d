@@ -1,7 +1,7 @@
+use crate::core::gpu_types::RenderPassExt as _;
 use glam::Mat4;
 
-use crate::viewer::viewer_types::FrameCamera;
-use crate::viewer::Viewer;
+use crate::viewer::{viewer_types::FrameCamera, Viewer};
 
 impl Viewer {
     pub(super) fn encode_snapshot_sky(
@@ -11,6 +11,7 @@ impl Viewer {
         height: u32,
         frame: FrameCamera,
     ) -> bool {
+        use crate::core::gpu_types::{descriptor, color_attachment};
         if let Err(error) = self.ensure_snapshot_sky_resources(width, height) {
             crate::core::degradation::record_degradation(
                 "allocation_fallback",
@@ -54,33 +55,22 @@ impl Viewer {
         );
 
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("viewer.sky.snapshot.compute"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.sky_pipeline);
-            pass.set_bind_group(0, &cache.compute_bind_group, &[]);
-            pass.set_bind_group(1, &cache.camera_bind_group, &[]);
+            let mut pass = encoder
+                .begin_compute_pass(&descriptor::compute_pass("viewer.sky.snapshot.compute"));
+            pass.set_pipeline(&self.sky_resources.sky_pipeline);
+            bind_groups!(pass; 0 => &cache.compute_bind_group, 1 => &cache.camera_bind_group);
             pass.dispatch_workgroups((width + 7) / 8, (height + 7) / 8, 1);
         }
         if self.sky_lighting.night_instance_count() > 0 {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("viewer.night.snapshot.overlay"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &cache.output_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.night_pipeline);
-            pass.set_bind_group(0, &self.night_bind_group, &[]);
-            pass.set_bind_group(1, &cache.camera_bind_group, &[]);
+            let mut pass = encoder.color_pass(
+                "viewer.night.snapshot.overlay",
+                &[Some(color_attachment(
+                    &cache.output_view,
+                    wgpu::LoadOp::Load,
+                ))],
+            );
+            pass.set_pipeline(&self.sky_resources.night_pipeline);
+            bind_groups!(pass; 0 => &self.sky_resources.night_bind_group, 1 => &cache.camera_bind_group);
             pass.draw(0..6, 0..self.sky_lighting.night_instance_count());
         }
         true
@@ -92,36 +82,21 @@ impl Viewer {
         target: &wgpu::TextureView,
         depth: Option<&wgpu::TextureView>,
     ) {
+        use crate::core::gpu_types::{color_attachment, depth_attachment};
         let cache = self
             .sky_snapshot_cache
             .as_ref()
             .expect("snapshot sky encoded before presentation");
-        let depth_attachment = depth.map(|view| wgpu::RenderPassDepthStencilAttachment {
-            view,
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            }),
-            stencil_ops: None,
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("viewer.sky.snapshot.present"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: depth_attachment,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let depth_attachment = depth.map(|view| depth_attachment(view, wgpu::LoadOp::Load));
+        let mut pass = encoder.render_pass(
+            "viewer.sky.snapshot.present",
+            &[Some(color_attachment(target, wgpu::LoadOp::Load))],
+            depth_attachment,
+        );
         pass.set_pipeline(if depth.is_some() {
-            &self.sky_present_depth_pipeline
+            &self.sky_resources.sky_present_depth_pipeline
         } else {
-            &self.sky_present_flat_pipeline
+            &self.sky_resources.sky_present_flat_pipeline
         });
         pass.set_bind_group(0, &cache.present_bind_group, &[]);
         pass.draw(0..3, 0..1);

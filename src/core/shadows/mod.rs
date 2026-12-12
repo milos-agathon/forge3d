@@ -5,6 +5,7 @@
  * using cascaded shadow maps with percentage-closer filtering for soft edges.
  */
 
+use crate::core::gpu_types::texture_usage;
 pub mod frustum;
 pub mod resources;
 pub mod types;
@@ -13,7 +14,7 @@ use bytemuck::Zeroable;
 use glam::{Mat4, Vec3};
 
 use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedBuffer, TrackedTexture};
+use crate::core::resource_tracker::{tracked_single_level_texture, TrackedBuffer, TrackedTexture};
 
 pub use frustum::CameraFrustum;
 pub use resources::{
@@ -51,23 +52,14 @@ impl CsmShadowMap {
     pub fn new(device: &wgpu::Device, config: CsmConfig) -> RenderResult<Self> {
         let cascade_count = config.cascade_count as usize;
 
-        let shadow_maps = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("CSM Shadow Maps"),
-                size: wgpu::Extent3d {
-                    width: config.shadow_map_size,
-                    height: config.shadow_map_size,
-                    depth_or_array_layers: config.cascade_count,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
+        let shadow_maps = tracked_single_level_texture(
+            device, "CSM Shadow Maps",
+            wgpu::Extent3d {
+                width: config.shadow_map_size,
+                height: config.shadow_map_size,
+                depth_or_array_layers: config.cascade_count,
             },
+            wgpu::TextureDimension::D2, wgpu::TextureFormat::Depth32Float, texture_usage::SAMPLED_TARGET,
         )?;
 
         let shadow_depth_views = create_cascade_depth_views(&shadow_maps, &config);
@@ -131,24 +123,18 @@ impl CsmShadowMap {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
     }
 
-    /// Get read-only access to the current shadow cascades
-    pub fn cascades(&self) -> &[FogShadowCascade] {
-        &self.cascades
-    }
+    field_getters! {
+        /// Get read-only access to the current shadow cascades
+        pub fn cascades(&self) -> &[FogShadowCascade] = &cascades;
 
-    /// Get shadow map texture array view for binding
-    pub fn shadow_array_view(&self) -> &wgpu::TextureView {
-        &self.shadow_array_view
-    }
+        /// Get shadow map texture array view for binding
+        pub fn shadow_array_view(&self) -> &wgpu::TextureView = &shadow_array_view;
 
-    /// Get shadow sampler for binding
-    pub fn shadow_sampler(&self) -> &wgpu::Sampler {
-        &self.shadow_sampler
-    }
+        /// Get shadow sampler for binding
+        pub fn shadow_sampler(&self) -> &wgpu::Sampler = &shadow_sampler;
 
-    /// Get uniform buffer for binding
-    pub fn uniform_buffer(&self) -> &wgpu::Buffer {
-        &self.uniform_buffer
+        /// Get uniform buffer for binding
+        pub fn uniform_buffer(&self) -> &wgpu::Buffer = &uniform_buffer;
     }
 
     /// Get depth view for specific cascade (for rendering)
@@ -204,11 +190,7 @@ fn calculate_split_distances(config: &CsmConfig, frustum: &CameraFrustum) -> Vec
 
 fn calculate_light_basis(light: &DirectionalLight) -> (Vec3, Vec3) {
     let light_dir = light.direction.normalize();
-    let light_up = if light_dir.dot(Vec3::Y).abs() > 0.99 {
-        Vec3::X
-    } else {
-        Vec3::Y
-    };
+    let light_up = select_value!(light_dir.dot(Vec3::Y).abs() > 0.99 => Vec3::X; otherwise Vec3::Y);
     let light_right = light_dir.cross(light_up).normalize();
     let light_up = light_right.cross(light_dir).normalize();
     (light_up, light_right)

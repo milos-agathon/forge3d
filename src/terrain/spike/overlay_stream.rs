@@ -1,3 +1,4 @@
+use crate::core::error::OrError as _;
 use super::*;
 
 #[pymethods]
@@ -17,55 +18,24 @@ impl TerrainSpike {
         far: Option<f32>,
         max_uploads: Option<usize>,
     ) -> PyResult<Vec<(u32, u32, u32)>> {
-        use glam::Vec3;
-        let tiling = self.tiling_system.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "Tiling system not enabled. Call enable_tiling() first.",
-            )
-        })?;
-        let mosaic = self.overlay_mosaic.as_mut().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "Overlay mosaic not enabled. Call enable_overlay_mosaic() first.",
-            )
-        })?;
-        let loader = self.async_overlay_loader.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "Async overlay loader not enabled. Call enable_async_overlay_loader() first.",
-            )
-        })?;
+        let tiling = require_tiling(self.tiling_system.as_ref())?;
+        let mosaic = self.overlay_mosaic.as_mut()
+            .or_runtime_error("Overlay mosaic not enabled. Call enable_overlay_mosaic() first.")?;
+        let loader = self.async_overlay_loader.as_ref().or_runtime_error(
+            "Async overlay loader not enabled. Call enable_async_overlay_loader() first.",
+        )?;
 
-        // Build frustum
-        let frustum = Frustum::new(
-            Vec3::new(camera_pos.0, camera_pos.1, camera_pos.2),
-            Vec3::new(camera_dir.0, camera_dir.1, camera_dir.2).normalize(),
-            fov_deg.unwrap_or(45.0).to_radians(),
-            aspect.unwrap_or(1.0),
-            near.unwrap_or(0.1),
-            far.unwrap_or(1000.0),
-        );
+        let frustum = camera_frustum(camera_pos, camera_dir, fov_deg, aspect, near, far);
 
-        // Visible tiles (priority-ordered: near-to-far)
-        let mut visible_ids = tiling.get_visible_tiles_at_lod(&frustum, lod);
-        visible_ids.sort_by(|a, b| {
-            let ba = QuadTreeNode::calculate_bounds(&tiling.root_bounds, *a, tiling.tile_size);
-            let bb = QuadTreeNode::calculate_bounds(&tiling.root_bounds, *b, tiling.tile_size);
-            let da = glam::Vec2::new(frustum.position.x, frustum.position.z).distance(ba.center());
-            let db = glam::Vec2::new(frustum.position.x, frustum.position.z).distance(bb.center());
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        // Cancel requests that are no longer visible
+        let visible_ids = ordered_visible_tiles(tiling, &frustum, lod);
+        // Cancel requests that are no longer visible.
         {
-            let prev: HashSet<TileId> = self.prev_visible_overlay.clone();
-            let curr: HashSet<TileId> = visible_ids.iter().copied().collect();
-            let to_cancel: Vec<TileId> = prev.difference(&curr).copied().collect();
-            if !to_cancel.is_empty() {
-                let _ = loader.cancel(&to_cancel);
-            }
+            let previous = self.prev_visible_overlay.clone();
+            cancel_stale_tiles(&previous, &visible_ids, |stale| loader.cancel(stale));
         }
 
         // Request loads for missing tiles and drain/upload under budget
-        let max_uploads = max_uploads.unwrap_or(8).max(0) as usize;
+        let max_uploads = max_uploads.unwrap_or(8);
         let mut uploaded = 0usize;
 
         for id in &visible_ids {
@@ -79,9 +49,7 @@ impl TerrainSpike {
         // Drain and upload
         let completed = loader.drain_completed(max_uploads);
         for td in completed {
-            if uploaded >= max_uploads {
-                break;
-            }
+            break_if!(uploaded >= max_uploads);
             if visible_ids.iter().any(|t| *t == td.tile_id) && mosaic.slot_of(&td.tile_id).is_none()
             {
                 mosaic
@@ -92,60 +60,25 @@ impl TerrainSpike {
             }
         }
 
-        // Neighbor prefetch (overlay) under in-flight budget
+        // Prefetch neighboring overlay tiles under the in-flight budget.
         let (pending, max_in_flight, _pool) = loader.stats();
-        let mut in_flight_budget = max_in_flight.saturating_sub(pending);
-        if in_flight_budget > 0 {
-            let vis_set: HashSet<(u32, u32, u32)> =
-                visible_ids.iter().map(|t| (t.lod, t.x, t.y)).collect();
-            let n = 1u32 << lod;
-            for id in &visible_ids {
-                if in_flight_budget == 0 {
-                    break;
-                }
-                let l = id.lod;
-                let x = id.x;
-                let y = id.y;
-                let neighbors = [
-                    (l, x.saturating_sub(1), y),
-                    (l, x + 1, y),
-                    (l, x, y.saturating_sub(1)),
-                    (l, x, y + 1),
-                ];
-                for (nl, nx, ny) in neighbors {
-                    if in_flight_budget == 0 {
-                        break;
-                    }
-                    if nx >= n || ny >= n {
-                        continue;
-                    }
-                    if vis_set.contains(&(nl, nx, ny)) {
-                        continue;
-                    }
-                    let nid = TileId::new(nl, nx, ny);
-                    if mosaic.slot_of(&nid).is_some() {
-                        continue;
-                    }
-                    if loader.request(nid) {
-                        in_flight_budget = in_flight_budget.saturating_sub(1);
-                    }
-                }
-            }
-        }
+        let in_flight_budget = max_in_flight.saturating_sub(pending);
+        apply_if!(in_flight_budget > 0 =>
+            prefetch_tiles(
+                prefetch_candidates(&visible_ids, lod),
+                in_flight_budget,
+                |id| mosaic.slot_of(&id).is_none() && loader.request(id),
+            ));
 
         // Update previous visible overlay set
         self.prev_visible_overlay = visible_ids.iter().copied().collect();
-        Ok(visible_ids.iter().map(|t| (t.lod, t.x, t.y)).collect())
+        Ok(visible_ids.iter().map(tile_key).collect())
     }
 
     // E1: Enable page table scaffolding (GPU buffer updated from current height mosaic)
     #[pyo3(text_signature = "($self)")]
     pub fn enable_page_table(&mut self) -> PyResult<()> {
-        let mosaic = self.height_mosaic.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "Height mosaic not enabled. Call enable_height_mosaic() first.",
-            )
-        })?;
+        let mosaic = require_height_mosaic(self.height_mosaic.as_ref())?;
         let capacity = (mosaic.config.tiles_x * mosaic.config.tiles_y) as usize;
         let pt = PageTable::new(&self.device, capacity)?;
         // initial sync

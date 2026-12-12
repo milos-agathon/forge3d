@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Sequence
 
+from ._checks import reject_if as _reject_if
 from .diagnostics import Diagnostic, unsupported_style_field_diagnostic
 from .terrain_params import PrimitiveType, VectorOverlayConfig, VectorVertex
 from .viewer_contract import WorldPosition, vector_overlay_vertices, world_position
@@ -76,20 +77,15 @@ class VectorLineLayer:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("name must be non-empty")
         points = tuple(tuple(world_position(p, name="line point")) for p in self.points)
-        if len(points) < 2:
-            raise ValueError("line requires at least two points")
+        _reject_if(len(points) < 2, "line requires at least two points")
         object.__setattr__(self, "points", points)
         for name in ("width", "halo", "z_offset", "opacity"):
             object.__setattr__(self, name, _finite(getattr(self, name), name))
         # VectorOverlayConfig's existing lower bound for world-unit ribbons.
-        if self.width < 0.1:
-            raise ValueError("width must be >= 0.1 world units")
-        if self.halo < 0.0:
-            raise ValueError("halo must be >= 0")
-        if not 0.0 <= self.opacity <= 1.0:
-            raise ValueError("opacity must be in [0, 1]")
-        if not isinstance(self.drape, bool):
-            raise ValueError("drape must be boolean")
+        _reject_if(self.width < 0.1, "width must be >= 0.1 world units")
+        _reject_if(self.halo < 0.0, "halo must be >= 0")
+        _reject_if(not 0.0 <= self.opacity <= 1.0, "opacity must be in [0, 1]")
+        _reject_if(not isinstance(self.drape, bool), "drape must be boolean")
         for field, supported in (
             ("cap", ("butt", "square")), ("join", ("bevel", "miter"))
         ):
@@ -175,8 +171,7 @@ class VectorLineLayer:
             (0.0, 0.0, 0.0, 1.0) if layer.paint.line_color is None
             else evaluate_color_expr(layer.paint.line_color, props, zoom)
         )
-        if color is None:
-            raise ValueError("cannot evaluate line-color")
+        _reject_if(color is None, "cannot evaluate line-color")
         translated = dict(
             name=layer.id, points=points,
             width=number(layer.paint.line_width, 1.0, "line-width"), color=color,
@@ -197,8 +192,7 @@ class VectorLineLayer:
             if not math.isfinite(length) or length == 0.0:
                 raise ValueError("line segments must have finite nonzero horizontal length")
             directions.append((dx / length, dz / length))
-        if self.points[0][::2] == self.points[-1][::2]:
-            raise ValueError("closed lines are unsupported")
+        _reject_if(self.points[0][::2] == self.points[-1][::2], "closed lines are unsupported")
 
         def stations(
             radius: float, end_border: float,
@@ -299,8 +293,7 @@ class VectorLineLayer:
             for point in (a, b, c):
                 world_position(point, name="generated line vertex")
             area = orientation(a, b, c)
-            if not math.isfinite(area):
-                raise ValueError("line geometry must be finite")
+            _reject_if(not math.isfinite(area), "line geometry must be finite")
             if area == 0.0:
                 return
             start = len(vertices)
@@ -317,8 +310,7 @@ class VectorLineLayer:
                 j = (i + 1) % len(core_border)
                 triangle(core_border[i], halo_border[i], halo_border[j], self.halo_color)
                 triangle(core_border[i], halo_border[j], core_border[j], self.halo_color)
-        if not indices:
-            raise ValueError("line geometry has no representable area")
+        _reject_if(not indices, "line geometry has no representable area")
         return VectorOverlayConfig(
             name=self.name, vertices=vertices, indices=indices,
             primitive=PrimitiveType.TRIANGLES, drape=self.drape,

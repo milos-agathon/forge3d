@@ -360,23 +360,20 @@ class Tiles3dRenderer:
         world_bounds = _transform_bounding_volume(tile.bounding_volume, world_transform)
         sse = self.compute_sse(tile.geometric_error, world_bounds, camera_pos)
         refine = tile.refine or parent_refine
-        should_refine = depth < self.max_depth and sse > self.sse_threshold and tile.children
+        should_refine = bool(
+            depth < self.max_depth and sse > self.sse_threshold and tile.children
+        )
+        if not (should_refine and refine == "REPLACE") and tile.has_content():
+            result.append(VisibleTile(
+                tile=tile, world_transform=world_transform,
+                world_bounds=world_bounds, sse=sse, depth=depth,
+            ))
+            if not should_refine:
+                return
 
-        if should_refine:
-            if refine == "REPLACE":
-                for child in tile.children:
-                    self._traverse(child, camera_pos, refine, world_transform, depth + 1, result)
-            else:  # ADD
-                if tile.has_content():
-                    result.append(VisibleTile(tile=tile, world_transform=world_transform, world_bounds=world_bounds, sse=sse, depth=depth))
-                for child in tile.children:
-                    self._traverse(child, camera_pos, refine, world_transform, depth + 1, result)
-        else:
-            if tile.has_content():
-                result.append(VisibleTile(tile=tile, world_transform=world_transform, world_bounds=world_bounds, sse=sse, depth=depth))
-            elif tile.children:
-                for child in tile.children:
-                    self._traverse(child, camera_pos, refine, world_transform, depth + 1, result)
+        if should_refine or tile.children:
+            for child in tile.children:
+                self._traverse(child, camera_pos, refine, world_transform, depth + 1, result)
 
     def cache_stats(self) -> Dict[str, int]:
         """Return cache statistics."""
@@ -385,6 +382,30 @@ class Tiles3dRenderer:
             "misses": self._cache_misses,
             "entries": len(self._cache),
         }
+
+
+def _decode_tables(decoded: dict) -> dict:
+    for key in ("feature_table", "batch_table"):
+        value = decoded.get(key)
+        if isinstance(value, str) and value:
+            decoded[key] = json.loads(value)
+    return decoded
+
+
+def _check_tile_header(data: bytes, expected_magic: bytes) -> None:
+    name = expected_magic.decode("ascii").upper()
+    if len(data) < 28:
+        raise ValueError(f"{name} file too small")
+    magic = data[:4]
+    if magic != expected_magic:
+        raise ValueError(f"Invalid {name} magic: {magic}")
+    version = int.from_bytes(data[4:8], "little")
+    if version != 1:
+        raise ValueError(f"Unsupported {name} version: {version}")
+
+
+def _section_lengths(data: bytes) -> list[int]:
+    return [int.from_bytes(data[i:i + 4], "little") for i in (12, 16, 20, 24)]
 
 
 def decode_b3dm(data: bytes) -> Dict[str, Any]:
@@ -402,30 +423,10 @@ def decode_b3dm(data: bytes) -> Dict[str, Any]:
     native_decode = get_native_symbol("decode_b3dm_py")
     if callable(native_decode):
         decoded = dict(native_decode(data))
-        for key in ("feature_table", "batch_table"):
-            value = decoded.get(key)
-            if isinstance(value, str) and value:
-                decoded[key] = json.loads(value)
-        return decoded
+        return _decode_tables(decoded)
 
-    if len(data) < 28:
-        raise ValueError("B3DM file too small")
-
-    magic = data[0:4]
-    if magic != b"b3dm":
-        raise ValueError(f"Invalid B3DM magic: {magic}")
-
-    version = int.from_bytes(data[4:8], "little")
-    if version != 1:
-        raise ValueError(f"Unsupported B3DM version: {version}")
-
-    # Parse header
-    ft_json_len = int.from_bytes(data[12:16], "little")
-    ft_bin_len = int.from_bytes(data[16:20], "little")
-    bt_json_len = int.from_bytes(data[20:24], "little")
-    bt_bin_len = int.from_bytes(data[24:28], "little")
-
-    offset = 28 + ft_json_len + ft_bin_len + bt_json_len + bt_bin_len
+    _check_tile_header(data, b"b3dm")
+    offset = 28 + sum(_section_lengths(data))
     gltf_data = data[offset:]
     
     # Validate that glTF data is present
@@ -488,25 +489,11 @@ def decode_pnts(data: bytes) -> Dict[str, Any]:
             decoded["colors_rgba"] = np.asarray(decoded["colors_rgba"], dtype=np.uint8).reshape(point_count, 4)
         if decoded.get("normals") is not None:
             decoded["normals"] = np.asarray(decoded["normals"], dtype=np.float32).reshape(point_count, 3)
-        for key in ("feature_table", "batch_table"):
-            value = decoded.get(key)
-            if isinstance(value, str) and value:
-                decoded[key] = json.loads(value)
-        return decoded
+        return _decode_tables(decoded)
 
-    if len(data) < 28:
-        raise ValueError("PNTS file too small")
-
-    magic = data[0:4]
-    if magic != b"pnts":
-        raise ValueError(f"Invalid PNTS magic: {magic}")
-
-    version = int.from_bytes(data[4:8], "little")
-    if version != 1:
-        raise ValueError(f"Unsupported PNTS version: {version}")
-
+    _check_tile_header(data, b"pnts")
     declared_length = int.from_bytes(data[8:12], "little")
-    lengths = [int.from_bytes(data[i:i + 4], "little") for i in (12, 16, 20, 24)]
+    lengths = _section_lengths(data)
     if declared_length != len(data) or 28 + sum(lengths) != declared_length:
         raise ValueError("Invalid PNTS section lengths")
     ft_json_len = lengths[0]
@@ -514,7 +501,7 @@ def decode_pnts(data: bytes) -> Dict[str, Any]:
     ft_json = json.loads(data[offset:offset + ft_json_len].decode("utf-8"))
     offset += ft_json_len
 
-    ft_bin_len = int.from_bytes(data[16:20], "little")
+    ft_bin_len = lengths[1]
     ft_bin = data[offset:offset + ft_bin_len]
 
     points_length = ft_json.get("POINTS_LENGTH")

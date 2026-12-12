@@ -2,17 +2,14 @@
 // Lasso and box selection for multi-feature picking
 // Part of Plan 3: Premium - Unified Picking with BVH + Python Callbacks
 
-/// A 2D point in screen space
-#[derive(Debug, Clone, Copy)]
-pub struct Point2D {
-    pub x: f32,
-    pub y: f32,
-}
-
-impl Point2D {
-    pub fn new(x: f32, y: f32) -> Self {
-        Self { x, y }
+crate::core::record_with_constructor! {
+    /// A 2D point in screen space
+    #[derive(Debug, Clone, Copy)]
+    pub struct Point2D {
+        pub x: f32,
+        pub y: f32,
     }
+    pub fn new(fields);
 }
 
 /// Lasso selection state
@@ -26,30 +23,20 @@ pub enum LassoState {
     Complete,
 }
 
-/// Configuration for lasso selection
-#[derive(Debug, Clone)]
-pub struct LassoConfig {
-    /// Minimum points for valid lasso
-    pub min_points: usize,
-    /// Maximum points before auto-simplification
-    pub max_points: usize,
-    /// Distance threshold for point simplification
-    pub simplify_threshold: f32,
-    /// Lasso outline color (RGBA)
-    pub outline_color: [f32; 4],
-    /// Lasso fill color (RGBA)
-    pub fill_color: [f32; 4],
-}
-
-impl Default for LassoConfig {
-    fn default() -> Self {
-        Self {
-            min_points: 3,
-            max_points: 1000,
-            simplify_threshold: 5.0,
-            outline_color: [1.0, 1.0, 0.0, 1.0], // Yellow
-            fill_color: [1.0, 1.0, 0.0, 0.2],    // Yellow transparent
-        }
+settings_with_defaults! {
+    /// Configuration for lasso selection
+    #[derive(Debug, Clone)]
+    pub struct LassoConfig {
+        /// Minimum points for valid lasso
+        pub min_points: usize = 3,
+        /// Maximum points before auto-simplification
+        pub max_points: usize = 1000,
+        /// Distance threshold for point simplification
+        pub simplify_threshold: f32 = 5.0,
+        /// Lasso outline color (RGBA)
+        pub outline_color: [f32; 4] = [1.0, 1.0, 0.0, 1.0], // Yellow
+        /// Lasso fill color (RGBA)
+        pub fill_color: [f32; 4] = [1.0, 1.0, 0.0, 0.2], // Yellow transparent
     }
 }
 
@@ -62,22 +49,19 @@ pub struct LassoSelection {
     bounding_box: Option<BoundingBox2D>,
 }
 
-/// 2D bounding box
-#[derive(Debug, Clone, Copy)]
-pub struct BoundingBox2D {
-    pub min: Point2D,
-    pub max: Point2D,
+crate::core::record_with_constructor! {
+    /// 2D bounding box
+    #[derive(Debug, Clone, Copy)]
+    pub struct BoundingBox2D {
+        pub min: Point2D,
+        pub max: Point2D,
+    }
+    pub fn new(fields);
 }
 
 impl BoundingBox2D {
-    pub fn new(min: Point2D, max: Point2D) -> Self {
-        Self { min, max }
-    }
-
     pub fn from_points(points: &[Point2D]) -> Option<Self> {
-        if points.is_empty() {
-            return None;
-        }
+        return_if!(points.is_empty() => None);
 
         let mut min_x = f32::MAX;
         let mut min_y = f32::MAX;
@@ -144,14 +128,12 @@ impl LassoSelection {
         self.config = config;
     }
 
-    /// Get current state
-    pub fn state(&self) -> &LassoState {
-        &self.state
-    }
+    field_getters! {
+        /// Get current state
+        pub fn state(&self) -> &LassoState = &state;
 
-    /// Get lasso points
-    pub fn points(&self) -> &[Point2D] {
-        &self.points
+        /// Get lasso points
+        pub fn points(&self) -> &[Point2D] = &points;
     }
 
     /// Get bounding box
@@ -169,14 +151,10 @@ impl LassoSelection {
 
     /// Add point to lasso
     pub fn add_point(&mut self, x: f32, y: f32) {
-        if self.state != LassoState::Drawing {
-            return;
-        }
+        return_if!(self.state != LassoState::Drawing);
 
         // Simplify if we have too many points
-        if self.points.len() >= self.config.max_points {
-            self.simplify();
-        }
+        apply_if!(self.points.len() >= self.config.max_points => self.simplify());
 
         // Skip if too close to previous point
         if let Some(last) = self.points.last() {
@@ -193,9 +171,7 @@ impl LassoSelection {
 
     /// Complete the lasso
     pub fn complete(&mut self) {
-        if self.state != LassoState::Drawing {
-            return;
-        }
+        return_if!(self.state != LassoState::Drawing);
 
         if self.points.len() >= self.config.min_points {
             self.state = LassoState::Complete;
@@ -214,9 +190,7 @@ impl LassoSelection {
 
     /// Simplify the lasso polygon using Douglas-Peucker algorithm
     fn simplify(&mut self) {
-        if self.points.len() < 10 {
-            return;
-        }
+        return_if!(self.points.len() < 10);
 
         let simplified = douglas_peucker(&self.points, self.config.simplify_threshold);
         self.points = simplified;
@@ -224,17 +198,13 @@ impl LassoSelection {
 
     /// Check if a screen point is inside the lasso polygon
     pub fn contains_point(&self, x: f32, y: f32) -> bool {
-        if self.state != LassoState::Complete || self.points.len() < 3 {
-            return false;
-        }
+        return_if!(self.state != LassoState::Complete || self.points.len() < 3 => false);
 
         let point = Point2D::new(x, y);
 
         // Quick bounding box check first
         if let Some(bb) = &self.bounding_box {
-            if !bb.contains(point) {
-                return false;
-            }
+            return_if!(!bb.contains(point) => false);
         }
 
         // Point-in-polygon test (ray casting)
@@ -247,18 +217,14 @@ impl LassoSelection {
     where
         F: Fn(u32) -> Option<(f32, f32)>,
     {
-        if self.state != LassoState::Complete {
-            return Vec::new();
-        }
+        return_if!(self.state != LassoState::Complete => Vec::new());
 
         let mut selected = Vec::new();
 
         // Closure-based iteration keeps this helper decoupled from layer storage.
         for id in 1..10000u32 {
             if let Some((x, y)) = feature_screen_positions(id) {
-                if self.contains_point(x, y) {
-                    selected.push(id);
-                }
+                apply_if!(self.contains_point(x, y) => selected.push(id))
             } else {
                 // Stop when we've exhausted valid IDs
                 break;
@@ -270,9 +236,7 @@ impl LassoSelection {
 
     /// Test multiple points against lasso, return indices of contained points
     pub fn test_points(&self, points: &[(f32, f32)]) -> Vec<usize> {
-        if self.state != LassoState::Complete {
-            return Vec::new();
-        }
+        return_if!(self.state != LassoState::Complete => Vec::new());
 
         points
             .iter()
@@ -283,17 +247,11 @@ impl LassoSelection {
     }
 }
 
-impl Default for LassoSelection {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(LassoSelection => new());
 
 /// Point-in-polygon test using ray casting algorithm
 fn point_in_polygon(point: Point2D, polygon: &[Point2D]) -> bool {
-    if polygon.len() < 3 {
-        return false;
-    }
+    return_if!(polygon.len() < 3 => false);
 
     let mut inside = false;
     let n = polygon.len();
@@ -303,11 +261,8 @@ fn point_in_polygon(point: Point2D, polygon: &[Point2D]) -> bool {
         let pi = &polygon[i];
         let pj = &polygon[j];
 
-        if ((pi.y > point.y) != (pj.y > point.y))
-            && (point.x < (pj.x - pi.x) * (point.y - pi.y) / (pj.y - pi.y) + pi.x)
-        {
-            inside = !inside;
-        }
+        apply_if!(((pi.y > point.y) != (pj.y > point.y))
+            && (point.x < (pj.x - pi.x) * (point.y - pi.y) / (pj.y - pi.y) + pi.x) => inside = !inside);
 
         j = i;
     }
@@ -317,9 +272,7 @@ fn point_in_polygon(point: Point2D, polygon: &[Point2D]) -> bool {
 
 /// Douglas-Peucker line simplification algorithm
 fn douglas_peucker(points: &[Point2D], epsilon: f32) -> Vec<Point2D> {
-    if points.len() < 3 {
-        return points.to_vec();
-    }
+    return_if!(points.len() < 3 => points.to_vec());
 
     // Find the point with the maximum distance from the line between first and last
     let first = &points[0];
@@ -330,10 +283,7 @@ fn douglas_peucker(points: &[Point2D], epsilon: f32) -> Vec<Point2D> {
 
     for (i, point) in points.iter().enumerate().skip(1).take(points.len() - 2) {
         let dist = perpendicular_distance(point, first, last);
-        if dist > max_dist {
-            max_dist = dist;
-            max_idx = i;
-        }
+        apply_if!(all dist > max_dist; max_dist = dist, max_idx = i);
     }
 
     // If max distance is greater than epsilon, recursively simplify
@@ -398,15 +348,11 @@ impl BoxSelection {
     }
 
     pub fn update(&mut self, x: f32, y: f32) {
-        if self.is_active {
-            self.end = Some(Point2D::new(x, y));
-        }
+        apply_if!(self.is_active => self.end = Some(Point2D::new(x, y)))
     }
 
     pub fn complete(&mut self) -> Option<BoundingBox2D> {
-        if !self.is_active {
-            return None;
-        }
+        return_if!(!self.is_active => None);
 
         self.is_active = false;
 
@@ -421,8 +367,7 @@ impl BoxSelection {
     }
 
     pub fn cancel(&mut self) {
-        self.start = None;
-        self.end = None;
+        assign_fields!(self; value None => start, end);
         self.is_active = false;
     }
 
@@ -442,11 +387,7 @@ impl BoxSelection {
     }
 }
 
-impl Default for BoxSelection {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(BoxSelection => new());
 
 #[cfg(test)]
 mod tests {

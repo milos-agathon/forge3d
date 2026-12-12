@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 from typing import Any, Mapping
 
+from ._checks import reject_if as _reject_if
 from .render_pass import RenderPassInput
 
 
@@ -18,8 +19,7 @@ def write_snapshots(root: Path, snapshots: Mapping[str, RenderPassInput],
         if relative in checksums:
             continue
         path = (root / relative).resolve()
-        if not path.is_relative_to(root.resolve()):
-            raise ValueError('render pass snapshot escapes bundle root')
+        _reject_if(not path.is_relative_to(root.resolve()), 'render pass snapshot escapes bundle root')
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(image._binary)
         checksums[relative] = descriptor['sha256']
@@ -40,11 +40,9 @@ def load_snapshots(root: Path, payload: Mapping[str, Any],
             raise ValueError('render pass snapshot reference/checksum mismatch')
         # Refuse symlinks or junctions escaping the declared bundle root.
         path = (root / relative).resolve()
-        if not path.is_relative_to(root.resolve()):
-            raise ValueError('render pass snapshot escapes bundle root')
+        _reject_if(not path.is_relative_to(root.resolve()), 'render pass snapshot escapes bundle root')
         binary = path.read_bytes()
-        if hashlib.sha256(binary).hexdigest() != digest:
-            raise ValueError('render pass snapshot checksum mismatch')
+        _reject_if(hashlib.sha256(binary).hexdigest() != digest, 'render pass snapshot checksum mismatch')
         stream = io.BytesIO(binary)
         if np.lib.format.read_magic(stream) != (1, 0):
             raise ValueError('render pass snapshots require NumPy format 1.0')
@@ -56,7 +54,6 @@ def load_snapshots(root: Path, payload: Mapping[str, Any],
             raise ValueError('render pass snapshot dtype/dimensions mismatch')
         data = np.frombuffer(binary, dtype=dtype, offset=stream.tell()).reshape(shape)
         image = RenderPassInput(data, color_space=descriptor['color_space'], alpha_mode=descriptor['alpha_mode'])
-        if image._asset_descriptor() != descriptor:
-            raise ValueError('noncanonical render pass snapshot')
+        _reject_if(image._asset_descriptor() != descriptor, 'noncanonical render pass snapshot')
         snapshots[name] = image
     return snapshots

@@ -29,9 +29,7 @@ pub(super) fn east_asian_width(character: char) -> bool {
 }
 
 pub(super) fn effective_class(classes: &[C], position: usize) -> C {
-    if !matches!(classes[position], C::Cm | C::Zwj) {
-        return classes[position];
-    }
+    return_if!(!matches!(classes[position], C::Cm | C::Zwj) => classes[position]);
     classes[..position]
         .iter()
         .copied()
@@ -54,23 +52,19 @@ pub(super) fn closing_quote(character: char) -> bool {
 pub(super) fn numeric(classes: &[C], index: usize) -> bool {
     let previous = effective_class(classes, index - 1);
     let next = classes[index];
-    if matches!(previous, C::Pr | C::Po | C::Hy | C::Is) && next == C::Nu {
-        return true;
-    }
-    if matches!(previous, C::Pr | C::Po)
-        && next == C::Op
-        && (classes.get(index + 1) == Some(&C::Nu)
-            || classes.get(index + 1) == Some(&C::Is) && classes.get(index + 2) == Some(&C::Nu))
-    {
-        return true;
+    return_if! {
+        matches!(previous, C::Pr | C::Po | C::Hy | C::Is) && next == C::Nu => true,
+        matches!(previous, C::Pr | C::Po)
+            && next == C::Op
+            && (classes.get(index + 1) == Some(&C::Nu)
+                || classes.get(index + 1) == Some(&C::Is) && classes.get(index + 2) == Some(&C::Nu)) =>
+            true,
     }
     if matches!(next, C::Nu | C::Po | C::Pr) {
         let start = classes[..index]
             .iter()
             .rposition(|class| !matches!(class, C::Sy | C::Is | C::Cm | C::Zwj));
-        if start.is_some_and(|position| effective_class(classes, position) == C::Nu) {
-            return true;
-        }
+        return_if!(start.is_some_and(|position| effective_class(classes, position) == C::Nu) => true);
     }
     if matches!(previous, C::Cl | C::Cp) && matches!(next, C::Po | C::Pr) {
         let start = classes[..index - 1]

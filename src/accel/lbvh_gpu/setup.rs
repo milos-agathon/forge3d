@@ -2,141 +2,36 @@ use super::*;
 
 impl GpuBvhBuilder {
     pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Result<Self> {
-        // Load and compile WGSL shaders
-        let morton_shader = crate::core::shader_registry::create_labeled_shader_module(
-            &device,
-            "LBVH Morton",
-            include_str!("../../shaders/lbvh_morton.wgsl"),
-        );
+        use crate::core::shader_registry::{
+            create_compute_pipeline_for_entry, create_labeled_shader_module,
+        };
 
-        let sort_shader = crate::core::shader_registry::create_labeled_shader_module(
-            &device,
-            "Radix Sort",
-            include_str!("../../shaders/radix_sort_pairs.wgsl"),
-        );
+        let shader = |label, source| create_labeled_shader_module(&device, label, source);
+        repeat_calls! { bind [function shader];
+            morton_shader => ("LBVH Morton", include_str!("../../shaders/lbvh_morton.wgsl")),
+            sort_shader => ("Radix Sort", include_str!("../../shaders/radix_sort_pairs.wgsl")),
+        };
+        let link_shader = shader("LBVH Link", include_str!("../../shaders/lbvh_link.wgsl"));
+        let refit_shader = shader("BVH Refit", include_str!("../../shaders/bvh_refit.wgsl"));
 
-        let link_shader = crate::core::shader_registry::create_labeled_shader_module(
-            &device,
-            "LBVH Link",
-            include_str!("../../shaders/lbvh_link.wgsl"),
-        );
-
-        let refit_shader = crate::core::shader_registry::create_labeled_shader_module(
-            &device,
-            "BVH Refit",
-            include_str!("../../shaders/bvh_refit.wgsl"),
-        );
-
-        // Create compute pipelines
-        let morton_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            &device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("LBVH Morton Pipeline"),
-                layout: None,
-                module: &morton_shader,
-                entry_point: "main",
-            },
-        );
-
-        let sort_count_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            &device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("Radix Sort Count Pipeline"),
-                layout: None,
-                module: &sort_shader,
-                entry_point: "count_pass",
-            },
-        );
-
-        let sort_scan_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            &device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("Radix Sort Scan Pipeline"),
-                layout: None,
-                module: &sort_shader,
-                entry_point: "scan_pass",
-            },
-        );
-
-        let sort_scatter_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            &device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("Radix Sort Scatter Pipeline"),
-                layout: None,
-                module: &sort_shader,
-                entry_point: "scatter_pass",
-            },
-        );
-
-        let sort_clear_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            &device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("Radix Sort Clear Pipeline"),
-                layout: None,
-                module: &sort_shader,
-                entry_point: "clear_hist",
-            },
-        );
-
-        let sort_bitonic_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            &device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("Bitonic Sort Pipeline"),
-                layout: None,
-                module: &sort_shader,
-                entry_point: "bitonic_sort",
-            },
-        );
-
-        let link_nodes_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            &device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("LBVH Link Nodes Pipeline"),
-                layout: None,
-                module: &link_shader,
-                entry_point: "link_nodes",
-            },
-        );
-
-        let init_leaves_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            &device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("LBVH Init Leaves Pipeline"),
-                layout: None,
-                module: &link_shader,
-                entry_point: "init_leaves",
-            },
-        );
-
-        let refit_leaves_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            &device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("BVH Refit Leaves Pipeline"),
-                layout: None,
-                module: &refit_shader,
-                entry_point: "refit_leaves",
-            },
-        );
-
-        let refit_internal_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            &device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("BVH Refit Internal Pipeline"),
-                layout: None,
-                module: &refit_shader,
-                entry_point: "refit_internal",
-            },
-        );
-
-        let refit_iterative_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            &device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("BVH Refit Iterative Pipeline"),
-                layout: None,
-                module: &refit_shader,
-                entry_point: "refit_iterative",
-            },
-        );
+        let pipeline = |label, module, entry| {
+            create_compute_pipeline_for_entry(&device, label, None, module, entry)
+        };
+        repeat_calls! { bind [function pipeline];
+            morton_pipeline => ("LBVH Morton Pipeline", &morton_shader, "main"),
+            sort_count_pipeline => ("Radix Sort Count Pipeline", &sort_shader, "count_pass"),
+            sort_scan_pipeline => ("Radix Sort Scan Pipeline", &sort_shader, "scan_pass"),
+            sort_scatter_pipeline => ("Radix Sort Scatter Pipeline", &sort_shader, "scatter_pass"),
+            sort_clear_pipeline => ("Radix Sort Clear Pipeline", &sort_shader, "clear_hist"),
+            sort_bitonic_pipeline => ("Bitonic Sort Pipeline", &sort_shader, "bitonic_sort"),
+            link_nodes_pipeline => ("LBVH Link Nodes Pipeline", &link_shader, "link_nodes"),
+            init_leaves_pipeline => ("LBVH Init Leaves Pipeline", &link_shader, "init_leaves"),
+            refit_leaves_pipeline => ("BVH Refit Leaves Pipeline", &refit_shader, "refit_leaves"),
+        };
+        let refit_internal_pipeline =
+            pipeline("BVH Refit Internal Pipeline", &refit_shader, "refit_internal");
+        let refit_iterative_pipeline =
+            pipeline("BVH Refit Iterative Pipeline", &refit_shader, "refit_iterative");
 
         Ok(Self {
             device,

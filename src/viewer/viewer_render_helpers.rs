@@ -2,7 +2,8 @@
 // GPU render helper functions for the interactive viewer
 // RELEVANT FILES: src/viewer/mod.rs
 
-use crate::core::resource_tracker::{tracked_create_buffer_init, tracked_create_texture};
+use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _, labeled_encoder};
+use crate::core::{resource_tracker::tracked_updatable_uniform_buffer, gpu_types::draw_fullscreen};
 use crate::renderer::readback::read_texture_tight;
 
 /// Arguments for render_view_to_rgba8_ex
@@ -24,6 +25,7 @@ pub struct RenderViewArgs<'a> {
 
 /// Render a texture view through the compositor pipeline and return as RGBA8 bytes
 pub fn render_view_to_rgba8_ex(args: RenderViewArgs) -> anyhow::Result<Vec<u8>> {
+    use crate::core::gpu_types::{descriptor, binding};
     use anyhow::Context;
     let RenderViewArgs {
         device,
@@ -43,98 +45,29 @@ pub fn render_view_to_rgba8_ex(args: RenderViewArgs) -> anyhow::Result<Vec<u8>> 
 
     // Uniform for mode and far
     let params: [f32; 4] = [mode as f32, far, 0.0, 0.0];
-    let ub = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("p51.comp.params"),
-            contents: bytemuck::cast_slice(&params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        },
-    )?;
+    let ub =
+        tracked_updatable_uniform_buffer(device, "p51.comp.params", bytemuck::cast_slice(&params))?;
     // Sampler
-    let comp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("p51.comp.sampler"),
-        mag_filter: wgpu::FilterMode::Nearest,
-        min_filter: wgpu::FilterMode::Nearest,
-        mipmap_filter: wgpu::FilterMode::Nearest,
-        ..Default::default()
-    });
+    let comp_sampler = device.create_sampler(&descriptor::labeled_sampler("p51.comp.sampler"));
     // Bind group
-    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("p51.comp.bg"),
-        layout: comp_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(src_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(&comp_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: ub.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(sky_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::TextureView(depth_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: wgpu::BindingResource::TextureView(fog_view),
-            },
-        ],
-    });
+    let bg = device.bind_group("p51.comp.bg", comp_bgl, &[
+        binding::texture(0, src_view),
+        binding::sampler(1, &comp_sampler),
+        binding::resource(2, ub.as_entire_binding()),
+        binding::texture(3, sky_view),
+        binding::texture(4, depth_view),
+        binding::texture(5, fog_view),
+    ]);
     // Offscreen texture
-    let tex = tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some("p51.offscreen"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: surface_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        },
-    )?;
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("p51.comp.encoder"),
-    });
+    let tex = device.tracked_readback_target("p51.offscreen", [width, height], surface_format)?;
+    let view = tex.default_view();
+    let mut enc = labeled_encoder(device, "p51.comp.encoder");
     {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("p51.comp.pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        pass.set_pipeline(comp_pl);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.draw(0..3, 0..1);
+        let mut pass = enc.single_color_pass(
+            "p51.comp.pass", &view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        );
+        draw_fullscreen(&mut pass, comp_pl, &bg);
     }
     queue.submit(std::iter::once(enc.finish()));
     // Read back and format

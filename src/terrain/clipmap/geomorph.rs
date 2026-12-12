@@ -5,8 +5,7 @@
 
 use super::vertex::ClipmapVertex;
 use glam::{Vec2, Vec3};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{atomic::{AtomicU64, Ordering}, Mutex, OnceLock};
 
 /// Residency state for the fine and coarse tiles that meet at one ring
 /// boundary. A boundary may only use distance-based morphing when both sides
@@ -21,24 +20,16 @@ fn position_xz(vertex: &ClipmapVertex) -> Vec2 {
     Vec2::new(vertex.position[0], vertex.position[1])
 }
 
-/// Configuration for geo-morphing.
-#[derive(Debug, Clone, Copy)]
-pub struct GeomorphConfig {
-    /// Morph blend range as fraction of ring width [0.0-1.0].
-    pub morph_range: f32,
-    /// Maximum allowed seam gap in world units.
-    pub max_seam_gap: f32,
-    /// Enable snapping vertices to coarser grid at boundaries.
-    pub snap_to_coarse: bool,
-}
-
-impl Default for GeomorphConfig {
-    fn default() -> Self {
-        Self {
-            morph_range: 0.3,
-            max_seam_gap: 0.001,
-            snap_to_coarse: true,
-        }
+settings_with_defaults! {
+    /// Configuration for geo-morphing.
+    #[derive(Debug, Clone, Copy)]
+    pub struct GeomorphConfig {
+        /// Morph blend range as fraction of ring width [0.0-1.0].
+        pub morph_range: f32 = 0.3,
+        /// Maximum allowed seam gap in world units.
+        pub max_seam_gap: f32 = 0.001,
+        /// Enable snapping vertices to coarser grid at boundaries.
+        pub snap_to_coarse: bool = true,
     }
 }
 
@@ -125,18 +116,12 @@ pub fn latest_seam_analysis() -> SeamAnalysis {
 /// - 0.0 = use fine (current) LOD height
 /// - 1.0 = use coarse (next) LOD height
 pub fn calculate_morph_weight(distance_from_inner: f32, ring_width: f32, morph_range: f32) -> f32 {
-    if ring_width <= 0.0 || morph_range <= 0.0 {
-        return 0.0;
-    }
+    return_if!(ring_width <= 0.0 || morph_range <= 0.0 => 0.0);
 
     let t = (distance_from_inner / ring_width).clamp(0.0, 1.0);
     let morph_start = 1.0 - morph_range;
 
-    if t > morph_start {
-        ((t - morph_start) / morph_range).min(1.0)
-    } else {
-        0.0
-    }
+    select_value!(t > morph_start => ((t - morph_start) / morph_range).min(1.0); otherwise 0.0)
 }
 
 /// Calculate the normal distance morph only after both boundary tile sides
@@ -148,26 +133,19 @@ pub fn calculate_readiness_gated_morph_weight(
     morph_range: f32,
     readiness: TileReadiness,
 ) -> f32 {
-    if readiness.fine_resident && readiness.coarse_resident {
-        calculate_morph_weight(distance_from_inner, ring_width, morph_range)
-    } else {
-        1.0
-    }
+    select_value!(readiness.fine_resident && readiness.coarse_resident =>
+        calculate_morph_weight(distance_from_inner, ring_width, morph_range); otherwise 1.0)
 }
 
 /// Apply the arrival gate to an already generated ring without touching skirt
 /// markers or its index topology.
 pub fn apply_tile_readiness(vertices: &mut [ClipmapVertex], readiness: TileReadiness) {
-    if readiness.fine_resident && readiness.coarse_resident {
-        return;
-    }
+    return_if!(readiness.fine_resident && readiness.coarse_resident);
     for vertex in vertices {
         // Only the pre-existing outer morph band belongs to this boundary.
         // Weight-zero inner vertices meet the next-finer ring and must not be
         // changed because an unavailable ring farther out cannot gate them.
-        if !vertex.is_skirt() && vertex.morph_weight() > 0.0 {
-            vertex.morph_data[0] = 1.0;
-        }
+        apply_if!(!vertex.is_skirt() && vertex.morph_weight() > 0.0 => vertex.morph_data[0] = 1.0)
     }
 }
 
@@ -191,8 +169,8 @@ pub fn analyze_seams(
     outer_vertices: &[ClipmapVertex],
     config: &GeomorphConfig,
 ) -> SeamAnalysis {
-    if inner_vertices.is_empty() || outer_vertices.is_empty() {
-        return SeamAnalysis {
+    return_if!(inner_vertices.is_empty() || outer_vertices.is_empty() =>
+        SeamAnalysis {
             boundary_vertex_count: 0,
             depth_sample_count: 0,
             max_gap: f32::INFINITY,
@@ -200,8 +178,7 @@ pub fn analyze_seams(
             t_junction_count: 0,
             crack_count: 1,
             seams_valid: false,
-        };
-    }
+        });
     let (inner_min, inner_max) = inner_vertices.iter().map(position_xz).fold(
         (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
         |(min, max), position| (min.min(position), max.max(position)),
@@ -264,17 +241,14 @@ pub fn analyze_depth_discontinuities(
     z_scale: f32,
     threshold: f32,
 ) -> DepthSeamAnalysis {
-    if height_dims.0 < 2
+    return_if!(height_dims.0 < 2
         || height_dims.1 < 2
-        || heightmap.len() != (height_dims.0 * height_dims.1) as usize
-    {
-        return DepthSeamAnalysis {
-            crack_count: 1,
-            max_depth_gap: f32::INFINITY,
-            avg_depth_gap: f32::INFINITY,
-            ..Default::default()
-        };
-    }
+        || heightmap.len() != (height_dims.0 * height_dims.1) as usize => DepthSeamAnalysis {
+        crack_count: 1,
+        max_depth_gap: f32::INFINITY,
+        avg_depth_gap: f32::INFINITY,
+        ..Default::default()
+    });
     let (fine_min, fine_max) = fine_vertices.iter().map(position_xz).fold(
         (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
         |(min, max), position| (min.min(position), max.max(position)),
@@ -294,9 +268,8 @@ pub fn analyze_depth_discontinuities(
     };
     let mut coarse_sides: [Vec<(f32, &ClipmapVertex)>; 4] = Default::default();
     for vertex in coarse_vertices {
-        if let Some((side, axis)) = side_of(position_xz(vertex)) {
-            coarse_sides[side].push((axis, vertex));
-        }
+        apply_if!(let Some((side, axis)) = side_of(position_xz(vertex)) =>
+            coarse_sides[side].push((axis, vertex)));
     }
     for side in &mut coarse_sides {
         side.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -319,9 +292,8 @@ pub fn analyze_depth_discontinuities(
     };
     let pyramid = crate::terrain::masked_height::MaskedPyramid::new(heightmap, height_dims);
     let sample = |vertex: &ClipmapVertex| {
-        if let Some(levels) = &pyramid {
-            return levels.morph(vertex.uv, vertex.morph_data) * z_scale;
-        }
+        apply_if!(let Some(levels) = &pyramid =>
+            return levels.morph(vertex.uv, vertex.morph_data) * z_scale);
         let fine = sample_uv(vertex.uv);
         let coarse_texels = 1u32 << ((vertex.ring_index() as u32 + 1).min(16));
         let step = Vec2::new(
@@ -366,10 +338,9 @@ pub fn analyze_depth_discontinuities(
         let (hi_axis, hi) = candidates[upper];
         let t = ((axis - lo_axis) / (hi_axis - lo_axis).max(f32::EPSILON)).clamp(0.0, 1.0);
         let (low, high) = (sample(lo), sample(hi));
-        let coarse_depth = if low.is_finite() && high.is_finite() {
-            low * (1.0 - t) + high * t
-        } else {
-            crate::terrain::masked_height::bilinear([low, high, low, high], t, 0.0)
+        let coarse_depth = select_value! {
+            low.is_finite() && high.is_finite() => low * (1.0 - t) + high * t;
+            otherwise crate::terrain::masked_height::bilinear([low, high, low, high], t, 0.0),
         };
         let gap = (sample(fine) - coarse_depth).abs();
         if !gap.is_finite() {
@@ -402,9 +373,7 @@ pub fn correct_seam_vertices(
     _texture_size: u32,
     config: &GeomorphConfig,
 ) -> u32 {
-    if !config.snap_to_coarse {
-        return 0;
-    }
+    return_if!(!config.snap_to_coarse => 0);
 
     let mut corrected = 0;
     let morph_threshold = 1.0 - config.morph_range * 0.5;
@@ -439,10 +408,7 @@ pub fn blend_boundary_vertices(
         for coarse_v in coarse_vertices {
             let coarse_pos = position_xz(coarse_v);
             let dist = fine_pos.distance(coarse_pos);
-            if dist < best_dist {
-                best_dist = dist;
-                best_coarse = Some(coarse_v);
-            }
+            apply_if!(all dist < best_dist; best_dist = dist, best_coarse = Some(coarse_v));
         }
 
         if let Some(coarse_v) = best_coarse {
@@ -464,9 +430,7 @@ pub fn blend_boundary_vertices(
                     fine_v.morph_weight(),
                     fine_v.ring_index(),
                 );
-                if fine_v.is_globe() {
-                    vertex.set_globe_position(blended_pos, blended_up);
-                }
+                apply_if!(fine_v.is_globe() => vertex.set_globe_position(blended_pos, blended_up));
                 blended.push(vertex);
             } else {
                 blended.push(*fine_v);
@@ -487,9 +451,7 @@ pub fn validate_geomorph(
     // Check morph weights are in valid range
     for (i, v) in vertices.iter().enumerate() {
         let mw = v.morph_weight();
-        if mw > 1.0 {
-            return Err(format!("Vertex {} has morph_weight {} > 1.0", i, mw));
-        }
+        reject_if!(mw > 1.0 => format!("Vertex {} has morph_weight {} > 1.0", i, mw));
         // Negative morph weight is valid (indicates skirt vertex)
     }
 
@@ -502,20 +464,17 @@ pub fn validate_geomorph(
         if mw >= 0.0 {
             // Skip skirt vertices
             let jump = (mw - prev_morph).abs();
-            if jump > config.morph_range {
-                large_jumps += 1;
-            }
+            apply_if!(jump > config.morph_range => large_jumps += 1);
             prev_morph = mw;
         }
     }
 
-    if large_jumps > vertices.len() / 10 {
-        return Err(format!(
+    reject_if!(large_jumps > vertices.len() / 10 =>
+        format!(
             "Too many large morph weight discontinuities: {} (threshold: {})",
             large_jumps,
             vertices.len() / 10
         ));
-    }
 
     Ok(())
 }

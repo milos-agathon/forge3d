@@ -2,12 +2,11 @@
 // PyO3 session wrapper managing shared GPU context
 // Exists to expose a simple GPU session object to Python callers
 // RELEVANT FILES: src/gpu.rs, python/forge3d/__init__.py, tests/test_session.py, python/forge3d/terrain_params.py
-#[cfg(feature = "extension-module")]
-use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError};
-#[cfg(feature = "extension-module")]
-use pyo3::prelude::*;
-#[cfg(feature = "extension-module")]
-use std::sync::Arc;
+cfg_items! { feature = "extension-module";
+    use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError};
+    use pyo3::prelude::*;
+    use std::sync::Arc;
+}
 
 /// GPU session managing device lifecycle.
 #[cfg(feature = "extension-module")]
@@ -28,11 +27,9 @@ impl Session {
     #[new]
     #[pyo3(signature = (window=false, backend=None))]
     pub fn new(window: bool, backend: Option<&str>) -> PyResult<Self> {
-        if window {
-            return Err(PyNotImplementedError::new_err(
-                "Windowed sessions not yet supported. Use window=False for offscreen rendering.",
-            ));
-        }
+        reject_if!(window => PyNotImplementedError::new_err(
+            "Windowed sessions not yet supported. Use window=False for offscreen rendering.",
+        ));
 
         // An explicit request can establish the backend at initialization or
         // redirect recovery when the caller opts in after a loss.
@@ -48,12 +45,11 @@ impl Session {
                                  '{active}' GPU context. Set WGPU_BACKENDS before first use instead."
                             )));
                         }
-                        if !super::gpu::allow_recovery_adapter_change() {
-                            return Err(super::error::RenderError::device_coded(
+                        reject_if!(!super::gpu::allow_recovery_adapter_change() =>
+                            super::error::RenderError::device_coded(
                                 "device_recovery_adapter_changed",
                                 format!("lost generation {} used {active}; requested {requested}", context.number),
                             ).into());
-                        }
                         std::env::set_var("WGPU_BACKENDS", &requested);
                     }
                 }

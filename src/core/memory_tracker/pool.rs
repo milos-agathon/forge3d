@@ -1,9 +1,10 @@
+use super::free_blocks;
 use super::types::{DefragStats, MemoryPoolStats};
 use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
+use crate::core::resource_tracker::{StorageBufferUsage, TrackedBuffer};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use wgpu::{BufferDescriptor, BufferUsages, Device};
+use wgpu::Device;
 
 /// A single allocated block from a memory pool
 #[derive(Debug, Clone)]
@@ -25,9 +26,7 @@ pub struct PoolBlock {
 impl PoolBlock {
     /// Increment reference count
     pub fn add_ref(&self) {
-        if let Ok(mut count) = self.ref_count.lock() {
-            *count += 1;
-        }
+        apply_if!(let Ok(mut count) = self.ref_count.lock() => *count += 1)
     }
 
     /// Decrement reference count, returns true if count reaches zero
@@ -90,14 +89,10 @@ impl MemoryPool {
         let aligned_size = ((allocation_size + 63) / 64) * 64;
         let aligned_pool_size = ((pool_size + 63) / 64) * 64;
 
-        let buffer = tracked_create_buffer(
+        let buffer = StorageBufferUsage::COPY_SRC_DST.allocate(
             device,
-            &BufferDescriptor {
-                label: Some(&format!("memory_tracker.pool_{}", pool_id)),
-                size: aligned_pool_size,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
+            &format!("memory_tracker.pool_{}", pool_id),
+            aligned_pool_size,
         )?;
 
         // Initially, the entire buffer is one free block
@@ -114,77 +109,30 @@ impl MemoryPool {
     }
 
     fn allocate_block(&mut self) -> Option<(u64, u64, Arc<Mutex<u32>>)> {
-        // Find a free block that can fit our allocation
-        for i in 0..self.free_blocks.len() {
-            let (offset, size) = self.free_blocks[i];
-            if size >= self.allocation_size {
-                // Remove this free block
-                self.free_blocks.remove(i);
+        let offset = free_blocks::allocate(&mut self.free_blocks, self.allocation_size)?;
+        let block_id = self.next_block_id;
+        self.next_block_id += 1;
 
-                // If there's leftover space, add it back
-                if size > self.allocation_size {
-                    let remaining_offset = offset + self.allocation_size;
-                    let remaining_size = size - self.allocation_size;
-                    self.free_blocks.push((remaining_offset, remaining_size));
-                    self.free_blocks.sort_by_key(|&(o, _)| o);
-                }
-
-                let block_id = self.next_block_id;
-                self.next_block_id += 1;
-
-                let ref_count = Arc::new(Mutex::new(1));
-                self.allocated_blocks
-                    .insert(offset, (self.allocation_size, ref_count.clone()));
-
-                return Some((block_id, offset, ref_count));
-            }
-        }
-        None
+        let ref_count = Arc::new(Mutex::new(1));
+        self.allocated_blocks
+            .insert(offset, (self.allocation_size, ref_count.clone()));
+        Some((block_id, offset, ref_count))
     }
 
     fn free_block(&mut self, offset: u64) -> bool {
         if let Some((size, _)) = self.allocated_blocks.remove(&offset) {
-            // Add back to free blocks
-            self.free_blocks.push((offset, size));
-            self.free_blocks.sort_by_key(|&(o, _)| o);
-            self.merge_free_blocks();
+            free_blocks::release(&mut self.free_blocks, offset, size);
             true
         } else {
             false
         }
     }
 
-    fn merge_free_blocks(&mut self) {
-        if self.free_blocks.is_empty() {
-            return;
-        }
-
-        let mut merged = Vec::new();
-        let mut current = self.free_blocks[0];
-
-        for &(offset, size) in &self.free_blocks[1..] {
-            if current.0 + current.1 == offset {
-                // Adjacent blocks, merge them
-                current.1 += size;
-            } else {
-                merged.push(current);
-                current = (offset, size);
-            }
-        }
-        merged.push(current);
-
-        self.free_blocks = merged;
-    }
-
     fn fragmentation_ratio(&self) -> f32 {
-        if self.total_size == 0 {
-            return 0.0;
-        }
+        return_if!(self.total_size == 0 => 0.0);
 
         let used_bytes: u64 = self.allocated_blocks.values().map(|(size, _)| *size).sum();
-        if used_bytes == 0 {
-            return 0.0;
-        }
+        return_if!(used_bytes == 0 => 0.0);
 
         // Fragmentation is roughly the ratio of free block count to theoretical minimum
         let free_space: u64 = self.free_blocks.iter().map(|(_, size)| *size).sum();
@@ -293,7 +241,7 @@ impl MemoryPoolManager {
         for pool in &mut self.pools {
             // Merge free blocks (basic defragmentation)
             let blocks_before = pool.free_blocks.len();
-            pool.merge_free_blocks();
+            free_blocks::merge(&mut pool.free_blocks);
             let blocks_after = pool.free_blocks.len();
 
             stats.blocks_moved += (blocks_before - blocks_after) as u32;
@@ -347,9 +295,7 @@ static GLOBAL_POOL_MANAGER: std::sync::OnceLock<Arc<Mutex<MemoryPoolManager>>> =
 
 /// Initialize global memory pool manager
 pub fn init_global_pools(device: &Device) -> RenderResult<Arc<Mutex<MemoryPoolManager>>> {
-    if let Some(existing) = GLOBAL_POOL_MANAGER.get() {
-        return Ok(existing.clone());
-    }
+    apply_if!(let Some(existing) = GLOBAL_POOL_MANAGER.get() => return Ok(existing.clone()));
     // Build the manager fallibly (pool allocations are tracked) before handing
     // it to the OnceLock, which cannot run a fallible initializer.
     let manager = Arc::new(Mutex::new(MemoryPoolManager::new(device)?));

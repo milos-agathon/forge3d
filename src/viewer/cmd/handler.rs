@@ -1,14 +1,11 @@
 // src/viewer/cmd/handler.rs
 // Thin command dispatcher for the interactive viewer.
 
-use crate::viewer::viewer_enums::ViewerCmd;
-use crate::viewer::Viewer;
+use crate::viewer::{viewer_enums::ViewerCmd, Viewer};
 
 impl Viewer {
     pub(crate) fn reject_command(&mut self, error: impl Into<String>) {
-        if self.command_error.is_none() {
-            self.command_error = Some(error.into());
-        }
+        apply_if!(self.command_error.is_none() => self.command_error = Some(error.into()))
     }
 
     fn command_outcome(&mut self) -> Result<(), String> {
@@ -27,35 +24,16 @@ impl Viewer {
 
     pub(crate) fn handle_cmd(&mut self, cmd: ViewerCmd) -> Result<(), String> {
         self.command_error = None;
-        if super::gi_command::handle_cmd(self, &cmd) {
-            return self.finish_command();
-        }
-        if super::scene_command::handle_cmd(self, &cmd) {
-            return self.finish_command();
-        }
-        if super::effects_command::handle_cmd(self, &cmd) {
-            return self.finish_command();
-        }
-        if super::terrain_command::handle_cmd(self, &cmd) {
-            return self.finish_command();
-        }
-        if super::vector_overlay_command::handle_cmd(self, &cmd) {
-            return self.finish_command();
-        }
-        if super::labels_command::handle_cmd(self, &cmd) {
-            return self.finish_command();
-        }
-        if super::scene_review_command::handle_cmd(self, &cmd) {
-            return self.finish_command();
-        }
-        if super::ipc_command::handle_cmd(self, &cmd) {
-            return self.finish_command();
-        }
-        if super::pointcloud_command::handle_cmd(self, &cmd) {
-            return self.finish_command();
-        }
-
-        self.handle_cmd_legacy(cmd);
+        let handled = super::gi_command::handle_cmd(self, &cmd)
+            || super::scene_command::handle_cmd(self, &cmd)
+            || super::effects_command::handle_cmd(self, &cmd)
+            || super::terrain_command::handle_cmd(self, &cmd)
+            || super::vector_overlay_command::handle_cmd(self, &cmd)
+            || super::labels_command::handle_cmd(self, &cmd)
+            || super::scene_review_command::handle_cmd(self, &cmd)
+            || super::ipc_command::handle_cmd(self, &cmd)
+            || super::pointcloud_command::handle_cmd(self, &cmd);
+        apply_if!(!handled => drop(cmd));
         self.finish_command()
     }
 }

@@ -1,5 +1,5 @@
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
+use crate::core::{gpu_types::DeviceSetup as _, error::RenderResult};
+use crate::core::resource_tracker::{tracked_readback_buffer, TrackedBuffer};
 
 pub(crate) struct TimestampResources {
     query_set: Option<wgpu::QuerySet>,
@@ -9,13 +9,8 @@ pub(crate) struct TimestampResources {
 
 impl TimestampResources {
     pub(crate) fn new(device: &wgpu::Device) -> RenderResult<Self> {
-        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-            return Ok(Self {
-                query_set: None,
-                buffer: None,
-                readback: None,
-            });
-        }
+        return_if!(!device.features().contains(wgpu::Features::TIMESTAMP_QUERY) =>
+            Ok(record_fields!(Self; (value None; query_set, buffer, readback))));
 
         Ok(Self {
             query_set: Some(device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -23,31 +18,13 @@ impl TimestampResources {
                 ty: wgpu::QueryType::Timestamp,
                 count: 2,
             })),
-            buffer: Some(tracked_create_buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("brdf_tile.timestamp_buffer"),
-                    size: 16,
-                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                },
-            )?),
-            readback: Some(tracked_create_buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("brdf_tile.timestamp_readback"),
-                    size: 16,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                },
-            )?),
+            buffer: Some(device.tracked_query_resolve("brdf_tile.timestamp_buffer", 16)?),
+            readback: Some(tracked_readback_buffer(device, "brdf_tile.timestamp_readback", 16)?),
         })
     }
 
     pub(crate) fn write_begin(&self, encoder: &mut wgpu::CommandEncoder) {
-        if let Some(query_set) = &self.query_set {
-            encoder.write_timestamp(query_set, 0);
-        }
+        apply_if!(let Some(query_set) = &self.query_set => encoder.write_timestamp(query_set, 0))
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -81,10 +58,7 @@ impl TimestampResources {
     pub(crate) fn read_gpu_ms(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<f64> {
         let readback = self.readback.as_ref()?;
         let slice = readback.slice(0..16);
-        let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).ok();
-        });
+        let receiver = crate::core::gpu::map_read_oneshot(&slice);
         crate::core::gpu::wait_for_device_idle(&device);
         match pollster::block_on(receiver.receive()) {
             Some(Ok(())) => {}
@@ -98,9 +72,7 @@ impl TimestampResources {
             )
         };
         readback.unmap();
-        if begin == 0 || end < begin {
-            return None;
-        }
+        return_if!(begin == 0 || end < begin => None);
         let period = queue.get_timestamp_period() as f64;
         Some(((end - begin) as f64 * period) / 1_000_000.0)
     }

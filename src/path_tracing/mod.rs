@@ -21,12 +21,30 @@ pub mod reference_scene;
 pub mod restir;
 pub mod wavefront;
 
-/// Parameters for path tracing configuration
-#[derive(Clone, Debug)]
-pub struct TracerParams {
-    pub samples_per_pixel: u32,
-    pub max_depth: u32,
-    pub engine: TracerEngine,
+compute_types::path_uniforms! {
+    /// Uniforms layout shared by every wavefront kernel (pt_raygen.wgsl et al.).
+    /// 96-byte prefix; identical field placement to `compute_types::Uniforms`, but the
+    /// 4th u32 is `spp` in the wavefront kernels (aov_flags in the megakernel).
+    struct WavefrontUniforms { spp }; cfg(feature = "splat-fusion")
+}
+
+/// Mix wavefront frame seeds before upload.
+fn splitmix32(mut x: u32) -> u32 {
+    x = x.wrapping_add(0x9E37_79B9);
+    let mut z = x;
+    z = (z ^ (z >> 16)).wrapping_mul(0x21F0_AAAD);
+    z = (z ^ (z >> 15)).wrapping_mul(0x735A_2D97);
+    z ^ (z >> 15)
+}
+
+settings_with_defaults! {
+    /// Parameters for path tracing configuration
+    #[derive(Clone, Debug)]
+    pub struct TracerParams {
+        pub samples_per_pixel: u32 = 64,
+        pub max_depth: u32 = 8,
+        pub engine: TracerEngine = TracerEngine::Megakernel,
+    }
 }
 
 /// Path tracing engine selection
@@ -34,14 +52,4 @@ pub struct TracerParams {
 pub enum TracerEngine {
     Megakernel,
     Wavefront,
-}
-
-impl Default for TracerParams {
-    fn default() -> Self {
-        Self {
-            samples_per_pixel: 64,
-            max_depth: 8,
-            engine: TracerEngine::Megakernel,
-        }
-    }
 }

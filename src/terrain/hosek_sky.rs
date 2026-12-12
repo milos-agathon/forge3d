@@ -1,4 +1,4 @@
-use super::hosek_rgb_data::{DATASETS_RGB, DATASETS_RGB_RAD};
+use super::hosek_rgb_data::{TurbidityCurves, RGB_SKY_CHANNELS};
 
 #[derive(Clone, Copy)]
 pub(crate) struct HosekRgbSky {
@@ -9,49 +9,11 @@ pub(crate) struct HosekRgbSky {
 #[cfg_attr(not(feature = "extension-module"), allow(dead_code))]
 impl HosekRgbSky {
     pub(crate) fn uniform_a_d(self) -> [[f32; 4]; 3] {
-        [
-            [
-                self.configs[0][0],
-                self.configs[0][1],
-                self.configs[0][2],
-                self.configs[0][3],
-            ],
-            [
-                self.configs[1][0],
-                self.configs[1][1],
-                self.configs[1][2],
-                self.configs[1][3],
-            ],
-            [
-                self.configs[2][0],
-                self.configs[2][1],
-                self.configs[2][2],
-                self.configs[2][3],
-            ],
-        ]
+        self.configs.map(|[a, b, c, d, ..]| [a, b, c, d])
     }
 
     pub(crate) fn uniform_e_h(self) -> [[f32; 4]; 3] {
-        [
-            [
-                self.configs[0][4],
-                self.configs[0][5],
-                self.configs[0][6],
-                self.configs[0][7],
-            ],
-            [
-                self.configs[1][4],
-                self.configs[1][5],
-                self.configs[1][6],
-                self.configs[1][7],
-            ],
-            [
-                self.configs[2][4],
-                self.configs[2][5],
-                self.configs[2][6],
-                self.configs[2][7],
-            ],
-        ]
+        self.configs.map(|[_, _, _, _, e, f, g, h, _]| [e, f, g, h])
     }
 
     pub(crate) fn uniform_i(self) -> [f32; 4] {
@@ -82,29 +44,48 @@ fn elevation_basis(solar_elevation: f32) -> [f32; 6] {
     ]
 }
 
-fn mix_config_block(
-    dataset: &[f32; 1080],
-    offset: usize,
-    coeff_index: usize,
-    basis: [f32; 6],
-) -> f32 {
-    let mut value = 0.0;
-    for (elevation_index, weight) in basis.into_iter().enumerate() {
-        value += weight * dataset[offset + coeff_index + elevation_index * 9];
-    }
-    value
-}
-
-fn mix_radiance_block(dataset: &[f32; 120], offset: usize, basis: [f32; 6]) -> f32 {
-    let mut value = 0.0;
-    for (elevation_index, weight) in basis.into_iter().enumerate() {
-        value += weight * dataset[offset + elevation_index];
-    }
-    value
+fn cook_sky<const N: usize>(
+    dataset: &[TurbidityCurves<N>; 2],
+    int_turbidity: usize,
+    turbidity_rem: f32,
+    albedo: f32,
+    solar_elevation: f32,
+    sum_from_zero: bool,
+) -> [f32; N] {
+    let albedo = albedo.clamp(0.0, 1.0);
+    let basis = elevation_basis(solar_elevation);
+    let dataset = dataset.as_flattened().as_flattened().as_flattened();
+    let low = int_turbidity - 1;
+    let high = int_turbidity;
+    let weights = [
+        (low, (1.0 - albedo) * (1.0 - turbidity_rem)),
+        (10 + low, albedo * (1.0 - turbidity_rem)),
+        (high, (1.0 - albedo) * turbidity_rem),
+        (10 + high, albedo * turbidity_rem),
+    ];
+    let weights = &weights[..if int_turbidity == 10 { 2 } else { 4 }];
+    std::array::from_fn(|coefficient| {
+        let sample = |(block, blend)| {
+            let offset = (block * N + coefficient) * basis.len();
+            let mut value = 0.0;
+            for (index, weight) in basis.into_iter().enumerate() {
+                value += weight * dataset[offset + index];
+            }
+            blend * value
+        };
+        let first = sample(weights[0]);
+        // Coefficient sums start at positive zero. Radiance starts at its first sample.
+        let initial = if sum_from_zero { 0.0 + first } else { first };
+        weights[1..]
+            .iter()
+            .copied()
+            .map(sample)
+            .fold(initial, |sum, term| sum + term)
+    })
 }
 
 fn cook_configuration(
-    dataset: &[f32; 1080],
+    dataset: &[TurbidityCurves<9>; 2],
     turbidity: f32,
     albedo: f32,
     solar_elevation: f32,
@@ -116,43 +97,22 @@ fn cook_configuration(
     } else {
         turbidity - int_turbidity as f32
     };
-    let albedo = albedo.clamp(0.0, 1.0);
-    let basis = elevation_basis(solar_elevation);
-    let low_turbidity_offset = 9 * 6 * (int_turbidity - 1);
-    let high_turbidity_offset = 9 * 6 * int_turbidity;
-    let albedo_one_offset = 9 * 6 * 10;
-    let mut config = [0.0; 9];
-
-    for (coeff_index, value) in config.iter_mut().enumerate() {
-        *value += (1.0 - albedo)
-            * (1.0 - turbidity_rem)
-            * mix_config_block(dataset, low_turbidity_offset, coeff_index, basis);
-        *value += albedo
-            * (1.0 - turbidity_rem)
-            * mix_config_block(
-                dataset,
-                albedo_one_offset + low_turbidity_offset,
-                coeff_index,
-                basis,
-            );
-        if int_turbidity != 10 {
-            *value += (1.0 - albedo)
-                * turbidity_rem
-                * mix_config_block(dataset, high_turbidity_offset, coeff_index, basis);
-            *value += albedo
-                * turbidity_rem
-                * mix_config_block(
-                    dataset,
-                    albedo_one_offset + high_turbidity_offset,
-                    coeff_index,
-                    basis,
-                );
-        }
-    }
-    config
+    cook_sky(
+        dataset,
+        int_turbidity,
+        turbidity_rem,
+        albedo,
+        solar_elevation,
+        true,
+    )
 }
 
-fn cook_radiance(dataset: &[f32; 120], turbidity: f32, albedo: f32, solar_elevation: f32) -> f32 {
+fn cook_radiance(
+    dataset: &[TurbidityCurves<1>; 2],
+    turbidity: f32,
+    albedo: f32,
+    solar_elevation: f32,
+) -> f32 {
     let turbidity = turbidity.clamp(1.0, 10.0);
     let int_turbidity = turbidity.floor().clamp(1.0, 10.0) as usize;
     let turbidity_rem = if int_turbidity == 10 {
@@ -160,41 +120,23 @@ fn cook_radiance(dataset: &[f32; 120], turbidity: f32, albedo: f32, solar_elevat
     } else {
         turbidity - int_turbidity as f32
     };
-    let albedo = albedo.clamp(0.0, 1.0);
-    let basis = elevation_basis(solar_elevation);
-    let low_turbidity_offset = 6 * (int_turbidity - 1);
-    let high_turbidity_offset = 6 * int_turbidity;
-    let albedo_one_offset = 6 * 10;
-
-    let mut value = (1.0 - albedo)
-        * (1.0 - turbidity_rem)
-        * mix_radiance_block(dataset, low_turbidity_offset, basis);
-    value += albedo
-        * (1.0 - turbidity_rem)
-        * mix_radiance_block(dataset, albedo_one_offset + low_turbidity_offset, basis);
-    if int_turbidity != 10 {
-        value += (1.0 - albedo)
-            * turbidity_rem
-            * mix_radiance_block(dataset, high_turbidity_offset, basis);
-        value += albedo
-            * turbidity_rem
-            * mix_radiance_block(dataset, albedo_one_offset + high_turbidity_offset, basis);
-    }
-    value
+    cook_sky::<1>(
+        dataset,
+        int_turbidity,
+        turbidity_rem,
+        albedo,
+        solar_elevation,
+        false,
+    )[0]
 }
 
 pub(crate) fn hosek_rgb_sky(turbidity: f32, albedo: f32, solar_elevation: f32) -> HosekRgbSky {
     let mut configs = [[0.0; 9]; 3];
     let mut radiances = [0.0; 3];
-    for channel in 0..3 {
+    for (channel, controls) in RGB_SKY_CHANNELS.iter().enumerate() {
         configs[channel] =
-            cook_configuration(DATASETS_RGB[channel], turbidity, albedo, solar_elevation);
-        radiances[channel] = cook_radiance(
-            DATASETS_RGB_RAD[channel],
-            turbidity,
-            albedo,
-            solar_elevation,
-        );
+            cook_configuration(&controls.angular, turbidity, albedo, solar_elevation);
+        radiances[channel] = cook_radiance(&controls.radiance, turbidity, albedo, solar_elevation);
     }
     HosekRgbSky { configs, radiances }
 }

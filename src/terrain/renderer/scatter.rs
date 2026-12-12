@@ -1,10 +1,10 @@
+use crate::core::gpu_types::{RenderPassExt as _, DeviceSetup as _};
 use super::draw::RenderTargets;
 use super::*;
-use crate::core::resource_tracker::tracked_create_buffer;
 use crate::terrain::renderer::core::TERRAIN_DEPTH_FORMAT;
 
 use crate::terrain::scatter::{
-    accumulate_frame_stats, compute_wind_uniforms, summarize_memory, HlodConfig,
+    accumulate_frame_stats, summarize_memory, HlodConfig, ScatterDrawContext,
     ScatterWindSettingsNative, TerrainScatterBatch, TerrainScatterBlendConfig,
     TerrainScatterContactConfig, TerrainScatterFrameStats, TerrainScatterLevelSpec,
     TerrainScatterMemoryReport,
@@ -60,8 +60,7 @@ impl TerrainScene {
                 batch.terrain_blend,
                 batch.terrain_contact,
             )?;
-            gpu_batch.physical_color = batch.physical_color;
-            gpu_batch.surface_depth = batch.surface_depth;
+            assign_fields!(gpu_batch; from batch => physical_color, surface_depth);
             gpu_batches.push(gpu_batch);
         }
 
@@ -107,24 +106,9 @@ impl TerrainScene {
         // x/z span the terrain footprint in [0, terrain_width], y is height above min * z_scale.
         // The mesh-mode terrain path renders with elevation centered around zero in clip space,
         // so scatter must use the same centered height convention.
-        let render_from_contract = glam::Mat4::from_cols_array(&[
-            scale_xy,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-            0.0,
-            0.0,
-            scale_xy,
-            0.0,
-            0.0,
-            -terrain_span * 0.5,
-            -terrain_span * 0.5,
-            centered_z_offset,
-            1.0,
-        ]);
+        let render_from_contract = crate::terrain::scatter::scatter_render_transform(
+            scale_xy, terrain_span, centered_z_offset,
+        );
         let eye_contract = render_from_contract.inverse().transform_point3(eye_render);
 
         ScatterRenderState {
@@ -155,10 +139,9 @@ impl TerrainScene {
         state: &ScatterRenderState,
         identity_target: Option<&wgpu::TextureView>,
     ) -> Result<()> {
-        if self.scatter_batches.is_empty() {
-            self.scatter_last_frame_stats = TerrainScatterFrameStats::default();
-            return Ok(());
-        }
+        use crate::core::gpu_types::{color_attachment, depth_attachment};
+        exit_if!(self.scatter_batches.is_empty() =>
+            self.scatter_last_frame_stats = TerrainScatterFrameStats::default(); return Ok(()));
 
         // Ordinary scatter keeps its established depth behavior. MapScene
         // buildings and the offline/reference pair need exact surface ownership.
@@ -174,16 +157,6 @@ impl TerrainScene {
             depth_test,
             identity_target.is_some(),
         )?;
-
-        let color_view = render_targets
-            .msaa_view
-            .as_ref()
-            .unwrap_or(&render_targets.internal_view);
-        let resolve_target = if render_targets.msaa_view.is_some() {
-            Some(&render_targets.internal_view)
-        } else {
-            None
-        };
 
         let device = self.device.as_ref();
         let queue = self.queue.as_ref();
@@ -203,35 +176,18 @@ impl TerrainScene {
         let identity_packed =
             crate::terrain::scatter::pack_hlod_identity_instance(state.render_from_contract);
         let hlod_inst_bytes = (std::mem::size_of::<f32>() * 16) as u64;
-        let hlod_instbuf = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("terrain.scatter.hlod.instance_buffer"),
-                size: hlod_inst_bytes,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let hlod_instbuf =
+            device.tracked_vertex_upload("terrain.scatter.hlod.instance_buffer", hlod_inst_bytes)?;
         queue.write_buffer(&hlod_instbuf, 0, bytemuck::cast_slice(&identity_packed));
 
-        let mut color_attachments = vec![Some(wgpu::RenderPassColorAttachment {
-            view: color_view,
-            resolve_target,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            },
-        })];
-        if let Some(view) = identity_target {
-            color_attachments.push(Some(wgpu::RenderPassColorAttachment {
+        let scatter_color = render_targets.color_attachment(wgpu::LoadOp::Load);
+        let color_view = scatter_color.view;
+        let mut color_attachments = vec![Some(scatter_color)];
+        apply_if!(let Some(view) = identity_target =>
+            color_attachments.push(Some(color_attachment(
                 view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            }));
-        }
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            ))));
         let concordia_attachments;
         let attachments = if let Some(frame) = render_targets.concordia.as_ref() {
             concordia_attachments = frame.gbuffer().geometry_attachments(
@@ -244,25 +200,31 @@ impl TerrainScene {
         } else {
             &color_attachments[..]
         };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("terrain.scatter.render_pass"),
-            color_attachments: attachments,
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &render_targets.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let mut pass = encoder.render_pass(
+            "terrain.scatter.render_pass", attachments,
+            Some(depth_attachment(
+                &render_targets.depth_view,
+                wgpu::LoadOp::Load,
+            )),
+        );
 
         if let Some(frame) = render_targets.concordia.as_ref() {
             crate::core::shader_registry::record_shader_use("concordia.scatter.shader");
             pass.set_bind_group(3, &frame.frame_bind_group, &[]);
         }
+        let draw_context = record_fields! { ScatterDrawContext;
+            (fields
+                device,
+                queue,
+                renderer,
+                hlod_instance_buffer: &hlod_instbuf,
+                shadow_bind_group,
+            )
+            (from state;
+                view, proj, light_dir, light_intensity, eye_contract, render_from_contract,
+                instance_scale, time_seconds,
+            )
+        };
         for (batch_index, batch) in self.scatter_batches.iter_mut().enumerate() {
             let identity = [
                 batch_index as u32 + 1,
@@ -279,88 +241,8 @@ impl TerrainScene {
                 0,
                 0,
             ];
-            let (batch_stats, draws) = batch.prepare_draws(
-                device,
-                queue,
-                state.eye_contract,
-                state.render_from_contract,
-                state.instance_scale,
-            )?;
-            accumulate_frame_stats(&mut frame_stats, &batch_stats);
-
-            // Compute batch-constant wind fields
-            let base_wind = compute_wind_uniforms(
-                &batch.wind,
-                state.time_seconds,
-                0.0, // placeholder, overridden per-draw
-                state.instance_scale,
-            );
-
-            for draw in draws {
-                let Some(instbuf) = batch.level_instbuf(draw.level_index) else {
-                    continue;
-                };
-                // Inject per-draw mesh_height_max
-                let mut wind = base_wind;
-                wind.wind_vec_bounds[3] = batch.level_mesh_height_max(draw.level_index);
-
-                renderer.draw_batch_params_with_identity(
-                    device,
-                    &mut pass,
-                    queue,
-                    state.view,
-                    state.proj,
-                    batch.color,
-                    state.light_dir,
-                    state.light_intensity,
-                    wind.wind_phase,
-                    wind.wind_vec_bounds,
-                    wind.wind_bend_fade,
-                    batch.terrain_blend.uniform(),
-                    batch.terrain_contact.uniform(),
-                    shadow_bind_group,
-                    batch.level_vbuf(draw.level_index),
-                    batch.level_ibuf(draw.level_index),
-                    instbuf,
-                    batch.level_index_count(draw.level_index),
-                    draw.instance_count,
-                    identity,
-                );
-            }
-
-            // Draw active HLOD clusters as single-instance draws with identity transform
-            // (geometry is already baked into world space).
-            let active_clusters = batch.hlod_active_clusters(state.eye_contract);
-            for cluster_idx in active_clusters {
-                if let (Some(vbuf), Some(ibuf)) = (
-                    batch.hlod_cluster_vbuf(cluster_idx),
-                    batch.hlod_cluster_ibuf(cluster_idx),
-                ) {
-                    let index_count = batch.hlod_cluster_index_count(cluster_idx);
-                    renderer.draw_batch_params_with_identity(
-                        device,
-                        &mut pass,
-                        queue,
-                        state.view,
-                        state.proj,
-                        batch.color,
-                        state.light_dir,
-                        state.light_intensity,
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        batch.terrain_blend.uniform(),
-                        batch.terrain_contact.uniform(),
-                        shadow_bind_group,
-                        vbuf,
-                        ibuf,
-                        &hlod_instbuf,
-                        index_count,
-                        1,
-                        identity,
-                    );
-                }
-            }
+            let stats = batch.draw(&mut pass, &draw_context, identity)?;
+            accumulate_frame_stats(&mut frame_stats, &stats);
         }
 
         drop(pass);
@@ -377,13 +259,12 @@ impl TerrainScene {
         identity_output: bool,
     ) -> Result<()> {
         let sample_count = sample_count.max(1);
-        if self.scatter_renderer_sample_count == sample_count
-            && self.scatter_renderer_format == color_format
-            && self.scatter_renderer_depth_test == depth_test
-            && self.scatter_renderer_identity == identity_output
-            && self.scatter_concordia == concordia.is_some()
-        {
-            return Ok(());
+        return_if! {
+            self.scatter_renderer_sample_count == sample_count
+                && self.scatter_renderer_format == color_format
+                && self.scatter_renderer_depth_test == depth_test
+                && self.scatter_renderer_identity == identity_output
+                && self.scatter_concordia == concordia.is_some() => Ok(()),
         }
 
         self.scatter_renderer = if let Some(frame) = concordia {
@@ -398,12 +279,10 @@ impl TerrainScene {
                 color_format,
                 Some(TERRAIN_DEPTH_FORMAT),
                 sample_count,
-                if depth_test {
-                    wgpu::CompareFunction::Less
-                } else if sample_count > 1 {
-                    wgpu::CompareFunction::LessEqual
-                } else {
-                    wgpu::CompareFunction::Always
+                select_value! {
+                    depth_test => wgpu::CompareFunction::Less,
+                    sample_count > 1 => wgpu::CompareFunction::LessEqual;
+                    otherwise wgpu::CompareFunction::Always,
                 },
                 depth_test,
                 Some(&self.shadow_bind_group_layout),

@@ -85,11 +85,7 @@ pub struct TextureFormatRegistry {
     formats: HashMap<TextureFormat, TextureFormatInfo>,
 }
 
-impl Default for TextureFormatRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(TextureFormatRegistry => new());
 
 impl TextureFormatRegistry {
     /// Create new registry with all supported formats
@@ -174,15 +170,10 @@ fn find_best_format(
     use_case: TextureUseCase,
 ) -> Option<TextureFormat> {
     for &format in candidates {
-        if !is_format_supported_by_device(format, features) {
-            continue;
-        }
-        let Some(info) = registry.get_format_info(format) else {
-            continue;
-        };
-        if is_quality_acceptable(format, quality) && info.is_suitable_for_use(use_case) {
-            return Some(format);
-        }
+        continue_if!(!is_format_supported_by_device(format, features));
+        let_or!(Some(info) = registry.get_format_info(format) => continue);
+        return_if!(is_quality_acceptable(format, quality) && info.is_suitable_for_use(use_case) =>
+            Some(format));
     }
     None
 }

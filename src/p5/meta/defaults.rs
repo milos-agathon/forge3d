@@ -36,16 +36,12 @@ pub fn default_ssr_value() -> Value {
 
 /// Ensure SSR field exists with default value
 pub fn ensure_ssr_field(ssr: &mut serde_json::Map<String, Value>, key: &str, default: Value) {
-    if !ssr.contains_key(key) {
-        ssr.insert(key.to_string(), default);
-    }
+    apply_if!(!ssr.contains_key(key) => ssr.insert(key.to_string(), default))
 }
 
 /// Ensure all SSR defaults are present in meta
 pub fn ensure_ssr_defaults(meta: &mut BTreeMap<String, Value>) {
-    if !meta.contains_key("ssr") {
-        meta.insert("ssr".to_string(), default_ssr_value());
-    }
+    apply_if!(!meta.contains_key("ssr") => meta.insert("ssr".to_string(), default_ssr_value()));
 
     // Migrate legacy top-level fields into the ssr object
     let legacy_contrast = meta.remove("ssr_stripe_contrast");
@@ -55,9 +51,7 @@ pub fn ensure_ssr_defaults(meta: &mut BTreeMap<String, Value>) {
     let ssr_entry = meta
         .entry("ssr".to_string())
         .or_insert_with(default_ssr_value);
-    if !ssr_entry.is_object() {
-        *ssr_entry = default_ssr_value();
-    }
+    apply_if!(!ssr_entry.is_object() => *ssr_entry = default_ssr_value());
 
     if let Some(ssr) = ssr_entry.as_object_mut() {
         ensure_ssr_field(ssr, "hit_rate", json!(0.0));

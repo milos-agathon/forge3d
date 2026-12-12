@@ -1,4 +1,5 @@
 use super::{CsmRenderer, CsmUniforms};
+use crate::core::gpu_types::DeviceSetup as _;
 
 fn execute_msm_visibility(
     source: &str,
@@ -70,39 +71,25 @@ fn test_msm_fragment() -> @location(0) vec4<f32> {{
 
     let render_target = crate::core::resource_tracker::tracked_create_texture(
         device,
-        &wgpu::TextureDescriptor {
-            label: Some("msm-front-visibility-output"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        },
+        &crate::core::gpu_types::single_level_texture_descriptor(
+            "msm-front-visibility-output",
+            record_fields!(wgpu::Extent3d; (value 1; width, height, depth_or_array_layers)),
+            wgpu::TextureDimension::D2,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        ),
     )
     .expect("render target");
     let render_target_view = render_target.create_view(&wgpu::TextureViewDescriptor::default());
     let moment_texture = crate::core::resource_tracker::tracked_create_texture(
         device,
-        &wgpu::TextureDescriptor {
-            label: Some("msm-front-moments"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
+        &crate::core::gpu_types::single_level_texture_descriptor(
+            "msm-front-moments",
+            record_fields!(wgpu::Extent3d; (value 1; width, height, depth_or_array_layers)),
+            wgpu::TextureDimension::D2,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        ),
     )
     .expect("moment texture");
     let moments = moment_values
@@ -122,11 +109,7 @@ fn test_msm_fragment() -> @location(0) vec4<f32> {{
             bytes_per_row: Some(8),
             rows_per_image: Some(1),
         },
-        wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
+        record_fields!(wgpu::Extent3d; (value 1; width, height, depth_or_array_layers)),
     );
     let moment_view = moment_texture.create_view(&wgpu::TextureViewDescriptor {
         label: Some("msm-front-moments"),
@@ -140,8 +123,7 @@ fn test_msm_fragment() -> @location(0) vec4<f32> {{
         ..Default::default()
     });
     let mut uniform_values = CsmUniforms::default();
-    uniform_values.depth_bias = 0.0;
-    uniform_values.slope_bias = 0.0;
+    assign_fields!(uniform_values; value 0.0 => depth_bias, slope_bias);
     uniform_values.technique_params[2] = 0.0;
     let uniforms = crate::core::resource_tracker::tracked_create_buffer_init(
         device,
@@ -167,35 +149,30 @@ fn test_msm_fragment() -> @location(0) vec4<f32> {{
             resource: wgpu::BindingResource::Sampler(&moment_sampler),
         },
     ];
-    let resource_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("msm-front-resources"),
-        layout: &pipeline.get_bind_group_layout(2),
-        entries: &resource_entries,
-    });
+    let resource_bind_group = device.bind_group(
+        "msm-front-resources",
+        &pipeline.get_bind_group_layout(2),
+        &resource_entries,
+    );
     let empty_bind_groups = (0..2)
         .map(|group| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("msm-front-empty-resources"),
-                layout: &pipeline.get_bind_group_layout(group),
-                entries: &[],
-            })
+            device.bind_group(
+                "msm-front-empty-resources",
+                &pipeline.get_bind_group_layout(group),
+                &[],
+            )
         })
         .collect::<Vec<_>>();
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("msm-front-visibility-contract"),
-    });
+    let mut encoder =
+        crate::core::gpu_types::labeled_encoder(device, "msm-front-visibility-contract");
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("msm-front-visibility-contract"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &render_target_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
+            color_attachments: &[Some(crate::core::gpu_types::color_attachment(
+                &render_target_view,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            ))],
             depth_stencil_attachment: None,
             occlusion_query_set: None,
             timestamp_writes: None,

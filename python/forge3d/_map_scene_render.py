@@ -13,18 +13,6 @@ from ._rgba_composite import RgbaLayer, over, resize, to_linear_premultiplied, t
 from .style import evaluate_color_expr, evaluate_number_expr
 
 
-def _render_payload(recipe: "SceneRecipe") -> dict[str, Any]:
-    payload = recipe.to_dict()
-    output = dict(payload.get("output") or {})
-    output["path"] = None
-    payload["output"] = output
-    return payload
-
-
-def _hash_int(value: Any, *, salt: str = "") -> int:
-    return int(_stable_hash({"salt": salt, "value": value})[:8], 16)
-
-
 def _rgb(value: Any, *, salt: str = "") -> tuple[int, int, int]:
     digest = _stable_hash({"salt": salt, "value": value})
     return int(digest[0:2], 16), int(digest[2:4], 16), int(digest[4:6], 16)
@@ -75,6 +63,13 @@ def _properties(feature: Any) -> dict[str, Any]:
     return dict(properties) if isinstance(properties, Mapping) else {}
 
 
+def _geometry_features(features):
+    for feature in features:
+        geometry = feature.get("geometry") if isinstance(feature, Mapping) else None
+        if isinstance(geometry, Mapping):
+            yield feature, geometry
+
+
 def _feature_color(value: Any, properties: Mapping[str, Any], fallback: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
     if _is_style_expression(value):
         evaluated = evaluate_color_expr(value, dict(properties))
@@ -102,16 +97,12 @@ def _style_layers(layer: Any, layer_type: str) -> list[Mapping[str, Any]]:
 
 def _paint(layer: Any, layer_type: str) -> Mapping[str, Any]:
     layers = _style_layers(layer, layer_type)
-    if layers:
-        return dict(layers[0].get("paint") or {})
-    return {}
+    return dict(layers[0].get("paint") or {}) if layers else {}
 
 
 def _layout(layer: Any, layer_type: str) -> Mapping[str, Any]:
     layers = _style_layers(layer, layer_type)
-    if layers:
-        return dict(layers[0].get("layout") or {})
-    return {}
+    return dict(layers[0].get("layout") or {}) if layers else {}
 
 
 def _point_to_pixel(point: Sequence[Any], width: int, height: int) -> tuple[int, int]:
@@ -137,34 +128,26 @@ def _blend_region(image: Any, mask: Any, color: tuple[int, int, int, float]) -> 
     _blend_region_legacy(image, mask, color)
 
 
-def _blend_region_legacy(image: Any, mask: Any, color: tuple[int, int, int, float]) -> None:
-    """Compatibility path for straight sRGB8, including its byte truncation."""
-    import numpy as np
-
+def _blend_region_legacy(
+    image: Any, mask: Any, color: tuple[int, int, int, float], *, text_mask: bool = False,
+) -> None:
+    """Compatibility path for straight sRGB8 with the original byte quantization."""
     coverage = np.asarray(mask, dtype=np.float32)
-    if coverage.dtype == np.bool_:
-        coverage = coverage.astype(np.float32)
-    coverage = np.clip(coverage, 0.0, 1.0)
-    if not np.any(coverage > 0.0):
-        return
-    src_alpha = coverage * (float(color[3]) / 255.0)
-    dst_alpha = image[..., 3].astype(np.float32) / 255.0
-    out_alpha = src_alpha + dst_alpha * (1.0 - src_alpha)
-
-    src_rgb = np.array(color[:3], dtype=np.float32) / 255.0
-    dst_rgb = image[..., :3].astype(np.float32) / 255.0
-    out_rgb_premul = (
-        src_rgb[None, None, :] * src_alpha[..., None]
-        + dst_rgb * dst_alpha[..., None] * (1.0 - src_alpha[..., None])
-    )
-    out_rgb = np.divide(
-        out_rgb_premul,
-        np.maximum(out_alpha[..., None], 1.0e-6),
-        out=np.zeros_like(out_rgb_premul),
-        where=out_alpha[..., None] > 1.0e-6,
-    )
-    image[..., :3] = np.clip(out_rgb * 255.0, 0.0, 255.0).astype(np.uint8)
-    image[..., 3] = np.clip(out_alpha * 255.0, 0.0, 255.0).astype(np.uint8)
+    if not text_mask:
+        coverage = np.clip(coverage, 0.0, 1.0)
+        if not np.any(coverage > 0.0):
+            return
+    # Text masks retain their coverage and round the output bytes.
+    minimum_alpha, rounding = (0.0, 0.5) if text_mask else (1.0e-6, 0.0)
+    source_alpha = coverage[..., None] * (float(color[3]) / 255.0)
+    destination = np.asarray(image, dtype=np.float32) / 255.0
+    destination_alpha = destination[..., 3:4]
+    output_alpha = source_alpha + destination_alpha * (1.0 - source_alpha)
+    source_rgb = np.asarray(color[:3], dtype=np.float32).reshape(1, 1, 3) / 255.0
+    numerator = source_rgb * source_alpha + destination[..., :3] * destination_alpha * (1.0 - source_alpha)
+    output_rgb = np.divide(numerator, output_alpha, out=np.zeros_like(numerator), where=output_alpha > minimum_alpha)
+    image[..., :3] = np.clip(output_rgb * 255.0 + rounding, 0.0, 255.0).astype(np.uint8)
+    image[..., 3] = np.clip(output_alpha[..., 0] * 255.0 + rounding, 0.0, 255.0).astype(np.uint8)
 
 
 def _image_region(image: Any, y: slice, x: slice) -> Any:
@@ -346,9 +329,7 @@ def _normalize_2d(dx: float, dy: float) -> tuple[float, float] | None:
     import math
 
     length = math.hypot(float(dx), float(dy))
-    if length <= 1.0e-6:
-        return None
-    return (float(dx) / length, float(dy) / length)
+    return None if length <= 1.0e-6 else (float(dx) / length, float(dy) / length)
 
 
 def _line_intersection(
@@ -509,10 +490,7 @@ def _is_point_like(value: Any) -> bool:
 def _polygon_rings(points_or_rings: Sequence[Any]) -> list[list[tuple[float, float]]]:
     if not points_or_rings:
         return []
-    if _is_point_like(points_or_rings[0]):
-        rings = [points_or_rings]
-    else:
-        rings = list(points_or_rings)
+    rings = [points_or_rings] if _is_point_like(points_or_rings[0]) else list(points_or_rings)
     normalized: list[list[tuple[float, float]]] = []
     for ring in rings:
         if not isinstance(ring, Sequence) or isinstance(ring, (str, bytes)) or len(ring) < 3:
@@ -683,62 +661,6 @@ def _building_fill_color(properties: Mapping[str, Any]) -> tuple[int, int, int, 
     return palette.get(material, (150, 143, 132, 235))
 
 
-def _draw_building_roof(
-    image: Any,
-    points: Sequence[tuple[int, int]],
-    roof_type: str,
-    color: tuple[int, int, int, int],
-) -> None:
-    if len(points) < 3 or roof_type == "flat":
-        return
-    xs = [point[0] for point in points]
-    ys = [point[1] for point in points]
-    cx = int(round(sum(xs) / len(xs)))
-    cy = int(round(sum(ys) / len(ys)))
-    roof_line = (max(0, color[0] - 35), max(0, color[1] - 35), max(0, color[2] - 35), min(255, color[3] + 20))
-    if roof_type == "gabled":
-        horizontal = (max(xs) - min(xs)) >= (max(ys) - min(ys))
-        if horizontal:
-            _draw_polyline(image, [(min(xs), cy), (max(xs), cy)], roof_line, width_px=1.5, cap="butt")
-        else:
-            _draw_polyline(image, [(cx, min(ys)), (cx, max(ys))], roof_line, width_px=1.5, cap="butt")
-    elif roof_type in {"hipped", "pyramidal"}:
-        for point in points[:4]:
-            _draw_polyline(image, [point, (cx, cy)], roof_line, width_px=1.0, cap="butt")
-
-
-def _draw_buildings(image: Any, layer: Any, width: int, height: int) -> None:
-    features = _building_features(layer)
-    if not features:
-        return
-    for feature in features:
-        geometry = feature.get("geometry") if isinstance(feature.get("geometry"), Mapping) else {}
-        properties = _building_properties(feature)
-        height_m = _building_height(properties)
-        roof_type = _building_roof_type(properties)
-        fill = _building_fill_color(properties)
-        roof = (min(255, fill[0] + 28), min(255, fill[1] + 28), min(255, fill[2] + 28), fill[3])
-        shadow = (28, 26, 24, min(150, int(55 + min(height_m, 60.0))))
-        shadow_offset = max(1, min(10, int(round(height_m / 8.0))))
-        for ring in _building_rings(geometry):
-            points = [_point_to_pixel(point, width, height) for point in ring]
-            if len(points) < 3:
-                continue
-            shadow_points = [
-                (max(0, min(width - 1, x + shadow_offset)), max(0, min(height - 1, y + shadow_offset)))
-                for x, y in points
-            ]
-            _draw_polygon_fill(image, shadow_points, shadow)
-            _draw_polygon_fill(image, points, fill)
-            inset_points = points[:: max(1, len(points) // 8)]
-            _draw_polygon_fill(image, inset_points if len(inset_points) >= 3 else points, roof)
-            outline = (70, 64, 58, 210)
-            if points and points[0] != points[-1]:
-                points = [*points, points[0]]
-            _draw_polyline(image, points, outline, width_px=1.0, cap="butt", join="miter")
-            _draw_building_roof(image, points[:-1], roof_type, roof)
-
-
 def _label_anchor(label: Any, width: int, height: int) -> tuple[int, int]:
     candidate = getattr(label, "candidate", None)
     anchor = getattr(candidate, "anchor", None)
@@ -803,26 +725,7 @@ def _composite_text_mask(image: Any, mask: Any, color: tuple[int, int, int, int]
 
 
 def _composite_text_mask_legacy(image: Any, mask: Any, color: tuple[int, int, int, int]) -> None:
-    import numpy as np
-
-    coverage = np.asarray(mask, dtype=np.float32)[..., None]
-    source_alpha = coverage * (float(color[3]) / 255.0)
-    destination = np.asarray(image, dtype=np.float32) / 255.0
-    destination_alpha = destination[..., 3:4]
-    output_alpha = source_alpha + destination_alpha * (1.0 - source_alpha)
-    source_rgb = np.asarray(color[:3], dtype=np.float32).reshape(1, 1, 3) / 255.0
-    numerator = (
-        source_rgb * source_alpha
-        + destination[..., :3] * destination_alpha * (1.0 - source_alpha)
-    )
-    output_rgb = np.divide(
-        numerator,
-        output_alpha,
-        out=np.zeros_like(numerator),
-        where=output_alpha > 0.0,
-    )
-    image[..., :3] = np.clip(output_rgb * 255.0 + 0.5, 0, 255).astype(np.uint8)
-    image[..., 3] = np.clip(output_alpha[..., 0] * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    _blend_region_legacy(image, mask, color, text_mask=True)
 
 
 def _expanded_mask(mask: Any, radius: int) -> Any:
@@ -886,6 +789,16 @@ def _draw_text(
     if halo[3] > 0 and radius > 0:
         _composite_text_mask(target, _expanded_mask(mask, radius), halo)
     _composite_text_mask(target, mask, color)
+
+
+def _draw_plain_text(
+    image: Any, text: str, anchor: tuple[int, int], *,
+    color: tuple[int, int, int, int], font_size: float,
+) -> None:
+    _draw_text(
+        image, text, anchor, color=color, halo=(0, 0, 0, 0),
+        halo_width_px=0.0, font_size=font_size,
+    )
 
 
 def _overlay_rgba(image: Any, overlay: Any, x: int, y: int) -> None:
@@ -1090,15 +1003,6 @@ def _coord_to_pixel(
     px = int(round(x * (width - 1)))
     py = int(round(y * (height - 1)))
     return max(0, min(width - 1, px)), max(0, min(height - 1, py))
-
-
-def _lonlat_to_pixel(
-    point: Sequence[Any],
-    bounds: tuple[float, float, float, float],
-    width: int,
-    height: int,
-) -> tuple[int, int]:
-    return _coord_to_pixel(point, bounds, width, height)
 
 
 def _overlay_position(
@@ -1502,13 +1406,11 @@ def _compose_scale_bar(image: Any, recipe: Any, options: Mapping[str, Any]) -> N
         label = f"{label} ({qualification})"
     if qualification and _text_outline_metrics(label, cfg.font_size)[0] + anchor[0] > overlay.shape[1]:
         raise ValueError("Scale label/qualification cannot fit; increase width_px")
-    _draw_text(
+    _draw_plain_text(
         overlay,
         label,
         anchor,
         color=cfg.label_color,
-        halo=(0, 0, 0, 0),
-        halo_width_px=0.0,
         font_size=float(cfg.font_size),
     )
     _place_overlay(
@@ -1534,13 +1436,11 @@ def _compose_north_arrow(image: Any, recipe: Any, options: Mapping[str, Any]) ->
     if isinstance(image, RgbaLayer):
         overlay = _working_rgba(overlay)
     if label is not None and anchor is not None:
-        _draw_text(
+        _draw_plain_text(
             overlay,
             label,
             anchor,
             color=cfg.color,
-            halo=(0, 0, 0, 0),
-            halo_width_px=0.0,
             font_size=float(cfg.font_size),
         )
     _place_overlay(

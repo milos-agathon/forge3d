@@ -1,5 +1,5 @@
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::TrackedBuffer;
+use crate::core::gpu_types::RenderPassExt as _;
+use crate::core::{error::RenderError, resource_tracker::TrackedBuffer};
 use std::sync::Arc;
 use wgpu::*;
 
@@ -57,21 +57,14 @@ impl CommandTask for CopyTask {
     }
 }
 
-/// Example task for clearing textures
-pub struct ClearTask {
-    name: String,
-    texture: Arc<Texture>,
-    clear_color: Color,
-}
-
-impl ClearTask {
-    pub fn new(name: String, texture: Arc<Texture>, clear_color: Color) -> Self {
-        Self {
-            name,
-            texture,
-            clear_color,
-        }
+crate::core::record_with_constructor! {
+    /// Example task for clearing textures
+    pub struct ClearTask {
+        name: String,
+        texture: Arc<Texture>,
+        clear_color: Color,
     }
+    pub fn new(fields);
 }
 
 impl CommandTask for ClearTask {
@@ -85,20 +78,10 @@ impl CommandTask for ClearTask {
     ) -> Result<usize, Self::Error> {
         let view = self.texture.create_view(&TextureViewDescriptor::default());
 
-        let render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some(&format!("clear_pass_{}", self.name)),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: Operations {
-                    load: LoadOp::Clear(self.clear_color),
-                    store: StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let render_pass = encoder.single_color_pass(
+            &format!("clear_pass_{}", self.name), &view,
+            LoadOp::Clear(self.clear_color),
+        );
 
         drop(render_pass); // End the render pass
         Ok(1) // One render pass recorded

@@ -105,11 +105,9 @@ pub(in crate::terrain::renderer) fn compute_mirrored_view_matrix(
 
 pub(in crate::terrain::renderer) fn mul_mat4(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
     let mut result = [[0.0f32; 4]; 4];
-    for i in 0..4 {
-        for j in 0..4 {
-            for k in 0..4 {
-                result[i][j] += a[i][k] * b[k][j];
-            }
+    for (i, j) in crate::util::grid_indices(0..4, 0..4) {
+        for k in 0..4 {
+            result[i][j] += a[i][k] * b[k][j];
         }
     }
     result

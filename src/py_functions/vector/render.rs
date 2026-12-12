@@ -1,6 +1,13 @@
+use crate::core::gpu_types::DeviceSetup as _;
+#[cfg(feature = "weighted-oit")]
+use crate::core::gpu_types::labeled_encoder;
 use super::*;
 use crate::core::gpu::{try_ctx_generation, GpuGeneration};
+#[cfg(feature = "weighted-oit")]
+use crate::core::resource_tracker::TrackedTexture;
 use crate::vector::api::{PointDef, PolylineDef};
+#[cfg(feature = "weighted-oit")]
+use crate::vector::oit::WeightedOIT;
 use crate::vector::{LineRenderer, PointRenderer};
 
 pub(super) const IDENTITY_VIEW_PROJ: [[f32; 4]; 4] = [
@@ -68,13 +75,7 @@ pub(super) fn create_rgba_target(
     )
 }
 
-pub(super) fn rgba_output_format(linear_light: bool) -> wgpu::TextureFormat {
-    if linear_light {
-        wgpu::TextureFormat::Rgba16Float
-    } else {
-        wgpu::TextureFormat::Rgba8Unorm
-    }
-}
+pub(super) use crate::core::color_composite::rgba_output_format;
 
 pub(super) fn create_rgba_target_with_format(
     device: &wgpu::Device,
@@ -86,26 +87,8 @@ pub(super) fn create_rgba_target_with_format(
     crate::core::resource_tracker::TrackedTexture,
     wgpu::TextureView,
 )> {
-    let texture = crate::core::resource_tracker::tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
-    )?;
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let texture = device.tracked_sampled_readback_target(label, [width, height], format)?;
+    let view = texture.default_view();
     Ok((texture, view))
 }
 
@@ -118,24 +101,8 @@ pub(super) fn create_pick_target(
     crate::core::resource_tracker::TrackedTexture,
     wgpu::TextureView,
 )> {
-    let texture = crate::core::resource_tracker::tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Uint,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        },
-    )?;
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let texture = device.tracked_readback_target(label, [width, height], wgpu::TextureFormat::R32Uint)?;
+    let view = texture.default_view();
     Ok((texture, view))
 }
 
@@ -182,7 +149,7 @@ pub(super) fn upload_vector_scene(
 #[cfg(feature = "weighted-oit")]
 pub(super) fn prepare_oit_scene(scene: &mut UploadedVectorScene, width: u32, height: u32) {
     let viewport = viewport_dims(width, height);
-    if scene.line_count > 0 {
+    apply_if!(scene.line_count > 0 =>
         scene.line_renderer.prepare_oit(
             &scene.queue,
             &IDENTITY_VIEW_PROJ,
@@ -190,8 +157,7 @@ pub(super) fn prepare_oit_scene(scene: &mut UploadedVectorScene, width: u32, hei
             crate::vector::line::LineCap::Round,
             crate::vector::line::LineJoin::Round,
             2.0,
-        );
-    }
+        ));
     if scene.point_count > 0 {
         let pixel_scale = width.max(height) as f32 * 0.5;
         scene
@@ -201,26 +167,14 @@ pub(super) fn prepare_oit_scene(scene: &mut UploadedVectorScene, width: u32, hei
 }
 
 #[cfg(feature = "weighted-oit")]
-pub(super) fn render_oit_scene<'a>(
-    scene: &'a mut UploadedVectorScene,
-    pass: &mut wgpu::RenderPass<'a>,
-    _width: u32,
-    _height: u32,
-) -> PyResult<()> {
-    if scene.line_count > 0 {
-        scene
-            .line_renderer
-            .render_oit_prepared(pass, scene.line_count);
+fn render_oit_scene<'a>(scene: &'a mut UploadedVectorScene, pass: &mut wgpu::RenderPass<'a>) {
+    apply_if! {
+        scene.line_count > 0 => scene.line_renderer.render_oit_prepared(pass, scene.line_count),
+        scene.point_count > 0 => scene.point_renderer.render_oit_prepared(pass, scene.point_count),
     }
-    if scene.point_count > 0 {
-        scene
-            .point_renderer
-            .render_oit_prepared(pass, scene.point_count);
-    }
-    Ok(())
 }
 
-pub(super) fn render_pick_scene<'a>(
+fn render_pick_scene<'a>(
     scene: &'a mut UploadedVectorScene,
     pass: &mut wgpu::RenderPass<'a>,
     width: u32,
@@ -244,18 +198,174 @@ pub(super) fn render_pick_scene<'a>(
             .map_err(vector_runtime_err)?;
         base += scene.point_count;
     }
-    if scene.line_count > 0 {
+    apply_if!(scene.line_count > 0 =>
         scene
-            .line_renderer
-            .render_pick(
-                pass,
-                &scene.queue,
-                &IDENTITY_VIEW_PROJ,
-                viewport,
-                scene.line_count,
-                base,
+        .line_renderer
+        .render_pick(
+            pass,
+            &scene.queue,
+            &IDENTITY_VIEW_PROJ,
+            viewport,
+            scene.line_count,
+            base,
+        )
+        .map_err(vector_runtime_err)?);
+    Ok(())
+}
+
+pub(super) fn begin_vector_color_pass<'pass>(
+    encoder: &'pass mut wgpu::CommandEncoder,
+    view: &'pass wgpu::TextureView,
+    resolve_target: Option<&'pass wgpu::TextureView>,
+    label: &str,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'pass>>,
+) -> wgpu::RenderPass<'pass> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        occlusion_query_set: None,
+        timestamp_writes,
+    })
+}
+
+pub(super) fn encode_vector_pick(
+    scene: &mut UploadedVectorScene,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    size: [u32; 2],
+    base_pick_id: u32,
+    label: &str,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+) -> PyResult<()> {
+    let mut pass = begin_vector_color_pass(encoder, target, None, label, timestamp_writes);
+    let [width, height] = size;
+    render_pick_scene(scene, &mut pass, width, height, base_pick_id)
+}
+
+cfg_items! { feature = "weighted-oit";
+    pub(super) fn submit_oit_accumulation(
+        scene: &mut UploadedVectorScene,
+        oit: &WeightedOIT,
+        encoder_label: &str,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        let mut encoder = labeled_encoder(&scene.device, encoder_label);
+        {
+            let mut pass = oit.begin_accumulation_timed(&mut encoder, timestamp_writes);
+            render_oit_scene(scene, &mut pass);
+        }
+        let submission = scene.queue.submit(Some(encoder.finish()));
+        scene
+            .device
+            .poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+    }
+
+    pub(super) fn encode_oit_composition(
+        oit: &WeightedOIT,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        label: &str,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        let mut pass = begin_vector_color_pass(encoder, target, None, label, timestamp_writes);
+        oit.compose(&mut pass);
+    }
+
+    pub(super) struct OitPickLabels {
+        pub(super) color_target: &'static str,
+        pub(super) pick_target: &'static str,
+        pub(super) accumulation_encoder: &'static str,
+        pub(super) post_encoder: &'static str,
+        pub(super) compose_pass: &'static str,
+        pub(super) pick_pass: &'static str,
+        pub(super) passes: [(&'static str, u32); 3],
+    }
+
+    pub(super) struct OitPickFrame {
+        pick_view: wgpu::TextureView,
+        pub(super) ids: TrackedTexture,
+        color_view: wgpu::TextureView,
+        pub(super) rgba: TrackedTexture,
+        oit: WeightedOIT,
+    }
+
+    impl OitPickFrame {
+        pub(super) fn new(
+            scene: &UploadedVectorScene,
+            [width, height]: [u32; 2],
+            labels: &OitPickLabels,
+        ) -> PyResult<Self> {
+            let oit = WeightedOIT::new(
+                &scene.device,
+                width,
+                height,
+                wgpu::TextureFormat::Rgba8Unorm,
             )
             .map_err(vector_runtime_err)?;
+            let (rgba, color_view) =
+                create_rgba_target(&scene.device, labels.color_target, width, height)?;
+            let (ids, pick_view) =
+                create_pick_target(&scene.device, labels.pick_target, width, height)?;
+            Ok(Self {
+                pick_view,
+                ids,
+                color_view,
+                rgba,
+                oit,
+            })
+        }
+
+        pub(super) fn draw(
+            &self,
+            scene: &mut UploadedVectorScene,
+            [width, height]: [u32; 2],
+            base_pick_id: u32,
+            labels: &OitPickLabels,
+        ) -> PyResult<VectorPassTiming> {
+            prepare_oit_scene(scene, width, height);
+            scene.flush_uploads();
+            let mut timing = VectorPassTiming::new(scene.device.clone(), &scene.queue, 3)?;
+            let [accumulate, compose, pick] = labels
+                .passes
+                .map(|(label, draws)| timing.reserve(label, draws));
+            submit_oit_accumulation(
+                scene,
+                &self.oit,
+                labels.accumulation_encoder,
+                timing.render_pass_writes(accumulate),
+            );
+
+            let mut post_encoder =
+                labeled_encoder(&scene.device, labels.post_encoder);
+            encode_oit_composition(
+                &self.oit,
+                &mut post_encoder,
+                &self.color_view,
+                labels.compose_pass,
+                timing.render_pass_writes(compose),
+            );
+            encode_vector_pick(
+                scene,
+                &mut post_encoder,
+                &self.pick_view,
+                [width, height],
+                base_pick_id,
+                labels.pick_pass,
+                timing.render_pass_writes(pick),
+            )?;
+            timing.resolve(&mut post_encoder);
+            scene.flush_uploads();
+            scene.queue.submit(Some(post_encoder.finish()));
+            crate::core::gpu::wait_for_device_idle(&scene.device);
+            Ok(timing)
+        }
     }
-    Ok(())
 }

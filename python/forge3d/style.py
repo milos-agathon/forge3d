@@ -22,9 +22,9 @@ Example:
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as _fields
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict as _TypedDict
 
 from ._license import _check_pro_access
 from .raster_style import RasterHeightSurfaceStyle as RasterHeightSurfaceStyle, CategoricalRasterStyle as CategoricalRasterStyle, BivariateRasterStyle as BivariateRasterStyle
@@ -121,9 +121,7 @@ class StyleLayer:
 
     def is_visible(self) -> bool:
         """Check if layer is visible."""
-        if self.layout.visibility is None:
-            return True
-        return self.layout.visibility != "none"
+        return True if self.layout.visibility is None else self.layout.visibility != "none"
 
     def in_zoom_range(self, zoom: float) -> bool:
         """Check if layer is visible at given zoom level."""
@@ -135,9 +133,7 @@ class StyleLayer:
 
     def matches_filter(self, properties: dict[str, Any]) -> bool:
         """Check if feature properties match the layer filter."""
-        if self.filter is None:
-            return True
-        return _evaluate_filter(self.filter, properties)
+        return True if self.filter is None else _evaluate_filter(self.filter, properties)
 
 
 @dataclass
@@ -226,6 +222,17 @@ def parse_style(data: dict) -> StyleSpec:
     )
 
 
+# Style JSON uses hyphens where the dataclass attributes use underscores.
+_PROPERTY_KEYS = {
+    cls: tuple((f.name, f.name.replace("_", "-")) for f in _fields(cls))
+    for cls in (PaintProps, LayoutProps)
+}
+
+
+def _parse_properties(cls, data):
+    return cls(**{name: data.get(key) for name, key in _PROPERTY_KEYS[cls]})
+
+
 def _parse_layer(data: dict) -> StyleLayer:
     """Parse a single layer from JSON, preserving raw expressions."""
     paint_data = data.get("paint", {})
@@ -237,35 +244,8 @@ def _parse_layer(data: dict) -> StyleLayer:
     unsupported_layout_fields = tuple(sorted(set(layout_data.keys()) - supported_layout_fields))
 
     # Store raw values to preserve expressions for later evaluation
-    paint = PaintProps(
-        fill_color=paint_data.get("fill-color"),
-        fill_opacity=paint_data.get("fill-opacity"),
-        fill_outline_color=paint_data.get("fill-outline-color"),
-        line_color=paint_data.get("line-color"),
-        line_width=paint_data.get("line-width"),
-        line_opacity=paint_data.get("line-opacity"),
-        line_dasharray=paint_data.get("line-dasharray"),
-        text_color=paint_data.get("text-color"),
-        text_halo_color=paint_data.get("text-halo-color"),
-        text_halo_width=paint_data.get("text-halo-width"),
-        text_opacity=paint_data.get("text-opacity"),
-        circle_color=paint_data.get("circle-color"),
-        circle_radius=paint_data.get("circle-radius"),
-        circle_opacity=paint_data.get("circle-opacity"),
-        background_color=paint_data.get("background-color"),
-    )
-
-    layout = LayoutProps(
-        visibility=layout_data.get("visibility"),
-        text_field=layout_data.get("text-field"),
-        text_size=layout_data.get("text-size"),
-        text_font=layout_data.get("text-font"),
-        text_anchor=layout_data.get("text-anchor"),
-        text_offset=layout_data.get("text-offset"),
-        text_max_width=layout_data.get("text-max-width"),
-        line_cap=layout_data.get("line-cap"),
-        line_join=layout_data.get("line-join"),
-    )
+    paint = _parse_properties(PaintProps, paint_data)
+    layout = _parse_properties(LayoutProps, layout_data)
 
     return StyleLayer(
         id=data.get("id", ""),
@@ -317,65 +297,49 @@ def validate_style_support(style: StyleSpec | dict[str, Any]) -> ValidationRepor
     }
     for index, layer in enumerate(spec.layers):
         layer_id = layer.id or f"layer_{index}"
-        diagnostic_codes: list[str] = []
+        layer_diagnostics = []
 
         if layer.layer_type == "symbol":
             diag = experimental_feature_diagnostic(
                 "symbol text layer",
                 layer_id=layer_id,
             )
-            diagnostics.append(diag)
-            diagnostic_codes.append(diag.code)
+            layer_diagnostics.append(diag)
             support_level = "underdeveloped"
             unsupported_features["style.layer.symbol"] = "underdeveloped"
         elif layer.layer_type not in P0_SUPPORTED_STYLE_LAYER_TYPES:
             diag = unsupported_style_layer_type_diagnostic(layer_id, layer.layer_type)
-            diagnostics.append(diag)
-            diagnostic_codes.append(diag.code)
+            layer_diagnostics.append(diag)
             support_level = "unsupported"
         else:
             support_level = "supported"
             raw_layer = raw_by_id.get(layer.id)
-            if raw_layer is not None:
-                paint_fields = set((raw_layer.get("paint") or {}).keys())
-                unsupported_paint = paint_fields - _SUPPORTED_PAINT_FIELDS[layer.layer_type]
-                layout_fields = set((raw_layer.get("layout") or {}).keys())
-                unsupported_layout = layout_fields - _SUPPORTED_LAYOUT_FIELDS[layer.layer_type]
-            else:
-                unsupported_paint = set(layer.unsupported_paint_fields)
-                unsupported_layout = set(layer.unsupported_layout_fields)
-
-            if unsupported_paint:
-                diag = unsupported_style_field_diagnostic(
-                    layer_id,
-                    sorted(unsupported_paint),
-                    section="paint",
-                )
-                diagnostics.append(diag)
-                diagnostic_codes.append(diag.code)
-
-            if unsupported_layout:
-                diag = unsupported_style_field_diagnostic(
-                    layer_id,
-                    sorted(unsupported_layout),
-                    section="layout",
-                )
-                diagnostics.append(diag)
-                diagnostic_codes.append(diag.code)
+            for section, known, unrecognized in (
+                ("paint", _SUPPORTED_PAINT_FIELDS, layer.unsupported_paint_fields),
+                ("layout", _SUPPORTED_LAYOUT_FIELDS, layer.unsupported_layout_fields),
+            ):
+                if raw_layer is None:
+                    unknown = set(unrecognized)
+                else:
+                    unknown = set((raw_layer.get(section) or {}).keys()) - known[layer.layer_type]
+                if unknown:
+                    layer_diagnostics.append(
+                        unsupported_style_field_diagnostic(layer_id, sorted(unknown), section=section)
+                    )
 
         if layer.filter is not None:
             reason = _filter_support_error(layer.filter)
             if reason:
                 diag = unsupported_style_filter_diagnostic(layer_id, reason)
-                diagnostics.append(diag)
-                diagnostic_codes.append(diag.code)
+                layer_diagnostics.append(diag)
 
+        diagnostics.extend(layer_diagnostics)
         layer_summaries.append(
             LayerSummary(
                 layer_id=layer_id,
                 layer_type=layer.layer_type,
                 support_level=support_level,
-                diagnostic_codes=diagnostic_codes,
+                diagnostic_codes=[diag.code for diag in layer_diagnostics],
             )
         )
 
@@ -437,6 +401,16 @@ def evaluate_number_expr(
         ctx = EvalContext(properties=properties, zoom=zoom)
         return evaluate_number(value, ctx)
     return None
+
+
+def _paint_with_opacity(color, value, props, zoom):
+    opacity = evaluate_number_expr(value, props, zoom)
+    if opacity is None:
+        return color
+    r, g, b, a = color
+    return r, g, b, a * opacity
+
+
 def paint_to_vector_style(
     paint: PaintProps,
     properties: dict[str, Any] | None = None,
@@ -455,87 +429,27 @@ def paint_to_vector_style(
     props = properties or {}
     style = VectorStyle()
 
-    if paint.fill_color is not None:
-        rgba = evaluate_color_expr(paint.fill_color, props, zoom)
-        if rgba:
-            style = VectorStyle(
-                fill_color=rgba,
-                stroke_color=style.stroke_color,
-                stroke_width=style.stroke_width,
-                point_size=style.point_size,
-            )
+    if rgba := evaluate_color_expr(paint.fill_color, props, zoom):
+        style.fill_color = rgba
 
-    if paint.fill_opacity is not None:
-        opacity = evaluate_number_expr(paint.fill_opacity, props, zoom)
-        if opacity is not None:
-            r, g, b, a = style.fill_color
-            style = VectorStyle(
-                fill_color=(r, g, b, a * opacity),
-                stroke_color=style.stroke_color,
-                stroke_width=style.stroke_width,
-                point_size=style.point_size,
-            )
+    style.fill_color = _paint_with_opacity(style.fill_color, paint.fill_opacity, props, zoom)
 
-    if paint.fill_outline_color is not None:
-        rgba = evaluate_color_expr(paint.fill_outline_color, props, zoom)
-        if rgba:
-            style = VectorStyle(
-                fill_color=style.fill_color,
-                stroke_color=rgba,
-                stroke_width=style.stroke_width,
-                point_size=style.point_size,
-            )
+    if rgba := evaluate_color_expr(paint.fill_outline_color, props, zoom):
+        style.stroke_color = rgba
 
-    if paint.line_color is not None:
-        rgba = evaluate_color_expr(paint.line_color, props, zoom)
-        if rgba:
-            style = VectorStyle(
-                fill_color=rgba,
-                stroke_color=rgba,
-                stroke_width=style.stroke_width,
-                point_size=style.point_size,
-            )
+    if rgba := evaluate_color_expr(paint.line_color, props, zoom):
+        style.fill_color = style.stroke_color = rgba
 
-    if paint.line_opacity is not None:
-        opacity = evaluate_number_expr(paint.line_opacity, props, zoom)
-        if opacity is not None:
-            r, g, b, a = style.stroke_color
-            style = VectorStyle(
-                fill_color=style.fill_color,
-                stroke_color=(r, g, b, a * opacity),
-                stroke_width=style.stroke_width,
-                point_size=style.point_size,
-            )
+    style.stroke_color = _paint_with_opacity(style.stroke_color, paint.line_opacity, props, zoom)
 
-    if paint.line_width is not None:
-        width = evaluate_number_expr(paint.line_width, props, zoom)
-        if width is not None:
-            style = VectorStyle(
-                fill_color=style.fill_color,
-                stroke_color=style.stroke_color,
-                stroke_width=width,
-                point_size=style.point_size,
-            )
+    if (width := evaluate_number_expr(paint.line_width, props, zoom)) is not None:
+        style.stroke_width = width
 
-    if paint.circle_color is not None:
-        rgba = evaluate_color_expr(paint.circle_color, props, zoom)
-        if rgba:
-            style = VectorStyle(
-                fill_color=rgba,
-                stroke_color=style.stroke_color,
-                stroke_width=style.stroke_width,
-                point_size=style.point_size,
-            )
+    if rgba := evaluate_color_expr(paint.circle_color, props, zoom):
+        style.fill_color = rgba
 
-    if paint.circle_radius is not None:
-        radius = evaluate_number_expr(paint.circle_radius, props, zoom)
-        if radius is not None:
-            style = VectorStyle(
-                fill_color=style.fill_color,
-                stroke_color=style.stroke_color,
-                stroke_width=style.stroke_width,
-                point_size=radius * 2.0,
-            )
+    if (radius := evaluate_number_expr(paint.circle_radius, props, zoom)) is not None:
+        style.point_size = radius * 2.0
 
     return style
 
@@ -560,71 +474,23 @@ def layout_to_label_style(
     props = properties or {}
     style = LabelStyle()
 
-    if layout.text_size is not None:
-        size = evaluate_number_expr(layout.text_size, props, zoom)
-        if size is not None:
-            style = LabelStyle(
-                size=size,
-                color=style.color,
-                halo_color=style.halo_color,
-                halo_width=style.halo_width,
-                offset=style.offset,
-            )
+    if (size := evaluate_number_expr(layout.text_size, props, zoom)) is not None:
+        style.size = size
 
-    if paint.text_color is not None:
-        rgba = evaluate_color_expr(paint.text_color, props, zoom)
-        if rgba:
-            style = LabelStyle(
-                size=style.size,
-                color=rgba,
-                halo_color=style.halo_color,
-                halo_width=style.halo_width,
-                offset=style.offset,
-            )
+    if rgba := evaluate_color_expr(paint.text_color, props, zoom):
+        style.color = rgba
 
-    if paint.text_opacity is not None:
-        opacity = evaluate_number_expr(paint.text_opacity, props, zoom)
-        if opacity is not None:
-            r, g, b, a = style.color
-            style = LabelStyle(
-                size=style.size,
-                color=(r, g, b, a * opacity),
-                halo_color=style.halo_color,
-                halo_width=style.halo_width,
-                offset=style.offset,
-            )
+    style.color = _paint_with_opacity(style.color, paint.text_opacity, props, zoom)
 
-    if paint.text_halo_color is not None:
-        rgba = evaluate_color_expr(paint.text_halo_color, props, zoom)
-        if rgba:
-            style = LabelStyle(
-                size=style.size,
-                color=style.color,
-                halo_color=rgba,
-                halo_width=style.halo_width,
-                offset=style.offset,
-            )
+    if rgba := evaluate_color_expr(paint.text_halo_color, props, zoom):
+        style.halo_color = rgba
 
-    if paint.text_halo_width is not None:
-        width = evaluate_number_expr(paint.text_halo_width, props, zoom)
-        if width is not None:
-            style = LabelStyle(
-                size=style.size,
-                color=style.color,
-                halo_color=style.halo_color,
-                halo_width=width,
-                offset=style.offset,
-            )
+    if (width := evaluate_number_expr(paint.text_halo_width, props, zoom)) is not None:
+        style.halo_width = width
 
     if layout.text_offset is not None and isinstance(layout.text_offset, list) and len(layout.text_offset) >= 2:
         em_to_px = style.size
-        style = LabelStyle(
-            size=style.size,
-            color=style.color,
-            halo_color=style.halo_color,
-            halo_width=style.halo_width,
-            offset=(layout.text_offset[0] * em_to_px, layout.text_offset[1] * em_to_px),
-        )
+        style.offset = (layout.text_offset[0] * em_to_px, layout.text_offset[1] * em_to_px)
 
     return style
 
@@ -637,6 +503,14 @@ def layer_to_vector_style(layer: StyleLayer) -> VectorStyle:
 def layer_to_label_style(layer: StyleLayer) -> LabelStyle:
     """Convert a style layer to LabelStyle."""
     return layout_to_label_style(layer.layout, layer.paint)
+
+
+def _visible_vector_layers(
+    spec: StyleSpec, source_layer: str | None, zoom: float, layer_types: tuple[str, ...],
+) -> list[StyleLayer]:
+    layers = spec.layers_for_source_layer(source_layer) if source_layer else spec.layers
+    return [layer for layer in layers
+            if layer.is_visible() and layer.in_zoom_range(zoom) and layer.layer_type in layer_types]
 
 
 def apply_style(
@@ -659,19 +533,7 @@ def apply_style(
     _check_pro_access("Mapbox style application")
     result = []
 
-    # Get applicable layers
-    if source_layer:
-        layers = spec.layers_for_source_layer(source_layer)
-    else:
-        layers = spec.layers
-
-    # Filter to visible fill/line layers at current zoom
-    layers = [
-        l for l in layers
-        if l.is_visible()
-        and l.in_zoom_range(zoom)
-        and l.layer_type in ("fill", "line", "circle")
-    ]
+    layers = _visible_vector_layers(spec, source_layer, zoom, ("fill", "line", "circle"))
 
     for feature in features:
         props = _filter_properties(feature)
@@ -703,6 +565,11 @@ def _style_coord_to_vertex(
     return VectorVertex(x=x, y=y, z=z, r=color[0], g=color[1], b=color[2], a=color[3], feature_id=feature_id)
 
 
+class _VectorOverlaySizes(_TypedDict, total=False):
+    line_width: float
+    point_size: float
+
+
 def _feature_geometry_to_vector_overlay(
     *,
     name: str,
@@ -719,57 +586,31 @@ def _feature_geometry_to_vector_overlay(
     if not coordinates:
         return None
 
+    def vertices(coords, color):
+        return [_style_coord_to_vertex(coord, color, feature_id=feature_id) for coord in coords]
+
+    sizes: _VectorOverlaySizes = {}
     if geom_type == "Point" and layer.layer_type == "circle":
-        color = vector_style.fill_color
-        return VectorOverlayConfig(
-            name=name,
-            vertices=[_style_coord_to_vertex(coordinates, color, feature_id=feature_id)],
-            indices=[0],
-            primitive=PrimitiveType.POINTS,
-            point_size=max(vector_style.point_size, 0.1),
-        )
-
-    if geom_type == "LineString" and layer.layer_type == "line":
-        color = vector_style.stroke_color
-        vertices = [
-            _style_coord_to_vertex(coord, color, feature_id=feature_id)
-            for coord in coordinates
-        ]
-        indices: list[int] = []
-        for idx in range(max(0, len(vertices) - 1)):
-            indices.extend([idx, idx + 1])
-        return VectorOverlayConfig(
-            name=name,
-            vertices=vertices,
-            indices=indices,
-            primitive=PrimitiveType.LINES,
-            line_width=max(vector_style.stroke_width, 0.1),
-        )
-
-    if geom_type == "Polygon" and layer.layer_type == "fill":
-        rings = coordinates
-        if not rings or len(rings[0]) < 3:
+        projected = vertices([coordinates], vector_style.fill_color)
+        indices, primitive = [0], PrimitiveType.POINTS
+        sizes["point_size"] = max(vector_style.point_size, 0.1)
+    elif geom_type == "LineString" and layer.layer_type == "line":
+        projected = vertices(coordinates, vector_style.stroke_color)
+        indices = [index for start in range(len(projected) - 1) for index in (start, start + 1)]
+        primitive = PrimitiveType.LINES
+        sizes["line_width"] = max(vector_style.stroke_width, 0.1)
+    elif geom_type == "Polygon" and layer.layer_type == "fill":
+        ring = coordinates[0]
+        if len(ring) < 3:
             return None
-        color = vector_style.fill_color
-        ring = rings[0]
-        vertices = [
-            _style_coord_to_vertex(coord, color, feature_id=feature_id)
-            for coord in ring[:-1] if len(ring) > 3
-        ] or [
-            _style_coord_to_vertex(coord, color, feature_id=feature_id)
-            for coord in ring
-        ]
-        indices: list[int] = []
-        for idx in range(1, max(1, len(vertices) - 1)):
-            indices.extend([0, idx, idx + 1])
-        return VectorOverlayConfig(
-            name=name,
-            vertices=vertices,
-            indices=indices,
-            primitive=PrimitiveType.TRIANGLES,
-        )
+        projected = vertices(ring[:-1] if len(ring) > 3 else ring, vector_style.fill_color)
+        indices = [index for start in range(1, len(projected) - 1) for index in (0, start, start + 1)]
+        primitive = PrimitiveType.TRIANGLES
+    else:
+        return None
 
-    return None
+    return VectorOverlayConfig(name=name, vertices=projected, indices=indices,
+                               primitive=primitive, **sizes)
 
 
 def vector_overlay_configs_from_style(
@@ -782,13 +623,7 @@ def vector_overlay_configs_from_style(
 ):
     """Convert supported local/provided style output to vector overlay configs."""
     spec = style if isinstance(style, StyleSpec) else parse_style(style)
-    layers = spec.layers_for_source_layer(source_layer) if source_layer else spec.layers
-    layers = [
-        layer for layer in layers
-        if layer.is_visible()
-        and layer.in_zoom_range(zoom)
-        and layer.layer_type in P0_SUPPORTED_STYLE_LAYER_TYPES
-    ]
+    layers = _visible_vector_layers(spec, source_layer, zoom, P0_SUPPORTED_STYLE_LAYER_TYPES)
 
     overlays = []
     for feature_index, feature in enumerate(features):
@@ -862,13 +697,8 @@ def parse_color(color_str: str) -> tuple[float, float, float, float] | None:
     if s.startswith("#"):
         return _parse_hex_color(s)
 
-    # RGB/RGBA
-    if s.startswith("rgb"):
-        return _parse_rgb_color(s)
-
-    # HSL/HSLA
-    if s.startswith("hsl"):
-        return _parse_hsl_color(s)
+    if s.startswith(("rgb", "hsl")):
+        return _parse_function_color(s)
 
     # Named colors
     named = {
@@ -890,80 +720,39 @@ def parse_color(color_str: str) -> tuple[float, float, float, float] | None:
 
 def _parse_hex_color(s: str) -> tuple[float, float, float, float] | None:
     """Parse hex color."""
-    hex_str = s.lstrip("#")
+    digits = s.lstrip("#")
+    if len(digits) in (3, 4):
+        digits = "".join(c * 2 for c in digits)
+    if len(digits) == 6:
+        digits += "ff"
+    if len(digits) != 8:
+        return None
     try:
-        if len(hex_str) == 3:
-            r = int(hex_str[0] * 2, 16) / 255.0
-            g = int(hex_str[1] * 2, 16) / 255.0
-            b = int(hex_str[2] * 2, 16) / 255.0
-            return (r, g, b, 1.0)
-        elif len(hex_str) == 4:
-            r = int(hex_str[0] * 2, 16) / 255.0
-            g = int(hex_str[1] * 2, 16) / 255.0
-            b = int(hex_str[2] * 2, 16) / 255.0
-            a = int(hex_str[3] * 2, 16) / 255.0
-            return (r, g, b, a)
-        elif len(hex_str) == 6:
-            r = int(hex_str[0:2], 16) / 255.0
-            g = int(hex_str[2:4], 16) / 255.0
-            b = int(hex_str[4:6], 16) / 255.0
-            return (r, g, b, 1.0)
-        elif len(hex_str) == 8:
-            r = int(hex_str[0:2], 16) / 255.0
-            g = int(hex_str[2:4], 16) / 255.0
-            b = int(hex_str[4:6], 16) / 255.0
-            a = int(hex_str[6:8], 16) / 255.0
-            return (r, g, b, a)
+        r, g, b, a = (int(digits[i:i + 2], 16) / 255.0 for i in (0, 2, 4, 6))
+        return r, g, b, a
     except ValueError:
-        pass
-    return None
+        return None
 
 
-def _parse_rgb_color(s: str) -> tuple[float, float, float, float] | None:
-    """Parse rgb/rgba color."""
-    match = re.match(r"rgba?\s*\(\s*([^)]+)\s*\)", s)
+def _parse_function_color(s: str) -> tuple[float, float, float, float] | None:
+    match = re.match(r"(rgb|hsl)a?\s*\(\s*([^)]+)\s*\)", s)
     if not match:
         return None
-
-    parts = [p.strip() for p in match.group(1).split(",")]
+    parts = [part.strip() for part in match.group(2).split(",")]
     if len(parts) < 3:
         return None
-
     try:
-        # Check for percentage values
-        if "%" in parts[0]:
-            r = float(parts[0].rstrip("%")) / 100.0
-            g = float(parts[1].rstrip("%")) / 100.0
-            b = float(parts[2].rstrip("%")) / 100.0
+        if match.group(1) == "hsl":
+            hue = float(parts[0]) / 360.0
+            saturation = float(parts[1].rstrip("%")) / 100.0
+            lightness = float(parts[2].rstrip("%")) / 100.0
+            r, g, b = _hsl_to_rgb(hue, saturation, lightness)
+        elif "%" in parts[0]:
+            r, g, b = (float(part.rstrip("%")) / 100.0 for part in parts[:3])
         else:
-            r = float(parts[0]) / 255.0
-            g = float(parts[1]) / 255.0
-            b = float(parts[2]) / 255.0
-
-        a = float(parts[3]) if len(parts) >= 4 else 1.0
-        return (r, g, b, a)
-    except ValueError:
-        return None
-
-
-def _parse_hsl_color(s: str) -> tuple[float, float, float, float] | None:
-    """Parse hsl/hsla color."""
-    match = re.match(r"hsla?\s*\(\s*([^)]+)\s*\)", s)
-    if not match:
-        return None
-
-    parts = [p.strip() for p in match.group(1).split(",")]
-    if len(parts) < 3:
-        return None
-
-    try:
-        h = float(parts[0]) / 360.0
-        s_val = float(parts[1].rstrip("%")) / 100.0
-        l_val = float(parts[2].rstrip("%")) / 100.0
-        a = float(parts[3]) if len(parts) >= 4 else 1.0
-
-        r, g, b = _hsl_to_rgb(h, s_val, l_val)
-        return (r, g, b, a)
+            r, g, b = (float(part) / 255.0 for part in parts[:3])
+        alpha = float(parts[3]) if len(parts) >= 4 else 1.0
+        return r, g, b, alpha
     except ValueError:
         return None
 
@@ -993,9 +782,7 @@ def _hue_to_rgb(p: float, q: float, t: float) -> float:
         return p + (q - p) * 6 * t
     if t < 0.5:
         return q
-    if t < 2/3:
-        return p + (q - p) * (2/3 - t) * 6
-    return p
+    return p + (q - p) * (2/3 - t) * 6 if t < 2/3 else p
 
 
 def _filter_support_error(expr, *, operand=False):
@@ -1190,10 +977,7 @@ def load_sprite_atlas(
         )
     
     # Determine image path
-    if image_path is None:
-        image_path = json_path.with_suffix(".png")
-    else:
-        image_path = Path(image_path)
+    image_path = json_path.with_suffix(".png") if image_path is None else Path(image_path)
     
     # Read image data if exists
     image_data = None

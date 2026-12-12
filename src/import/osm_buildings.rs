@@ -92,12 +92,11 @@ impl RoofType {
 /// ```
 pub fn infer_roof_type(tags: &HashMap<String, String>) -> RoofType {
     // Priority 1: Explicit roof shape tags
-    if let Some(shape) = tags
-        .get("building:roof:shape")
-        .or_else(|| tags.get("roof:shape"))
-        .or_else(|| tags.get("roof_shape"))
-    {
-        return RoofType::from_osm_tag(shape);
+    apply_if! {
+        let Some(shape) = tags
+            .get("building:roof:shape")
+            .or_else(|| tags.get("roof:shape"))
+            .or_else(|| tags.get("roof_shape")) => return RoofType::from_osm_tag(shape),
     }
 
     // Priority 2: Infer from building type
@@ -142,204 +141,189 @@ pub fn infer_roof_type(tags: &HashMap<String, String>) -> RoofType {
 
 /// Infer roof type from GeoJSON properties
 pub fn infer_roof_type_from_json(properties: Option<&JsonValue>) -> RoofType {
-    let props = match properties {
-        Some(JsonValue::Object(map)) => map,
-        _ => return RoofType::Flat,
-    };
-
-    // Build HashMap from JSON properties
-    let tags: HashMap<String, String> = props
-        .iter()
-        .filter_map(|(k, v)| {
-            let val = match v {
-                JsonValue::String(s) => s.clone(),
-                JsonValue::Number(n) => n.to_string(),
-                JsonValue::Bool(b) => b.to_string(),
-                _ => return None,
-            };
-            Some((k.clone(), val))
-        })
-        .collect();
-
-    infer_roof_type(&tags)
+    infer_roof_type(&building_tags(properties))
 }
 
-#[cfg(feature = "extension-module")]
-use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
-#[cfg(feature = "extension-module")]
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
+pub(super) fn building_tags(properties: Option<&JsonValue>) -> HashMap<String, String> {
+    let_or!(Some(props) = properties.and_then(JsonValue::as_object) => return HashMap::new());
+    crate::util::filter_map_collect(props.iter(), |(k, v)| {
+        let val = match v {
+            JsonValue::String(s) => s.clone(),
+            JsonValue::Number(n) => n.to_string(),
+            JsonValue::Bool(b) => b.to_string(),
+            _ => return None,
+        };
+        Some((k.clone(), val))
+    })
+}
 
-#[cfg(feature = "extension-module")]
-fn merge_meshes(meshes: &[MeshBuffers]) -> MeshBuffers {
-    let mut out = MeshBuffers::new();
-    let mut base: u32 = 0;
-    for m in meshes {
-        out.positions.extend(m.positions.iter().copied());
-        out.normals.extend(m.normals.iter().copied());
-        out.uvs.extend(m.uvs.iter().copied());
-        out.indices
-            .extend(m.indices.iter().copied().map(|i| i + base));
-        base += m.positions.len() as u32;
+cfg_items! { feature = "extension-module";
+    use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
+    use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
+
+    fn merge_meshes(meshes: &[MeshBuffers]) -> MeshBuffers {
+        let mut out = MeshBuffers::new();
+        let mut base: u32 = 0;
+        for m in meshes {
+            out.positions.extend(m.positions.iter().copied());
+            out.normals.extend(m.normals.iter().copied());
+            out.uvs.extend(m.uvs.iter().copied());
+            out.indices
+                .extend(m.indices.iter().copied().map(|i| i + base));
+            base += m.positions.len() as u32;
+        }
+        out
     }
-    out
-}
 
-#[cfg(feature = "extension-module")]
-#[pyfunction(signature = (features, default_height=10.0, height_key=None))]
-pub fn import_osm_buildings_extrude_py(
-    features: &Bound<'_, PyAny>,
-    default_height: f32,
-    height_key: Option<&str>,
-) -> PyResult<PyObject> {
-    // Parse a Python iterable of dicts with keys: coords (Nx2 float32), height (float, optional)
-    let mut meshes: Vec<MeshBuffers> = Vec::new();
+    #[pyfunction(signature = (features, default_height=10.0, height_key=None))]
+    pub fn import_osm_buildings_extrude_py(
+        features: &Bound<'_, PyAny>,
+        default_height: f32,
+        height_key: Option<&str>,
+    ) -> PyResult<PyObject> {
+        // Parse a Python iterable of dicts with keys: coords (Nx2 float32), height (float, optional)
+        let mut meshes: Vec<MeshBuffers> = Vec::new();
 
-    let iter = features.iter()?;
-    for item in iter {
-        let obj = item?;
-        let d = obj.downcast::<PyDict>()?;
-        let coords_obj = d
-            .get_item("coords")?
-            .ok_or_else(|| PyValueError::new_err("feature missing 'coords'"))?;
-        let coords: PyReadonlyArray2<f32> = coords_obj.extract()?;
-        if coords.shape()[1] != 2 {
-            return Err(PyValueError::new_err("coords must have shape (N, 2)"));
-        }
-        let mut ring: Vec<[f32; 2]> = Vec::with_capacity(coords.shape()[0]);
-        for row in coords.as_array().outer_iter() {
-            ring.push([row[0], row[1]]);
-        }
-        let h = if let Some(key) = height_key {
-            if let Some(v) = d.get_item(key)? {
+        let iter = features.iter()?;
+        for item in iter {
+            let obj = item?;
+            let d = obj.downcast::<PyDict>()?;
+            let coords_obj = d
+                .get_item("coords")?
+                .ok_or_else(|| PyValueError::new_err("feature missing 'coords'"))?;
+            let coords: PyReadonlyArray2<f32> = coords_obj.extract()?;
+            if coords.shape()[1] != 2 {
+                return Err(PyValueError::new_err("coords must have shape (N, 2)"));
+            }
+            let mut ring: Vec<[f32; 2]> = Vec::with_capacity(coords.shape()[0]);
+            push_each! { ring, for row in coords.as_array().outer_iter() => [row[0], row[1]] }
+            let h = if let Some(key) = height_key {
+                if let Some(v) = d.get_item(key)? {
+                    v.extract::<f32>().unwrap_or(default_height)
+                } else {
+                    default_height
+                }
+            } else if let Some(v) = d.get_item("height")? {
                 v.extract::<f32>().unwrap_or(default_height)
             } else {
                 default_height
-            }
-        } else if let Some(v) = d.get_item("height")? {
-            v.extract::<f32>().unwrap_or(default_height)
-        } else {
-            default_height
-        };
-        let mut opts = ExtrudeOptions::default();
-        opts.height = h;
-        let mesh = extrude_polygon_with_options(&ring, opts)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        meshes.push(mesh);
+            };
+            let mut opts = ExtrudeOptions::default();
+            opts.height = h;
+            let mesh = extrude_polygon_with_options(&ring, opts)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            meshes.push(mesh);
+        }
+
+        let merged = merge_meshes(&meshes);
+        Python::with_gil(|py| crate::geometry::mesh_to_python(py, &merged))
     }
 
-    let merged = merge_meshes(&meshes);
-    Python::with_gil(|py| crate::geometry::mesh_to_python(py, &merged))
-}
+    #[pyfunction(signature = (geojson, default_height=10.0, height_key=None))]
+    pub fn import_osm_buildings_from_geojson_py(
+        geojson: &str,
+        default_height: f32,
+        height_key: Option<&str>,
+    ) -> PyResult<PyObject> {
+        // Parse GeoJSON FeatureCollection
+        let root: JsonValue = serde_json::from_str(geojson)
+            .map_err(|e| PyValueError::new_err(format!("invalid JSON: {e}")))?;
+        let t = root.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if t != "FeatureCollection" {
+            return Err(PyValueError::new_err("GeoJSON must be a FeatureCollection"));
+        }
+        let feats = root
+            .get("features")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| PyValueError::new_err("FeatureCollection missing 'features' array"))?;
 
-#[cfg(feature = "extension-module")]
-#[pyfunction(signature = (geojson, default_height=10.0, height_key=None))]
-pub fn import_osm_buildings_from_geojson_py(
-    geojson: &str,
-    default_height: f32,
-    height_key: Option<&str>,
-) -> PyResult<PyObject> {
-    // Parse GeoJSON FeatureCollection
-    let root: JsonValue = serde_json::from_str(geojson)
-        .map_err(|e| PyValueError::new_err(format!("invalid JSON: {e}")))?;
-    let t = root.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if t != "FeatureCollection" {
-        return Err(PyValueError::new_err("GeoJSON must be a FeatureCollection"));
-    }
-    let feats = root
-        .get("features")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| PyValueError::new_err("FeatureCollection missing 'features' array"))?;
+        let mut meshes: Vec<MeshBuffers> = Vec::new();
 
-    let mut meshes: Vec<MeshBuffers> = Vec::new();
-
-    for feat in feats {
-        let props = feat.get("properties");
-        let mut h = default_height;
-        if let Some(key) = height_key {
-            if let Some(v) = props.and_then(|p| p.get(key)) {
+        for feat in feats {
+            let props = feat.get("properties");
+            let mut h = default_height;
+            if let Some(key) = height_key {
+                if let Some(v) = props.and_then(|p| p.get(key)) {
+                    if let Some(f) = v.as_f64() {
+                        h = f as f32;
+                    } else if let Some(i) = v.as_i64() {
+                        h = i as f32;
+                    } else if let Some(s) = v.as_str() {
+                        apply_if!(let Ok(parsed) = s.parse::<f32>() => h = parsed)
+                    }
+                }
+            } else if let Some(v) = props.and_then(|p| p.get("height")) {
                 if let Some(f) = v.as_f64() {
                     h = f as f32;
                 } else if let Some(i) = v.as_i64() {
                     h = i as f32;
                 } else if let Some(s) = v.as_str() {
-                    if let Ok(parsed) = s.parse::<f32>() {
-                        h = parsed;
-                    }
+                    apply_if!(let Ok(parsed) = s.parse::<f32>() => h = parsed)
                 }
             }
-        } else if let Some(v) = props.and_then(|p| p.get("height")) {
-            if let Some(f) = v.as_f64() {
-                h = f as f32;
-            } else if let Some(i) = v.as_i64() {
-                h = i as f32;
-            } else if let Some(s) = v.as_str() {
-                if let Ok(parsed) = s.parse::<f32>() {
-                    h = parsed;
-                }
-            }
-        }
 
-        let geom = feat
-            .get("geometry")
-            .ok_or_else(|| PyValueError::new_err("feature missing geometry"))?;
-        let gtype = geom.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let coords = geom
-            .get("coordinates")
-            .ok_or_else(|| PyValueError::new_err("geometry missing coordinates"))?;
+            let geom = feat
+                .get("geometry")
+                .ok_or_else(|| PyValueError::new_err("feature missing geometry"))?;
+            let gtype = geom.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let coords = geom
+                .get("coordinates")
+                .ok_or_else(|| PyValueError::new_err("geometry missing coordinates"))?;
 
-        let mut push_polygon = |coordinates: &JsonValue| -> PyResult<()> {
-            let arrays = coordinates
-                .as_array()
-                .ok_or_else(|| PyValueError::new_err("polygon must be an array of rings"))?;
-            let mut rings = Vec::new();
-            for ring in arrays {
-                let positions = ring
+            let mut push_polygon = |coordinates: &JsonValue| -> PyResult<()> {
+                let arrays = coordinates
                     .as_array()
-                    .ok_or_else(|| PyValueError::new_err("ring must be an array"))?;
-                let mut parsed = Vec::new();
-                for position in positions {
-                    let values = position
+                    .ok_or_else(|| PyValueError::new_err("polygon must be an array of rings"))?;
+                let mut rings = Vec::new();
+                for ring in arrays {
+                    let positions = ring
                         .as_array()
-                        .ok_or_else(|| PyValueError::new_err("position must be an array"))?;
-                    if values.len() < 2 {
-                        return Err(PyValueError::new_err("position needs two coordinates"));
-                    }
-                    let coordinate = |i: usize| -> PyResult<f32> {
-                        let value = values[i]
-                            .as_f64()
-                            .ok_or_else(|| PyValueError::new_err("coordinate must be numeric"))?;
-                        if !value.is_finite() || !(value as f32).is_finite() {
-                            return Err(PyValueError::new_err(
-                                "coordinate must be finite and representable",
-                            ));
+                        .ok_or_else(|| PyValueError::new_err("ring must be an array"))?;
+                    let mut parsed = Vec::new();
+                    for position in positions {
+                        let values = position
+                            .as_array()
+                            .ok_or_else(|| PyValueError::new_err("position must be an array"))?;
+                        if values.len() < 2 {
+                            return Err(PyValueError::new_err("position needs two coordinates"));
                         }
-                        Ok(value as f32)
-                    };
-                    parsed.push([coordinate(0)?, coordinate(1)?]);
+                        let coordinate = |i: usize| -> PyResult<f32> {
+                            let value = values[i]
+                                .as_f64()
+                                .ok_or_else(|| PyValueError::new_err("coordinate must be numeric"))?;
+                            if !value.is_finite() || !(value as f32).is_finite() {
+                                return Err(PyValueError::new_err(
+                                    "coordinate must be finite and representable",
+                                ));
+                            }
+                            Ok(value as f32)
+                        };
+                        parsed.push([coordinate(0)?, coordinate(1)?]);
+                    }
+                    rings.push(parsed);
                 }
-                rings.push(parsed);
-            }
-            let mesh = crate::geometry::extrude_rings(&rings, h)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            meshes.push(mesh);
-            Ok(())
-        };
-        match gtype {
-            "Polygon" => push_polygon(coords)?,
-            "MultiPolygon" => {
-                let polygons = coords
-                    .as_array()
-                    .ok_or_else(|| PyValueError::new_err("MultiPolygon must be an array"))?;
-                for polygon in polygons {
-                    push_polygon(polygon)?;
+                let mesh = crate::geometry::extrude_rings(&rings, h)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                meshes.push(mesh);
+                Ok(())
+            };
+            match gtype {
+                "Polygon" => push_polygon(coords)?,
+                "MultiPolygon" => {
+                    let polygons = coords
+                        .as_array()
+                        .ok_or_else(|| PyValueError::new_err("MultiPolygon must be an array"))?;
+                    for polygon in polygons {
+                        push_polygon(polygon)?;
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
-    }
 
-    let merged = merge_meshes(&meshes);
-    Python::with_gil(|py| crate::geometry::mesh_to_python(py, &merged))
+        let merged = merge_meshes(&meshes);
+        Python::with_gil(|py| crate::geometry::mesh_to_python(py, &merged))
+    }
 }
 
 /// P4.1: Python binding for roof type inference from GeoJSON properties

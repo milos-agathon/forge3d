@@ -8,13 +8,11 @@
 //! propagating the error (request-validation and fatal decode errors propagate).
 
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::{path::PathBuf, sync::{Arc, Mutex}};
 
 use tiff::decoder::Decoder;
 
-use crate::gis::affine::PixelWindow;
-use crate::gis::error::{GisError, GisResult};
+use crate::gis::{affine::PixelWindow, error::{GisError, GisResult}};
 use crate::gis::raster_info::{read_window_from_decoder, RasterReadResult};
 use crate::terrain::cog::{CogError, RangeReader};
 
@@ -61,9 +59,7 @@ impl RangeCursor {
             }
             Err(err) => {
                 let message = err.to_string();
-                if let Ok(mut slot) = self.last_error.lock() {
-                    *slot = Some(err);
-                }
+                apply_if!(let Ok(mut slot) = self.last_error.lock() => *slot = Some(err));
                 Err(io::Error::new(io::ErrorKind::Other, message))
             }
         }
@@ -72,16 +68,12 @@ impl RangeCursor {
 
 impl Read for RangeCursor {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos >= self.len || buf.is_empty() {
-            return Ok(0);
-        }
+        return_if!(self.pos >= self.len || buf.is_empty() => Ok(0));
         let in_block = matches!(
             &self.block,
             Some((start, data)) if self.pos >= *start && self.pos < *start + data.len() as u64
         );
-        if !in_block {
-            self.load_block(self.pos)?;
-        }
+        apply_if!(!in_block => self.load_block(self.pos)?);
         let (start, data) = self.block.as_ref().expect("block loaded above");
         let offset = (self.pos - start) as usize;
         let n = buf.len().min(data.len() - offset);
@@ -98,12 +90,9 @@ impl Seek for RangeCursor {
             SeekFrom::End(offset) => self.len as i128 + offset as i128,
             SeekFrom::Current(offset) => self.pos as i128 + offset as i128,
         };
-        if target < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek before start of file",
-            ));
-        }
+        reject_if!(
+            target < 0 => io::Error::new(io::ErrorKind::InvalidInput, "seek before start of file")
+        );
         self.pos = target as u64;
         Ok(self.pos)
     }

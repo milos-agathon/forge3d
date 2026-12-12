@@ -1,7 +1,6 @@
 use super::{context, Glyph, GlyphFilter};
 use crate::labels::shape::TextError;
-use ttf_parser::gsub::SubstitutionSubtable;
-use ttf_parser::{Face, GlyphId, Tag};
+use ttf_parser::{gsub::SubstitutionSubtable, Face, GlyphId, Tag};
 
 pub(super) fn apply_subtable(
     face: &Face<'_>,
@@ -14,14 +13,10 @@ pub(super) fn apply_subtable(
     script: Tag,
     depth: u8,
 ) -> Result<Option<usize>, TextError> {
-    let Some(glyph) = buffer.get(position).cloned() else {
-        return Ok(None);
-    };
+    let_or!(Some(glyph) = buffer.get(position).cloned() => return Ok(None));
     match subtable {
         SubstitutionSubtable::Single(single) => {
-            let Some(index) = single.coverage().get(glyph.id) else {
-                return Ok(None);
-            };
+            let_or!(Some(index) = single.coverage().get(glyph.id) => return Ok(None));
             buffer[position].id = match single {
                 ttf_parser::gsub::SingleSubstitution::Format1 { delta, .. } => {
                     GlyphId(glyph.id.0.wrapping_add_signed(delta))
@@ -33,9 +28,7 @@ pub(super) fn apply_subtable(
             Ok(Some(1))
         }
         SubstitutionSubtable::Multiple(multiple) => {
-            let Some(index) = multiple.coverage.get(glyph.id) else {
-                return Ok(None);
-            };
+            let_or!(Some(index) = multiple.coverage.get(glyph.id) => return Ok(None));
             let sequence = multiple
                 .sequences
                 .get(index)
@@ -66,9 +59,7 @@ pub(super) fn apply_subtable(
             Ok(Some(count))
         }
         SubstitutionSubtable::Alternate(alternate) => {
-            let Some(index) = alternate.coverage.get(glyph.id) else {
-                return Ok(None);
-            };
+            let_or!(Some(index) = alternate.coverage.get(glyph.id) => return Ok(None));
             buffer[position].id = alternate
                 .alternate_sets
                 .get(index)
@@ -77,17 +68,13 @@ pub(super) fn apply_subtable(
             Ok(Some(1))
         }
         SubstitutionSubtable::Ligature(ligature) => {
-            let Some(index) = ligature.coverage.get(glyph.id) else {
-                return Ok(None);
-            };
+            let_or!(Some(index) = ligature.coverage.get(glyph.id) => return Ok(None));
             let set = ligature
                 .ligature_sets
                 .get(index)
                 .ok_or(TextError::MalformedOpenType("GSUB ligature"))?;
             for candidate_index in 0..set.len() {
-                let Some(candidate) = set.get(candidate_index) else {
-                    continue;
-                };
+                let_or!(Some(candidate) = set.get(candidate_index) => continue);
                 let mut positions = vec![position];
                 let mut cursor = position;
                 for component in 0..candidate.components.len() {
@@ -95,10 +82,8 @@ pub(super) fn apply_subtable(
                         positions.clear();
                         break;
                     };
-                    if candidate.components.get(component) != Some(buffer[next].id) {
-                        positions.clear();
-                        break;
-                    }
+                    exit_if!(candidate.components.get(component) != Some(buffer[next].id) =>
+                        positions.clear(); break);
                     positions.push(next);
                     cursor = next;
                 }
@@ -130,11 +115,8 @@ pub(super) fn apply_subtable(
         SubstitutionSubtable::Context(_) | SubstitutionSubtable::ReverseChainSingle(_) => {
             Err(TextError::UnsupportedLookup {
                 table: "GSUB",
-                lookup_type: if matches!(subtable, SubstitutionSubtable::Context(_)) {
-                    5
-                } else {
-                    8
-                },
+                lookup_type: select_value!(matches!(subtable, SubstitutionSubtable::Context(_)) =>
+                    5; otherwise 8),
                 script,
             })
         }

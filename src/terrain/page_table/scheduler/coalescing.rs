@@ -31,101 +31,66 @@ impl CoalescingRequestState {
         policy: CoalescePolicy,
         counters: &Counters,
     ) -> bool {
-        if let Ok(mut pend) = self.pending.lock() {
-            counters.c_requests.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut can) = self.cancelled.lock() {
-                can.remove(&id);
+        let_or!(Ok(mut pend) = self.pending.lock() => return false);
+        counters.c_requests.fetch_add(1, Ordering::Relaxed);
+        apply_if!(let Ok(mut can) = self.cancelled.lock() => can.remove(&id));
+
+        let superseded = match policy {
+            CoalescePolicy::PreferCoarse => {
+                std::iter::successors(id.parent(), |parent| parent.parent())
+                    .any(|parent| pend.contains(&parent))
             }
-            match policy {
-                CoalescePolicy::PreferCoarse => {
+            CoalescePolicy::PreferFine => pend.iter().any(|&d| is_descendant_of(d, id)),
+        };
+        exit_if!(superseded =>
+            counters.c_dropped_by_policy.fetch_add(1, Ordering::Relaxed); return false);
+        return_if!(pend.contains(&id) || pend.len() >= self.max_in_flight => false);
+        pend.insert(id);
+        let mut to_cancel = Vec::new();
+        if matches!(policy, CoalescePolicy::PreferCoarse) {
+            for &d in pend.iter() {
+                apply_if!(d != id && is_descendant_of(d, id) => to_cancel.push(d))
+            }
+        }
+
+        exit_if!(
+            request_tx
+                .try_send(RequestTicket {
+                    tile_id: id,
+                    generation: 0,
+                })
+                .is_err() => pend.remove(&id),
+            counters.c_send_fail.fetch_add(1, Ordering::Relaxed);
+            return false,
+        );
+        counters.c_enqueued.fetch_add(1, Ordering::Relaxed);
+
+        match policy {
+            CoalescePolicy::PreferCoarse => {
+                if !to_cancel.is_empty() {
+                    if let Ok(mut can) = self.cancelled.lock() {
+                        for d in &to_cancel {
+                            pend.remove(d);
+                            can.insert(*d);
+                        }
+                        counters
+                            .c_canceled
+                            .fetch_add(to_cancel.len(), Ordering::Relaxed);
+                    }
+                }
+            }
+            CoalescePolicy::PreferFine => {
+                if let Ok(mut can) = self.cancelled.lock() {
                     let mut p = id;
                     while let Some(parent) = p.parent() {
-                        if pend.contains(&parent) {
-                            counters.c_dropped_by_policy.fetch_add(1, Ordering::Relaxed);
-                            return false;
-                        }
+                        apply_if!(pend.remove(&parent) => can.insert(parent));
                         p = parent;
                     }
-                    if pend.contains(&id) {
-                        return false;
-                    }
-                    if pend.len() >= self.max_in_flight {
-                        return false;
-                    }
-                    pend.insert(id);
-                    let mut to_cancel: Vec<TileId> = Vec::new();
-                    for &d in pend.iter() {
-                        if d != id && is_descendant_of(d, id) {
-                            to_cancel.push(d);
-                        }
-                    }
-                    if request_tx
-                        .try_send(RequestTicket {
-                            tile_id: id,
-                            generation: 0,
-                        })
-                        .is_err()
-                    {
-                        pend.remove(&id);
-                        counters.c_send_fail.fetch_add(1, Ordering::Relaxed);
-                        return false;
-                    }
-                    counters.c_enqueued.fetch_add(1, Ordering::Relaxed);
-                    if !to_cancel.is_empty() {
-                        if let Ok(mut can) = self.cancelled.lock() {
-                            for d in &to_cancel {
-                                pend.remove(d);
-                                can.insert(*d);
-                            }
-                            counters
-                                .c_canceled
-                                .fetch_add(to_cancel.len(), Ordering::Relaxed);
-                        }
-                    }
-                    true
-                }
-                CoalescePolicy::PreferFine => {
-                    for &d in pend.iter() {
-                        if is_descendant_of(d, id) {
-                            counters.c_dropped_by_policy.fetch_add(1, Ordering::Relaxed);
-                            return false;
-                        }
-                    }
-                    if pend.contains(&id) {
-                        return false;
-                    }
-                    if pend.len() >= self.max_in_flight {
-                        return false;
-                    }
-                    pend.insert(id);
-                    if request_tx
-                        .try_send(RequestTicket {
-                            tile_id: id,
-                            generation: 0,
-                        })
-                        .is_err()
-                    {
-                        pend.remove(&id);
-                        counters.c_send_fail.fetch_add(1, Ordering::Relaxed);
-                        return false;
-                    }
-                    counters.c_enqueued.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut can) = self.cancelled.lock() {
-                        let mut p = id;
-                        while let Some(parent) = p.parent() {
-                            if pend.remove(&parent) {
-                                can.insert(parent);
-                            }
-                            p = parent;
-                        }
-                        counters.c_canceled.fetch_add(1, Ordering::Relaxed);
-                    }
-                    true
+                    counters.c_canceled.fetch_add(1, Ordering::Relaxed);
                 }
             }
-        } else {
-            false
         }
+        true
     }
 
     pub(super) fn cancel(&self, ids: &[TileId]) -> usize {
@@ -133,10 +98,7 @@ impl CoalescingRequestState {
         if let Ok(mut pend) = self.pending.lock() {
             if let Ok(mut can) = self.cancelled.lock() {
                 for id in ids {
-                    if pend.remove(id) {
-                        can.insert(*id);
-                        n += 1;
-                    }
+                    apply_if!(all pend.remove(id); can.insert(*id), n += 1);
                 }
             }
         }
@@ -144,9 +106,7 @@ impl CoalescingRequestState {
     }
 
     pub(super) fn acknowledge(&self, id: TileId) -> bool {
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.remove(&id);
-        }
+        apply_if!(let Ok(mut pending) = self.pending.lock() => pending.remove(&id));
         if let Ok(mut cancelled) = self.cancelled.lock() {
             if cancelled.remove(&id) {
                 return false;

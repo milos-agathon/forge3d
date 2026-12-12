@@ -25,12 +25,8 @@ pub struct AliasTable {
 impl AliasTable {
     /// Create a new alias table from weighted samples
     pub fn new(weights: &[f32]) -> Self {
-        if weights.is_empty() {
-            return Self {
-                entries: vec![],
-                total_weight: 0.0,
-            };
-        }
+        return_if!(weights.is_empty() =>
+            Self { entries: vec![], total_weight: 0.0 });
 
         let n = weights.len();
         let total_weight: f32 = weights.iter().sum();
@@ -63,11 +59,7 @@ impl AliasTable {
 
         // Separate into underfull and overfull bins
         for (i, &weight) in scaled_weights.iter().enumerate() {
-            if weight < 1.0 {
-                small.push(i);
-            } else {
-                large.push(i);
-            }
+            apply_if!(weight < 1.0 => small.push(i); otherwise large.push(i));
         }
 
         // Balance the bins
@@ -78,11 +70,8 @@ impl AliasTable {
             // Reduce the large bin by the amount given to small bin
             scaled_weights[large_idx] = scaled_weights[large_idx] + scaled_weights[small_idx] - 1.0;
 
-            if scaled_weights[large_idx] < 1.0 {
-                small.push(large_idx);
-            } else {
-                large.push(large_idx);
-            }
+            apply_if!(scaled_weights[large_idx] < 1.0 =>
+                small.push(large_idx); otherwise large.push(large_idx));
         }
 
         // Handle remaining entries (should have prob ≈ 1.0)
@@ -93,11 +82,10 @@ impl AliasTable {
             prob[idx] = 1.0;
         }
 
-        let entries: Vec<AliasEntry> = prob
-            .into_iter()
-            .zip(alias.into_iter())
-            .map(|(p, a)| AliasEntry { prob: p, alias: a })
-            .collect();
+        let entries: Vec<AliasEntry> = crate::util::map_collect(
+            prob.into_iter().zip(alias.into_iter()),
+            |(p, a)| AliasEntry { prob: p, alias: a },
+        );
 
         Self {
             entries,
@@ -108,9 +96,7 @@ impl AliasTable {
     /// Sample an index using the alias table
     /// Returns (index, pdf) where pdf is the probability of selecting this index
     pub fn sample(&self, u1: f32, _u2: f32) -> (usize, f32) {
-        if self.entries.is_empty() {
-            return (0, 0.0);
-        }
+        return_if!(self.entries.is_empty() => (0, 0.0));
 
         let n = self.entries.len();
         let scaled_u1 = u1 * n as f32;
@@ -118,11 +104,7 @@ impl AliasTable {
         let frac = scaled_u1 - bin as f32;
 
         let entry = self.entries[bin];
-        let selected_bin = if frac < entry.prob {
-            bin
-        } else {
-            entry.alias as usize
-        };
+        let selected_bin = select_value!(frac < entry.prob => bin; otherwise entry.alias as usize);
 
         // Calculate PDF: weight[selected] / total_weight
         let pdf = if self.total_weight > 0.0 {
@@ -135,24 +117,20 @@ impl AliasTable {
         (selected_bin, pdf)
     }
 
-    /// Get the raw entries for GPU buffer upload
-    pub fn entries(&self) -> &[AliasEntry] {
-        &self.entries
+    field_getters! {
+        /// Get the raw entries for GPU buffer upload
+        pub fn entries(&self) -> &[AliasEntry] = &entries;
+
+        /// Get the total weight
+        pub fn total_weight(&self) -> f32 = total_weight;
     }
 
-    /// Get the total weight
-    pub fn total_weight(&self) -> f32 {
-        self.total_weight
-    }
+    delegate_methods! {
+        /// Get the number of entries
+        pub fn len(&self) -> usize => entries.len;
 
-    /// Get the number of entries
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Check if the table is empty
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        /// Check if the table is empty
+        pub fn is_empty(&self) -> bool => entries.is_empty;
     }
 }
 

@@ -71,6 +71,10 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    to_hex(&sha256(bytes))
+}
+
 /// Canonical 56-byte tile-leaf preimage.
 pub fn encode_tile_leaf(tile: &ContributingTile) -> [u8; 56] {
     let mut out = [0u8; 56];
@@ -107,9 +111,7 @@ pub fn encode_image_leaf(image_sha256: &[u8; 32]) -> [u8; 36] {
 /// Binary SHA256 Merkle root over the given leaf preimages. Leaves are sorted
 /// by their raw encoding, so the root is independent of arrival order.
 pub fn merkle_root(leaf_encodings: &[Vec<u8>]) -> [u8; 32] {
-    if leaf_encodings.is_empty() {
-        return sha256(EMPTY_ROOT_PREIMAGE);
-    }
+    return_if!(leaf_encodings.is_empty() => sha256(EMPTY_ROOT_PREIMAGE));
     let mut sorted: Vec<&Vec<u8>> = leaf_encodings.iter().collect();
     sorted.sort();
     let mut level: Vec<[u8; 32]> = sorted.into_iter().map(|leaf| sha256(leaf)).collect();
@@ -123,9 +125,7 @@ pub fn merkle_root(leaf_encodings: &[Vec<u8>]) -> [u8; 32] {
             next.push(sha256(&preimage));
         }
         // Odd node count: promote the lone node unchanged.
-        if let Some(last) = chunks.remainder().first() {
-            next.push(*last);
-        }
+        apply_if!(let Some(last) = chunks.remainder().first() => next.push(*last));
         level = next;
     }
     level[0]
@@ -138,8 +138,7 @@ pub fn sign_root(root: &[u8; 32], seed: &[u8; 32], context: &[u8]) -> ([u8; 64],
     use ed25519_dalek::{Signer, SigningKey};
     let signing_key = SigningKey::from_bytes(seed);
     let mut message = Vec::with_capacity(context.len() + 32);
-    message.extend_from_slice(context);
-    message.extend_from_slice(root);
+    extend_slices!(message; context, root);
     let signature = signing_key.sign(&message);
     (signature.to_bytes(), signing_key.verifying_key().to_bytes())
 }
@@ -152,13 +151,10 @@ pub fn verify_root(
     context: &[u8],
 ) -> bool {
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-    let Ok(key) = VerifyingKey::from_bytes(public_key) else {
-        return false;
-    };
+    let_or!(Ok(key) = VerifyingKey::from_bytes(public_key) => return false);
     let signature = Signature::from_bytes(signature);
     let mut message = Vec::with_capacity(context.len() + 32);
-    message.extend_from_slice(context);
-    message.extend_from_slice(root);
+    extend_slices!(message; context, root);
     key.verify(&message, &signature).is_ok()
 }
 
@@ -176,16 +172,11 @@ pub fn to_hex(bytes: &[u8]) -> String {
 
 /// Decode a lowercase/uppercase hex string into bytes.
 pub fn from_hex(text: &str) -> Result<Vec<u8>, String> {
-    if !text.len().is_multiple_of(2) {
-        return Err("hex string has odd length".to_string());
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&text[i..i + 2], 16)
-                .map_err(|_| format!("invalid hex byte at offset {i}"))
-        })
-        .collect()
+    reject_if!(!text.len().is_multiple_of(2) => "hex string has odd length".to_string());
+    crate::util::map_collect((0..text.len()).step_by(2), |i| {
+        u8::from_str_radix(&text[i..i + 2], 16)
+            .map_err(|_| format!("invalid hex byte at offset {i}"))
+    })
 }
 
 #[cfg(test)]

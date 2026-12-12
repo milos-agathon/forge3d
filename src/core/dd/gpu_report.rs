@@ -53,31 +53,16 @@ impl DdOperation {
         }
     }
 
-    pub(super) fn code(self) -> u32 {
-        match self {
-            Self::Add => 0,
-            Self::Mul => 1,
-            Self::Div => 2,
-            Self::Sqrt => 3,
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Mul => "mul",
-            Self::Div => "div",
-            Self::Sqrt => "sqrt",
-        }
-    }
-
-    pub(super) fn bound(self) -> f64 {
-        match self {
-            Self::Add => super::DD_ADD_BOUND_U2,
-            Self::Mul => super::DD_MUL_BOUND_U2,
-            Self::Div => super::DD_DIV_BOUND_U2,
-            Self::Sqrt => super::DD_SQRT_BOUND_U2,
-        }
+    enum_properties! {
+        [Add, Mul, Div, Sqrt];
+        pub(super) fn code(self) -> u32 = [0, 1, 2, 3];
+        pub(crate) fn as_str(self) -> &'static str = ["add", "mul", "div", "sqrt"];
+        pub(super) fn bound(self) -> f64 = [
+            super::DD_ADD_BOUND_U2,
+            super::DD_MUL_BOUND_U2,
+            super::DD_DIV_BOUND_U2,
+            super::DD_SQRT_BOUND_U2,
+        ];
     }
 }
 

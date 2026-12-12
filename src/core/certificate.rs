@@ -110,9 +110,7 @@ struct GpuGenerationEvidence {
 
 impl Drop for GpuGenerationEvidence {
     fn drop(&mut self) {
-        if self.reserved {
-            self.context.release_recovery();
-        }
+        apply_if!(self.reserved => self.context.release_recovery())
     }
 }
 
@@ -275,9 +273,7 @@ pub(crate) fn with_render_capture_suspended<T>(callback: impl FnOnce() -> T) -> 
     }
 
     let depth = CAPTURE_DEPTH.with(Cell::get);
-    if depth == 0 {
-        return callback();
-    }
+    return_if!(depth == 0 => callback());
     let _ledger = crate::core::resource_tracker::suspend_ledger_capture();
     let _saved = Suspended {
         depth: CAPTURE_DEPTH.with(|slot| slot.replace(0)),
@@ -307,9 +303,7 @@ type DegradationRecords = Vec<(String, String, String)>;
 fn python_capture_records(method: &str) -> DegradationRecords {
     use pyo3::prelude::PyAnyMethods;
 
-    if unsafe { pyo3::ffi::Py_IsInitialized() } == 0 {
-        return Vec::new();
-    }
+    return_if!(unsafe { pyo3::ffi::Py_IsInitialized() } == 0 => Vec::new());
     pyo3::Python::with_gil(|py| {
         let records = py.import_bound("forge3d._degradation")
             .and_then(|module| module.call_method0(method))
@@ -320,13 +314,12 @@ fn python_capture_records(method: &str) -> DegradationRecords {
                     value.extract()
                 }
             });
-        match records {
-            Ok(records) => records,
-            Err(error) => {
+        value_or!(
+            records, records, error => {
                 log::warn!("Python degradation capture {method} failed: {error}");
                 Vec::new()
-            }
-        }
+            },
+        )
     })
 }
 
@@ -347,9 +340,7 @@ pub fn begin_render_capture(entry_point: &str) -> RenderCaptureGuard {
 pub fn begin_cpu_render_capture(entry_point: &str) -> RenderCaptureGuard {
     let root = CAPTURE_DEPTH.with(|depth| depth.get() == 0);
     let capture = begin_render_capture_with_resources(entry_point, &[]);
-    if root {
-        CAPTURE_USES_GPU.set(false);
-    }
+    apply_if!(root => CAPTURE_USES_GPU.set(false));
     capture
 }
 
@@ -434,9 +425,7 @@ pub fn record_model(name: &str, description: &str) {
 /// every contributing page.
 pub fn record_f3dz_pages(eps: f32, page_count: u32, base_quality: bool) {
     let active = CAPTURE_DEPTH.with(|depth| depth.get() > 0);
-    if !active || !eps.is_finite() || eps <= 0.0 {
-        return;
-    }
+    return_if!(!active || !eps.is_finite() || eps <= 0.0);
     CURRENT_CODEC.with(|slot| {
         let mut slot = slot.borrow_mut();
         match slot.as_mut() {
@@ -518,10 +507,9 @@ fn finish_render_capture() {
             }
         }
     }
-    for entry in python_capture_records("finish_capture") {
-        if !degradations.iter().any(|(kind, name, _)| *kind == entry.0 && *name == entry.1) {
-            degradations.push(entry);
-        }
+    push_each! {
+        degradations, for entry in python_capture_records("finish_capture"), if !degradations.iter().any(|(kind, name, _)| *kind == entry.0 && *name == entry.1) =>
+            entry,
     }
     degradations.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
@@ -563,11 +551,10 @@ fn finish_render_capture() {
                     .collect();
                 let l = ctx.device.limits();
                 let mut limits = BTreeMap::new();
-                limits.insert(
-                    "max_texture_dimension_2d".to_string(),
-                    l.max_texture_dimension_2d as u64,
-                );
-                limits.insert("max_buffer_size".to_string(), l.max_buffer_size);
+                repeat_calls! { run [method limits => insert];
+                    ("max_texture_dimension_2d".to_string(), l.max_texture_dimension_2d as u64),
+                    ("max_buffer_size".to_string(), l.max_buffer_size),
+                };
                 limits.insert("max_bind_groups".to_string(), l.max_bind_groups as u64);
                 limits.insert(
                     "max_storage_buffers_per_shader_stage".to_string(),
@@ -849,8 +836,7 @@ pub fn sign_payload_digest(seed: &[u8], digest: &[u8]) -> Result<(String, String
 
     let signing_key = SigningKey::from_bytes(&seed);
     let mut message = Vec::with_capacity(28 + digest.len());
-    message.extend_from_slice(b"forge3d.render_certificate.v1");
-    message.extend_from_slice(&digest);
+    extend_slices!(message; b"forge3d.render_certificate.v1", &digest);
     let signature = signing_key.sign(&message).to_bytes();
     let public_key = signing_key.verifying_key().to_bytes();
     Ok((
@@ -873,12 +859,8 @@ pub fn emit_certificate_for_kwarg(
     certificate: Option<&pyo3::Bound<'_, pyo3::PyAny>>,
 ) -> pyo3::PyResult<()> {
     use pyo3::prelude::PyAnyMethods;
-    let Some(arg) = certificate else {
-        return Ok(());
-    };
-    if arg.is_none() {
-        return Ok(());
-    }
+    let_or!(Some(arg) = certificate => return Ok(()));
+    return_if!(arg.is_none() => Ok(()));
     // A real Python bool: False -> off, True -> assemble-only (no file).
     let is_path = match arg.extract::<bool>() {
         Ok(false) => return Ok(()),

@@ -1,4 +1,4 @@
-use crate::core::error::RenderError;
+use crate::core::error::{RenderError, RenderResult};
 use glam::Vec2;
 
 /// Vector primitive ID returned from API calls
@@ -14,23 +14,16 @@ pub enum CrsType {
     WebMercator,
 }
 
-/// Vector feature styles
-#[derive(Debug, Clone)]
-pub struct VectorStyle {
-    pub fill_color: [f32; 4],   // RGBA fill color
-    pub stroke_color: [f32; 4], // RGBA stroke color
-    pub stroke_width: f32,      // Stroke width in world units
-    pub point_size: f32,        // Point size in pixels
-}
-
-impl Default for VectorStyle {
-    fn default() -> Self {
-        Self {
-            fill_color: [0.2, 0.4, 0.8, 1.0],   // Blue fill
-            stroke_color: [0.0, 0.0, 0.0, 1.0], // Black stroke
-            stroke_width: 1.0,
-            point_size: 4.0,
-        }
+settings_with_defaults! {
+    /// Vector feature styles
+    #[derive(Debug, Clone)]
+    pub struct VectorStyle {
+        // Blue fill
+        pub fill_color: [f32; 4] = [0.2, 0.4, 0.8, 1.0],   // RGBA fill color
+        // Black stroke
+        pub stroke_color: [f32; 4] = [0.0, 0.0, 0.0, 1.0], // RGBA stroke color
+        pub stroke_width: f32 = 1.0,      // Stroke width in world units
+        pub point_size: f32 = 4.0,        // Point size in pixels
     }
 }
 
@@ -74,21 +67,51 @@ pub struct VectorApi {
     graphs: Vec<(VectorId, GraphDef)>,
 }
 
+fn require_planar(crs: CrsType, message: &str) -> Result<(), RenderError> {
+    reject_if!(crs != CrsType::Planar => RenderError::Upload(message.to_owned()));
+    Ok(())
+}
+
+fn append<T>(
+    next_id: &mut u32,
+    destination: &mut Vec<(VectorId, T)>,
+    geometry: T,
+    validate: impl FnOnce(&T) -> Result<(), RenderError>,
+) -> Result<VectorId, RenderError> {
+    validate(&geometry)?;
+    let id = VectorId(*next_id);
+    *next_id += 1;
+    destination.push((id, geometry));
+    Ok(id)
+}
+
+fn append_all<T>(
+    next_id: &mut u32,
+    destination: &mut Vec<(VectorId, T)>,
+    geometries: Vec<T>,
+    validate: impl Fn(&T) -> Result<(), RenderError>,
+) -> Result<Vec<VectorId>, RenderError> {
+    // Validate and commit each primitive in order, even when a later one is rejected.
+    let mut ids = Vec::new();
+    push_each!(ids, for geometry in geometries => append(next_id, destination, geometry, &validate)?);
+    Ok(ids)
+}
+
+fn validate_positions(vertices: &[Vec2], label: impl Fn(usize) -> String) -> RenderResult<()> {
+    reject_if!(for (i, &Vec2 { x, y }) in vertices.iter().enumerate();
+        !x.is_finite() || !y.is_finite() =>
+            RenderError::Upload(format!("{} has non-finite coordinates: ({x}, {y})", label(i),)));
+    Ok(())
+}
+
 impl VectorApi {
     pub fn new() -> Self {
-        Self {
-            next_id: 1,
-            polygons: Vec::new(),
-            polylines: Vec::new(),
-            points: Vec::new(),
-            graphs: Vec::new(),
+        record_fields! { Self;
+            (fields
+                next_id: 1,
+            )
+            (value Vec::new(); polygons, polylines, points, graphs)
         }
-    }
-
-    fn next_id(&mut self) -> VectorId {
-        let id = VectorId(self.next_id);
-        self.next_id += 1;
-        id
     }
 
     /// H1: Add polygons with CRS validation
@@ -98,24 +121,16 @@ impl VectorApi {
         crs: CrsType,
     ) -> Result<Vec<VectorId>, RenderError> {
         // Validate CRS (planar-only).
-        if crs != CrsType::Planar {
-            return Err(RenderError::Upload(
-                "Only planar CRS supported; geographic projections not implemented".to_string(),
-            ));
-        }
-
-        let mut ids = Vec::new();
-
-        for polygon in polygons {
-            // Validate polygon geometry
-            self.validate_polygon(&polygon)?;
-
-            let id = self.next_id();
-            self.polygons.push((id, polygon));
-            ids.push(id);
-        }
-
-        Ok(ids)
+        require_planar(
+            crs,
+            "Only planar CRS supported; geographic projections not implemented",
+        )?;
+        append_all(
+            &mut self.next_id,
+            &mut self.polygons,
+            polygons,
+            Self::validate_polygon,
+        )
     }
 
     /// H1: Add polylines with validation
@@ -124,22 +139,13 @@ impl VectorApi {
         lines: Vec<PolylineDef>,
         crs: CrsType,
     ) -> Result<Vec<VectorId>, RenderError> {
-        if crs != CrsType::Planar {
-            return Err(RenderError::Upload("Only planar CRS supported".to_string()));
-        }
-
-        let mut ids = Vec::new();
-
-        for line in lines {
-            // Validate line geometry
-            self.validate_polyline(&line)?;
-
-            let id = self.next_id();
-            self.polylines.push((id, line));
-            ids.push(id);
-        }
-
-        Ok(ids)
+        require_planar(crs, "Only planar CRS supported")?;
+        append_all(
+            &mut self.next_id,
+            &mut self.polylines,
+            lines,
+            Self::validate_polyline,
+        )
     }
 
     /// H1: Add points
@@ -148,36 +154,25 @@ impl VectorApi {
         points: Vec<PointDef>,
         crs: CrsType,
     ) -> Result<Vec<VectorId>, RenderError> {
-        if crs != CrsType::Planar {
-            return Err(RenderError::Upload("Only planar CRS supported".to_string()));
-        }
-
-        let mut ids = Vec::new();
-
-        for point in points {
-            // Validate point geometry
-            self.validate_point(&point)?;
-
-            let id = self.next_id();
-            self.points.push((id, point));
-            ids.push(id);
-        }
-
-        Ok(ids)
+        require_planar(crs, "Only planar CRS supported")?;
+        append_all(
+            &mut self.next_id,
+            &mut self.points,
+            points,
+            Self::validate_point,
+        )
     }
 
     /// H1: Add graph (nodes + edges)  
     pub fn add_graph(&mut self, graph: GraphDef, crs: CrsType) -> Result<VectorId, RenderError> {
-        if crs != CrsType::Planar {
-            return Err(RenderError::Upload("Only planar CRS supported".to_string()));
-        }
-
-        // Validate graph structure
-        self.validate_graph(&graph)?;
-
-        let id = self.next_id();
-        self.graphs.push((id, graph));
-        Ok(id)
+        require_planar(crs, "Only planar CRS supported")?;
+        // Validate graph structure during insertion.
+        append(
+            &mut self.next_id,
+            &mut self.graphs,
+            graph,
+            Self::validate_graph,
+        )
     }
 
     /// Get current primitive counts for metrics
@@ -200,113 +195,65 @@ impl VectorApi {
 
     // Validation helpers
 
-    fn validate_polygon(&self, polygon: &PolygonDef) -> Result<(), RenderError> {
-        if polygon.exterior.len() < 3 {
-            return Err(RenderError::Upload(
-                "Polygon exterior must have at least 3 vertices".to_string(),
-            ));
-        }
+    fn validate_polygon(polygon: &PolygonDef) -> Result<(), RenderError> {
+        reject_if!(polygon.exterior.len() < 3 =>
+            RenderError::upload("Polygon exterior must have at least 3 vertices"));
 
         // Check for finite coordinates
-        for (i, vertex) in polygon.exterior.iter().enumerate() {
-            if !vertex.x.is_finite() || !vertex.y.is_finite() {
-                return Err(RenderError::Upload(format!(
-                    "Polygon exterior vertex {} has non-finite coordinates: ({}, {})",
-                    i, vertex.x, vertex.y
-                )));
-            }
-        }
+        validate_positions(&polygon.exterior, |i| {
+            format!("Polygon exterior vertex {i}")
+        })?;
 
         // Validate holes
         for (hole_idx, hole) in polygon.holes.iter().enumerate() {
-            if hole.len() < 3 {
-                return Err(RenderError::Upload(format!(
-                    "Polygon hole {} must have at least 3 vertices",
-                    hole_idx
-                )));
-            }
+            reject_if!(hole.len() < 3 =>
+                RenderError::Upload(format!("Polygon hole {} must have at least 3 vertices", hole_idx)));
 
-            for (i, vertex) in hole.iter().enumerate() {
-                if !vertex.x.is_finite() || !vertex.y.is_finite() {
-                    return Err(RenderError::Upload(format!(
-                        "Polygon hole {} vertex {} has non-finite coordinates: ({}, {})",
-                        hole_idx, i, vertex.x, vertex.y
-                    )));
-                }
-            }
+            validate_positions(hole, |i| format!("Polygon hole {hole_idx} vertex {i}"))?;
         }
 
         Ok(())
     }
 
-    fn validate_polyline(&self, line: &PolylineDef) -> Result<(), RenderError> {
-        if line.path.len() < 2 {
-            return Err(RenderError::Upload(
-                "Polyline must have at least 2 vertices".to_string(),
-            ));
-        }
+    fn validate_polyline(line: &PolylineDef) -> Result<(), RenderError> {
+        reject_if!(line.path.len() < 2 =>
+            RenderError::upload("Polyline must have at least 2 vertices"));
 
-        for (i, vertex) in line.path.iter().enumerate() {
-            if !vertex.x.is_finite() || !vertex.y.is_finite() {
-                return Err(RenderError::Upload(format!(
-                    "Polyline vertex {} has non-finite coordinates: ({}, {})",
-                    i, vertex.x, vertex.y
-                )));
-            }
-        }
-
-        Ok(())
+        validate_positions(&line.path, |i| format!("Polyline vertex {i}"))
     }
 
-    fn validate_point(&self, point: &PointDef) -> Result<(), RenderError> {
-        if !point.position.x.is_finite() || !point.position.y.is_finite() {
-            return Err(RenderError::Upload(format!(
+    fn validate_point(point: &PointDef) -> Result<(), RenderError> {
+        reject_if!(!point.position.x.is_finite() || !point.position.y.is_finite() =>
+            RenderError::Upload(format!(
                 "Point has non-finite coordinates: ({}, {})",
                 point.position.x, point.position.y
             )));
-        }
 
-        if point.style.point_size <= 0.0 || !point.style.point_size.is_finite() {
-            return Err(RenderError::Upload(format!(
+        reject_if!(point.style.point_size <= 0.0 || !point.style.point_size.is_finite() =>
+            RenderError::Upload(format!(
                 "Point size must be positive and finite, got {}",
                 point.style.point_size
             )));
-        }
 
         Ok(())
     }
 
-    fn validate_graph(&self, graph: &GraphDef) -> Result<(), RenderError> {
-        if graph.nodes.is_empty() {
-            return Err(RenderError::Upload(
-                "Graph must have at least one node".to_string(),
-            ));
-        }
+    fn validate_graph(graph: &GraphDef) -> Result<(), RenderError> {
+        reject_if!(graph.nodes.is_empty() =>
+            RenderError::upload("Graph must have at least one node"));
 
         // Validate node positions
-        for (i, node) in graph.nodes.iter().enumerate() {
-            if !node.x.is_finite() || !node.y.is_finite() {
-                return Err(RenderError::Upload(format!(
-                    "Graph node {} has non-finite coordinates: ({}, {})",
-                    i, node.x, node.y
-                )));
-            }
-        }
+        validate_positions(&graph.nodes, |i| format!("Graph node {i}"))?;
 
         // Validate edge indices
         let node_count = graph.nodes.len() as u32;
         for (i, &(from, to)) in graph.edges.iter().enumerate() {
-            if from >= node_count {
-                return Err(RenderError::Upload(format!(
-                    "Edge {} from_node {} exceeds node count {}",
-                    i, from, node_count
-                )));
-            }
-            if to >= node_count {
-                return Err(RenderError::Upload(format!(
-                    "Edge {} to_node {} exceeds node count {}",
-                    i, to, node_count
-                )));
+            reject_if! {
+                via RenderError::Upload;
+                from >= node_count =>
+                    format!("Edge {} from_node {} exceeds node count {}", i, from, node_count),
+                to >= node_count =>
+                    format!("Edge {} to_node {} exceeds node count {}", i, to, node_count),
             }
         }
 

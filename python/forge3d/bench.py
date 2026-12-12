@@ -57,9 +57,7 @@ def _memory_delta(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, fl
 
 
 def _float_or_none(value: Any) -> float | None:
-    if isinstance(value, (int, float)):
-        return float(value)
-    return None
+    return float(value) if isinstance(value, (int, float)) else None
 
 
 def _gpu_timing_snapshot(render_metadata: Dict[str, Any] | None = None) -> Dict[str, float | None | bool]:

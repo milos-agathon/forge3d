@@ -1,4 +1,5 @@
 use super::{Aabb, BuildOptions, BuildStats, BvhCPU, BvhNode, MeshCPU};
+use crate::accel::BuildRange;
 use anyhow::{Context, Result};
 use std::time::Instant;
 
@@ -16,20 +17,14 @@ pub fn build_bvh_cpu(mesh: &MeshCPU, options: &BuildOptions) -> Result<BvhCPU> {
     let mut tri_centroids = Vec::with_capacity(triangle_count as usize);
 
     for i in 0..triangle_count {
-        let aabb = mesh
-            .triangle_aabb(i as usize)
+        let triangle = mesh
+            .triangle(i as usize)
             .context("Failed to compute triangle AABB")?;
-        let centroid = mesh
-            .triangle_centroid(i as usize)
-            .context("Failed to compute triangle centroid")?;
-        tri_aabbs.push(aabb);
-        tri_centroids.push(centroid);
+        tri_aabbs.push(Aabb::from_triangle(&triangle));
+        tri_centroids.push(triangle.centroid());
     }
 
-    let mut world_aabb = Aabb::empty();
-    for aabb in &tri_aabbs {
-        world_aabb.expand_aabb(aabb);
-    }
+    let world_aabb = Aabb::enclosing(tri_aabbs.iter().copied());
 
     let mut tri_indices: Vec<u32> = (0..triangle_count).collect();
     let mut nodes = Vec::new();
@@ -38,22 +33,15 @@ pub fn build_bvh_cpu(mesh: &MeshCPU, options: &BuildOptions) -> Result<BvhCPU> {
         ..Default::default()
     };
 
-    let build_info = BuildInfo {
-        aabb: world_aabb,
-        first: 0,
-        count: triangle_count,
-        depth: 0,
-    };
-
-    let _root_idx = build_recursive(
+    build_recursive(
         &tri_aabbs,
         &tri_centroids,
         &mut tri_indices,
         &mut nodes,
-        build_info,
+        BuildRange::root(world_aabb, triangle_count),
         options,
         &mut stats,
-    )?;
+    );
 
     stats.build_time_ms = start_time.elapsed().as_secs_f32() * 1000.0;
     stats.node_count = nodes.len() as u32;
@@ -73,108 +61,45 @@ pub fn build_bvh_cpu(mesh: &MeshCPU, options: &BuildOptions) -> Result<BvhCPU> {
     })
 }
 
-struct BuildInfo {
-    aabb: Aabb,
-    first: u32,
-    count: u32,
-    depth: u32,
-}
-
 fn build_recursive(
     tri_aabbs: &[Aabb],
     tri_centroids: &[[f32; 3]],
     tri_indices: &mut [u32],
     nodes: &mut Vec<BvhNode>,
-    info: BuildInfo,
+    info: BuildRange<Aabb>,
     options: &BuildOptions,
     stats: &mut BuildStats,
-) -> Result<u32> {
+) -> u32 {
     stats.max_depth = stats.max_depth.max(info.depth);
-
-    if info.count <= options.max_leaf_size || info.depth > 64 {
-        stats.leaf_count += 1;
-        let node_idx = nodes.len() as u32;
-        nodes.push(BvhNode::leaf(info.aabb, info.first, info.count));
-        return Ok(node_idx);
-    }
-
-    let Some((split_axis, split_pos)) = find_median_split(
-        tri_centroids,
-        &tri_indices[info.first as usize..(info.first + info.count) as usize],
-        &info.aabb,
-    ) else {
-        stats.leaf_count += 1;
-        let node_idx = nodes.len() as u32;
-        nodes.push(BvhNode::leaf(info.aabb, info.first, info.count));
-        return Ok(node_idx);
+    let node = match info.children(
+        tri_indices,
+        options.max_leaf_size,
+        |indices, bounds| find_median_split(tri_centroids, indices, bounds),
+        |index| tri_centroids[index],
+        |indices| Aabb::enclosing_indices(tri_aabbs, indices),
+    ) {
+        Some(children) => {
+            let [left, right] = children.map(|child| {
+                build_recursive(
+                    tri_aabbs,
+                    tri_centroids,
+                    tri_indices,
+                    nodes,
+                    child,
+                    options,
+                    stats,
+                )
+            });
+            BvhNode::internal(info.bounds, left, right)
+        }
+        None => {
+            stats.leaf_count += 1;
+            BvhNode::leaf(info.bounds, info.first, info.count)
+        }
     };
-
-    let split_index = partition_triangles(
-        tri_indices,
-        info.first,
-        info.count,
-        split_axis,
-        split_pos,
-        tri_centroids,
-    )?;
-
-    let left_count = split_index - info.first;
-    let right_count = info.count - left_count;
-
-    if left_count == 0 || right_count == 0 {
-        stats.leaf_count += 1;
-        let node_idx = nodes.len() as u32;
-        nodes.push(BvhNode::leaf(info.aabb, info.first, info.count));
-        return Ok(node_idx);
-    }
-
-    let left_aabb = compute_bounds(
-        tri_aabbs,
-        &tri_indices[info.first as usize..split_index as usize],
-    );
-    let right_aabb = compute_bounds(
-        tri_aabbs,
-        &tri_indices[split_index as usize..(info.first + info.count) as usize],
-    );
-
-    let left_child_idx = build_recursive(
-        tri_aabbs,
-        tri_centroids,
-        tri_indices,
-        nodes,
-        BuildInfo {
-            aabb: left_aabb,
-            first: info.first,
-            count: left_count,
-            depth: info.depth + 1,
-        },
-        options,
-        stats,
-    )?;
-
-    let right_child_idx = build_recursive(
-        tri_aabbs,
-        tri_centroids,
-        tri_indices,
-        nodes,
-        BuildInfo {
-            aabb: right_aabb,
-            first: split_index,
-            count: right_count,
-            depth: info.depth + 1,
-        },
-        options,
-        stats,
-    )?;
-
-    let node_idx = nodes.len() as u32;
-    nodes.push(BvhNode::internal(
-        info.aabb,
-        left_child_idx,
-        right_child_idx,
-    ));
-
-    Ok(node_idx)
+    let index = nodes.len() as u32;
+    nodes.push(node);
+    index
 }
 
 fn find_median_split(
@@ -182,59 +107,19 @@ fn find_median_split(
     indices: &[u32],
     parent_aabb: &Aabb,
 ) -> Option<(usize, f32)> {
-    if indices.len() < 2 {
-        return None;
-    }
+    return_if!(indices.len() < 2 => None);
 
     let extent = parent_aabb.extent();
-    let axis = if extent[0] > extent[1] && extent[0] > extent[2] {
-        0
-    } else if extent[1] > extent[2] {
-        1
-    } else {
-        2
+    let axis = select_value! {
+        extent[0] > extent[1] && extent[0] > extent[2] => 0,
+        extent[1] > extent[2] => 1;
+        otherwise 2,
     };
 
-    let mut centroids: Vec<f32> = indices
-        .iter()
-        .map(|&idx| tri_centroids[idx as usize][axis])
-        .collect();
+    let mut centroids: Vec<f32> =
+        crate::util::map_collect(indices.iter(), |&idx| tri_centroids[idx as usize][axis]);
     centroids.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
     let median_idx = centroids.len() / 2;
     Some((axis, centroids[median_idx]))
-}
-
-fn partition_triangles(
-    indices: &mut [u32],
-    first: u32,
-    count: u32,
-    axis: usize,
-    split_pos: f32,
-    tri_centroids: &[[f32; 3]],
-) -> Result<u32> {
-    let range = &mut indices[first as usize..(first + count) as usize];
-
-    let mut left = 0;
-    let mut right = range.len();
-
-    while left < right {
-        let centroid = tri_centroids[range[left] as usize];
-        if centroid[axis] < split_pos {
-            left += 1;
-        } else {
-            right -= 1;
-            range.swap(left, right);
-        }
-    }
-
-    Ok(first + left as u32)
-}
-
-fn compute_bounds(tri_aabbs: &[Aabb], indices: &[u32]) -> Aabb {
-    let mut aabb = Aabb::empty();
-    for &idx in indices {
-        aabb.expand_aabb(&tri_aabbs[idx as usize]);
-    }
-    aabb
 }

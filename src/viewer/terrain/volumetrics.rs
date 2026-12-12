@@ -1,17 +1,16 @@
 // src/viewer/terrain/volumetrics.rs
 // P5: Volumetric fog pass for terrain viewer
 
+use crate::core::gpu_types::{DeviceSetup as _, RenderPassExt as _, draw_fullscreen};
 use std::sync::Arc;
 use wgpu;
 
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
-};
-use crate::viewer::event_loop::update_terrain_volumetrics_report;
-use crate::viewer::ipc::TerrainVolumetricsReport;
+use crate::core::resource_tracker::{tracked_empty_uniform_buffer, TrackedBuffer, TrackedTexture};
+use crate::viewer::{event_loop::update_terrain_volumetrics_report, ipc::TerrainVolumetricsReport};
 use crate::viewer::terrain::volume_density::{
     self, build_density_volume_atlas_data_checked, DensityVolumeAtlasGpu, TerrainVolumeContext,
 };
+use wgpu::{Device, TextureFormat};
 
 const MAX_DENSITY_VOLUMES: usize = volume_density::MAX_DENSITY_VOLUMES;
 
@@ -52,184 +51,56 @@ pub struct VolumetricsPass {
 }
 
 impl VolumetricsPass {
-    pub fn new(
-        device: Arc<wgpu::Device>,
-        target_format: wgpu::TextureFormat,
-    ) -> anyhow::Result<Self> {
+    pub fn new(device: Arc<Device>, target_format: TextureFormat) -> anyhow::Result<Self> {
+        use crate::core::gpu_types::{descriptor, layout};
         // Create shader module
         let shader_source = include_str!("../../shaders/viewer_volumetrics.wgsl");
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            &device,
-            "viewer_volumetrics.wgsl",
-            shader_source,
-        );
+        let shader = device.registered_shader("viewer_volumetrics.wgsl", shader_source);
 
         // Create bind group layout
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("volumetrics.bind_group_layout"),
-            entries: &[
-                // Uniforms
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // Color texture
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Color sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // Depth texture (Depth32Float, non-filterable on some backends)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Depth sampler (non-filtering for depth)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                    count: None,
-                },
-                // Heightmap texture (R32Float, non-filterable)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Optional 3D density volume atlas
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let bind_group_layout = device.bind_group_layout("volumetrics.bind_group_layout", &[
+            // Uniforms
+            layout::uniform(0, wgpu::ShaderStages::FRAGMENT),
+            // Color texture
+            layout::filterable_texture_2d(1, wgpu::ShaderStages::FRAGMENT),
+            // Color sampler
+            layout::filtering_sampler(2, wgpu::ShaderStages::FRAGMENT),
+            // Depth texture (Depth32Float, non-filterable on some backends)
+            layout::depth_texture_2d(3, wgpu::ShaderStages::FRAGMENT),
+            // Depth sampler (non-filtering for depth)
+            layout::nonfiltering_sampler(4, wgpu::ShaderStages::FRAGMENT),
+            // Heightmap texture (R32Float, non-filterable)
+            layout::unfilterable_texture_2d(5, wgpu::ShaderStages::FRAGMENT),
+            // Optional 3D density volume atlas
+            layout::filterable_volume(6, wgpu::ShaderStages::FRAGMENT),
+            layout::filtering_sampler(7, wgpu::ShaderStages::FRAGMENT),
+        ]);
 
         // Create pipeline layout
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("volumetrics.pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.layout_for("volumetrics.pipeline_layout", &bind_group_layout);
 
         // Create render pipeline
-        let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-            &device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("volumetrics.pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            },
+        let pipeline = descriptor::fullscreen_main(
+            &device, "volumetrics.pipeline",
+            &pipeline_layout, &shader,
+            target_format,
         );
 
         // Create uniform buffer
-        let uniform_buffer = tracked_create_buffer(
+        let uniform_buffer = tracked_empty_uniform_buffer::<VolumetricsUniforms>(
             &device,
-            &wgpu::BufferDescriptor {
-                label: Some("volumetrics.uniforms"),
-                size: std::mem::size_of::<VolumetricsUniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "volumetrics.uniforms",
         )?;
 
         // Create color sampler (filtering for color texture)
-        let color_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("volumetrics.color_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            compare: None,
-            ..Default::default()
-        });
+        let color_sampler =
+            device.linear_sampler("volumetrics.color_sampler", wgpu::FilterMode::Nearest);
 
         // Create depth sampler (non-filtering for depth texture)
-        let depth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("volumetrics.depth_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            compare: None,
-            ..Default::default()
-        });
+        let depth_sampler = device.create_sampler(&descriptor::labeled_sampler("volumetrics.depth_sampler"));
 
-        let density_volume_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("volumetrics.density_volume_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let density_volume_sampler =
+            device.linear_sampler("volumetrics.density_volume_sampler", wgpu::FilterMode::Nearest);
 
         Ok(Self {
             device,
@@ -250,26 +121,12 @@ impl VolumetricsPass {
     }
 
     fn ensure_fallback_density_volume(&mut self) -> anyhow::Result<()> {
-        if self.fallback_density_volume_view.is_some() {
-            return Ok(());
-        }
+        use crate::core::gpu_types::extent_2d;
+        return_if!(self.fallback_density_volume_view.is_some() => Ok(()));
 
-        let texture = tracked_create_texture(
-            &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain_viewer.density_volume_fallback"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D3,
-                format: wgpu::TextureFormat::R16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        let texture = self.device.tracked_sampled_texture(
+            "terrain_viewer.density_volume_fallback",
+            (extent_2d(1, 1), wgpu::TextureDimension::D3), wgpu::TextureFormat::R16Float,
         )?;
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D3),
@@ -369,23 +226,23 @@ impl VolumetricsPass {
         queue: &wgpu::Queue,
         color_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
-        heightmap_view: &wgpu::TextureView,
-        heightmap: &[f32],
-        height_dims: (u32, u32),
-        terrain_revision: u64,
         output_view: &wgpu::TextureView,
-        width: u32,
-        height: u32,
         inv_view_proj: [[f32; 4]; 4],
-        camera_pos: [f32; 3],
-        near: f32,
-        far: f32,
-        sun_direction: [f32; 3],
-        sun_intensity: f32,
-        terrain_params: [f32; 4], // reference span, min_h, h_scale, h_range
-        render_origin_span: [f32; 4],
+        terrain: &super::scene::ViewerTerrainData,
+        state: &super::render::TerrainRenderState,
         config: &super::pbr_renderer::VolumetricsConfig,
     ) -> anyhow::Result<()> {
+        use crate::core::gpu_types::{color_attachment, binding};
+
+        let (width, height) = state.viewport;
+        let render_origin_span = state.render_origin_span;
+        let [_, _, span_x, span_z] = render_origin_span;
+        let terrain_params = [
+            span_x.abs().max(span_z.abs()),
+            terrain.domain.0,
+            state.shader_z_scale,
+            state.h_range,
+        ];
         // Update uniforms with proper alignment
         let mode = match config.mode.as_str() {
             "uniform" => 0u32,
@@ -396,9 +253,9 @@ impl VolumetricsPass {
         self.ensure_fallback_density_volume()?;
         self.ensure_density_volume_atlas(
             queue,
-            heightmap,
-            height_dims,
-            terrain_revision,
+            &terrain.heightmap,
+            terrain.dimensions,
+            terrain.revision,
             terrain_params,
             render_origin_span,
             config,
@@ -411,44 +268,19 @@ impl VolumetricsPass {
 
         if let Some(atlas) = self.density_volume_atlas.as_ref() {
             for (index, metadata) in atlas.metadata.iter().enumerate() {
-                density_volume_min[index] = [
-                    metadata.min_corner[0],
-                    metadata.min_corner[1],
-                    metadata.min_corner[2],
-                    0.0,
-                ];
-                density_volume_inv_size[index] = [
-                    metadata.inv_size[0],
-                    metadata.inv_size[1],
-                    metadata.inv_size[2],
-                    0.0,
-                ];
-                density_volume_atlas_offset[index] = [
-                    metadata.atlas_offset[0],
-                    metadata.atlas_offset[1],
-                    metadata.atlas_offset[2],
-                    0.0,
-                ];
-                density_volume_atlas_scale[index] = [
-                    metadata.atlas_scale[0],
-                    metadata.atlas_scale[1],
-                    metadata.atlas_scale[2],
-                    0.0,
-                ];
+                density_volume_min[index] = crate::util::with_w(metadata.min_corner, 0.0);
+                density_volume_inv_size[index] = crate::util::with_w(metadata.inv_size, 0.0);
+                density_volume_atlas_offset[index] = crate::util::with_w(metadata.atlas_offset, 0.0);
+                density_volume_atlas_scale[index] = crate::util::with_w(metadata.atlas_scale, 0.0);
             }
         }
 
         let uniforms = VolumetricsUniforms {
             inv_view_proj,
-            camera_pos: [camera_pos[0], camera_pos[1], camera_pos[2], 0.0],
-            near_far: [near, far, config.density, config.height_falloff],
+            camera_pos: state.eye.extend(0.0).to_array(),
+            near_far: [state.near, state.far, config.density, config.height_falloff],
             scatter_absorb: [config.scattering, config.absorption, 0.0, 0.0],
-            sun_direction: [
-                sun_direction[0],
-                sun_direction[1],
-                sun_direction[2],
-                sun_intensity,
-            ],
+            sun_direction: state.sun_dir.extend(terrain.sun_intensity).to_array(),
             shaft_params: [
                 config.shaft_intensity,
                 if config.light_shafts { 1.0 } else { 0.0 },
@@ -488,64 +320,24 @@ impl VolumetricsPass {
             .unwrap_or(&self.density_volume_sampler);
 
         // Create bind group
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("volumetrics.bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.color_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.depth_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(heightmap_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(density_volume_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::Sampler(density_volume_sampler),
-                },
-            ],
-        });
+        let bind_group = self.device.bind_group("volumetrics.bind_group", &self.bind_group_layout, &[
+            binding::resource(0, self.uniform_buffer.as_entire_binding()),
+            binding::texture(1, color_view),
+            binding::sampler(2, &self.color_sampler),
+            binding::texture(3, depth_view),
+            binding::sampler(4, &self.depth_sampler),
+            binding::texture(5, &terrain.heightmap_view),
+            binding::texture(6, density_volume_view),
+            binding::sampler(7, density_volume_sampler),
+        ]);
 
         // Render pass - clear to black, shader samples from color_input and writes composited result
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("volumetrics.pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let mut pass = encoder.color_pass("volumetrics.pass", &[Some(color_attachment(
+            output_view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        ))]);
 
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        draw_fullscreen(&mut pass, &self.pipeline, &bind_group);
 
         update_terrain_volumetrics_report(self.current_report());
         Ok(())

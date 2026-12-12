@@ -1,9 +1,30 @@
 use glam::Vec3;
 
-use super::sampling::{hash01, lerp, sample_scalar};
-use super::types::{SmokeRenderSettings, SmokeVolume};
+use super::{sampling::{hash01, lerp, sample_scalar}, types::{SmokeRenderSettings, SmokeVolume}};
 
 impl SmokeVolume {
+    fn raymarch_steps(
+        &self,
+        sun_direction: [f32; 3],
+        settings: &SmokeRenderSettings,
+    ) -> Result<(Vec3, f32, f32), String> {
+        let sun_dir = Vec3::from_array(sun_direction).normalize_or_zero();
+        reject_if!(sun_dir.length_squared() < 1.0e-12 => "sun_direction must not be zero".to_string());
+
+        let min_step = self
+            .config
+            .voxel_size
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min)
+            .max(1.0e-4);
+        let step_size = select_value!(settings.step_size > 0.0 =>
+            settings.step_size; otherwise min_step * 0.75);
+        let shadow_step = select_value!(settings.shadow_step_size > 0.0 =>
+            settings.shadow_step_size; otherwise step_size * 2.0);
+        Ok((sun_dir, step_size, shadow_step))
+    }
+
     pub fn raymarch_rgba(
         &self,
         width: u32,
@@ -15,82 +36,52 @@ impl SmokeVolume {
         sun_direction: [f32; 3],
         settings: &SmokeRenderSettings,
     ) -> Result<Vec<u8>, String> {
-        settings.validate()?;
-        if width == 0 || height == 0 {
-            return Err("width and height must be >= 1".to_string());
-        }
-        if !fovy_deg.is_finite() || fovy_deg <= 0.0 || fovy_deg >= 179.0 {
-            return Err("fovy_deg must be finite and in (0, 179)".to_string());
-        }
+        validate_image(width, height, settings)?;
+        reject_if!(!fovy_deg.is_finite() || fovy_deg <= 0.0 || fovy_deg >= 179.0 =>
+            "fovy_deg must be finite and in (0, 179)".to_string());
 
         let eye = Vec3::from_array(camera_pos);
         let target = Vec3::from_array(target);
         let forward = (target - eye).normalize_or_zero();
-        if forward.length_squared() < 1.0e-12 {
-            return Err("camera_pos and target must not be equal".to_string());
-        }
+        reject_if!(forward.length_squared() < 1.0e-12 =>
+            "camera_pos and target must not be equal".to_string());
         let up = Vec3::from_array(up).normalize_or_zero();
-        if up.length_squared() < 1.0e-12 {
-            return Err("up vector must not be zero".to_string());
-        }
+        reject_if!(up.length_squared() < 1.0e-12 => "up vector must not be zero".to_string());
         let right = forward.cross(up).normalize_or_zero();
         let camera_up = right.cross(forward).normalize_or_zero();
-        let sun_dir = Vec3::from_array(sun_direction).normalize_or_zero();
-        if sun_dir.length_squared() < 1.0e-12 {
-            return Err("sun_direction must not be zero".to_string());
-        }
-
-        let min_step = self
-            .config
-            .voxel_size
-            .iter()
-            .copied()
-            .fold(f32::INFINITY, f32::min)
-            .max(1.0e-4);
-        let step_size = if settings.step_size > 0.0 {
-            settings.step_size
-        } else {
-            min_step * 0.75
-        };
-        let shadow_step = if settings.shadow_step_size > 0.0 {
-            settings.shadow_step_size
-        } else {
-            step_size * 2.0
-        };
+        let (sun_dir, step_size, shadow_step) = self.raymarch_steps(sun_direction, settings)?;
         let tan_half_fov = (fovy_deg.to_radians() * 0.5).tan();
         let aspect = width as f32 / height as f32;
         let bounds_min = Vec3::from_array(self.bounds_min());
         let bounds_max = Vec3::from_array(self.bounds_max());
         let mut out = vec![0u8; width as usize * height as usize * 4];
 
-        for y in 0..height {
-            for x in 0..width {
-                let px = ((x as f32 + 0.5) / width as f32 * 2.0 - 1.0) * aspect * tan_half_fov;
-                let py = (1.0 - (y as f32 + 0.5) / height as f32 * 2.0) * tan_half_fov;
-                let ray_dir = (forward + right * px + camera_up * py).normalize();
-                let Some((mut t0, t1)) = ray_box_intersection(eye, ray_dir, bounds_min, bounds_max)
-                else {
-                    continue;
-                };
-                t0 = t0.max(0.0);
-                let jitter_seed = x
-                    .wrapping_mul(73856093)
-                    .wrapping_add(y.wrapping_mul(19349663))
-                    .wrapping_add(self.frame_index as u32);
-                let dst = ((y * width + x) * 4) as usize;
-                let rgba = self.march_ray_rgba(
-                    eye,
-                    ray_dir,
-                    t0,
-                    t1,
-                    jitter_seed,
-                    step_size,
-                    shadow_step,
-                    sun_dir,
-                    settings,
-                );
-                out[dst..dst + 4].copy_from_slice(&rgba);
-            }
+        for (y, x) in crate::util::grid_indices(0..height, 0..width) {
+            let px = ((x as f32 + 0.5) / width as f32 * 2.0 - 1.0) * aspect * tan_half_fov;
+            let py = (1.0 - (y as f32 + 0.5) / height as f32 * 2.0) * tan_half_fov;
+            let ray_dir = (forward + right * px + camera_up * py).normalize();
+            let Some((mut t0, t1)) = ray_box_intersection(eye, ray_dir, bounds_min, bounds_max)
+            else {
+                continue;
+            };
+            t0 = t0.max(0.0);
+            let jitter_seed = x
+                .wrapping_mul(73856093)
+                .wrapping_add(y.wrapping_mul(19349663))
+                .wrapping_add(self.frame_index as u32);
+            let dst = ((y * width + x) * 4) as usize;
+            let rgba = self.march_ray_rgba(
+                eye,
+                ray_dir,
+                t0,
+                t1,
+                jitter_seed,
+                step_size,
+                shadow_step,
+                sun_dir,
+                settings,
+            );
+            out[dst..dst + 4].copy_from_slice(&rgba);
         }
         Ok(out)
     }
@@ -103,36 +94,10 @@ impl SmokeVolume {
         sun_direction: [f32; 3],
         settings: &SmokeRenderSettings,
     ) -> Result<Vec<u8>, String> {
-        settings.validate()?;
-        if width == 0 || height == 0 {
-            return Err("width and height must be >= 1".to_string());
-        }
+        validate_image(width, height, settings)?;
         let ray_dir = Vec3::from_array(view_direction).normalize_or_zero();
-        if ray_dir.length_squared() < 1.0e-12 {
-            return Err("view_direction must not be zero".to_string());
-        }
-        let sun_dir = Vec3::from_array(sun_direction).normalize_or_zero();
-        if sun_dir.length_squared() < 1.0e-12 {
-            return Err("sun_direction must not be zero".to_string());
-        }
-
-        let min_step = self
-            .config
-            .voxel_size
-            .iter()
-            .copied()
-            .fold(f32::INFINITY, f32::min)
-            .max(1.0e-4);
-        let step_size = if settings.step_size > 0.0 {
-            settings.step_size
-        } else {
-            min_step * 0.75
-        };
-        let shadow_step = if settings.shadow_step_size > 0.0 {
-            settings.shadow_step_size
-        } else {
-            step_size * 2.0
-        };
+        reject_if!(ray_dir.length_squared() < 1.0e-12 => "view_direction must not be zero".to_string());
+        let (sun_dir, step_size, shadow_step) = self.raymarch_steps(sun_direction, settings)?;
         let bounds_min = Vec3::from_array(self.bounds_min());
         let bounds_max = Vec3::from_array(self.bounds_max());
         let diagonal = (bounds_max - bounds_min).length().max(step_size * 2.0);
@@ -146,11 +111,10 @@ impl SmokeVolume {
                 let x = lerp(bounds_min.x, bounds_max.x, fx);
                 let plane_point = Vec3::new(x, (bounds_min.y + bounds_max.y) * 0.5, z);
                 let origin = plane_point - ray_dir * diagonal;
-                let Some((mut t0, t1)) =
-                    ray_box_intersection(origin, ray_dir, bounds_min, bounds_max)
-                else {
-                    continue;
-                };
+                let_or! {
+                    Some((mut t0, t1)) = ray_box_intersection(origin, ray_dir, bounds_min, bounds_max) =>
+                        continue,
+                }
                 t0 = t0.max(0.0);
                 let jitter_seed = px
                     .wrapping_mul(73856093)
@@ -220,11 +184,8 @@ impl SmokeVolume {
                     * settings.extinction
                     * (1.0 + sample.soot * settings.soot_absorption * 0.85);
                 let segment_transmittance = (-sigma_t * step_size).exp().clamp(0.0, 1.0);
-                let segment_weight = if sigma_t > 1.0e-6 {
-                    (1.0 - segment_transmittance) / sigma_t
-                } else {
-                    step_size
-                };
+                let segment_weight = select_value!(sigma_t > 1.0e-6 =>
+                    (1.0 - segment_transmittance) / sigma_t; otherwise step_size);
                 let light_trans = if settings.self_shadow {
                     self.sun_transmittance(p, sun_dir, shadow_step, settings.shadow_steps, settings)
                 } else {
@@ -285,18 +246,15 @@ impl SmokeVolume {
     ) -> f32 {
         let bounds_min = Vec3::from_array(self.bounds_min());
         let bounds_max = Vec3::from_array(self.bounds_max());
-        let Some((mut t0, t1)) =
-            ray_box_intersection(start + sun_dir * step_size, sun_dir, bounds_min, bounds_max)
-        else {
-            return 1.0;
-        };
+        let_or! {
+            Some((mut t0, t1)) = ray_box_intersection(start + sun_dir * step_size, sun_dir, bounds_min, bounds_max) =>
+                return 1.0,
+        }
         t0 = t0.max(0.0);
         let mut optical_depth = 0.0;
         for i in 0..steps {
             let t = t0 + (i as f32 + 0.5) * step_size;
-            if t > t1 {
-                break;
-            }
+            break_if!(t > t1);
             let p = start + sun_dir * (step_size + t);
             let sample = self.sample_render_fields(p.to_array());
             let age_t = render_smoothstep(1.6, 17.0, sample.age);
@@ -345,23 +303,17 @@ fn smoke_color(sample: RenderSample, settings: &SmokeRenderSettings) -> Vec3 {
     color
 }
 
+fn validate_image(width: u32, height: u32, settings: &SmokeRenderSettings) -> Result<(), String> {
+    settings.validate()?;
+    reject_if!(width == 0 || height == 0 => "width and height must be >= 1".to_string());
+    Ok(())
+}
+
 fn ray_box_intersection(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<(f32, f32)> {
     let inv = Vec3::new(
-        if dir.x.abs() > 1.0e-12 {
-            1.0 / dir.x
-        } else {
-            f32::INFINITY
-        },
-        if dir.y.abs() > 1.0e-12 {
-            1.0 / dir.y
-        } else {
-            f32::INFINITY
-        },
-        if dir.z.abs() > 1.0e-12 {
-            1.0 / dir.z
-        } else {
-            f32::INFINITY
-        },
+        select_value!(dir.x.abs() > 1.0e-12 => 1.0 / dir.x; otherwise f32::INFINITY),
+        select_value!(dir.y.abs() > 1.0e-12 => 1.0 / dir.y; otherwise f32::INFINITY),
+        select_value!(dir.z.abs() > 1.0e-12 => 1.0 / dir.z; otherwise f32::INFINITY),
     );
     let t0 = (min - origin) * inv;
     let t1 = (max - origin) * inv;
@@ -369,11 +321,7 @@ fn ray_box_intersection(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option
     let tmax = t0.max(t1);
     let near = tmin.x.max(tmin.y).max(tmin.z);
     let far = tmax.x.min(tmax.y).min(tmax.z);
-    if far >= near.max(0.0) {
-        Some((near, far))
-    } else {
-        None
-    }
+    option_if!(far >= near.max(0.0) => (near, far))
 }
 
 fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {

@@ -1,5 +1,4 @@
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -110,10 +109,9 @@ impl CategoricalOverlaySpec {
             marker.as_i64().or_else(|| marker.as_f64().and_then(integral_i64_marker))
         });
         let mask = loaded.explicit_mask.as_deref();
-        let indices = loaded.values
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
+        let indices = crate::util::map_collect::<_, _, Result<Vec<_>>>(
+            loaded.values.into_iter().enumerate(),
+            |(index, value)| {
                 if mask.is_some_and(|mask| !mask[index])
                     || authored_nodata == Some(value)
                     || metadata_nodata == Some(value)
@@ -122,8 +120,8 @@ impl CategoricalOverlaySpec {
                 } else {
                     dense(value)
                 }
-            })
-            .collect::<Result<Vec<_>>>()?;
+            },
+        )?;
         let classes =
             ndarray::ArrayView2::from_shape((loaded.height, loaded.width), indices.as_slice())?;
         let mut rgba = vec![[0u8; 4]; palette_width as usize * palette_height as usize];

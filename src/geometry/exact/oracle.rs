@@ -30,9 +30,7 @@ impl BigInt {
         while self.limbs.last() == Some(&0) {
             self.limbs.pop();
         }
-        if self.limbs.is_empty() {
-            self.sign = 0;
-        }
+        apply_if!(self.limbs.is_empty() => self.sign = 0)
     }
 
     fn magnitude_cmp(&self, other: &Self) -> Ordering {
@@ -52,9 +50,7 @@ impl BigInt {
             out.push(sum as u64);
             carry = sum >> 64;
         }
-        if carry != 0 {
-            out.push(carry as u64);
-        }
+        apply_if!(carry != 0 => out.push(carry as u64));
         out
     }
 
@@ -77,11 +73,9 @@ impl BigInt {
     }
 
     fn add(&self, other: &Self) -> Self {
-        if self.sign == 0 {
-            return other.clone();
-        }
-        if other.sign == 0 {
-            return self.clone();
+        return_if! {
+            self.sign == 0 => other.clone(),
+            other.sign == 0 => self.clone(),
         }
         let mut out = if self.sign == other.sign {
             Self {
@@ -89,16 +83,13 @@ impl BigInt {
                 limbs: Self::add_magnitudes(&self.limbs, &other.limbs),
             }
         } else {
-            match self.magnitude_cmp(other) {
-                Ordering::Greater => Self {
-                    sign: self.sign,
-                    limbs: Self::sub_magnitudes(&self.limbs, &other.limbs),
-                },
-                Ordering::Less => Self {
-                    sign: other.sign,
-                    limbs: Self::sub_magnitudes(&other.limbs, &self.limbs),
-                },
-                Ordering::Equal => Self::default(),
+            repeat_calls! { match self.magnitude_cmp(other);
+                using [record Self; fields (sign, limbs)];
+                Ordering::Greater => (self.sign, Self::sub_magnitudes(&self.limbs, &other.limbs)),
+                Ordering::Less => (other.sign, Self::sub_magnitudes(&other.limbs, &self.limbs)),
+                ; after {
+                    Ordering::Equal => Self::default(),
+                }
             }
         };
         out.normalize();
@@ -116,9 +107,7 @@ impl BigInt {
     }
 
     fn mul(&self, other: &Self) -> Self {
-        if self.sign == 0 || other.sign == 0 {
-            return Self::default();
-        }
+        return_if!(self.sign == 0 || other.sign == 0 => Self::default());
         let mut limbs = vec![0u64; self.limbs.len() + other.limbs.len()];
         for (i, &left) in self.limbs.iter().enumerate() {
             let mut carry = 0u128;
@@ -134,9 +123,7 @@ impl BigInt {
                 limbs[index] = sum as u64;
                 carry = sum >> 64;
                 index += 1;
-                if index == limbs.len() && carry != 0 {
-                    limbs.push(0);
-                }
+                apply_if!(index == limbs.len() && carry != 0 => limbs.push(0))
             }
         }
         let mut out = Self {
@@ -148,24 +135,16 @@ impl BigInt {
     }
 
     fn shl(&self, bits: usize) -> Self {
-        if self.sign == 0 || bits == 0 {
-            return self.clone();
-        }
+        return_if!(self.sign == 0 || bits == 0 => self.clone());
         let words = bits / 64;
         let offset = bits % 64;
         let mut limbs = vec![0; words];
         let mut carry = 0u64;
         for &limb in &self.limbs {
             limbs.push((limb << offset) | carry);
-            carry = if offset == 0 {
-                0
-            } else {
-                limb >> (64 - offset)
-            };
+            carry = select_value!(offset == 0 => 0; otherwise limb >> (64 - offset));
         }
-        if carry != 0 {
-            limbs.push(carry);
-        }
+        apply_if!(carry != 0 => limbs.push(carry));
         Self {
             sign: self.sign,
             limbs,
@@ -186,21 +165,14 @@ struct Dyadic {
 impl Dyadic {
     fn from_f64(value: f64) -> Self {
         assert!(value.is_finite(), "oracle accepts only finite f64 values");
-        if value == 0.0 {
-            return Self {
-                coefficient: BigInt::default(),
-                exponent: 0,
-            };
-        }
+        return_if!(value == 0.0 =>
+            Self { coefficient: BigInt::default(), exponent: 0 });
         let bits = value.to_bits();
         let sign = if bits >> 63 == 0 { 1 } else { -1 };
         let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
         let fraction = bits & ((1u64 << 52) - 1);
-        let (mantissa, exponent) = if exponent_bits == 0 {
-            (fraction, -1074)
-        } else {
-            ((1u64 << 52) | fraction, exponent_bits - 1023 - 52)
-        };
+        let (mantissa, exponent) = select_value!(exponent_bits == 0 =>
+            (fraction, -1074); otherwise ((1u64 << 52) | fraction, exponent_bits - 1023 - 52));
         Self {
             coefficient: BigInt::from_u64(mantissa, sign),
             exponent,

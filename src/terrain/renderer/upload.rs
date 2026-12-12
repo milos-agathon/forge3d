@@ -1,3 +1,4 @@
+use crate::core::gpu_types::{QueueUpload as _, DeviceSetup as _};
 use super::*;
 use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
 use crate::terrain::render_params;
@@ -10,11 +11,8 @@ fn color_debug_modes(params_debug_mode: u32) -> (i32, i32) {
         .ok()
         .and_then(|s| s.parse::<i32>().ok())
         .unwrap_or(0);
-    let debug_mode = if params_debug_mode > 0 {
-        params_debug_mode as i32
-    } else {
-        env_debug_mode
-    };
+    let debug_mode = select_value!(params_debug_mode > 0 =>
+        params_debug_mode as i32; otherwise env_debug_mode);
     (env_debug_mode, debug_mode)
 }
 
@@ -74,11 +72,7 @@ impl TerrainScene {
         let colormap_strength = params.colormap_strength().clamp(0.0, 1.0);
         let gamma = params.gamma().max(0.1);
         let ao_weight = params.ao_weight.clamp(0.0, 1.0);
-        let ao_fallback_enabled = if self.coarse_ao_view.is_some() {
-            1.0
-        } else {
-            0.0
-        };
+        let ao_fallback_enabled = flag_value!(float self.coarse_ao_view.is_some());
 
         let decoded = params.decoded();
         let detail = &decoded.detail;
@@ -91,12 +85,9 @@ impl TerrainScene {
         // AETHER's sky blit uses the exact IEC sRGB transfer. Force the same
         // presentation contract for terrain whenever the spectral sky is
         // active so a single frame cannot mix exact sRGB and legacy gamma 2.2.
-        let output_srgb_eotf =
-            if params.output_srgb_eotf || (decoded.sky.enabled && decoded.sky.model == 3) {
-                1.0
-            } else {
-                0.0
-            };
+        let output_srgb_eotf = flag_value!(
+            float params.output_srgb_eotf || (decoded.sky.enabled && decoded.sky.model == 3)
+        );
         let offline_hdr_flag = if offline_hdr_output { 1.0 } else { 0.0 };
 
         let mut binding = OverlayBinding {
@@ -139,11 +130,7 @@ impl TerrainScene {
                 ],
                 params7: [
                     detail.detail_strength,
-                    if params.terrain_shading_model == "lambert_physical" {
-                        1.0
-                    } else {
-                        0.0
-                    },
+                    flag_value!(float params.terrain_shading_model == "lambert_physical"),
                     if params.camera_mode.ends_with(super::interactive::REGISTERED_RASTER) { 1.0 } else { 0.0 },
                     0.0,
                 ],
@@ -170,11 +157,8 @@ impl TerrainScene {
                 if let Some(colormap) = overlay_ref.colormap_clone() {
                     let domain = overlay_ref.domain_tuple();
                     let range = domain.1 - domain.0;
-                    let inv_range = if range.abs() > f32::EPSILON {
-                        1.0 / range
-                    } else {
-                        0.0
-                    };
+                    let inv_range = select_value!(range.abs() > f32::EPSILON =>
+                        1.0 / range; otherwise 0.0);
                     let strength = overlay_ref.strength_value().max(0.0);
                     let offset = overlay_ref.offset();
                     let mode_value = match overlay_ref.blend_mode().to_ascii_lowercase().as_str() {
@@ -203,11 +187,8 @@ impl TerrainScene {
         height: u32,
         data: &[f32],
     ) -> Result<TrackedTexture> {
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
+        use crate::core::gpu_types::extent_2d;
+        let size = extent_2d(width, height);
 
         use crate::terrain::masked_height::{masked_texels, reduce_level};
         let mut masked = masked_texels(data);
@@ -215,16 +196,11 @@ impl TerrainScene {
         let format = if masked.is_some() { wgpu::TextureFormat::Rg32Float } else { wgpu::TextureFormat::R32Float };
         let texture = tracked_create_texture(
             &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.heightmap"),
-                size,
-                mip_level_count: levels,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+            &crate::core::gpu_types::descriptor::mip_chain(
+                Some("terrain.heightmap"), size,
+                levels, format,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            ),
         )?;
 
         let floor = masked.as_ref().and_then(|level| {
@@ -232,14 +208,11 @@ impl TerrainScene {
         }).unwrap_or(0.0);
         let (mut w, mut h) = (width, height);
         for mip_level in 0..levels {
-            let (bytes, stride) = if let Some(ref texels) = masked {
-                (bytemuck::cast_slice(texels), 8)
-            } else {
-                (bytemuck::cast_slice(data), 4)
-            };
+            let (bytes, stride) = select_value!(let Some(ref texels) = masked =>
+                (bytemuck::cast_slice(texels), 8); otherwise (bytemuck::cast_slice(data), 4));
             self.queue.write_texture(
                 wgpu::ImageCopyTexture { texture: &texture, mip_level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                bytes, wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(w * stride), rows_per_image: Some(h) },
+                bytes, crate::core::gpu_types::descriptor::image_data_layout(w * stride, h),
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
             if mip_level + 1 < levels {
@@ -258,41 +231,14 @@ impl TerrainScene {
         height: u32,
         data: &[u8],
     ) -> Result<TrackedTexture> {
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
+        use crate::core::gpu_types::extent_2d;
+        let size = extent_2d(width, height);
 
-        let texture = tracked_create_texture(
-            &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.water_mask"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        let texture = self.device.tracked_sampled_upload(
+            "terrain.water_mask", (size, wgpu::TextureDimension::D2), wgpu::TextureFormat::R8Unorm,
         )?;
 
-        self.queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(width),
-                rows_per_image: Some(height),
-            },
-            size,
-        );
+        self.queue.write_image(&texture, data, width, size);
 
         Ok(texture)
     }
@@ -302,57 +248,43 @@ impl TerrainScene {
         queue: &wgpu::Queue,
         data: &[f32],
     ) -> Result<(TrackedTexture, wgpu::TextureView)> {
+        use crate::core::gpu_types::extent_2d;
         let width = 256u32;
         let height = 1u32;
-        if data.len() != width as usize {
-            return Err(anyhow!("height_curve_lut must have length 256"));
-        }
+        reject_if!(data.len() != width as usize => anyhow!("height_curve_lut must have length 256"));
 
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
+        let size = extent_2d(width, height);
 
-        let texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.height_curve_lut"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        let texture = device.tracked_sampled_upload(
+            "terrain.height_curve_lut",
+            (size, wgpu::TextureDimension::D2), wgpu::TextureFormat::R32Float,
         )?;
 
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(data),
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            size,
-        );
+        queue.write_image(&texture, bytemuck::cast_slice(data), width * 4, size);
 
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = texture.default_view();
         Ok((texture, view))
     }
 
-    pub(super) fn upload_height_curve_lut(
+    pub(super) fn prepare_height_curve(
         &self,
-        data: &[f32],
-    ) -> Result<(TrackedTexture, wgpu::TextureView)> {
-        Self::upload_height_curve_lut_internal(&self.device, &self.queue, data)
+        params: &render_params::TerrainRenderParams,
+    ) -> Result<Option<(TrackedTexture, wgpu::TextureView)>> {
+        if params.height_curve_mode == "lut" {
+            params.height_curve_lut.as_ref().map(|lut| {
+                Self::upload_height_curve_lut_internal(&self.device, &self.queue, lut.as_slice())
+            }).transpose()
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn height_curve_view(
+        &self,
+        uploaded: Option<&(TrackedTexture, wgpu::TextureView)>,
+    ) -> wgpu::TextureView {
+        let texture = uploaded.map_or(&self._height_curve_identity_texture, |(texture, _)| texture);
+        texture.default_view()
     }
 
     pub(super) fn build_uniforms(
@@ -364,9 +296,8 @@ impl TerrainScene {
     ) -> Result<Vec<f32>> {
         let (_eye, view, proj) = Self::build_camera_matrices(params);
         let mut uniforms = Self::build_uniforms_with_matrices(params, decoded, view, proj);
-        if let Some(blend) = self.height_detail_blend_override {
-            uniforms[39] = -(blend.clamp(0.0, 1.0) + 1.0);
-        }
+        apply_if!(let Some(blend) = self.height_detail_blend_override =>
+            uniforms[39] = -(blend.clamp(0.0, 1.0) + 1.0));
         Ok(uniforms)
     }
 
@@ -377,8 +308,7 @@ impl TerrainScene {
         proj: glam::Mat4,
     ) -> Vec<f32> {
         let mut uniforms = Vec::with_capacity(48);
-        uniforms.extend_from_slice(&view.to_cols_array());
-        uniforms.extend_from_slice(&proj.to_cols_array());
+        extend_slices!(uniforms; &view.to_cols_array(), &proj.to_cols_array());
         let light_direction =
             media::terrain_light_direction(&params.camera_mode, decoded.light.direction);
         uniforms.extend_from_slice(&[
@@ -390,19 +320,14 @@ impl TerrainScene {
 
         let is_mesh_mode = is_mesh_camera_mode(&params.camera_mode);
         let is_clipmap_mode = is_clipmap_camera_mode(&params.camera_mode);
-        let spacing = if is_mesh_mode || is_clipmap_mode {
-            params.terrain_span.max(1e-3)
-        } else {
-            1.0
-        };
+        let spacing = select_value!(is_mesh_mode || is_clipmap_mode =>
+            params.terrain_span.max(1e-3); otherwise 1.0);
         uniforms.extend_from_slice(&[spacing, spacing, params.z_scale, params.render_scale]);
 
-        let camera_mode = if is_yup_camera_mode(&params.camera_mode) {
-            2.0
-        } else if is_mesh_mode || is_clipmap_mode {
-            1.0
-        } else {
-            0.0
+        let camera_mode = select_value! {
+            is_yup_camera_mode(&params.camera_mode) => 2.0,
+            is_mesh_mode || is_clipmap_mode => 1.0;
+            otherwise 0.0,
         };
         let grid_size = clipmap_camera_config(&params.camera_mode)
             .map(|config| config.ring_resolution as f32)
@@ -428,8 +353,8 @@ impl TerrainScene {
         let target = glam::Vec3::from_array(params.cam_target);
         let aspect = params.size_px.0 as f32 / params.size_px.1 as f32;
 
-        if !is_zup_camera_mode(&params.camera_mode) {
-            return crate::terrain::camera::build_orbit_view_proj(
+        return_if!(!is_zup_camera_mode(&params.camera_mode) =>
+            crate::terrain::camera::build_orbit_view_proj(
                 target,
                 params.cam_radius,
                 params.cam_phi_deg,
@@ -438,8 +363,7 @@ impl TerrainScene {
                 aspect,
                 params.clip.0,
                 params.clip.1,
-            );
-        }
+            ));
 
         let (eye_offset, up) = {
             // Z-up orbit for terrain that lives in the XY plane with heights
@@ -452,11 +376,8 @@ impl TerrainScene {
                 params.cam_radius * theta_rad.sin() * phi_rad.sin(),
                 params.cam_radius * theta_rad.cos(),
             );
-            let up = if theta_rad.sin().abs() < 1e-4 {
-                glam::Vec3::Y
-            } else {
-                glam::Vec3::Z
-            };
+            let up = select_value!(theta_rad.sin().abs() < 1e-4 =>
+                glam::Vec3::Y; otherwise glam::Vec3::Z);
             (offset, up)
         };
 
@@ -491,12 +412,8 @@ impl TerrainScene {
             let mut flags = 0u32;
             if decoded.pom.enabled {
                 flags |= 1;
-                if decoded.pom.occlusion {
-                    flags |= 1 << 1;
-                }
-                if decoded.pom.shadow {
-                    flags |= 1 << 2;
-                }
+                apply_if!(decoded.pom.occlusion => flags |= 1 << 1);
+                apply_if!(decoded.pom.shadow => flags |= 1 << 2)
             }
             flags
         };
@@ -516,11 +433,7 @@ impl TerrainScene {
             decoded.triplanar.scale,
             decoded.triplanar.blend_sharpness,
             decoded.triplanar.normal_strength,
-            if decoded.pom.enabled {
-                decoded.pom.scale
-            } else {
-                0.0
-            },
+            select_value!(decoded.pom.enabled => decoded.pom.scale; otherwise 0.0),
         ]);
         uniforms.extend_from_slice(&[
             pom_min_steps,
@@ -531,13 +444,12 @@ impl TerrainScene {
 
         let mut layer_centers = gpu_materials.layer_centers();
         if let Some(centers) = params.material_layer_centers.as_deref() {
-            if centers.len() != gpu_materials.layer_count as usize {
-                return Err(anyhow!(
+            reject_if!(centers.len() != gpu_materials.layer_count as usize =>
+                anyhow!(
                     "material_layer_centers has {} values but the material set has {} layers",
                     centers.len(),
                     gpu_materials.layer_count
                 ));
-            }
             layer_centers[..centers.len()].copy_from_slice(centers);
         }
         uniforms.extend_from_slice(&layer_centers);
@@ -555,15 +467,11 @@ impl TerrainScene {
             layer_roughness[idx] = material.roughness;
             layer_metallic[idx] = material.metallic;
         }
-        uniforms.extend_from_slice(&layer_roughness);
-        uniforms.extend_from_slice(&layer_metallic);
+        extend_slices!(uniforms; &layer_roughness, &layer_metallic);
 
         let layer_count_f = gpu_materials.layer_count.max(1) as f32;
-        let blend_half = if layer_count_f <= 1.0 {
-            1.0
-        } else {
-            f32::max(0.5 / layer_count_f, 0.05)
-        };
+        let blend_half = select_value!(layer_count_f <= 1.0 =>
+            1.0; otherwise f32::max(0.5 / layer_count_f, 0.05));
         uniforms.extend_from_slice(&[
             layer_count_f,
             blend_half,

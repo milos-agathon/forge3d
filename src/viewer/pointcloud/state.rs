@@ -1,9 +1,10 @@
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
-use crate::viewer::pointcloud::load::load_laz_points;
-use crate::viewer::pointcloud::shader::POINTCLOUD_SHADER;
+use crate::core::{gpu_types::DeviceSetup as _, error::{RenderResult, error_string}};
+use crate::core::resource_tracker::{tracked_empty_uniform_buffer, TrackedBuffer};
+use crate::viewer::pointcloud::{load::load_laz_points, shader::POINTCLOUD_SHADER};
 use crate::viewer::pointcloud::{ColorMode, PointCloudUniforms, PointInstance3D, PointSource3D};
-use glam::DVec3;
+use glam::{DVec3, Mat4};
+use crate::camera::Anchor;
+use wgpu::Queue;
 
 /// Point cloud state for the viewer.
 pub struct PointCloudState {
@@ -37,50 +38,22 @@ impl PointCloudState {
         target_format: wgpu::TextureFormat,
         _depth_format: wgpu::TextureFormat,
     ) -> RenderResult<Self> {
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "pointcloud.wgsl",
-            POINTCLOUD_SHADER,
-        );
+        use crate::core::gpu_types::{descriptor, layout};
+        let shader = device.registered_shader("pointcloud.wgsl", POINTCLOUD_SHADER);
 
-        let uniform_buffer = tracked_create_buffer(
+        let uniform_buffer = tracked_empty_uniform_buffer::<PointCloudUniforms>(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("PointCloud.Uniforms"),
-                size: std::mem::size_of::<PointCloudUniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "PointCloud.Uniforms",
         )?;
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("PointCloud.BindGroupLayout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
+        let bind_group_layout = device.bind_group_layout(
+            "PointCloud.BindGroupLayout", &[layout::uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+        );
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("PointCloud.BindGroup"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
+        let bind_group =
+            device.bind_buffers("PointCloud.BindGroup", &bind_group_layout, [(0, &uniform_buffer)]);
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("PointCloud.PipelineLayout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.pipeline_layout("PointCloud.PipelineLayout", &[&bind_group_layout]);
 
         let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
             device,
@@ -93,52 +66,29 @@ impl PointCloudState {
                     buffers: &[wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<PointInstance3D>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &[
-                            wgpu::VertexAttribute {
-                                offset: 0,
-                                shader_location: 0,
-                                format: wgpu::VertexFormat::Float32x3,
-                            },
-                            wgpu::VertexAttribute {
-                                offset: 12,
-                                shader_location: 1,
-                                format: wgpu::VertexFormat::Float32,
-                            },
-                            wgpu::VertexAttribute {
-                                offset: 16,
-                                shader_location: 2,
-                                format: wgpu::VertexFormat::Float32x3,
-                            },
-                            wgpu::VertexAttribute {
-                                offset: 28,
-                                shader_location: 3,
-                                format: wgpu::VertexFormat::Float32,
-                            },
-                            wgpu::VertexAttribute {
-                                offset: 32,
-                                shader_location: 4,
-                                format: wgpu::VertexFormat::Float32,
-                            },
-                        ],
+                        attributes: &repeat_calls! { array
+                            using [record wgpu::VertexAttribute;
+                                fields (offset, shader_location, format)
+                            ];
+                            (0, 0, wgpu::VertexFormat::Float32x3),
+                            (12, 1, wgpu::VertexFormat::Float32),
+                            (16, 2, wgpu::VertexFormat::Float32x3),
+                            (28, 3, wgpu::VertexFormat::Float32),
+                            (32, 4, wgpu::VertexFormat::Float32),
+                        },
                     }],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &[Some(descriptor::blended_color_target(
+                        target_format,
+                        wgpu::BlendState::ALPHA_BLENDING,
+                    ))],
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
+                    ..Default::default()
                 },
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
@@ -190,10 +140,8 @@ impl PointCloudState {
         let sensitivity = 0.005;
         self.cam_phi += dx * sensitivity;
         self.cam_theta = (self.cam_theta - dy * sensitivity).clamp(0.1, 1.5);
-        if let Err(error) = self.validate_camera_state(anchor) {
-            (self.cam_phi, self.cam_theta) = old;
-            return Err(error);
-        }
+        exit_if!(let Err(error) = self.validate_camera_state(anchor) =>
+            (self.cam_phi, self.cam_theta) = old; return Err(error));
         Ok(())
     }
 
@@ -206,10 +154,8 @@ impl PointCloudState {
         let zoom_speed = 0.1;
         self.cam_radius *= 1.0 - delta * zoom_speed;
         self.cam_radius = self.cam_radius.clamp(0.1, 100.0);
-        if let Err(error) = self.validate_camera_state(anchor) {
-            self.cam_radius = old;
-            return Err(error);
-        }
+        exit_if!(let Err(error) = self.validate_camera_state(anchor) =>
+            self.cam_radius = old; return Err(error));
         Ok(())
     }
 
@@ -228,10 +174,8 @@ impl PointCloudState {
         self.cam_theta = (self.cam_theta + forward * rotate_speed).clamp(0.1, 1.5);
         self.cam_radius *= 1.0 - up * zoom_speed;
         self.cam_radius = self.cam_radius.clamp(0.1, 100.0);
-        if let Err(error) = self.validate_camera_state(anchor) {
-            (self.cam_phi, self.cam_theta, self.cam_radius) = old;
-            return Err(error);
-        }
+        exit_if!(let Err(error) = self.validate_camera_state(anchor) =>
+            (self.cam_phi, self.cam_theta, self.cam_radius) = old; return Err(error));
         Ok(())
     }
 
@@ -253,32 +197,26 @@ impl PointCloudState {
             load_result.has_rgb, load_result.has_intensity
         );
 
-        if points.is_empty() {
-            return Err("No points loaded".to_string());
-        }
+        reject_if!(points.is_empty() => "No points loaded".to_string());
 
         let mut min = DVec3::splat(f64::INFINITY);
         let mut max = DVec3::splat(f64::NEG_INFINITY);
         for p in &points {
-            if !p.position.is_finite() {
-                return Err("point cloud contains a non-finite world position".to_string());
-            }
+            reject_if!(!p.position.is_finite() =>
+                "point cloud contains a non-finite world position".to_string());
             min = min.min(p.position);
             max = max.max(p.position);
         }
 
         let center = (min + max) * 0.5;
         let mut candidate_anchor = *anchor;
-        if rebase_to_center {
-            candidate_anchor.rebase_if_needed(center);
-        }
+        apply_if!(rebase_to_center => candidate_anchor.rebase_if_needed(center));
         for point in [min, max] {
             crate::viewer::camera_controller::validate_world_point(
                 crate::viewer::camera_controller::CoordRole::Content,
                 point,
                 &candidate_anchor,
-            )
-            .map_err(|err| err.to_string())?;
+            ).map_err(error_string)?;
         }
         let extent_render = crate::camera::Anchor::offset_to_render(
             crate::geo::units::SceneOffset::scene(max - min),
@@ -297,38 +235,27 @@ impl PointCloudState {
             max.z - min.z
         );
 
-        let render_points = points
-            .iter()
-            .map(|point| PointInstance3D {
-                position: candidate_anchor
-                    .to_render_f32(crate::geo::units::SceneCoord::scene(point.position))
-                    .to_array(),
-                elevation_norm: point.elevation_norm,
-                rgb: point.rgb,
-                intensity: point.intensity,
-                size: point.size,
-                _pad: [0.0; 3],
-            })
-            .collect::<Vec<_>>();
-        let buffer = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("PointCloud.InstanceBuffer"),
-                size: (render_points.len() * std::mem::size_of::<PointInstance3D>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )
-        .map_err(|err| err.to_string())?;
+        let render_points = crate::util::map_vec(points.iter(), |point| PointInstance3D {
+            position: candidate_anchor
+                .to_render_f32(crate::geo::units::SceneCoord::scene(point.position))
+                .to_array(),
+            elevation_norm: point.elevation_norm,
+            rgb: point.rgb,
+            intensity: point.intensity,
+            size: point.size,
+            _pad: [0.0; 3],
+        });
+        let buffer = device.tracked_vertex_upload(
+            "PointCloud.InstanceBuffer",
+            (render_points.len() * std::mem::size_of::<PointInstance3D>()) as u64,
+        ).map_err(error_string)?;
         queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&render_points));
 
         // Commit only after validation, packing, allocation, and upload all succeed.
-        self.has_rgb = load_result.has_rgb;
-        self.has_intensity = load_result.has_intensity;
+        assign_fields!(self; from load_result => has_rgb, has_intensity);
         self.bounds_min = min;
         self.bounds_max = max;
-        self.center = center;
-        self.extent_render = extent_render;
+        assign_fields!(self; locals => center, extent_render);
         self.point_count = points.len();
         self.visible_point_count = points.len();
         self.visible_source_indices = (0..points.len()).collect();
@@ -368,9 +295,7 @@ impl PointCloudState {
     /// Repack into the existing COPY_DST instance buffer. Routine rebases do
     /// not allocate or replace GPU resources.
     pub fn repack_for_anchor(&mut self, queue: &wgpu::Queue, anchor: &crate::camera::Anchor) {
-        if self.source_points.is_empty() {
-            return;
-        }
+        return_if!(self.source_points.is_empty());
         assert!(
             self.instance_buffer.is_some(),
             "point-cloud invariant: non-empty source owns an instance buffer"
@@ -382,12 +307,7 @@ impl PointCloudState {
 
     /// Compact the anchor-packed cache in-place to points inside the current
     /// wgpu clip volume. The backing allocation and GPU buffer stay unchanged.
-    pub fn prepare_visible(
-        &mut self,
-        queue: &wgpu::Queue,
-        anchor: &crate::camera::Anchor,
-        view_proj: glam::Mat4,
-    ) {
+    pub fn prepare_visible(&mut self, queue: &Queue, anchor: &Anchor, view_proj: Mat4) {
         debug_assert!(self.points.capacity() >= self.source_points.len());
         debug_assert!(self.visible_source_indices.capacity() >= self.source_points.len());
         self.points.clear();
@@ -407,9 +327,8 @@ impl PointCloudState {
         }
         self.visible_point_count = self.points.len();
         if let Some(buffer) = self.instance_buffer.as_ref() {
-            if !self.points.is_empty() {
-                queue.write_buffer(buffer, 0, bytemuck::cast_slice(&self.points));
-            }
+            apply_if!(!self.points.is_empty() =>
+                queue.write_buffer(buffer, 0, bytemuck::cast_slice(&self.points)));
         }
     }
 
@@ -419,9 +338,7 @@ impl PointCloudState {
     pub fn pick_ray(&self, ray: &crate::picking::Ray) -> Option<(usize, f32, DVec3)> {
         let origin = glam::Vec3::from(ray.origin);
         let direction = glam::Vec3::from(ray.direction).normalize_or_zero();
-        if direction == glam::Vec3::ZERO {
-            return None;
-        }
+        return_if!(direction == glam::Vec3::ZERO => None);
         let radius = (self.extent_render * 0.002).max(0.01);
         self.points
             .iter()
@@ -430,9 +347,7 @@ impl PointCloudState {
             .filter_map(|(point, source_index)| {
                 let delta = glam::Vec3::from(point.position) - origin;
                 let t = delta.dot(direction);
-                if t < 0.0 || (delta - direction * t).length() > radius {
-                    return None;
-                }
+                return_if!(t < 0.0 || (delta - direction * t).length() > radius => None);
                 Some((source_index, t, self.source_points[source_index].position))
             })
             .min_by(|left, right| left.1.total_cmp(&right.1))
@@ -473,13 +388,9 @@ impl PointCloudState {
         view_proj: [[f32; 4]; 4],
         viewport_size: [f32; 2],
     ) {
-        if !self.visible || self.point_count == 0 {
-            return;
-        }
+        return_if!(!self.visible || self.point_count == 0);
 
-        let Some(instance_buffer) = &self.instance_buffer else {
-            return;
-        };
+        let_or!(Some(instance_buffer) = &self.instance_buffer => return);
 
         let uniforms = PointCloudUniforms {
             view_proj,
@@ -540,11 +451,8 @@ impl PointCloudState {
                 f64::from(orbit_radius * next_theta.sin()),
                 f64::from(orbit_radius * next_theta.cos() * next_phi.sin()),
             );
-        let rebase_focus = if owns_frame && visible.unwrap_or(self.visible) {
-            self.center
-        } else {
-            anchor.origin()
-        };
+        let rebase_focus = select_value!(owns_frame && visible.unwrap_or(self.visible) =>
+            self.center; otherwise anchor.origin());
         let validation_anchor =
             crate::viewer::camera_controller::prospective_anchor(anchor, rebase_focus);
         crate::viewer::camera_controller::validate_camera_pose(
@@ -552,17 +460,14 @@ impl PointCloudState {
             self.center,
             prospective_eye,
             self.center,
-        )
-        .map_err(|error| error.to_string())?;
+        ).map_err(error_string)?;
 
         self.point_size = next_point_size.clamp(0.5, 50.0);
         self.cam_phi = next_phi;
         self.cam_theta = next_theta;
         self.cam_radius = next_radius;
         self.visible = visible.unwrap_or(self.visible);
-        if let Some(mode) = color_mode {
-            self.color_mode = ColorMode::from_str(mode);
-        }
+        apply_if!(let Some(mode) = color_mode => self.color_mode = ColorMode::from_str(mode));
         Ok(())
     }
 
@@ -570,8 +475,7 @@ impl PointCloudState {
         self.source_points.clear();
         self.points.clear();
         self.instance_buffer = None;
-        self.point_count = 0;
-        self.visible_point_count = 0;
+        assign_fields!(self; value 0 => point_count, visible_point_count);
         self.visible_source_indices.clear();
     }
 }

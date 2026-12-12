@@ -21,9 +21,9 @@ mod verification;
 #[cfg(all(feature = "extension-module", feature = "geos-topology"))]
 mod verification_oracle;
 
-use std::fmt;
+use std::{cmp::Ordering, fmt};
 
-use crate::geometry::exact::predicates::signed_area2;
+use crate::geometry::exact::predicates::{orient2d, sign_ordering, signed_area2};
 
 pub use validity::{is_valid_polygonal, ValidityReport};
 #[cfg(feature = "extension-module")]
@@ -105,18 +105,58 @@ pub(crate) struct Segment {
     pub end: Point,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PointKey(u64, u64);
+
+impl PointKey {
+    fn of(point: Point) -> Self {
+        Self(point.x.to_bits(), point.y.to_bits())
+    }
+
+    fn without_signed_zero(point: Point) -> Self {
+        let bits = |value: f64| if value == 0.0 { 0 } else { value.to_bits() };
+        Self(bits(point.x), bits(point.y))
+    }
+}
+
+type EdgeKey = (PointKey, PointKey);
+
+impl Segment {
+    fn orientation(self, point: Point) -> Ordering {
+        sign_ordering(orient2d(
+            self.start.as_array(),
+            self.end.as_array(),
+            point.as_array(),
+        ))
+    }
+
+    fn contains(self, point: Point) -> bool {
+        self.orientation(point) == Ordering::Equal
+            && point.x >= self.start.x.min(self.end.x)
+            && point.x <= self.start.x.max(self.end.x)
+            && point.y >= self.start.y.min(self.end.y)
+            && point.y <= self.start.y.max(self.end.y)
+    }
+
+    fn undirected_key(self, key: impl Fn(Point) -> PointKey) -> EdgeKey {
+        let start = key(self.start);
+        let end = key(self.end);
+        select_value!(start <= end => (start, end); otherwise (end, start))
+    }
+}
+
+fn ring_segments(ring: &[Point]) -> impl Iterator<Item = Segment> + '_ {
+    ring.windows(2).map(|pair| Segment {
+        start: pair[0],
+        end: pair[1],
+    })
+}
+
 fn polygon_segments(polygonal: &MultiPolygon) -> Vec<Segment> {
     let mut segments = Vec::new();
     for polygon in &polygonal.0 {
         for ring in std::iter::once(&polygon.exterior).chain(&polygon.holes) {
-            for pair in ring.windows(2) {
-                if pair[0] != pair[1] {
-                    segments.push(Segment {
-                        start: pair[0],
-                        end: pair[1],
-                    });
-                }
-            }
+            segments.extend(ring_segments(ring).filter(|edge| edge.start != edge.end));
         }
     }
     segments
@@ -125,44 +165,33 @@ fn polygon_segments(polygonal: &MultiPolygon) -> Vec<Segment> {
 fn snap_ring(ring: &Ring, grid: snap::SnapGrid) -> Option<Ring> {
     let mut snapped = Vec::with_capacity(ring.len());
     for point in ring.iter().copied().map(|point| grid.snap(point)) {
-        if snapped.last() != Some(&point) {
-            snapped.push(point);
-        }
+        apply_if!(snapped.last() != Some(&point) => snapped.push(point))
     }
-    if snapped.first() != snapped.last() {
-        snapped.push(*snapped.first()?);
-    }
-    if snapped.len() < 4
-        || signed_area2(
-            &snapped
-                .iter()
-                .copied()
-                .map(Point::as_array)
-                .collect::<Vec<_>>(),
-        ) == 0.0
-    {
-        None
-    } else {
-        Some(snapped)
-    }
+    apply_if!(snapped.first() != snapped.last() => snapped.push(*snapped.first()?));
+    option_if!(
+        unless snapped.len() < 4
+            || signed_area2(
+                &snapped
+                    .iter()
+                    .copied()
+                    .map(Point::as_array)
+                    .collect::<Vec<_>>(),
+            ) == 0.0 => snapped,
+    )
 }
 
 fn snap_polygonal(value: &MultiPolygon, grid: snap::SnapGrid) -> MultiPolygon {
     MultiPolygon(
-        value
-            .0
-            .iter()
-            .filter_map(|polygon| {
-                Some(Polygon {
-                    exterior: snap_ring(&polygon.exterior, grid)?,
-                    holes: polygon
-                        .holes
-                        .iter()
-                        .filter_map(|ring| snap_ring(ring, grid))
-                        .collect(),
-                })
+        crate::util::filter_map_collect(value.0.iter(), |polygon| {
+            Some(Polygon {
+                exterior: snap_ring(&polygon.exterior, grid)?,
+                holes: polygon
+                    .holes
+                    .iter()
+                    .filter_map(|ring| snap_ring(ring, grid))
+                    .collect(),
             })
-            .collect(),
+        }),
     )
 }
 
@@ -183,31 +212,28 @@ pub fn overlay(
             result?
         } else {
             let left_validity = is_valid_polygonal(left);
-            if !left_validity.valid {
-                return Err(OverlayError(format!(
+            reject_if!(!left_validity.valid =>
+                OverlayError(format!(
                     "invalid left polygonal input: {}",
                     left_validity.reasons.join("; ")
                 )));
-            }
             let right_validity = is_valid_polygonal(right);
-            if !right_validity.valid {
-                return Err(OverlayError(format!(
+            reject_if!(!right_validity.valid =>
+                OverlayError(format!(
                     "invalid right polygonal input: {}",
                     right_validity.reasons.join("; ")
                 )));
-            }
             let mut segments = polygon_segments(&snapped_left);
             segments.extend(polygon_segments(&snapped_right));
             let atomic = sweep::snap_rounded_atomic_segments(&segments, grid)?;
             faces::assemble(&atomic, &snapped_left, &snapped_right, operation, grid)?
         };
     let report = is_valid_polygonal(&geometry);
-    if !report.valid {
-        return Err(OverlayError(format!(
+    reject_if!(!report.valid =>
+        OverlayError(format!(
             "constructive overlay produced invalid topology: {}; geometry={geometry:?}",
             report.reasons.join("; "),
         )));
-    }
     let max_snap_motion = left
         .0
         .iter()

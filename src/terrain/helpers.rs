@@ -9,6 +9,7 @@ pub(super) fn build_grid_xyuv(
     device: &wgpu::Device,
     n: u32,
 ) -> RenderResult<(TrackedBuffer, TrackedBuffer, u32)> {
+    use crate::core::gpu_types::descriptor;
     let n = n.max(2) as usize;
     let (w, h) = (n, n); // base grid resolution (without skirts)
 
@@ -23,34 +24,32 @@ pub(super) fn build_grid_xyuv(
 
     // Interleaved verts: [x, z, u, v]
     let mut verts = Vec::<f32>::with_capacity(ew * eh * 4);
-    for j in 0..eh {
-        for i in 0..ew {
-            // Convert expanded indices to base grid relative index (can be -1..w)
-            let bi = i as isize - 1;
-            let bj = j as isize - 1;
+    for (j, i) in crate::util::grid_indices(0..eh, 0..ew) {
+        // Convert expanded indices to base grid relative index (can be -1..w)
+        let bi = i as isize - 1;
+        let bj = j as isize - 1;
 
-            // Position extends one step beyond base domain on each side
-            let x = -scale + (bi as f32) * step_x;
-            let z = -scale + (bj as f32) * step_z;
+        // Position extends one step beyond base domain on each side
+        let x = -scale + (bi as f32) * step_x;
+        let z = -scale + (bj as f32) * step_z;
 
-            // UVs are in [0,1] for interior; outside ring goes slightly beyond [0,1]
-            let u = if bi < 0 {
-                -1.0 / (w as f32 - 1.0)
-            } else if bi >= w as isize {
-                1.0 + 1.0 / (w as f32 - 1.0)
-            } else {
-                (bi as f32) / (w as f32 - 1.0)
-            };
-            let v = if bj < 0 {
-                -1.0 / (h as f32 - 1.0)
-            } else if bj >= h as isize {
-                1.0 + 1.0 / (h as f32 - 1.0)
-            } else {
-                (bj as f32) / (h as f32 - 1.0)
-            };
+        // UVs are in [0,1] for interior; outside ring goes slightly beyond [0,1]
+        let u = if bi < 0 {
+            -1.0 / (w as f32 - 1.0)
+        } else if bi >= w as isize {
+            1.0 + 1.0 / (w as f32 - 1.0)
+        } else {
+            (bi as f32) / (w as f32 - 1.0)
+        };
+        let v = if bj < 0 {
+            -1.0 / (h as f32 - 1.0)
+        } else if bj >= h as isize {
+            1.0 + 1.0 / (h as f32 - 1.0)
+        } else {
+            (bj as f32) / (h as f32 - 1.0)
+        };
 
-            verts.extend_from_slice(&[x, z, u, v]);
-        }
+        verts.extend_from_slice(&[x, z, u, v]);
     }
 
     // Indexed triangles (CCW) over expanded grid
@@ -68,20 +67,12 @@ pub(super) fn build_grid_xyuv(
     let v_usage = wgpu::BufferUsages::VERTEX;
     let vbuf = tracked_create_buffer_init(
         device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("terrain-xyuv-vbuf"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: v_usage,
-        },
+        &descriptor::buffer_init("terrain-xyuv-vbuf", bytemuck::cast_slice(&verts), v_usage),
     )?;
     let i_usage = wgpu::BufferUsages::INDEX;
     let ibuf = tracked_create_buffer_init(
         device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("terrain-xyuv-ibuf"),
-            contents: bytemuck::cast_slice(&idx),
-            usage: i_usage,
-        },
+        &descriptor::buffer_init("terrain-xyuv-ibuf", bytemuck::cast_slice(&idx), i_usage),
     )?;
 
     // tracked_create_buffer_init already accounts for these allocations; no

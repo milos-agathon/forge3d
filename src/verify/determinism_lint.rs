@@ -229,11 +229,8 @@ fn stores_for_load<'a>(
             if path.starts_with(stored) {
                 // Only project into the stored value when both paths name
                 // exact elements; otherwise take the whole value.
-                let projection = if load_exact && *store_exact {
-                    path[stored.len()..].to_vec()
-                } else {
-                    Vec::new()
-                };
+                let projection = select_value!(load_exact && *store_exact =>
+                    path[stored.len()..].to_vec(); otherwise Vec::new());
                 Some((*value, projection))
             } else if stored.starts_with(path) {
                 Some((*value, Vec::new()))
@@ -260,35 +257,7 @@ fn compose_is_elementwise(inner: &TypeInner, components: usize) -> bool {
 
 /// Every call in a body with its argument handles.
 fn call_sites(body: &naga::Block) -> Vec<(Handle<naga::Function>, Vec<Handle<Expression>>)> {
-    let mut out = Vec::new();
-    let mut stack: Vec<&Statement> = body.iter().collect();
-    while let Some(statement) = stack.pop() {
-        match statement {
-            Statement::Call {
-                function,
-                arguments,
-                ..
-            } => out.push((*function, arguments.clone())),
-            Statement::Block(block) => stack.extend(block.iter()),
-            Statement::If { accept, reject, .. } => {
-                stack.extend(accept.iter());
-                stack.extend(reject.iter());
-            }
-            Statement::Switch { cases, .. } => {
-                for case in cases {
-                    stack.extend(case.body.iter());
-                }
-            }
-            Statement::Loop {
-                body, continuing, ..
-            } => {
-                stack.extend(body.iter());
-                stack.extend(continuing.iter());
-            }
-            _ => {}
-        }
-    }
-    out
+    crate::util::map_collect(reversed_calls(body), |call| (call.function, call.arguments.to_vec()))
 }
 
 /// The call statement (callee and arguments) that produced a CallResult.
@@ -297,36 +266,9 @@ fn call_statement(
     result: Handle<Expression>,
 ) -> Option<(Handle<naga::Function>, Vec<Handle<Expression>>)> {
     let callee = call_result_producer(body, result)?;
-    let mut stack: Vec<&Statement> = body.iter().collect();
-    while let Some(statement) = stack.pop() {
-        match statement {
-            Statement::Call {
-                function,
-                arguments,
-                result: Some(r),
-            } if *r == result && *function == callee => {
-                return Some((*function, arguments.clone()))
-            }
-            Statement::Block(block) => stack.extend(block.iter()),
-            Statement::If { accept, reject, .. } => {
-                stack.extend(accept.iter());
-                stack.extend(reject.iter());
-            }
-            Statement::Switch { cases, .. } => {
-                for case in cases {
-                    stack.extend(case.body.iter());
-                }
-            }
-            Statement::Loop {
-                body, continuing, ..
-            } => {
-                stack.extend(body.iter());
-                stack.extend(continuing.iter());
-            }
-            _ => {}
-        }
-    }
-    None
+    let call =
+        reversed_calls(body).find(|call| call.result == Some(result) && call.function == callee)?;
+    Some((call.function, call.arguments.to_vec()))
 }
 
 /// Parameters that `handle` carries unchanged, traced backward through the
@@ -340,9 +282,7 @@ fn params_reaching(
     let mut seen = HashSet::new();
     let mut stack = vec![handle];
     while let Some(current) = stack.pop() {
-        if !seen.insert(current) {
-            continue;
-        }
+        continue_if!(!seen.insert(current));
         match &function.expressions[current] {
             Expression::FunctionArgument(index) => {
                 out.insert(*index);
@@ -356,12 +296,11 @@ fn params_reaching(
             Expression::Unary { expr, .. } => stack.push(*expr),
             Expression::As { expr, .. } => stack.push(*expr),
             Expression::Load { pointer } => {
-                if let Some((local, path, exact)) = pointer_path(function, *pointer) {
+                apply_if!(let Some((local, path, exact)) = pointer_path(function, *pointer) =>
                     stack.extend(
                         stores_for_load(local_producers, local, &path, exact)
                             .map(|(value, _)| value),
-                    );
-                }
+                    ));
             }
             _ => {}
         }
@@ -369,11 +308,16 @@ fn params_reaching(
     out
 }
 
+/// Record `local -> stored expression` edges for every Store in a body
+/// (over-approximates across control flow; order-insensitive by design).
 fn function_local_producers(function: &naga::Function) -> LocalStores {
-    let mut local_producers = HashMap::new();
-    for statement in function.body.iter() {
-        collect_stores(function, statement, false, &mut local_producers);
-    }
+    let mut local_producers = LocalStores::new();
+    super::visit_statements(&function.body, |statement, in_loop| {
+        if let Statement::Store { pointer, value } = statement {
+            apply_if!(let Some((local, path, exact)) = pointer_path(function, *pointer) =>
+                local_producers.entry(local).or_default().push((path, exact, *value, in_loop)));
+        }
+    });
     local_producers
 }
 
@@ -383,10 +327,9 @@ fn returned_params(module: &naga::Module, callee: Handle<naga::Function>) -> Has
     let local_producers = function_local_producers(function);
     let mut returns = Vec::new();
     collect_return_values(&function.body, &mut returns);
-    returns
-        .into_iter()
-        .flat_map(|value| params_reaching(function, &local_producers, value))
-        .collect()
+    crate::util::flat_map_collect(returns.into_iter(), |value| {
+        params_reaching(function, &local_producers, value)
+    })
 }
 
 /// Float arithmetic kinds each parameter of `callee` feeds directly once the
@@ -399,21 +342,15 @@ fn param_consumer_kinds(
     callee: Handle<naga::Function>,
     memo: &mut HashMap<usize, Vec<Vec<ProducerKind>>>,
 ) -> Vec<Vec<ProducerKind>> {
-    if let Some(found) = memo.get(&callee.index()) {
-        return found.clone();
-    }
+    apply_if!(let Some(found) = memo.get(&callee.index()) => return found.clone());
     let function = &module.functions[callee];
     let function_info = &info[callee];
     let local_producers = function_local_producers(function);
     let mut kinds = vec![Vec::new(); function.arguments.len()];
     for (handle, expression) in function.expressions.iter() {
-        let Expression::Binary { op, left, right } = expression else {
-            continue;
-        };
+        let_or!(Expression::Binary { op, left, right } = expression => continue);
         let inner = function_info[handle].ty.inner_with(&module.types);
-        let Some(kind) = producer_kind(inner, *op) else {
-            continue;
-        };
+        let_or!(Some(kind) = producer_kind(inner, *op) => continue);
         for operand in [*left, *right] {
             for index in params_reaching(function, &local_producers, operand) {
                 kinds[index as usize].push(kind);
@@ -424,9 +361,8 @@ fn param_consumer_kinds(
         let nested = param_consumer_kinds(module, info, nested_callee, memo);
         for (position, argument) in arguments.iter().enumerate() {
             for index in params_reaching(function, &local_producers, *argument) {
-                if let Some(nested_kinds) = nested.get(position) {
-                    kinds[index as usize].extend(nested_kinds.iter().copied());
-                }
+                apply_if!(let Some(nested_kinds) = nested.get(position) =>
+                    kinds[index as usize].extend(nested_kinds.iter().copied()));
             }
         }
     }
@@ -452,9 +388,8 @@ fn call_tail_kind(
         match &function.expressions[handle] {
             Expression::Binary { op, .. } => {
                 let inner = info[callee][handle].ty.inner_with(&module.types);
-                if let Some(kind) = producer_kind(inner, *op) {
-                    found = Some(merge_tail_kinds(found, kind));
-                }
+                apply_if!(let Some(kind) = producer_kind(inner, *op) =>
+                    found = Some(merge_tail_kinds(found, kind)));
             }
             Expression::Compose { components, .. } => stack.extend(components.iter().copied()),
             Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
@@ -468,9 +403,8 @@ fn call_tail_kind(
                 // Valid WGSL has an acyclic call graph, so validation above
                 // guarantees this traversal terminates without a depth cap.
                 if let Some(producer) = call_result_producer(&function.body, handle) {
-                    if let Some(kind) = call_tail_kind(module, info, producer) {
-                        found = Some(merge_tail_kinds(found, kind));
-                    }
+                    apply_if!(let Some(kind) = call_tail_kind(module, info, producer) =>
+                        found = Some(merge_tail_kinds(found, kind)));
                 }
             }
             _ => {}
@@ -492,28 +426,9 @@ fn merge_tail_kinds(found: Option<ProducerKind>, kind: ProducerKind) -> Producer
 }
 
 fn collect_return_values(body: &naga::Block, out: &mut Vec<Handle<Expression>>) {
-    for statement in body.iter() {
-        match statement {
-            Statement::Return { value: Some(value) } => out.push(*value),
-            Statement::Block(block) => collect_return_values(block, out),
-            Statement::If { accept, reject, .. } => {
-                collect_return_values(accept, out);
-                collect_return_values(reject, out);
-            }
-            Statement::Switch { cases, .. } => {
-                for case in cases {
-                    collect_return_values(&case.body, out);
-                }
-            }
-            Statement::Loop {
-                body, continuing, ..
-            } => {
-                collect_return_values(body, out);
-                collect_return_values(continuing, out);
-            }
-            _ => {}
-        }
-    }
+    super::visit_statements(body, |statement, _| {
+        apply_if!(let Statement::Return { value: Some(value) } = statement => out.push(*value));
+    });
 }
 
 /// Which callee produced this CallResult? CallResult expressions pair with
@@ -522,49 +437,14 @@ fn call_result_producer(
     body: &naga::Block,
     result: Handle<Expression>,
 ) -> Option<Handle<naga::Function>> {
-    for statement in body.iter() {
-        match statement {
-            Statement::Call {
-                function,
-                result: Some(r),
-                ..
-            } if *r == result => return Some(*function),
-            Statement::Block(block) => {
-                if let Some(found) = call_result_producer(block, result) {
-                    return Some(found);
-                }
-            }
-            Statement::If { accept, reject, .. } => {
-                if let Some(found) = call_result_producer(accept, result) {
-                    return Some(found);
-                }
-                if let Some(found) = call_result_producer(reject, result) {
-                    return Some(found);
-                }
-            }
-            Statement::Switch { cases, .. } => {
-                for case in cases {
-                    if let Some(found) = call_result_producer(&case.body, result) {
-                        return Some(found);
-                    }
-                }
-            }
-            Statement::Loop {
-                body: loop_body,
-                continuing,
-                ..
-            } => {
-                if let Some(found) = call_result_producer(loop_body, result) {
-                    return Some(found);
-                }
-                if let Some(found) = call_result_producer(continuing, result) {
-                    return Some(found);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    super::find_statement(body, false, &mut |statement, _| match statement {
+        Statement::Call {
+            function,
+            result: Some(r),
+            ..
+        } if *r == result => Some(*function),
+        _ => None,
+    })
 }
 
 /// Parse, validate, and lint one assembled deterministic-path module,
@@ -580,9 +460,8 @@ pub fn analyze_source(
     Option<naga::valid::ModuleInfo>,
     Vec<Violation>,
 ) {
-    let module = match naga::front::wgsl::parse_str(source) {
-        Ok(module) => module,
-        Err(error) => {
+    let module = value_or!(
+        naga::front::wgsl::parse_str(source), module, error => {
             return (
                 None,
                 None,
@@ -595,18 +474,16 @@ pub fn analyze_source(
                     site: None,
                 }],
             );
-        }
-    };
+        },
+    );
     // Type information per expression: needed to distinguish float
     // arithmetic (the contract's domain) from exact integer arithmetic.
-    let info = match naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    {
-        Ok(info) => info,
-        Err(error) => {
+    let info = value_or!(
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module), info, error => {
             return (
                 None,
                 None,
@@ -622,8 +499,8 @@ pub fn analyze_source(
                     site: None,
                 }],
             );
-        }
-    };
+        },
+    );
 
     // ---- call graph: which functions transitively read det_zu -------------
     // Calls can only target regular functions, so the closure lives on the
@@ -640,9 +517,7 @@ pub fn analyze_source(
     loop {
         let mut grew = false;
         for (handle, function) in module.functions.iter() {
-            if reaches_barrier.contains(&handle.index()) {
-                continue;
-            }
+            continue_if!(reaches_barrier.contains(&handle.index()));
             if calls_in_body(&function.body).any(|callee| reaches_barrier.contains(&callee.index()))
             {
                 reaches_barrier.insert(handle.index());
@@ -686,57 +561,47 @@ pub fn analyze_source(
     (Some(module), Some(info), violations)
 }
 
-fn calls_in_body(body: &naga::Block) -> impl Iterator<Item = Handle<naga::Function>> + '_ {
-    body.iter().flat_map(|statement| CallsInStatement {
-        stack: vec![statement],
+struct Call<'a> {
+    function: Handle<naga::Function>,
+    arguments: &'a [Handle<Expression>],
+    result: Option<Handle<Expression>>,
+}
+
+/// These lookups pop the last sibling first, including the last child block.
+fn reversed_calls(statements: &[Statement]) -> impl Iterator<Item = Call<'_>> {
+    let mut pending: Vec<_> = statements.iter().collect();
+    std::iter::from_fn(move || {
+        while let Some(statement) = pending.pop() {
+            apply_if!(let Statement::Call {
+                function,
+                arguments,
+                result,
+            } = statement => return Some(Call {
+                function: *function,
+                arguments,
+                result: *result,
+            }));
+            let _ = super::find_in_child_blocks(statement, |block, _| {
+                pending.extend(block.iter());
+                None::<()>
+            });
+        }
+        None
     })
 }
 
 fn calls_in_statement(statement: &Statement) -> impl Iterator<Item = Handle<naga::Function>> + '_ {
-    CallsInStatement {
-        stack: vec![statement],
-    }
+    reversed_calls(std::slice::from_ref(statement)).map(|call| call.function)
 }
 
-struct CallsInStatement<'a> {
-    stack: Vec<&'a Statement>,
-}
-
-impl<'a> Iterator for CallsInStatement<'a> {
-    type Item = Handle<naga::Function>;
-    fn next(&mut self) -> Option<Self::Item> {
-        while let Some(statement) = self.stack.pop() {
-            match statement {
-                Statement::Call { function, .. } => return Some(*function),
-                Statement::Block(block) => self.stack.extend(block.iter()),
-                Statement::If { accept, reject, .. } => {
-                    self.stack.extend(accept.iter());
-                    self.stack.extend(reject.iter());
-                }
-                Statement::Switch { cases, .. } => {
-                    for case in cases {
-                        self.stack.extend(case.body.iter());
-                    }
-                }
-                Statement::Loop {
-                    body, continuing, ..
-                } => {
-                    self.stack.extend(body.iter());
-                    self.stack.extend(continuing.iter());
-                }
-                _ => {}
-            }
-        }
-        None
-    }
+fn calls_in_body(body: &naga::Block) -> impl Iterator<Item = Handle<naga::Function>> + '_ {
+    body.iter().flat_map(calls_in_statement)
 }
 
 /// Does this function body contain a Load of the private `det_zu` global?
 fn function_reads_det_zu(module: &naga::Module, function: &naga::Function) -> bool {
     function.expressions.iter().any(|(_, expression)| {
-        let Expression::Load { pointer } = expression else {
-            return false;
-        };
+        let_or!(Expression::Load { pointer } = expression => return false);
         matches!(
             function.expressions[*pointer],
             Expression::GlobalVariable(global)
@@ -760,9 +625,7 @@ fn is_float_arithmetic(inner: &TypeInner) -> bool {
 }
 
 fn producer_kind(inner: &TypeInner, op: BinaryOperator) -> Option<ProducerKind> {
-    if !is_float_arithmetic(inner) {
-        return None;
-    }
+    return_if!(!is_float_arithmetic(inner) => None);
     Some(match op {
         BinaryOperator::Multiply => ProducerKind::Mul,
         BinaryOperator::Add | BinaryOperator::Subtract => ProducerKind::AddSub,
@@ -792,38 +655,49 @@ fn lint_function(
             .line_number as usize
     };
 
+    let mut report = |line, kind, detail, site| {
+        violations.push(Violation {
+            module: module_name.to_string(),
+            function: name.to_string(),
+            line,
+            kind,
+            detail,
+            site: Some(site),
+        });
+    };
+
     // ---- det_zu may be loaded only by det_barrier*/written only by det_seed
     for (handle, expression) in function.expressions.iter() {
         if let Expression::Load { pointer } = expression {
             if let Expression::GlobalVariable(global) = function.expressions[*pointer] {
-                if module.global_variables[global].name.as_deref() == Some("det_zu")
-                    && !name.starts_with("det_barrier")
-                    && name != "det_seed"
-                {
-                    violations.push(Violation {
-                        module: module_name.to_string(),
-                        function: name.to_string(),
-                        line: span_line(*pointer),
-                        kind: "det_zu_access",
-                        detail: "loads det_zu outside det_barrier*/det_seed".to_string(),
-                        site: Some(Site::at(func_site, handle)),
-                    });
+                apply_if! {
+                    module.global_variables[global].name.as_deref() == Some("det_zu")
+                        && !name.starts_with("det_barrier")
+                        && name != "det_seed" => report(
+                        span_line(*pointer),
+                        "det_zu_access",
+                        "loads det_zu outside det_barrier*/det_seed".to_string(),
+                        Site::at(func_site, handle),
+                    ),
                 }
             }
         }
     }
-    for statement in function.body.iter() {
-        collect_det_zu_stores(
-            module,
-            function,
-            statement,
-            name,
-            module_name,
-            func_site,
-            &span_line,
-            violations,
-        );
-    }
+    super::visit_statements(&function.body, |statement, _| {
+        if let Statement::Store { pointer, value } = statement {
+            if let Expression::GlobalVariable(global) = function.expressions[*pointer] {
+                apply_if! {
+                    module.global_variables[global].name.as_deref() == Some("det_zu")
+                        && name != "det_seed" => report(
+                        span_line(*value),
+                        "det_zu_access",
+                        "stores det_zu outside det_seed".to_string(),
+                        Site::at(func_site, *value),
+                    ),
+                }
+            }
+        }
+    });
 
     if det {
         // The pin layer is proven by the symbolic verifier; skip the
@@ -864,31 +738,26 @@ fn lint_function(
         let mut seen = HashSet::new();
         let mut stack: Vec<(Handle<Expression>, Vec<u32>)> = vec![(handle, Vec::new())];
         while let Some((current, projection)) = stack.pop() {
-            if !seen.insert((current, projection.clone())) {
-                continue;
-            }
+            continue_if!(!seen.insert((current, projection.clone())));
             let expression = &function.expressions[current];
             match expression {
                 Expression::Binary { op, .. } => {
                     let inner = function_info[current].ty.inner_with(&module.types);
-                    if let Some(kind) = producer_kind(inner, *op) {
-                        return Some((kind, current));
-                    }
+                    apply_if!(let Some(kind) = producer_kind(inner, *op) =>
+                        return Some((kind, current)));
                 }
                 Expression::CallResult(_) => {
                     if let Some((callee, arguments)) = call_statement(&function.body, current) {
                         let callee_name = module.functions[callee].name.as_deref().unwrap_or("");
                         if !callee_name.starts_with("det_barrier") {
-                            if let Some(kind) = call_tail_kind(module, info, callee) {
-                                return Some((kind, current));
-                            }
+                            apply_if!(let Some(kind) = call_tail_kind(module, info, callee) =>
+                                return Some((kind, current)));
                             // A callee that returns a parameter unchanged
                             // is transparent after inlining: the caller's
                             // argument is the producer.
                             for index in returned_params(module, callee) {
-                                if let Some(argument) = arguments.get(index as usize) {
-                                    stack.push((*argument, Vec::new()));
-                                }
+                                apply_if!(let Some(argument) = arguments.get(index as usize) =>
+                                    stack.push((*argument, Vec::new())));
                             }
                         }
                     }
@@ -917,9 +786,7 @@ fn lint_function(
                 Expression::As { expr, .. } => stack.push((*expr, projection.clone())),
                 Expression::Load { pointer } => {
                     if let Some((local, mut path, exact)) = pointer_path(function, *pointer) {
-                        if exact {
-                            path.extend(projection.iter().copied());
-                        }
+                        apply_if!(exact => path.extend(projection.iter().copied()));
                         stack.extend(
                             stores_for_load(&local_producers, local, &path, exact).filter(
                                 |(value, _)| {
@@ -942,16 +809,13 @@ fn lint_function(
         match expression {
             Expression::Binary { op, left, right } => {
                 let kind = producer_kind(inner, *op);
-                if matches!(kind, Some(ProducerKind::Div)) {
-                    violations.push(Violation {
-                        module: module_name.to_string(),
-                        function: name.to_string(),
-                        line: span_line(handle),
-                        kind: "raw_divide",
-                        detail: "raw float `/` outside det_*; use det_div/det_rcp".to_string(),
-                        site: Some(Site::at(func_site, handle)),
-                    });
-                }
+                apply_if!(matches!(kind, Some(ProducerKind::Div)) =>
+                    report(
+                        span_line(handle),
+                        "raw_divide",
+                        "raw float `/` outside det_*; use det_div/det_rcp".to_string(),
+                        Site::at(func_site, handle),
+                    ));
                 // Matrix products outside det_*: mat*vec / mat*mat / vec*mat
                 // have per-compiler reduction order.
                 if *op == BinaryOperator::Multiply {
@@ -960,15 +824,12 @@ fn lint_function(
                             function_info[operand].ty.inner_with(&module.types),
                             TypeInner::Matrix { .. }
                         ) {
-                            violations.push(Violation {
-                                module: module_name.to_string(),
-                                function: name.to_string(),
-                                line: span_line(handle),
-                                kind: "matrix_product",
-                                detail: "matrix product outside det_*; use det_mat*_mul_vec*"
-                                    .to_string(),
-                                site: Some(Site::at(func_site, handle)),
-                            });
+                            report(
+                                span_line(handle),
+                                "matrix_product",
+                                "matrix product outside det_*; use det_mat*_mul_vec*".to_string(),
+                                Site::at(func_site, handle),
+                            );
                             break;
                         }
                     }
@@ -983,17 +844,15 @@ fn lint_function(
                                     Expression::Binary { op, .. } => op,
                                     _ => *op,
                                 };
-                                violations.push(Violation {
-                                    module: module_name.to_string(),
-                                    function: name.to_string(),
-                                    line: span_line(producer_handle),
-                                    kind: "unbarriered_edge",
-                                    detail: format!(
+                                report(
+                                    span_line(producer_handle),
+                                    "unbarriered_edge",
+                                    format!(
                                         "{producer_op:?} result feeds {op:?} without a \
                                          det_barrier* between them"
                                     ),
-                                    site: Some(Site::edge(func_site, operand, producer_handle)),
-                                });
+                                    Site::edge(func_site, operand, producer_handle),
+                                );
                             }
                         }
                     }
@@ -1001,46 +860,40 @@ fn lint_function(
             }
             Expression::Math { fun, .. } => {
                 if let Some(intrinsic) = forbidden_math(*fun) {
-                    violations.push(Violation {
-                        module: module_name.to_string(),
-                        function: name.to_string(),
-                        line: span_line(handle),
-                        kind: "forbidden_intrinsic",
-                        detail: format!(
+                    report(
+                        span_line(handle),
+                        "forbidden_intrinsic",
+                        format!(
                             "{intrinsic} outside det_* is a per-backend lowering; \
                              route through the det_* pin"
                         ),
-                        site: Some(Site::at(func_site, handle)),
-                    });
+                        Site::at(func_site, handle),
+                    );
                 }
             }
             Expression::ImageSample { gather, .. } => {
-                violations.push(Violation {
-                    module: module_name.to_string(),
-                    function: name.to_string(),
-                    line: span_line(handle),
-                    kind: "hardware_sample",
-                    detail: if gather.is_some() {
+                report(
+                    span_line(handle),
+                    "hardware_sample",
+                    if gather.is_some() {
                         "textureGather is hardware texel selection; use textureLoad"
                     } else {
                         "filtered/compared texture sampling is hardware texel \
                          selection; use textureLoad + pinned bilinear"
                     }
                     .to_string(),
-                    site: Some(Site::at(func_site, handle)),
-                });
+                    Site::at(func_site, handle),
+                );
             }
             Expression::Derivative { ctrl, .. } if *ctrl != naga::DerivativeControl::Coarse => {
-                violations.push(Violation {
-                    module: module_name.to_string(),
-                    function: name.to_string(),
-                    line: span_line(handle),
-                    kind: "derivative_granularity",
-                    detail: "derivative must spell the Coarse variant; implementation-chosen \
+                report(
+                    span_line(handle),
+                    "derivative_granularity",
+                    "derivative must spell the Coarse variant; implementation-chosen \
                              granularity is a divergence surface"
                         .to_string(),
-                    site: Some(Site::at(func_site, handle)),
-                });
+                    Site::at(func_site, handle),
+                );
             }
             _ => {}
         }
@@ -1055,38 +908,30 @@ fn lint_function(
         let consumers = param_consumer_kinds(module, info, callee, &mut consumer_memo);
         let callee_name = module.functions[callee].name.as_deref().unwrap_or("?");
         for (position, argument) in arguments.iter().enumerate() {
-            let Some((producer, producer_handle)) = resolve(*argument, None) else {
-                continue;
-            };
-            let Some(consumer) = consumers
-                .get(position)
-                .and_then(|kinds| kinds.iter().find(|kind| is_bad_edge(producer, **kind)))
-            else {
-                continue;
-            };
-            violations.push(Violation {
-                module: module_name.to_string(),
-                function: name.to_string(),
-                line: span_line(producer_handle),
-                kind: "unbarriered_edge",
-                detail: format!(
+            let_or! {
+                Some((producer, producer_handle)) = resolve(*argument, None) => continue,
+                Some(consumer) = consumers
+                    .get(position)
+                    .and_then(|kinds| kinds.iter().find(|kind| is_bad_edge(producer, **kind))) =>
+                    continue,
+            }
+            report(
+                span_line(producer_handle),
+                "unbarriered_edge",
+                format!(
                     "{producer:?} result passed as argument {position} of {callee_name}, which \
                      feeds it to {consumer:?} without a det_barrier* between them"
                 ),
-                site: Some(Site::edge(func_site, *argument, producer_handle)),
-            });
+                Site::edge(func_site, *argument, producer_handle),
+            );
         }
     }
 
     // ---- entry-point seeding ---------------------------------------------
-    if !matches!(func_site, FuncSite::Entry(_)) {
-        return;
-    }
+    return_if!(!matches!(func_site, FuncSite::Entry(_)));
     let needs_seed =
         calls_in_body(&function.body).any(|callee| reaches_barrier.contains(&callee.index()));
-    if !needs_seed {
-        return;
-    }
+    return_if!(!needs_seed);
     // The seed must dominate every barrier-reaching call: only det_seed calls
     // in the entry's OWN top-level statement stream count (a seed inside a
     // conditional or helper does not dominate).
@@ -1100,17 +945,15 @@ fn lint_function(
                 if callee_name == "det_seed" {
                     seeded = true;
                 } else if !seeded && reaches_barrier.contains(&callee.index()) {
-                    violations.push(Violation {
-                        module: module_name.to_string(),
-                        function: name.to_string(),
-                        line: 1,
-                        kind: "missing_det_seed",
-                        detail: format!(
+                    report(
+                        1,
+                        "missing_det_seed",
+                        format!(
                             "call to {callee_name} reaches det_barrier before det_seed \
                              runs; det_seed must lead the entry point's statement stream"
                         ),
-                        site: Some(Site::func(func_site)),
-                    });
+                        Site::func(func_site),
+                    );
                 }
             }
             // A barrier-reaching call nested in control flow still requires
@@ -1130,170 +973,28 @@ fn lint_function(
                         } else {
                             ""
                         };
-                        violations.push(Violation {
-                            module: module_name.to_string(),
-                            function: name.to_string(),
-                            line: 1,
-                            kind: "missing_det_seed",
-                            detail: format!(
+                        report(
+                            1,
+                            "missing_det_seed",
+                            format!(
                                 "call to {callee_name} inside control flow reaches \
                                  det_barrier before a top-level det_seed{note}"
                             ),
-                            site: Some(Site::func(func_site)),
-                        });
+                            Site::func(func_site),
+                        );
                     }
                 }
             }
             _ => {}
         }
     }
-    if !seeded {
-        violations.push(Violation {
-            module: module_name.to_string(),
-            function: name.to_string(),
-            line: 1,
-            kind: "missing_det_seed",
-            detail: "entry point reaches det_barrier but never calls det_seed".to_string(),
-            site: Some(Site::func(func_site)),
-        });
-    }
-}
-
-/// Record `local -> stored expression` edges for every Store in a body
-/// (over-approximates across control flow; order-insensitive by design).
-fn collect_stores(
-    function: &naga::Function,
-    statement: &Statement,
-    in_loop: bool,
-    local_producers: &mut LocalStores,
-) {
-    match statement {
-        Statement::Store { pointer, value } => {
-            if let Some((local, path, exact)) = pointer_path(function, *pointer) {
-                local_producers
-                    .entry(local)
-                    .or_default()
-                    .push((path, exact, *value, in_loop));
-            }
-        }
-        Statement::Block(block) => {
-            for s in block.iter() {
-                collect_stores(function, s, in_loop, local_producers);
-            }
-        }
-        Statement::If { accept, reject, .. } => {
-            for s in accept.iter().chain(reject.iter()) {
-                collect_stores(function, s, in_loop, local_producers);
-            }
-        }
-        Statement::Switch { cases, .. } => {
-            for case in cases {
-                for s in case.body.iter() {
-                    collect_stores(function, s, in_loop, local_producers);
-                }
-            }
-        }
-        Statement::Loop {
-            body, continuing, ..
-        } => {
-            for s in body.iter().chain(continuing.iter()) {
-                collect_stores(function, s, true, local_producers);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Flag any Store that writes the private `det_zu` global outside det_seed.
-fn collect_det_zu_stores(
-    module: &naga::Module,
-    function: &naga::Function,
-    statement: &Statement,
-    name: &str,
-    module_name: &str,
-    func_site: FuncSite,
-    span_line: &dyn Fn(Handle<Expression>) -> usize,
-    violations: &mut Vec<Violation>,
-) {
-    match statement {
-        Statement::Store { pointer, value } => {
-            if let Expression::GlobalVariable(global) = function.expressions[*pointer] {
-                if module.global_variables[global].name.as_deref() == Some("det_zu")
-                    && name != "det_seed"
-                {
-                    violations.push(Violation {
-                        module: module_name.to_string(),
-                        function: name.to_string(),
-                        line: span_line(*value),
-                        kind: "det_zu_access",
-                        detail: "stores det_zu outside det_seed".to_string(),
-                        site: Some(Site::at(func_site, *value)),
-                    });
-                }
-            }
-        }
-        Statement::Block(block) => {
-            for s in block.iter() {
-                collect_det_zu_stores(
-                    module,
-                    function,
-                    s,
-                    name,
-                    module_name,
-                    func_site,
-                    span_line,
-                    violations,
-                );
-            }
-        }
-        Statement::If { accept, reject, .. } => {
-            for s in accept.iter().chain(reject.iter()) {
-                collect_det_zu_stores(
-                    module,
-                    function,
-                    s,
-                    name,
-                    module_name,
-                    func_site,
-                    span_line,
-                    violations,
-                );
-            }
-        }
-        Statement::Switch { cases, .. } => {
-            for case in cases {
-                for s in case.body.iter() {
-                    collect_det_zu_stores(
-                        module,
-                        function,
-                        s,
-                        name,
-                        module_name,
-                        func_site,
-                        span_line,
-                        violations,
-                    );
-                }
-            }
-        }
-        Statement::Loop {
-            body, continuing, ..
-        } => {
-            for s in body.iter().chain(continuing.iter()) {
-                collect_det_zu_stores(
-                    module,
-                    function,
-                    s,
-                    name,
-                    module_name,
-                    func_site,
-                    span_line,
-                    violations,
-                );
-            }
-        }
-        _ => {}
-    }
+    apply_if!(!seeded =>
+        report(
+            1,
+            "missing_det_seed",
+            "entry point reaches det_barrier but never calls det_seed".to_string(),
+            Site::func(func_site),
+        ));
 }
 
 #[cfg(test)]

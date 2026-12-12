@@ -12,9 +12,7 @@ pub fn parse(data: &str) -> Result<Path, String> {
         {
             offset += 1;
         }
-        if offset == bytes.len() {
-            break;
-        }
+        break_if!(offset == bytes.len());
         let command = bytes[offset];
         offset += 1;
         let count = match command {
@@ -37,18 +35,14 @@ pub fn parse(data: &str) -> Result<Path, String> {
                 offset += 1;
             }
             let start = offset;
-            if offset < bytes.len() && matches!(bytes[offset], b'+' | b'-') {
-                offset += 1;
-            }
+            apply_if!(offset < bytes.len() && matches!(bytes[offset], b'+' | b'-') => offset += 1);
             while offset < bytes.len() && (bytes[offset].is_ascii_digit() || bytes[offset] == b'.')
             {
                 offset += 1;
             }
             if offset < bytes.len() && matches!(bytes[offset], b'e' | b'E') {
                 offset += 1;
-                if offset < bytes.len() && matches!(bytes[offset], b'+' | b'-') {
-                    offset += 1;
-                }
+                apply_if!(offset < bytes.len() && matches!(bytes[offset], b'+' | b'-') => offset += 1);
                 while offset < bytes.len() && bytes[offset].is_ascii_digit() {
                     offset += 1;
                 }
@@ -60,14 +54,10 @@ pub fn parse(data: &str) -> Result<Path, String> {
                 .ok_or_else(|| format!("invalid outline coordinate at byte {start}"))?;
             values.push(value);
         }
-        if command != b'M' && !open {
-            return Err("outline contour must start with M".to_owned());
-        }
+        reject_if!(command != b'M' && !open => "outline contour must start with M".to_owned());
         match command {
             b'M' => {
-                if open {
-                    builder.end(false);
-                }
+                apply_if!(open => builder.end(false));
                 builder.begin(point(values[0], values[1]));
                 open = true;
             }
@@ -92,8 +82,6 @@ pub fn parse(data: &str) -> Result<Path, String> {
             _ => unreachable!(),
         }
     }
-    if open {
-        builder.end(false);
-    }
+    apply_if!(open => builder.end(false));
     Ok(builder.build())
 }

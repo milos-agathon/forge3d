@@ -4,15 +4,13 @@ impl CloudRenderer {
     pub(super) fn build_noise_data(resolution: u32) -> (Vec<u8>, u32) {
         let padded_row = Self::align_to(resolution, 256);
         let mut data = vec![0u8; padded_row as usize * resolution as usize * resolution as usize];
-        for z in 0..resolution {
-            for y in 0..resolution {
-                let row_offset = ((z * resolution + y) * padded_row) as usize;
-                for x in 0..resolution {
-                    let f = (x as f32 * 0.125 + y as f32 * 0.175 + z as f32 * 0.215).sin();
-                    let g = (x as f32 * 0.05 + y as f32 * 0.09 + z as f32 * 0.07).cos();
-                    let value = ((f + g) * 0.25 + 0.5).clamp(0.0, 1.0);
-                    data[row_offset + x as usize] = (value * 255.0) as u8;
-                }
+        for (z, y) in crate::util::grid_indices(0..resolution, 0..resolution) {
+            let row_offset = ((z * resolution + y) * padded_row) as usize;
+            for x in 0..resolution {
+                let f = (x as f32 * 0.125 + y as f32 * 0.175 + z as f32 * 0.215).sin();
+                let g = (x as f32 * 0.05 + y as f32 * 0.09 + z as f32 * 0.07).cos();
+                let value = ((f + g) * 0.25 + 0.5).clamp(0.0, 1.0);
+                data[row_offset + x as usize] = (value * 255.0) as u8;
             }
         }
         (data, padded_row)

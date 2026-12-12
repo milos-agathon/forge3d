@@ -1,6 +1,7 @@
 // src/viewer/init/fallback_init.rs
 // Fallback pipeline initialization for the Viewer
 
+use crate::core::gpu_types::DeviceSetup as _;
 use std::sync::Arc;
 use wgpu::{Device, RenderPipeline, TextureFormat};
 
@@ -23,37 +24,15 @@ pub fn create_fallback_pipeline(
     device: &Arc<Device>,
     surface_format: TextureFormat,
 ) -> RenderPipeline {
-    let fb_shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "viewer.fallback.shader",
-        FALLBACK_SHADER,
-    );
+    use crate::core::gpu_types::descriptor;
+    let fb_shader = device.registered_shader("viewer.fallback.shader", FALLBACK_SHADER);
 
     crate::core::shader_registry::with_error_scope(device, "viewer.fallback.pipeline", || {
-        crate::core::shader_registry::create_render_pipeline_scoped(
-            device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("viewer.fallback.pipeline"),
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module: &fb_shader,
-                    entry_point: "vs_fb",
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &fb_shader,
-                    entry_point: "fs_fb",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview: None,
-            },
+        descriptor::fullscreen_pipeline(
+            device, "viewer.fallback.pipeline",
+            None, &fb_shader,
+            "vs_fb", "fs_fb",
+            surface_format,
         )
     })
 }

@@ -1,3 +1,4 @@
+use crate::core::error::OrError as _;
 use super::types::{PolygonMeta, RingVertexPacked};
 use crate::vector::extrusion::TessellatedPolygon;
 use glam::Vec2;
@@ -31,12 +32,9 @@ pub fn pack_tessellations(tessellated: &[TessellatedPolygon]) -> Result<PolygonB
         let ring_count = u32::try_from(tess.ring.len())
             .map_err(|_| "polygon ring too large (u32 overflow)".to_string())?;
 
-        let side_vertex_count = ring_count
-            .checked_mul(4)
-            .ok_or_else(|| "side vertex count overflow".to_string())?;
-        let side_index_count = ring_count
-            .checked_mul(6)
-            .ok_or_else(|| "side index count overflow".to_string())?;
+        let side_vertex_count = ring_count.checked_mul(4)
+            .or_string_error("side vertex count overflow")?;
+        let side_index_count = ring_count.checked_mul(6).or_string_error("side index count overflow")?;
 
         base_vertices.extend(tess.base_vertices.iter().map(|v| [v.x, v.y]));
         base_indices.extend(&tess.base_indices);
@@ -64,15 +62,11 @@ pub fn pack_tessellations(tessellated: &[TessellatedPolygon]) -> Result<PolygonB
             bbox_scale: compute_bbox_scale(tess.bbox_size),
         });
 
-        base_vertex_offset = base_vertex_offset
-            .checked_add(base_v)
-            .ok_or_else(|| "base vertex offset overflow".to_string())?;
-        base_index_offset = base_index_offset
-            .checked_add(base_i)
-            .ok_or_else(|| "base index offset overflow".to_string())?;
-        ring_offset = ring_offset
-            .checked_add(ring_count)
-            .ok_or_else(|| "ring offset overflow".to_string())?;
+        base_vertex_offset = base_vertex_offset.checked_add(base_v)
+            .or_string_error("base vertex offset overflow")?;
+        base_index_offset = base_index_offset.checked_add(base_i)
+            .or_string_error("base index offset overflow")?;
+        ring_offset = ring_offset.checked_add(ring_count).or_string_error("ring offset overflow")?;
         output_vertex_offset = output_vertex_offset
             .checked_add(base_v * 2)
             .and_then(|val| val.checked_add(side_vertex_count))
@@ -94,15 +88,9 @@ pub fn pack_tessellations(tessellated: &[TessellatedPolygon]) -> Result<PolygonB
 }
 
 fn compute_bbox_scale(size: Vec2) -> [f32; 2] {
-    let x = if size.x.abs() > crate::vector::extrusion::EPSILON {
-        1.0 / size.x
-    } else {
-        0.0
-    };
-    let y = if size.y.abs() > crate::vector::extrusion::EPSILON {
-        1.0 / size.y
-    } else {
-        0.0
-    };
+    let x = select_value!(size.x.abs() > crate::vector::extrusion::EPSILON =>
+        1.0 / size.x; otherwise 0.0);
+    let y = select_value!(size.y.abs() > crate::vector::extrusion::EPSILON =>
+        1.0 / size.y; otherwise 0.0);
     [x, y]
 }

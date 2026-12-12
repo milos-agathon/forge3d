@@ -4,7 +4,9 @@ use super::math::{
     geodesic_line_length, geodesic_polygon_area, geodesic_polygon_perimeter, line_length,
     polygon_area, polygon_perimeter,
 };
-use super::model::{empty_geometry_error, Geometry, MeasureStats, UNSUPPORTED_OPTION};
+use super::model::{
+    empty_geometry_error, Geometry, GeometryParts, MeasureStats, UNSUPPORTED_OPTION,
+};
 
 /// How lengths and areas are computed (MENSURA).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,9 +40,7 @@ pub(super) fn measure_geometries(
     mode: MeasureMode,
 ) -> GisResult<MeasureStats> {
     let mut stats = MeasureStats::default();
-    for geometry in geometries {
-        accumulate_measure(geometry, mode, &mut stats)?;
-    }
+    try_each!(geometry in geometries => accumulate_measure(geometry, mode, &mut stats));
     Ok(stats)
 }
 
@@ -69,47 +69,27 @@ fn accumulate_measure(
     mode: MeasureMode,
     stats: &mut MeasureStats,
 ) -> GisResult<()> {
-    match geometry {
-        Geometry::Empty => Err(empty_geometry_error()),
-        Geometry::Point(_) | Geometry::MultiPoint(_) => Ok(()),
-        Geometry::LineString(points) => {
-            stats.length += measured_line_length(points, mode);
-            stats.has_length = true;
-            Ok(())
-        }
-        Geometry::Polygon(rings) => {
-            let (area, perimeter) = measured_polygon(rings, mode)?;
-            stats.area += area;
-            stats.length += perimeter;
-            stats.has_area = true;
-            stats.has_length = true;
-            Ok(())
-        }
-        Geometry::MultiLineString(lines) => {
+    match geometry.parts() {
+        GeometryParts::Empty => return Err(empty_geometry_error()),
+        GeometryParts::Points(_) => {}
+        GeometryParts::Lines(lines) => {
             for line in lines {
                 stats.length += measured_line_length(line, mode);
                 stats.has_length = true;
             }
-            Ok(())
         }
-        Geometry::MultiPolygon(polygons) => {
+        GeometryParts::Polygons(polygons) => {
             for polygon in polygons {
                 let (area, perimeter) = measured_polygon(polygon, mode)?;
                 stats.area += area;
                 stats.length += perimeter;
-                stats.has_area = true;
-                stats.has_length = true;
+                assign_fields!(stats; value true => has_area, has_length);
             }
-            Ok(())
         }
-        Geometry::Collection(geometries) => {
-            if geometries.is_empty() {
-                return Err(empty_geometry_error());
-            }
-            for item in geometries {
-                accumulate_measure(item, mode, stats)?;
-            }
-            Ok(())
+        GeometryParts::Collection(items) => {
+            reject_if!(items.is_empty() => empty_geometry_error());
+            try_each!(item in items => accumulate_measure(item, mode, stats));
         }
     }
+    Ok(())
 }

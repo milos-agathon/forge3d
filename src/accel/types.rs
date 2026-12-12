@@ -3,6 +3,7 @@
 // This file exists to provide GPU-compatible data structures and packing utilities for LBVH construction.
 // RELEVANT FILES:src/accel/mod.rs,src/shaders/lbvh_link.wgsl,src/shaders/bvh_refit.wgsl
 
+use crate::math::{cross, dot, sub};
 use bytemuck::{Pod, Zeroable};
 use std::fmt;
 
@@ -16,81 +17,92 @@ pub struct Aabb {
     pub _pad1: f32,
 }
 
-impl Aabb {
-    /// Create empty AABB (inverted bounds for union operations)
-    pub fn empty() -> Self {
-        Self {
-            min: [f32::INFINITY; 3],
-            _pad0: 0.0,
-            max: [f32::NEG_INFINITY; 3],
-            _pad1: 0.0,
+// The two Aabb types retain their own layout and identity.
+macro_rules! impl_aabb {
+    ($name:ident $(, $attribute:ident)?) => {
+        impl $name {
+            $(#[$attribute = "Create empty AABB (inverted bounds for union operations)"])?
+            pub fn empty() -> Self {
+                Self::new([f32::INFINITY; 3], [f32::NEG_INFINITY; 3])
+            }
+
+            $(#[$attribute = "Create AABB from min/max points"])?
+            pub fn new(min: [f32; 3], max: [f32; 3]) -> Self {
+                Self {
+                    min,
+                    _pad0: 0.0,
+                    max,
+                    _pad1: 0.0,
+                }
+            }
+
+            $(#[$attribute = "Expand AABB to include a point"])?
+            pub fn expand_point(&mut self, point: [f32; 3]) {
+                for i in 0..3 {
+                    self.min[i] = self.min[i].min(point[i]);
+                    self.max[i] = self.max[i].max(point[i]);
+                }
+            }
+
+            $(#[$attribute = "Expand AABB to include another AABB"])?
+            pub fn expand_aabb(&mut self, other: &$name) {
+                for i in 0..3 {
+                    self.min[i] = self.min[i].min(other.min[i]);
+                    self.max[i] = self.max[i].max(other.max[i]);
+                }
+            }
+
+            pub(crate) fn from_triangle(triangle: &$crate::accel::types::Triangle) -> Self {
+                let mut bounds = Self::empty();
+                for vertex in [triangle.v0, triangle.v1, triangle.v2] {
+                    bounds.expand_point(vertex);
+                }
+                bounds
+            }
+
+            pub(in crate::accel) fn enclosing(boxes: impl IntoIterator<Item = Self>) -> Self {
+                let mut bounds = Self::empty();
+                for other in boxes {
+                    bounds.expand_aabb(&other);
+                }
+                bounds
+            }
+
+            pub(in crate::accel) fn enclosing_indices(boxes: &[Self], indices: &[u32]) -> Self {
+                Self::enclosing(indices.iter().map(|&index| boxes[index as usize]))
+            }
+
+            $(#[$attribute = "Get AABB center"])?
+            pub fn center(&self) -> [f32; 3] {
+                $crate::math::scale($crate::math::add(self.min, self.max), 0.5)
+            }
+
+            $(#[$attribute = "Get AABB extent (max - min)"])?
+            pub fn extent(&self) -> [f32; 3] {
+                $crate::math::sub(self.max, self.min)
+            }
+
+            $(#[$attribute = "Check if AABB is valid (min <= max)"])?
+            pub fn is_valid(&self) -> bool {
+                self.min[0] <= self.max[0] && self.min[1] <= self.max[1] && self.min[2] <= self.max[2]
+            }
+
+            $(#[$attribute = "Get surface area for SAH calculations"])?
+            pub fn surface_area(&self) -> f32 {
+                let extent = self.extent();
+                if extent[0] < 0.0 || extent[1] < 0.0 || extent[2] < 0.0 {
+                    return 0.0;
+                }
+                2.0 * (extent[0] * extent[1] + extent[1] * extent[2] + extent[2] * extent[0])
+            }
         }
-    }
-
-    /// Create AABB from min/max points
-    pub fn new(min: [f32; 3], max: [f32; 3]) -> Self {
-        Self {
-            min,
-            _pad0: 0.0,
-            max,
-            _pad1: 0.0,
-        }
-    }
-
-    /// Expand AABB to include a point
-    pub fn expand_point(&mut self, point: [f32; 3]) {
-        for i in 0..3 {
-            self.min[i] = self.min[i].min(point[i]);
-            self.max[i] = self.max[i].max(point[i]);
-        }
-    }
-
-    /// Expand AABB to include another AABB
-    pub fn expand_aabb(&mut self, other: &Aabb) {
-        for i in 0..3 {
-            self.min[i] = self.min[i].min(other.min[i]);
-            self.max[i] = self.max[i].max(other.max[i]);
-        }
-    }
-
-    /// Get AABB center
-    pub fn center(&self) -> [f32; 3] {
-        [
-            (self.min[0] + self.max[0]) * 0.5,
-            (self.min[1] + self.max[1]) * 0.5,
-            (self.min[2] + self.max[2]) * 0.5,
-        ]
-    }
-
-    /// Get AABB extent (max - min)
-    pub fn extent(&self) -> [f32; 3] {
-        [
-            self.max[0] - self.min[0],
-            self.max[1] - self.min[1],
-            self.max[2] - self.min[2],
-        ]
-    }
-
-    /// Check if AABB is valid (min <= max)
-    pub fn is_valid(&self) -> bool {
-        self.min[0] <= self.max[0] && self.min[1] <= self.max[1] && self.min[2] <= self.max[2]
-    }
-
-    /// Get surface area for SAH calculations
-    pub fn surface_area(&self) -> f32 {
-        let extent = self.extent();
-        if extent[0] < 0.0 || extent[1] < 0.0 || extent[2] < 0.0 {
-            return 0.0;
-        }
-        2.0 * (extent[0] * extent[1] + extent[1] * extent[2] + extent[2] * extent[0])
-    }
+    };
 }
+pub(super) use impl_aabb;
 
-impl Default for Aabb {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
+impl_aabb!(Aabb, doc);
+
+default_from_constructor!(Aabb => empty());
 
 /// BVH node - GPU compatible layout matching WGSL struct
 #[repr(C)]
@@ -118,11 +130,8 @@ impl BvhNode {
     /// Create leaf node
     pub fn leaf(aabb: Aabb, first_prim: u32, prim_count: u32) -> Self {
         Self {
-            aabb,
             kind: 1,
-            left_idx: first_prim,
-            right_idx: prim_count,
-            parent_idx: u32::MAX,
+            ..Self::internal(aabb, first_prim, prim_count)
         }
     }
 
@@ -138,20 +147,13 @@ impl BvhNode {
 
     /// Get child indices for internal nodes
     pub fn children(&self) -> Option<(u32, u32)> {
-        if self.is_internal() {
-            Some((self.left_idx, self.right_idx))
-        } else {
-            None
-        }
+        self.is_internal()
+            .then_some((self.left_idx, self.right_idx))
     }
 
     /// Get primitive range for leaf nodes (first_idx, count)
     pub fn primitives(&self) -> Option<(u32, u32)> {
-        if self.is_leaf() {
-            Some((self.left_idx, self.right_idx))
-        } else {
-            None
-        }
+        self.is_leaf().then_some((self.left_idx, self.right_idx))
     }
 }
 
@@ -163,6 +165,19 @@ pub struct Triangle {
     pub v2: [f32; 3],
 }
 
+/// Coordinates of a ray-triangle intersection before clipping to the caller's ray interval.
+pub(crate) struct TriangleIntersection {
+    pub(crate) t: f32,
+    pub(crate) barycentric: [f32; 2],
+    edges: [[f32; 3]; 2],
+}
+
+impl TriangleIntersection {
+    pub(crate) fn normal(&self) -> [f32; 3] {
+        cross(self.edges[0], self.edges[1])
+    }
+}
+
 impl Triangle {
     /// Create triangle from vertices
     pub fn new(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> Self {
@@ -171,73 +186,74 @@ impl Triangle {
 
     /// Get triangle centroid
     pub fn centroid(&self) -> [f32; 3] {
-        [
-            (self.v0[0] + self.v1[0] + self.v2[0]) / 3.0,
-            (self.v0[1] + self.v1[1] + self.v2[1]) / 3.0,
-            (self.v0[2] + self.v1[2] + self.v2[2]) / 3.0,
-        ]
+        [0, 1, 2].map(|i| (self.v0[i] + self.v1[i] + self.v2[i]) / 3.0)
     }
 
     /// Get triangle AABB
     pub fn aabb(&self) -> Aabb {
-        let mut aabb = Aabb::empty();
-        aabb.expand_point(self.v0);
-        aabb.expand_point(self.v1);
-        aabb.expand_point(self.v2);
-        aabb
+        Aabb::from_triangle(self)
     }
 
     /// Get triangle normal (not normalized)
     pub fn normal(&self) -> [f32; 3] {
-        let e1 = [
-            self.v1[0] - self.v0[0],
-            self.v1[1] - self.v0[1],
-            self.v1[2] - self.v0[2],
-        ];
-        let e2 = [
-            self.v2[0] - self.v0[0],
-            self.v2[1] - self.v0[1],
-            self.v2[2] - self.v0[2],
-        ];
+        let [a, b] = self.edges();
+        cross(a, b)
+    }
 
-        [
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0],
-        ]
+    fn edges(&self) -> [[f32; 3]; 2] {
+        [sub(self.v1, self.v0), sub(self.v2, self.v0)]
+    }
+
+    /// Moller-Trumbore intersection. Picking and traversal retain their own
+    /// handling of unordered barycentric coordinates and their own distance bounds.
+    pub(crate) fn intersect_ray(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        reject_u: impl FnOnce(f32) -> bool,
+    ) -> Option<TriangleIntersection> {
+        let edges = self.edges();
+        let h = cross(direction, edges[1]);
+        let determinant = dot(edges[0], h);
+        return_if!(determinant.abs() < 1e-7 => None);
+        let inverse = 1.0 / determinant;
+        let delta = sub(origin, self.v0);
+        let u = inverse * dot(delta, h);
+        return_if!(reject_u(u) => None);
+        let q = cross(delta, edges[0]);
+        let v = inverse * dot(direction, q);
+        return_if!(v < 0.0 || u + v > 1.0 => None);
+        Some(TriangleIntersection {
+            t: inverse * dot(edges[1], q),
+            barycentric: [u, v],
+            edges,
+        })
     }
 
     /// Get triangle area
     pub fn area(&self) -> f32 {
+        self.double_area() * 0.5
+    }
+
+    pub(crate) fn double_area(&self) -> f32 {
         let normal = self.normal();
-        let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
-        length * 0.5
+        dot(normal, normal).sqrt()
     }
 }
 
-/// Build options for BVH construction
-#[derive(Debug, Clone)]
-pub struct BuildOptions {
-    /// Random seed for deterministic builds
-    pub seed: u32,
-    /// Maximum primitives per leaf node
-    pub max_leaf_size: u32,
-    /// Use GPU if available (true) or force CPU (false)
-    pub prefer_gpu: bool,
-    /// SAH cost parameters
-    pub traversal_cost: f32,
-    pub intersection_cost: f32,
-}
-
-impl Default for BuildOptions {
-    fn default() -> Self {
-        Self {
-            seed: 1,
-            max_leaf_size: 4,
-            prefer_gpu: true,
-            traversal_cost: 1.0,
-            intersection_cost: 1.0,
-        }
+settings_with_defaults! {
+    /// Build options for BVH construction
+    #[derive(Debug, Clone)]
+    pub struct BuildOptions {
+        /// Random seed for deterministic builds
+        pub seed: u32 = 1,
+        /// Maximum primitives per leaf node
+        pub max_leaf_size: u32 = 4,
+        /// Use GPU if available (true) or force CPU (false)
+        pub prefer_gpu: bool = true,
+        /// SAH cost parameters
+        pub traversal_cost: f32 = 1.0,
+        pub intersection_cost: f32 = 1.0,
     }
 }
 
@@ -296,12 +312,7 @@ pub struct BuildStats {
 
 /// Utility functions for working with triangles and AABBs
 pub fn compute_scene_aabb(triangles: &[Triangle]) -> Aabb {
-    let mut aabb = Aabb::empty();
-    for triangle in triangles {
-        let tri_aabb = triangle.aabb();
-        aabb.expand_aabb(&tri_aabb);
-    }
-    aabb
+    Aabb::enclosing(triangles.iter().map(Triangle::aabb))
 }
 
 pub fn compute_triangle_centroids(triangles: &[Triangle]) -> Vec<[f32; 3]> {

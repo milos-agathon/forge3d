@@ -49,37 +49,34 @@ pub(super) fn pair(index: u64, rng: &mut Rng) -> (MultiPolygon, MultiPolygon) {
     let width = 1.0 + (rng.next() % 64) as f64 / 16.0;
     let height = 1.0 + (rng.next() % 64) as f64 / 16.0;
     let left = rectangle(x, y, width, height);
-    let right = match index % 6 {
-        0 => rectangle(rng.coordinate(), rng.coordinate(), width, height),
-        1 => rectangle(x + width, y, width, height),
-        2 => rectangle(
-            f64::from_bits((x + width).to_bits() + index % 2),
-            y + height * 0.25,
-            width,
-            height,
-        ),
-        3 => polygon(vec![
-            Point::new(x + width * 0.5, y - height),
-            Point::new(x + width * 1.5, y - height),
-            Point::new(x + width * 1.5, y),
-            Point::new(x + width, y),
-            Point::new(x + width * 0.5, y),
-            Point::new(x + width * 0.5, y - height),
-        ]),
-        4 => polygon(vec![
-            Point::new(x - width, y + height * 0.5),
-            Point::new(x + width * 2.0, y + height * 0.5),
-            Point::new(x + width * 2.0, y + height * 0.5 + f64::EPSILON * 64.0),
-            Point::new(x - width, y + height * 0.5),
-        ]),
-        _ => polygon(vec![
-            Point::new(x - width, y - height),
-            Point::new(x + width * 2.0, y - height),
-            Point::new(x + width * 2.0, y + height * 2.0),
-            Point::new(x + width * 0.5, y + height * 0.75),
-            Point::new(x - width, y + height * 2.0),
-            Point::new(x - width, y - height),
-        ]),
+    let right = repeat_calls! { match index % 6; using [function rectangle; after (width, height)];
+        0 => (rng.coordinate(), rng.coordinate()),
+        1 => (x + width, y),
+        2 => (f64::from_bits((x + width).to_bits() + index % 2), y + height * 0.25),
+        ; after {
+            3 => polygon(vec![
+                Point::new(x + width * 0.5, y - height),
+                Point::new(x + width * 1.5, y - height),
+                Point::new(x + width * 1.5, y),
+                Point::new(x + width, y),
+                Point::new(x + width * 0.5, y),
+                Point::new(x + width * 0.5, y - height),
+            ]),
+            4 => polygon(vec![
+                Point::new(x - width, y + height * 0.5),
+                Point::new(x + width * 2.0, y + height * 0.5),
+                Point::new(x + width * 2.0, y + height * 0.5 + f64::EPSILON * 64.0),
+                Point::new(x - width, y + height * 0.5),
+            ]),
+            _ => polygon(vec![
+                Point::new(x - width, y - height),
+                Point::new(x + width * 2.0, y - height),
+                Point::new(x + width * 2.0, y + height * 2.0),
+                Point::new(x + width * 0.5, y + height * 0.75),
+                Point::new(x - width, y + height * 2.0),
+                Point::new(x - width, y - height),
+            ]),
+        }
     };
     (left, right)
 }
@@ -168,9 +165,8 @@ fn run(cases: u64, seed: u64, collect: bool) -> (Report, String) {
             };
             let Ok(result) = result else {
                 report.errors += 1;
-                if report.first_error.is_none() {
-                    report.first_error = Some(format!("case={index} op={operation:?}: {result:?}"));
-                }
+                apply_if!(report.first_error.is_none() =>
+                    report.first_error = Some(format!("case={index} op={operation:?}: {result:?}")));
                 continue;
             };
             hash_geometry(&mut hash, operation, &result.geometry);
@@ -229,20 +225,11 @@ pub fn euclidea_boolean_fuzz_report_py(
     let oracle = py.allow_threads(|| super::verification_oracle::run(2_000, seed));
     let output = PyDict::new_bound(py);
     output.set_item("cases", cases)?;
-    output.set_item("operations", report.operations)?;
-    output.set_item("errors", report.errors)?;
-    output.set_item("panics", report.panics)?;
-    output.set_item("invalid_outputs", report.invalid_outputs)?;
-    output.set_item("snap_bound_violations", report.snap_bound_violations)?;
-    output.set_item("conservation_violations", report.conservation_violations)?;
-    output.set_item("max_snap_motion", report.max_snap_motion)?;
-    output.set_item("max_snap_bound", report.max_snap_bound)?;
-    output.set_item("max_conservation_error", report.max_conservation_error)?;
-    output.set_item("max_conservation_bound", report.max_conservation_bound)?;
-    output.set_item("first_error", report.first_error)?;
-    output.set_item("hash_a", hash_a)?;
-    output.set_item("hash_b", hash_b)?;
-    output.set_item("seed", seed)?;
+    set_dict_fields!(output, report;
+        operations, errors, panics, invalid_outputs, snap_bound_violations, conservation_violations,
+        max_snap_motion, max_snap_bound, max_conservation_error, max_conservation_bound, first_error
+    );
+    set_dict_fields!(output; hash_a, hash_b, seed);
     #[cfg(feature = "geos-topology")]
     {
         output.set_item("oracle_enabled", true)?;

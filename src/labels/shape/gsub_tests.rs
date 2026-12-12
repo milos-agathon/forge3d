@@ -36,8 +36,7 @@ fn gsub(lookups: Vec<Vec<u8>>) -> Vec<u8> {
         list.extend_from_slice(&item);
     }
     let mut out = Vec::from([0, 1, 0, 0, 0, 0, 0, 0]);
-    out.extend_from_slice(&lookup_list_offset.to_be_bytes());
-    out.extend_from_slice(&list);
+    extend_slices!(out; &lookup_list_offset.to_be_bytes(), &list);
     out
 }
 

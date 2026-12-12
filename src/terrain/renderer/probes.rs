@@ -1,11 +1,11 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use crate::core::gpu_types::{QueueUpload as _, descriptor::single_mip_array_view};
+use std::{collections::hash_map::DefaultHasher, hash::{Hash, Hasher}};
 
 use half::f16;
 use pyo3::Python;
 
 use super::*;
-use crate::core::resource_tracker::{tracked_create_buffer_init, tracked_create_texture};
+use crate::core::resource_tracker::{tracked_create_texture, StorageBufferUsage};
 use crate::render::material_set::MaterialSet;
 use crate::terrain::probes::{
     pack_probes_for_upload, GpuProbeData, HeightfieldAnalyticalBaker, HeightfieldReflectionBaker,
@@ -94,15 +94,13 @@ fn sample_height_for_placement(
     world_y: f32,
 ) -> f32 {
     let (width, height) = height_dims;
-    if width == 0 || height == 0 || heightfield.is_empty() {
-        return 0.0;
-    }
-    if width == 1 || height == 1 {
-        return if heightfield[0].is_finite() {
+    return_if! {
+        width == 0 || height == 0 || heightfield.is_empty() => 0.0,
+        width == 1 || height == 1 => if heightfield[0].is_finite() {
             heightfield[0]
         } else {
             0.0
-        };
+        },
     }
 
     let u = ((world_x / terrain_span) + 0.5).clamp(0.0, 1.0);
@@ -130,16 +128,9 @@ fn sample_height_for_placement(
     let mut sum = 0.0;
     let mut weight = 0.0;
     for (wgt, value) in samples {
-        if let Some(value) = value {
-            sum += value * wgt;
-            weight += wgt;
-        }
+        apply_if!(all let Some(value) = value; sum += value * wgt, weight += wgt);
     }
-    if weight > 0.0 {
-        sum / weight
-    } else {
-        0.0
-    }
+    select_value!(weight > 0.0 => sum / weight; otherwise 0.0)
 }
 
 pub(super) fn resolve_placement_from_grid(
@@ -210,11 +201,9 @@ fn reflection_axis_blend_distances(
     spacing: [f32; 2],
     blend_distance: Option<(f32, f32)>,
 ) -> (f32, f32) {
-    if let Some((x, y)) = blend_distance {
-        (x.max(1e-6), y.max(1e-6))
-    } else {
-        ((spacing[0] * 2.0).max(1e-6), (spacing[1] * 2.0).max(1e-6))
-    }
+    select_value!(let Some((x, y)) = blend_distance =>
+        (x.max(1e-6), y.max(1e-6));
+        otherwise ((spacing[0] * 2.0).max(1e-6), (spacing[1] * 2.0).max(1e-6)))
 }
 
 fn parse_hex_rgb(hex: &str) -> Option<[f32; 3]> {
@@ -264,11 +253,7 @@ fn resolve_material_color(
     material_set
         .get_material(index)
         .map(|material| {
-            [
-                material.base_color[0],
-                material.base_color[1],
-                material.base_color[2],
-            ]
+            [0, 1, 2].map(|i| material.base_color[i])
         })
         .unwrap_or(fallback)
 }
@@ -318,11 +303,8 @@ fn compute_height_bounds(heightfield: &[f32], z_scale: f32) -> (f32, f32) {
             max_height = max_height.max(scaled);
         }
     }
-    if !min_height.is_finite() || !max_height.is_finite() {
-        (0.0, 0.0)
-    } else {
-        (min_height, max_height)
-    }
+    select_value!(!min_height.is_finite() || !max_height.is_finite() =>
+        (0.0, 0.0); otherwise (min_height, max_height))
 }
 
 fn reflection_texture_bytes(probe_count: u32, resolution: u32, mip_levels: u32) -> u64 {
@@ -344,35 +326,20 @@ impl TerrainScene {
         let required_bytes = (probe_data.len() * std::mem::size_of::<GpuProbeData>()) as u64;
         if self.probe_ssbo_alloc_bytes != required_bytes {
             let tracker = crate::core::memory_tracker::global_tracker();
-            if self.probe_ssbo_alloc_bytes > 0 {
-                tracker.free_buffer_allocation(self.probe_ssbo_alloc_bytes, false);
-            }
-            self.probe_ssbo = tracked_create_buffer_init(
-                &self.device,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("terrain.probes.ssbo"),
-                    contents: bytemuck::cast_slice(probe_data),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                },
-            )?;
+            apply_if!(self.probe_ssbo_alloc_bytes > 0 =>
+                tracker.free_buffer_allocation(self.probe_ssbo_alloc_bytes, false));
+            self.probe_ssbo = StorageBufferUsage::COPY_DST
+                .initialize(&self.device, "terrain.probes.ssbo", bytemuck::cast_slice(probe_data))?;
             tracker.track_buffer_allocation(required_bytes, false)?;
             self.probe_ssbo_alloc_bytes = required_bytes;
         } else {
-            self.queue
-                .write_buffer(&self.probe_ssbo, 0, bytemuck::cast_slice(probe_data));
+            self.queue.write_slice(&self.probe_ssbo, probe_data);
         }
 
-        self.queue.write_buffer(
-            &self.probe_grid_uniform_buffer,
-            0,
-            bytemuck::bytes_of(grid_uniforms),
-        );
+        self.queue.write_value(&self.probe_grid_uniform_buffer, grid_uniforms);
 
-        self.probe_grid_uniform_bytes = if active_probe_count > 0 {
-            std::mem::size_of::<ProbeGridUniformsGpu>() as u64
-        } else {
-            0
-        };
+        self.probe_grid_uniform_bytes = select_value!(active_probe_count > 0 =>
+            std::mem::size_of::<ProbeGridUniformsGpu>() as u64; otherwise 0);
         self.probe_ssbo_bytes = (active_probe_count * std::mem::size_of::<GpuProbeData>()) as u64;
         Ok(())
     }
@@ -381,28 +348,20 @@ impl TerrainScene {
         self.reflection_probe_texture = None;
         self.reflection_probe_view =
             self.reflection_probe_fallback_texture
-                .create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("terrain.reflection_probes.active_view"),
-                    format: Some(wgpu::TextureFormat::Rgba16Float),
-                    dimension: Some(wgpu::TextureViewDimension::D2Array),
-                    aspect: wgpu::TextureAspect::All,
-                    base_mip_level: 0,
-                    mip_level_count: Some(1),
-                    base_array_layer: 0,
-                    array_layer_count: Some(6),
-                });
-        self.reflection_probe_texture_alloc_bytes = 0;
-        self.reflection_probe_texture_bytes = 0;
-        self.reflection_probe_count = 0;
-        self.reflection_probe_resolution = 0;
-        self.reflection_probe_mip_levels = 0;
+                .create_view(&single_mip_array_view(
+                    "terrain.reflection_probes.active_view",
+                    wgpu::TextureFormat::Rgba16Float,
+                    6,
+                ));
+        assign_fields!(self; value 0 =>
+            reflection_probe_texture_alloc_bytes, reflection_probe_texture_bytes,
+            reflection_probe_count, reflection_probe_resolution, reflection_probe_mip_levels,
+        );
     }
 
     fn upload_reflection_probe_texture(&mut self, baked: &ReflectionProbeSet) -> Result<()> {
-        if baked.probes.is_empty() {
-            self.clear_reflection_probe_texture();
-            return Ok(());
-        }
+        use crate::core::gpu_types::{descriptor, extent_2d};
+        exit_if!(baked.probes.is_empty() => self.clear_reflection_probe_texture(); return Ok(()));
 
         let probe_count = baked.probes.len() as u32;
         let resolution = baked.resolution.max(1);
@@ -416,30 +375,20 @@ impl TerrainScene {
         if needs_recreate {
             let texture = tracked_create_texture(
                 &self.device,
-                &wgpu::TextureDescriptor {
-                    label: Some("terrain.reflection_probes.texture"),
-                    size: wgpu::Extent3d {
-                        width: resolution,
-                        height: resolution,
-                        depth_or_array_layers: probe_count * 6,
-                    },
-                    mip_level_count: mip_levels,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
+                &crate::core::gpu_types::descriptor::mip_chain(
+                    Some("terrain.reflection_probes.texture"),
+                    crate::core::texture_layout::extent_3d(resolution, resolution, probe_count * 6),
+                    mip_levels, wgpu::TextureFormat::Rgba16Float,
+                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                ),
             )?;
             self.reflection_probe_view = texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some("terrain.reflection_probes.view"),
                 format: Some(wgpu::TextureFormat::Rgba16Float),
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
-                aspect: wgpu::TextureAspect::All,
-                base_mip_level: 0,
                 mip_level_count: Some(mip_levels),
-                base_array_layer: 0,
                 array_layer_count: Some(probe_count * 6),
+                ..Default::default()
             });
             self.reflection_probe_texture = Some(texture);
         }
@@ -462,27 +411,13 @@ impl TerrainScene {
                         packed.push(f16::from_f32(texel[3]).to_bits());
                     }
                     self.queue.write_texture(
-                        wgpu::ImageCopyTexture {
-                            texture,
-                            mip_level: mip_index as u32,
-                            origin: wgpu::Origin3d {
-                                x: 0,
-                                y: 0,
-                                z: probe_index as u32 * 6 + face_index as u32,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
+                        crate::core::gpu_types::descriptor::image_layer(
+                            &texture, mip_index as u32,
+                            probe_index as u32 * 6 + face_index as u32,
+                        ),
                         bytemuck::cast_slice(&packed),
-                        wgpu::ImageDataLayout {
-                            offset: 0,
-                            bytes_per_row: Some(bytes_per_row),
-                            rows_per_image: Some(rows_per_image),
-                        },
-                        wgpu::Extent3d {
-                            width: mip.size,
-                            height: mip.size,
-                            depth_or_array_layers: 1,
-                        },
+                        descriptor::image_data_layout(bytes_per_row, rows_per_image),
+                        extent_2d(mip.size, mip.size),
                     );
                 }
             }
@@ -536,16 +471,9 @@ pub(super) fn prepare_probes(
             height_dims,
             z_scale,
         );
-        let scaled_heightfield = heightfield
-            .iter()
-            .map(|value| {
-                if value.is_finite() {
-                    *value * z_scale
-                } else {
-                    *value
-                }
-            })
-            .collect();
+        let scaled_heightfield = crate::util::map_collect(heightfield.iter(), |value| {
+            select_value!(value.is_finite() => *value * z_scale; otherwise *value)
+        });
         let baker = HeightfieldAnalyticalBaker {
             heightfield: scaled_heightfield,
             height_dims,
@@ -563,8 +491,7 @@ pub(super) fn prepare_probes(
             }
             Err(error) => {
                 log::warn!(target: "terrain.probes", "Failed to bake irradiance probes: {error}");
-                scene.probe_cache_key = None;
-                scene.probe_cached_grid = None;
+                assign_fields!(scene; value None => probe_cache_key, probe_cached_grid);
                 scene.probe_cached_data.clear();
                 scene.upload_probe_data(
                     &ProbeGridUniformsGpu::disabled(),
@@ -583,8 +510,7 @@ pub(super) fn prepare_probes(
                 target: "terrain.probes",
                 "Probe cache missing grid data after bake; disabling probes for this frame"
             );
-            scene.probe_cache_key = None;
-            scene.probe_cached_grid = None;
+            assign_fields!(scene; value None => probe_cache_key, probe_cached_grid);
             scene.probe_cached_data.clear();
             scene.upload_probe_data(
                 &ProbeGridUniformsGpu::disabled(),
@@ -627,10 +553,8 @@ pub(super) fn prepare_reflection_probes(
 ) -> Result<()> {
     if !settings.enabled {
         scene.clear_reflection_probe_texture();
-        scene.queue.write_buffer(
-            &scene.reflection_probe_grid_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&ReflectionProbeGridUniformsGpu::disabled()),
+        scene.queue.write_value(
+            &scene.reflection_probe_grid_uniform_buffer, &ReflectionProbeGridUniformsGpu::disabled(),
         );
         scene.reflection_probe_grid_uniform_bytes = 0;
         return Ok(());
@@ -693,10 +617,9 @@ pub(super) fn prepare_reflection_probes(
                 scene.reflection_probe_cache_key = None;
                 scene.reflection_probe_cached_grid = None;
                 scene.clear_reflection_probe_texture();
-                scene.queue.write_buffer(
+                scene.queue.write_value(
                     &scene.reflection_probe_grid_uniform_buffer,
-                    0,
-                    bytemuck::bytes_of(&ReflectionProbeGridUniformsGpu::disabled()),
+                    &ReflectionProbeGridUniformsGpu::disabled(),
                 );
                 scene.reflection_probe_grid_uniform_bytes = 0;
                 return Ok(());
@@ -707,10 +630,8 @@ pub(super) fn prepare_reflection_probes(
     let grid = match scene.reflection_probe_cached_grid.clone() {
         Some(grid) if scene.reflection_probe_count > 0 => grid,
         _ => {
-            scene.queue.write_buffer(
-                &scene.reflection_probe_grid_uniform_buffer,
-                0,
-                bytemuck::bytes_of(&ReflectionProbeGridUniformsGpu::disabled()),
+            scene.queue.write_value(
+                &scene.reflection_probe_grid_uniform_buffer, &ReflectionProbeGridUniformsGpu::disabled(),
             );
             scene.reflection_probe_grid_uniform_bytes = 0;
             return Ok(());
@@ -719,16 +640,10 @@ pub(super) fn prepare_reflection_probes(
     let (height_min, height_max) = compute_height_bounds(heightfield, z_scale);
     let (blend_x, blend_y) =
         reflection_axis_blend_distances(grid.spacing, settings.fallback_blend_distance);
-    let half_spacing_x = if grid.dims[0] > 1 {
-        grid.spacing[0] * 0.5
-    } else {
-        terrain_span * 0.5
-    };
-    let half_spacing_y = if grid.dims[1] > 1 {
-        grid.spacing[1] * 0.5
-    } else {
-        terrain_span * 0.5
-    };
+    let half_spacing_x = select_value!(grid.dims[0] > 1 =>
+        grid.spacing[0] * 0.5; otherwise terrain_span * 0.5);
+    let half_spacing_y = select_value!(grid.dims[1] > 1 =>
+        grid.spacing[1] * 0.5; otherwise terrain_span * 0.5);
     let bounds_min_x = grid.origin[0] - half_spacing_x;
     let bounds_min_y = grid.origin[1] - half_spacing_y;
     let bounds_max_x =
@@ -762,11 +677,7 @@ pub(super) fn prepare_reflection_probes(
             scene.reflection_probe_mip_levels.max(1) as f32,
         ],
     };
-    scene.queue.write_buffer(
-        &scene.reflection_probe_grid_uniform_buffer,
-        0,
-        bytemuck::bytes_of(&uniforms),
-    );
+    scene.queue.write_value(&scene.reflection_probe_grid_uniform_buffer, &uniforms);
     scene.reflection_probe_grid_uniform_bytes =
         std::mem::size_of::<ReflectionProbeGridUniformsGpu>() as u64;
     Ok(())

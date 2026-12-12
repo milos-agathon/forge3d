@@ -6,9 +6,7 @@ use glam::Vec2;
 
 /// Calculate line join points for smooth connections
 pub fn calculate_line_joins(path: &[Vec2], width: f32) -> Vec<Vec2> {
-    if path.len() < 2 {
-        return Vec::new();
-    }
+    return_if!(path.len() < 2 => Vec::new());
 
     let mut joins = Vec::with_capacity(path.len());
     let half_width = width * 0.5;
@@ -31,11 +29,8 @@ pub fn calculate_line_joins(path: &[Vec2], width: f32) -> Vec<Vec2> {
 
         // Calculate miter offset
         let miter_dot = seg1.dot(join_normal);
-        let miter_length = if miter_dot.abs() > 0.01 {
-            half_width / miter_dot
-        } else {
-            half_width
-        };
+        let miter_length = select_value!(miter_dot.abs() > 0.01 =>
+            half_width / miter_dot; otherwise half_width);
 
         // Apply miter limit
         let limited_length = miter_length.min(half_width * 4.0);

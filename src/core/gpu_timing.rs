@@ -12,8 +12,12 @@
 //! command encoders already submitted by a render graph. The legacy resolve /
 //! finish methods remain available, but production callers need no slot reset.
 
+use crate::core::error::OrError as _;
+use crate::core::gpu_types::{labeled_encoder, EncoderCopies as _, DeviceSetup as _};
 use super::error::{RenderError, RenderResult};
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
+#[cfg(test)]
+use crate::core::resource_tracker::tracked_create_buffer;
+use crate::core::resource_tracker::TrackedBuffer;
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -29,30 +33,20 @@ pub struct TimingScopeId {
     index: usize,
 }
 
-/// GPU timing configuration
-#[derive(Debug, Clone)]
-pub struct GpuTimingConfig {
-    /// Enable timestamp queries (requires TIMESTAMP_QUERY feature)
-    pub enable_timestamps: bool,
-    /// Enable pipeline statistics (requires PIPELINE_STATISTICS_QUERY feature)
-    pub enable_pipeline_stats: bool,
-    /// Enable debug markers for external profilers
-    pub enable_debug_markers: bool,
-    /// Label prefix for timing scopes
-    pub label_prefix: String,
-    /// Maximum number of timing queries per frame
-    pub max_queries_per_frame: u32,
-}
-
-impl Default for GpuTimingConfig {
-    fn default() -> Self {
-        Self {
-            enable_timestamps: true,
-            enable_pipeline_stats: false, // Often not supported
-            enable_debug_markers: true,
-            label_prefix: "forge3d".to_string(),
-            max_queries_per_frame: 64,
-        }
+settings_with_defaults! {
+    /// GPU timing configuration
+    #[derive(Debug, Clone)]
+    pub struct GpuTimingConfig {
+        /// Enable timestamp queries (requires TIMESTAMP_QUERY feature)
+        pub enable_timestamps: bool = true,
+        /// Enable pipeline statistics (requires PIPELINE_STATISTICS_QUERY feature)
+        pub enable_pipeline_stats: bool = false, // Often not supported
+        /// Enable debug markers for external profilers
+        pub enable_debug_markers: bool = true,
+        /// Label prefix for timing scopes
+        pub label_prefix: String = "forge3d".to_string(),
+        /// Maximum number of timing queries per frame
+        pub max_queries_per_frame: u32 = 64,
     }
 }
 
@@ -74,11 +68,7 @@ pub struct TimingResult {
 impl TimingResult {
     /// Certificate-safe duration: invalid/absent timestamps are always zero.
     pub fn certificate_gpu_ms(&self) -> f64 {
-        if self.timestamp_valid {
-            self.gpu_time_ms as f64
-        } else {
-            0.0
-        }
+        select_value!(self.timestamp_valid => self.gpu_time_ms as f64; otherwise 0.0)
     }
 }
 
@@ -148,9 +138,7 @@ struct SubmittedTimingBatch {
 
 impl SubmittedTimingBatch {
     fn start_mapping(&mut self) {
-        if self.mapping.is_some() {
-            return;
-        }
+        return_if!(self.mapping.is_some());
         let (sender, receiver) = mpsc::channel();
         self.readback
             .slice(0..u64::from(self.query_count) * 8)
@@ -176,16 +164,12 @@ impl SubmittedTimingBatch {
             Ok(Err(error)) => {
                 // A failed/cancelled map has already returned to the idle state.
                 self.mapping_active = false;
-                Err(RenderError::Readback(format!(
-                    "Failed to map timestamp buffer: {error}"
-                )))
+                Err(RenderError::readback(format_args!("Failed to map timestamp buffer: {error}")))
             }
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => {
                 self.mapping_active = false;
-                Err(RenderError::Readback(
-                    "Timestamp buffer mapping was cancelled".to_string(),
-                ))
+                Err(RenderError::readback("Timestamp buffer mapping was cancelled"))
             }
         }
     }
@@ -194,9 +178,7 @@ impl SubmittedTimingBatch {
 impl Drop for SubmittedTimingBatch {
     fn drop(&mut self) {
         // Cancels a pending map or releases a completed map on every exit path.
-        if self.mapping_active {
-            self.readback.unmap();
-        }
+        apply_if!(self.mapping_active => self.readback.unmap())
     }
 }
 
@@ -236,11 +218,8 @@ impl GpuTimingManager {
             config.enable_pipeline_stats && features.contains(Features::PIPELINE_STATISTICS_QUERY);
 
         // wgpu 0.19 exposes the timestamp period (ns per tick) on the Queue.
-        let timestamp_period = if supports_timestamps {
-            queue.get_timestamp_period() as f64
-        } else {
-            1.0
-        };
+        let timestamp_period = select_value!(supports_timestamps =>
+            queue.get_timestamp_period() as f64; otherwise 1.0);
 
         let mut manager = Self {
             config: config.clone(),
@@ -275,14 +254,8 @@ impl GpuTimingManager {
             .max_queries_per_frame
             .checked_mul(2)
             .filter(|count| *count <= QUERY_SET_MAX_QUERIES)
-            .ok_or_else(|| {
-                RenderError::Render(
-                    "GPU timing query capacity exceeds wgpu QUERY_SET_MAX_QUERIES".to_string(),
-                )
-            })?;
-        if query_count == 0 {
-            return Ok(());
-        }
+            .or_render_error("GPU timing query capacity exceeds wgpu QUERY_SET_MAX_QUERIES")?;
+        return_if!(query_count == 0 => Ok(()));
 
         // Initialize timestamp queries (one independent slot per frame in flight)
         if self.supports_timestamps {
@@ -294,24 +267,12 @@ impl GpuTimingManager {
                     count: query_count,
                 });
 
-                let timestamp_buffer = tracked_create_buffer(
-                    &self.device,
-                    &BufferDescriptor {
-                        label: Some(&format!("gpu_timing.resolve_slot{slot}")),
-                        size: buffer_size,
-                        usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
-                        mapped_at_creation: false,
-                    },
+                let timestamp_buffer = self.device.tracked_query_resolve(
+                    &format!("gpu_timing.resolve_slot{slot}"), buffer_size,
                 )?;
 
-                let timestamp_readback = tracked_create_buffer(
-                    &self.device,
-                    &BufferDescriptor {
-                        label: Some(&format!("gpu_timing.readback_slot{slot}")),
-                        size: buffer_size,
-                        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                        mapped_at_creation: false,
-                    },
+                let timestamp_readback = self.device.tracked_readback(
+                    &format!("gpu_timing.readback_slot{slot}"), buffer_size,
                 )?;
 
                 self.timestamp_query_set[slot] = Some(query_set);
@@ -335,24 +296,12 @@ impl GpuTimingManager {
 
             let stats_buffer_size = (query_count as u64) * std::mem::size_of::<u64>() as u64 * 4; // 4 stats
 
-            let pipeline_stats_buffer = tracked_create_buffer(
-                &self.device,
-                &BufferDescriptor {
-                    label: Some("gpu_timing.pipeline_stats_resolve"),
-                    size: stats_buffer_size,
-                    usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                },
+            let pipeline_stats_buffer = self.device.tracked_query_resolve(
+                "gpu_timing.pipeline_stats_resolve", stats_buffer_size,
             )?;
 
-            let pipeline_stats_readback = tracked_create_buffer(
-                &self.device,
-                &BufferDescriptor {
-                    label: Some("gpu_timing.pipeline_stats_readback"),
-                    size: stats_buffer_size,
-                    usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                },
+            let pipeline_stats_readback = self.device.tracked_readback(
+                "gpu_timing.pipeline_stats_readback", stats_buffer_size,
             )?;
 
             self.pipeline_stats_query_set = Some(stats_query_set);
@@ -368,12 +317,10 @@ impl GpuTimingManager {
     pub fn begin_scope(&mut self, encoder: &mut CommandEncoder, label: &str) -> TimingScopeId {
         // A compatibility caller may start recording after resolving/submitting
         // externally. Fence that previous batch before selecting another slot.
-        if self.recording.resolved {
-            self.submit_pending();
-        }
-        if self.recording.scopes.is_empty() {
-            self.recording.slot =
-                (0..SLOTS).find(|slot| !self.submitted.iter().any(|batch| batch.slot == *slot));
+        apply_if! {
+            self.recording.resolved => self.submit_pending(),
+            self.recording.scopes.is_empty() => self.recording.slot =
+                (0..SLOTS).find(|slot| !self.submitted.iter().any(|batch| batch.slot == *slot)),
         }
         let query_start = self.recording.slot.and_then(|slot| {
             if self.timestamp_query_set[slot].is_some()
@@ -406,15 +353,12 @@ impl GpuTimingManager {
         scope_id: TimingScopeId,
         label: &str,
     ) {
-        if self.config.enable_debug_markers {
-            encoder.push_debug_group(&format!("{}.{}", self.config.label_prefix, label));
-        }
-        if let (Some(slot), Some(index)) = (
+        apply_if!(self.config.enable_debug_markers =>
+            encoder.push_debug_group(&format!("{}.{}", self.config.label_prefix, label)));
+        apply_if!(let (Some(slot), Some(index)) = (
             self.recording.slot,
             self.recording.scopes[scope_id.index].query_start,
-        ) {
-            encoder.write_timestamp(self.timestamp_query_set[slot].as_ref().unwrap(), index);
-        }
+        ) => encoder.write_timestamp(self.timestamp_query_set[slot].as_ref().unwrap(), index));
     }
 
     /// End a timing scope.
@@ -430,17 +374,14 @@ impl GpuTimingManager {
         draw_calls: u32,
     ) {
         if scope_id.generation == self.recording.generation {
-            if let Some(scope) = self.recording.scopes.get_mut(scope_id.index) {
-                scope.draw_calls = draw_calls;
-            }
+            apply_if!(let Some(scope) = self.recording.scopes.get_mut(scope_id.index) =>
+                scope.draw_calls = draw_calls);
         }
         self.end_scope_internal(encoder, scope_id);
     }
 
     fn end_scope_internal(&mut self, encoder: &mut CommandEncoder, scope_id: TimingScopeId) {
-        if scope_id.generation != self.recording.generation {
-            return;
-        }
+        return_if!(scope_id.generation != self.recording.generation);
         let Some(position) = self
             .recording
             .active
@@ -450,34 +391,25 @@ impl GpuTimingManager {
             return; // Duplicate or stale end: never write another scope's query.
         };
         let scope = &mut self.recording.scopes[scope_id.index];
-        if let (Some(slot), Some(index)) = (self.recording.slot, scope.query_start) {
-            encoder.write_timestamp(self.timestamp_query_set[slot].as_ref().unwrap(), index + 1);
-        }
+        apply_if!(let (Some(slot), Some(index)) = (self.recording.slot, scope.query_start) =>
+            encoder.write_timestamp(self.timestamp_query_set[slot].as_ref().unwrap(), index + 1));
         scope.finished = true;
         self.recording.active.remove(position);
-        if self.config.enable_debug_markers {
-            encoder.pop_debug_group();
-        }
+        apply_if!(self.config.enable_debug_markers => encoder.pop_debug_group())
     }
 
     /// Compatibility entry point for external encoder owners. The caller must
     /// submit this encoder before `finish_frame` or result retrieval. Internal
     /// callers use `submit`, which owns both operations. Only written ranges resolve.
     pub fn resolve_queries(&mut self, encoder: &mut CommandEncoder) {
-        if self.recording.resolved {
-            return;
-        }
+        return_if!(self.recording.resolved);
         // Complete the reserved ranges of abandoned scopes, but leave them
         // invalid in the result metadata. Never resolve an unwritten query.
         while let Some(index) = self.recording.active.pop() {
             let scope = &self.recording.scopes[index];
-            if let (Some(slot), Some(start)) = (self.recording.slot, scope.query_start) {
-                encoder
-                    .write_timestamp(self.timestamp_query_set[slot].as_ref().unwrap(), start + 1);
-            }
-            if self.config.enable_debug_markers {
-                encoder.pop_debug_group();
-            }
+            apply_if!(let (Some(slot), Some(start)) = (self.recording.slot, scope.query_start) =>
+                encoder.write_timestamp(self.timestamp_query_set[slot].as_ref().unwrap(), start + 1));
+            apply_if!(self.config.enable_debug_markers => encoder.pop_debug_group())
         }
         if let Some(slot) = self.recording.slot {
             if self.recording.query_count > 0 {
@@ -485,11 +417,8 @@ impl GpuTimingManager {
                 let buffer = self.timestamp_buffer[slot].as_ref().unwrap();
                 let readback = self.timestamp_readback_buffer[slot].as_ref().unwrap();
                 encoder.resolve_query_set(query_set, 0..self.recording.query_count, buffer, 0);
-                encoder.copy_buffer_to_buffer(
-                    buffer,
-                    0,
-                    readback,
-                    0,
+                encoder.copy_buffer_prefix(
+                    buffer, readback,
                     u64::from(self.recording.query_count) * 8,
                 );
             }
@@ -503,11 +432,8 @@ impl GpuTimingManager {
                 self.pipeline_stats_readback_buffer.as_ref(),
             ) {
                 encoder.resolve_query_set(query_set, 0..self.pipeline_stats_query_index, buffer, 0);
-                encoder.copy_buffer_to_buffer(
-                    buffer,
-                    0,
-                    readback,
-                    0,
+                encoder.copy_buffer_prefix(
+                    buffer, readback,
                     u64::from(self.pipeline_stats_query_index) * 8 * 4,
                 );
             }
@@ -527,7 +453,7 @@ impl GpuTimingManager {
                 ..Default::default()
             },
         );
-        if let Some(slot) = recording.slot.filter(|_| recording.query_count > 0) {
+        apply_if!(let Some(slot) = recording.slot.filter(|_| recording.query_count > 0) =>
             self.submitted.push_back(SubmittedTimingBatch {
                 slot,
                 query_count: recording.query_count,
@@ -538,8 +464,7 @@ impl GpuTimingManager {
                     .clone(),
                 mapping: None,
                 mapping_active: false,
-            });
-        }
+            }));
         self.pipeline_stats_query_index = 0;
         submission
     }
@@ -548,11 +473,7 @@ impl GpuTimingManager {
     /// Queue ordering ensures this resolution follows all of that GPU work.
     pub(crate) fn submit_pending(&mut self) {
         if !self.recording.scopes.is_empty() || self.recording.resolved {
-            let encoder = self
-                .device
-                .create_command_encoder(&CommandEncoderDescriptor {
-                    label: Some("gpu_timing.submit_pending"),
-                });
+            let encoder = labeled_encoder(&self.device, "gpu_timing.submit_pending");
             self.submit(encoder);
         }
     }
@@ -625,12 +546,11 @@ impl GpuTimingManager {
     /// Get feature support information
     pub fn get_support_info(&self) -> HashMap<String, bool> {
         let mut info = HashMap::new();
-        info.insert("timestamps".to_string(), self.supports_timestamps);
-        info.insert("pipeline_stats".to_string(), self.supports_pipeline_stats);
-        info.insert(
-            "debug_markers".to_string(),
-            self.config.enable_debug_markers,
-        );
+        repeat_calls! { run [method info => insert];
+            ("timestamps".to_string(), self.supports_timestamps),
+            ("pipeline_stats".to_string(), self.supports_pipeline_stats),
+            ("debug_markers".to_string(), self.config.enable_debug_markers),
+        };
         info
     }
 }
@@ -730,9 +650,7 @@ impl OneShotTiming {
     /// `TerrainSpike`). Returns an inert instance when `TIMESTAMP_QUERY` was
     /// not granted or manager construction fails (each pass then records 0.0).
     pub fn for_device(device: Arc<Device>, queue: Arc<Queue>) -> Self {
-        if !device.features().contains(Features::TIMESTAMP_QUERY) {
-            return Self::inert();
-        }
+        return_if!(!device.features().contains(Features::TIMESTAMP_QUERY) => Self::inert());
         let config = GpuTimingConfig {
             enable_timestamps: true,
             // Timestamps only: enabling statistics here would resolve a
@@ -742,17 +660,10 @@ impl OneShotTiming {
             label_prefix: "forge3d".to_string(),
             max_queries_per_frame: 32,
         };
-        match GpuTimingManager::new(device, queue, config) {
-            Ok(manager) => Self {
-                manager: Some(manager),
-                failure: None,
-                labels: Vec::new(),
-            },
-            Err(e) => Self {
-                manager: None,
-                failure: Some(format!("timing manager construction failed: {e}")),
-                labels: Vec::new(),
-            },
+        repeat_calls! { match GpuTimingManager::new(device, queue, config);
+            using [record Self; fields (manager, failure) after (labels: Vec::new())];
+            Ok(manager) => (Some(manager), None),
+            Err(e) => (None, Some(format!("timing manager construction failed: {e}"))),
         }
     }
 
@@ -784,17 +695,14 @@ impl OneShotTiming {
         scope: Option<TimingScopeId>,
         draw_calls: u32,
     ) {
-        if let (Some(t), Some(id)) = (self.manager.as_mut(), scope) {
-            t.end_scope_with_draws(encoder, id, draw_calls);
-        }
+        apply_if!(let (Some(t), Some(id)) = (self.manager.as_mut(), scope) =>
+            t.end_scope_with_draws(encoder, id, draw_calls));
     }
 
     /// Compatibility resolution for an externally owned encoder. New callers
     /// use `submit` or let certificate finalization seal graph-submitted work.
     pub fn resolve(&mut self, encoder: &mut CommandEncoder) {
-        if let Some(t) = self.manager.as_mut() {
-            t.resolve_queries(encoder);
-        }
+        apply_if!(let Some(t) = self.manager.as_mut() => t.resolve_queries(encoder))
     }
 
     /// Submit an owned encoder with its timing resolution. Inert timing still
@@ -811,23 +719,18 @@ impl OneShotTiming {
     /// when live passes were recorded; on `false` the caller records its 0.0
     /// fallback passes instead.
     pub fn record_into_certificate(mut self) -> bool {
-        if let Some(consequence) = self.failure.as_deref() {
-            self.record_failure(consequence);
-            return false;
-        }
-        let Some(manager) = self.manager.as_mut() else {
-            return false;
-        };
+        exit_if!(let Some(consequence) = self.failure.as_deref() =>
+            self.record_failure(consequence); return false);
+        let_or!(Some(manager) = self.manager.as_mut() => return false);
         match manager.get_results_blocking() {
             Ok(results) if !results.is_empty() && results.len() == self.labels.len() => {
                 for result in &results {
-                    if !result.timestamp_valid {
+                    apply_if!(!result.timestamp_valid =>
                         crate::core::degradation::record_degradation(
                             "timing_unavailable",
                             &result.name,
                             "timestamp query returned an unwritten or non-monotonic interval",
-                        );
-                    }
+                        ));
                     crate::core::certificate::record_pass(
                         &result.name,
                         result.certificate_gpu_ms(),

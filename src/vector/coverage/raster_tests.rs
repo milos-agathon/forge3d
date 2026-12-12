@@ -102,32 +102,29 @@ fn gpu_bin_and_raster_match_cpu_analytic_oracle() {
         .unwrap();
     let readback = crate::core::resource_tracker::tracked_create_buffer(
         &context.device,
-        &wgpu::BufferDescriptor {
-            label: Some("vf.Vector.Coverage.TestReadback"),
-            size: raster.coverage_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        },
+        &crate::core::gpu_types::unmapped_buffer_descriptor(
+            "vf.Vector.Coverage.TestReadback",
+            raster.coverage_bytes,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        ),
     )
     .unwrap();
     let error_readback = crate::core::resource_tracker::tracked_create_buffer(
         &context.device,
-        &wgpu::BufferDescriptor {
-            label: Some("vf.Vector.Coverage.TestErrorReadback"),
-            size: 16,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        },
+        &crate::core::gpu_types::unmapped_buffer_descriptor(
+            "vf.Vector.Coverage.TestErrorReadback",
+            16,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        ),
     )
     .unwrap();
     let resolved_readback = crate::core::resource_tracker::tracked_create_buffer(
         &context.device,
-        &wgpu::BufferDescriptor {
-            label: Some("vf.Vector.Coverage.TestResolvedReadback"),
-            size: resolved.output_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        },
+        &crate::core::gpu_types::unmapped_buffer_descriptor(
+            "vf.Vector.Coverage.TestResolvedReadback",
+            resolved.output_bytes,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        ),
     )
     .unwrap();
     let mut encoder = context

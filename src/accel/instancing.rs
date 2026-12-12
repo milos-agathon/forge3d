@@ -52,9 +52,8 @@ impl TLAS {
         blas_index: u32,
         material_id: u32,
     ) -> Result<usize, String> {
-        if self.instances.len() >= self.max_instances {
-            return Err("Maximum instances exceeded".to_string());
-        }
+        reject_if!(self.instances.len() >= self.max_instances =>
+            "Maximum instances exceeded".to_string());
 
         let inv_transform = transform.inverse();
 

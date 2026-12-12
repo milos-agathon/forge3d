@@ -2,8 +2,7 @@ use crate::viewer::camera_controller::{prospective_anchor, validate_world_point,
 use crate::viewer::event_loop::{
     set_pending_bundle_load, set_pending_bundle_save, update_ipc_transform_stats,
 };
-use crate::viewer::viewer_enums::ViewerCmd;
-use crate::viewer::Viewer;
+use crate::viewer::{viewer_enums::ViewerCmd, Viewer};
 
 pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
     match cmd {
@@ -11,17 +10,15 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             azimuth_deg,
             elevation_deg,
         } => {
-            if ![*azimuth_deg, *elevation_deg]
-                .into_iter()
-                .all(f32::is_finite)
-            {
-                viewer.reject_command(
+            exit_if!(
+                ![*azimuth_deg, *elevation_deg]
+                    .into_iter()
+                    .all(f32::is_finite) => viewer.reject_command(
                     "sun_direction_rejected: non-finite manual sun unchanged_state=true",
                 );
-                return true;
-            }
+                return true,
+            );
             viewer.apply_manual_sun(*azimuth_deg, *elevation_deg, None);
-            true
         }
         ViewerCmd::SetObservation {
             year,
@@ -49,8 +46,7 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             match result {
                 Ok(observation) => viewer.apply_sky_observation(&observation),
                 Err(error) => viewer.reject_command(format!("observation_rejected: {error}")),
-            }
-            true
+            };
         }
         ViewerCmd::SetIbl { path, intensity } => {
             match viewer.load_ibl(path) {
@@ -61,17 +57,13 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                     println!("Loaded IBL: {} with intensity {:.2}", path, intensity);
                 }
                 Err(e) => eprintln!("IBL load failed: {}", e),
-            }
-            true
+            };
         }
         ViewerCmd::SetZScale(value) => {
             #[cfg(feature = "extension-module")]
             {
                 if let Some(ref mut _scene) = viewer.terrain_scene {
-                    println!(
-                        "Terrain z-scale set to {:.2} (terrain scene attached)",
-                        value
-                    );
+                    println!("Terrain z-scale set to {value:.2} (terrain scene attached)");
                 } else {
                     eprintln!("SetZScale error: z-scale only applies to terrain scenes");
                 }
@@ -80,14 +72,17 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             {
                 let _ = value;
                 eprintln!("SetZScale error: terrain support not compiled in");
-            }
-            true
+            };
         }
-        ViewerCmd::SnapshotGeoTiff { path, width, height, overwrite } => {
+        ViewerCmd::SnapshotGeoTiff {
+            path,
+            width,
+            height,
+            overwrite,
+        } => {
             if let Err(error) = viewer.snapshot_terrain_geotiff(path, *width, *height, *overwrite) {
                 viewer.reject_command(format!("{error:#}"));
-            }
-            true
+            };
         }
         ViewerCmd::SnapshotWithSize {
             path,
@@ -99,25 +94,21 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 viewer.view_config.snapshot_height = Some(*h);
             }
             viewer.snapshot_request = Some(path.clone());
-            true
         }
         ViewerCmd::SaveBundle { path, name } => {
             let bundle_name = name.as_deref().unwrap_or("scene");
             println!("SaveBundle requested: {} (name: {})", path, bundle_name);
             viewer.pending_bundle_save = Some((path.clone(), name.clone()));
             set_pending_bundle_save(path.clone(), name.clone());
-            true
         }
         ViewerCmd::LoadBundle { path } => {
             println!("LoadBundle requested: {}", path);
             viewer.pending_bundle_load = Some(path.clone());
             set_pending_bundle_load(path.clone());
-            true
         }
         ViewerCmd::SetFov(fov) => {
             viewer.view_config.fov_deg = fov.clamp(1.0, 179.0);
             println!("FOV set to {:.1}°", viewer.view_config.fov_deg);
-            true
         }
         ViewerCmd::SetCamLookAt { eye, target, up } => {
             let eye = glam::DVec3::from(*eye);
@@ -132,14 +123,12 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                     eprintln!("SetCamLookAt rejected: {err}");
                     viewer.reject_command(format!("camera_rejected: {err} unchanged_state=true"));
                 }
-            }
-            true
+            };
         }
         ViewerCmd::SetSize(w, h) => {
             println!("Requested size {}x{} (resize via window manager)", w, h);
-            true
         }
-        ViewerCmd::SetVizDepthMax(_v) => true,
+        ViewerCmd::SetVizDepthMax(_v) => return true,
         ViewerCmd::SetTransform {
             translation,
             rotation_quat,
@@ -178,8 +167,8 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 viewer.transform_version,
                 viewer.object_transform_is_identity(),
             );
-            true
         }
-        _ => false,
+        _ => return false,
     }
+    true
 }

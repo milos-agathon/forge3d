@@ -1,127 +1,69 @@
 use super::*;
 
+pub(super) struct FrameBindings<'a> {
+    pub(super) uniforms: &'a Buffer,
+    pub(super) scene: &'a BindGroup,
+    pub(super) accum: &'a BindGroup,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueueStage {
+    Raygen,
+    Intersect,
+    Shade,
+    Shadow,
+    Scatter,
+}
+
 impl WavefrontScheduler {
-    pub(super) fn dispatch_shadow(
+    pub(super) fn dispatch_queue_stage(
         &self,
+        stage: QueueStage,
         encoder: &mut CommandEncoder,
-        uniforms_buffer: &Buffer,
-        scene_bind_group: &BindGroup,
-        accum_bind_group: &BindGroup,
+        bindings: &FrameBindings<'_>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let uniforms_bind_group = self.create_uniforms_bind_group(uniforms_buffer)?;
-        let queue_bind_group = self.queue_buffers.create_shadow_bind_group(&self.device)?;
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("shadow-pass"),
-            timestamp_writes: None,
-        });
-        crate::core::shader_registry::record_shader_use("pt-shadow-shader");
-        pass.set_pipeline(&self.pipelines.shadow);
-        pass.set_bind_group(0, &uniforms_bind_group, &[]);
-        pass.set_bind_group(1, scene_bind_group, &[]);
-        pass.set_bind_group(2, &queue_bind_group, &[]);
-        pass.set_bind_group(3, accum_bind_group, &[]);
-        let active_capacity = self.queue_buffers.capacity;
-        let workgroups = (active_capacity + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-        pass.dispatch_workgroups(workgroups, 1, 1);
-        Ok(())
-    }
-
-    pub(super) fn dispatch_raygen(
-        &self,
-        encoder: &mut CommandEncoder,
-        uniforms_buffer: &Buffer,
-        scene_bind_group: &BindGroup,
-        accum_bind_group: &BindGroup,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let uniforms_bind_group = self.create_uniforms_bind_group(uniforms_buffer)?;
-        let queue_bind_group = self.queue_buffers.create_raygen_bind_group(&self.device)?;
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("raygen-pass"),
-            timestamp_writes: None,
-        });
-        crate::core::shader_registry::record_shader_use("pt-raygen-shader");
-        pass.set_pipeline(&self.pipelines.raygen);
-        pass.set_bind_group(0, &uniforms_bind_group, &[]);
-        pass.set_bind_group(1, scene_bind_group, &[]);
-        pass.set_bind_group(2, &queue_bind_group, &[]);
-        pass.set_bind_group(3, accum_bind_group, &[]);
-        let num_pixels = self.width * self.height;
-        let workgroups = (num_pixels + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-        pass.dispatch_workgroups(workgroups, 1, 1);
-        Ok(())
-    }
-
-    pub(super) fn dispatch_intersect(
-        &self,
-        encoder: &mut CommandEncoder,
-        uniforms_buffer: &Buffer,
-        scene_bind_group: &BindGroup,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let uniforms_bind_group = self.create_uniforms_bind_group(uniforms_buffer)?;
-        let queue_bind_group = self
-            .queue_buffers
-            .create_intersect_bind_group(&self.device)?;
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("intersect-pass"),
-            timestamp_writes: None,
-        });
-        crate::core::shader_registry::record_shader_use("pt-intersect-shader");
-        pass.set_pipeline(&self.pipelines.intersect);
-        pass.set_bind_group(0, &uniforms_bind_group, &[]);
-        pass.set_bind_group(1, scene_bind_group, &[]);
-        pass.set_bind_group(2, &queue_bind_group, &[]);
-        let active_capacity = self.queue_buffers.capacity;
-        let workgroups = (active_capacity + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-        pass.dispatch_workgroups(workgroups, 1, 1);
-        Ok(())
-    }
-
-    pub(super) fn dispatch_shade(
-        &self,
-        encoder: &mut CommandEncoder,
-        uniforms_buffer: &Buffer,
-        scene_bind_group: &BindGroup,
-        accum_bind_group: &BindGroup,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let uniforms_bind_group = self.create_uniforms_bind_group(uniforms_buffer)?;
-        let queue_bind_group = self.queue_buffers.create_shade_bind_group(&self.device)?;
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("shade-pass"),
-            timestamp_writes: None,
-        });
-        crate::core::shader_registry::record_shader_use("pt-shade-shader");
-        pass.set_pipeline(&self.pipelines.shade);
-        pass.set_bind_group(0, &uniforms_bind_group, &[]);
-        pass.set_bind_group(1, scene_bind_group, &[]);
-        pass.set_bind_group(2, &queue_bind_group, &[]);
-        pass.set_bind_group(3, accum_bind_group, &[]);
-        let active_capacity = self.queue_buffers.capacity;
-        let workgroups = (active_capacity + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-        pass.dispatch_workgroups(workgroups, 1, 1);
-        Ok(())
-    }
-
-    pub(super) fn dispatch_scatter(
-        &self,
-        encoder: &mut CommandEncoder,
-        uniforms_buffer: &Buffer,
-        scene_bind_group: &BindGroup,
-        accum_bind_group: &BindGroup,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let uniforms_bind_group = self.create_uniforms_bind_group(uniforms_buffer)?;
-        let queue_bind_group = self.queue_buffers.create_scatter_bind_group(&self.device)?;
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("scatter-pass"),
-            timestamp_writes: None,
-        });
-        crate::core::shader_registry::record_shader_use("pt-scatter-shader");
-        pass.set_pipeline(&self.pipelines.scatter);
-        pass.set_bind_group(0, &uniforms_bind_group, &[]);
-        pass.set_bind_group(1, scene_bind_group, &[]);
-        pass.set_bind_group(2, &queue_bind_group, &[]);
-        pass.set_bind_group(3, accum_bind_group, &[]);
-        let active_capacity = self.queue_buffers.capacity;
-        let workgroups = (active_capacity + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
+        use crate::core::gpu_types::descriptor;
+        let uniforms_bind_group = self.create_uniforms_bind_group(bindings.uniforms)?;
+        let (pass_label, shader_label, pipeline, queue_bind_group) = match stage {
+            QueueStage::Raygen => (
+                "raygen-pass",
+                "pt-raygen-shader",
+                &self.pipelines.raygen,
+                self.queue_buffers.create_raygen_bind_group(&self.device)?,
+            ),
+            QueueStage::Intersect => (
+                "intersect-pass",
+                "pt-intersect-shader",
+                &self.pipelines.intersect,
+                self.queue_buffers.create_intersect_bind_group(&self.device)?,
+            ),
+            QueueStage::Shade => (
+                "shade-pass",
+                "pt-shade-shader",
+                &self.pipelines.shade,
+                self.queue_buffers.create_shade_bind_group(&self.device)?,
+            ),
+            QueueStage::Shadow => (
+                "shadow-pass",
+                "pt-shadow-shader",
+                &self.pipelines.shadow,
+                self.queue_buffers.create_shadow_bind_group(&self.device)?,
+            ),
+            QueueStage::Scatter => (
+                "scatter-pass",
+                "pt-scatter-shader",
+                &self.pipelines.scatter,
+                self.queue_buffers.create_scatter_bind_group(&self.device)?,
+            ),
+        };
+        let mut pass = encoder.begin_compute_pass(&descriptor::compute_pass(pass_label));
+        crate::core::shader_registry::record_shader_use(shader_label);
+        pass.set_pipeline(pipeline);
+        bind_groups!(pass; 0 => &uniforms_bind_group, 1 => bindings.scene, 2 => &queue_bind_group);
+        apply_if!(stage != QueueStage::Intersect => pass.set_bind_group(3, bindings.accum, &[]));
+        let count = select_value!(stage == QueueStage::Raygen =>
+            self.width * self.height; otherwise self.queue_buffers.capacity);
+        let workgroups = (count + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
         pass.dispatch_workgroups(workgroups, 1, 1);
         Ok(())
     }

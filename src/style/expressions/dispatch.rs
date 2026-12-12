@@ -2,21 +2,13 @@ use super::*;
 
 pub fn evaluate_expression(expr: &Value, ctx: &EvalContext) -> Option<Value> {
     match expr {
-        Value::Null => Some(Value::Null),
-        Value::Bool(b) => Some(Value::Bool(*b)),
-        Value::Number(n) => Some(Value::Number(n.clone())),
-        Value::String(s) => Some(Value::String(s.clone())),
         Value::Array(arr) => evaluate_array_expression(arr, ctx),
-        Value::Object(_) => Some(expr.clone()),
+        _ => Some(expr.clone()),
     }
 }
 
 fn evaluate_array_expression(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    if arr.is_empty() {
-        return None;
-    }
-
-    let op = arr[0].as_str()?;
+    let op = arr.first()?.as_str()?;
 
     match op {
         "get" => property::eval_get(arr, ctx),
@@ -30,37 +22,35 @@ fn evaluate_array_expression(arr: &[Value], ctx: &EvalContext) -> Option<Value> 
         "match" => control::eval_match(arr, ctx),
         "case" => control::eval_case(arr, ctx),
         "coalesce" => control::eval_coalesce(arr, ctx),
-        "==" => comparison::eval_eq(arr, ctx),
-        "!=" => comparison::eval_neq(arr, ctx),
-        "<" => comparison::eval_lt(arr, ctx),
-        "<=" => comparison::eval_lte(arr, ctx),
-        ">" => comparison::eval_gt(arr, ctx),
-        ">=" => comparison::eval_gte(arr, ctx),
-        "all" => logic::eval_all(arr, ctx),
-        "any" => logic::eval_any(arr, ctx),
+        "==" | "!=" => comparison::eval_equality(arr, ctx, op == "=="),
+        "<" => comparison::compare_numbers(arr, ctx, |a, b| a < b),
+        "<=" => comparison::compare_numbers(arr, ctx, |a, b| a <= b),
+        ">" => comparison::compare_numbers(arr, ctx, |a, b| a > b),
+        ">=" => comparison::compare_numbers(arr, ctx, |a, b| a >= b),
+        "all" | "any" => logic::eval_logical_group(arr, ctx, op == "any"),
         "!" => logic::eval_not(arr, ctx),
-        "+" => math::eval_add(arr, ctx),
+        "+" => math::reduce_numbers(arr, ctx, 0.0, |a, b| a + b),
         "-" => math::eval_sub(arr, ctx),
-        "*" => math::eval_mul(arr, ctx),
+        "*" => math::reduce_numbers(arr, ctx, 1.0, |a, b| a * b),
         "/" => math::eval_div(arr, ctx),
         "%" => math::eval_mod(arr, ctx),
         "^" => math::eval_pow(arr, ctx),
-        "abs" => math::eval_abs(arr, ctx),
-        "ceil" => math::eval_ceil(arr, ctx),
-        "floor" => math::eval_floor(arr, ctx),
-        "round" => math::eval_round(arr, ctx),
-        "min" => math::eval_min(arr, ctx),
-        "max" => math::eval_max(arr, ctx),
-        "ln" => math::eval_ln(arr, ctx),
-        "log10" => math::eval_log10(arr, ctx),
-        "log2" => math::eval_log2(arr, ctx),
-        "sin" => math::eval_sin(arr, ctx),
-        "cos" => math::eval_cos(arr, ctx),
-        "tan" => math::eval_tan(arr, ctx),
-        "sqrt" => math::eval_sqrt(arr, ctx),
+        "abs" => math::unary_number(arr, ctx, f64::abs),
+        "ceil" => math::unary_number(arr, ctx, f64::ceil),
+        "floor" => math::unary_number(arr, ctx, f64::floor),
+        "round" => math::unary_number(arr, ctx, f64::round),
+        "min" => math::reduce_numbers(arr, ctx, f64::MAX, f64::min),
+        "max" => math::reduce_numbers(arr, ctx, f64::MIN, f64::max),
+        "ln" => math::unary_number(arr, ctx, f64::ln),
+        "log10" => math::unary_number(arr, ctx, f64::log10),
+        "log2" => math::unary_number(arr, ctx, f64::log2),
+        "sin" => math::unary_number(arr, ctx, f64::sin),
+        "cos" => math::unary_number(arr, ctx, f64::cos),
+        "tan" => math::unary_number(arr, ctx, f64::tan),
+        "sqrt" => math::unary_number(arr, ctx, f64::sqrt),
         "concat" => strings::eval_concat(arr, ctx),
-        "downcase" => strings::eval_downcase(arr, ctx),
-        "upcase" => strings::eval_upcase(arr, ctx),
+        "downcase" => strings::eval_string_case(arr, ctx, str::to_lowercase),
+        "upcase" => strings::eval_string_case(arr, ctx, str::to_uppercase),
         "to-number" => strings::eval_to_number(arr, ctx),
         "to-string" => strings::eval_to_string(arr, ctx),
         "to-boolean" => strings::eval_to_boolean(arr, ctx),

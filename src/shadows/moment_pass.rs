@@ -2,17 +2,15 @@
 // Moment generation pass for VSM/EVSM/MSM shadow techniques
 // Converts depth maps into moment statistics via compute shader
 
+use crate::core::gpu_types::{DeviceSetup as _, descriptor::single_mip_array_view, binding};
 use bytemuck::{Pod, Zeroable};
 use wgpu::{
-    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingResource, BindingType, BufferBindingType, BufferDescriptor,
-    BufferUsages, ComputePipeline, ComputePipelineDescriptor, Device, PipelineLayoutDescriptor,
-    Queue, ShaderStages, StorageTextureAccess, Texture, TextureFormat, TextureSampleType,
-    TextureView, TextureViewDimension,
+    BindGroup, BindGroupLayout, ComputePipeline, Device, Queue, ShaderStages, StorageTextureAccess,
+    Texture, TextureFormat, TextureSampleType, TextureView, TextureViewDimension,
 };
 
-use crate::core::error::{RenderError, RenderResult};
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
+use crate::core::error::{RenderError, RenderResult, OrError as _};
+use crate::core::resource_tracker::{tracked_empty_uniform_buffer, TrackedBuffer};
 use crate::lighting::types::ShadowTechnique;
 
 /// Parameters for moment generation
@@ -69,80 +67,32 @@ pub struct MomentGenerationPass {
 impl MomentGenerationPass {
     /// Create a new moment generation pass
     pub fn new(device: &Device) -> RenderResult<Self> {
+        use crate::core::gpu_types::descriptor;
         // Load shader
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "moment_generation_shader",
-            include_str!("../shaders/moment_generation.wgsl"),
+        let shader = device.registered_shader(
+            "moment_generation_shader", include_str!("../shaders/moment_generation.wgsl"),
         );
 
         // Create bind group layout
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("moment_gen_bind_group_layout"),
-            entries: &[
-                // Depth texture input (binding 0)
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Depth,
-                        view_dimension: TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Moment texture output (binding 1)
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::StorageTexture {
-                        access: StorageTextureAccess::WriteOnly,
-                        format: TextureFormat::Rgba16Float,
-                        view_dimension: TextureViewDimension::D2Array,
-                    },
-                    count: None,
-                },
-                // Parameters uniform (binding 2)
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::COMPUTE,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        let bind_group_layout = moment_bind_group_layout(
+            device,
+            "moment_gen_bind_group_layout",
+            TextureSampleType::Depth,
+        );
 
         // Create pipeline layout
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("moment_gen_pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.pipeline_layout("moment_gen_pipeline_layout", &[&bind_group_layout]);
 
         // Create compute pipeline
         let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
             device,
-            &ComputePipelineDescriptor {
-                label: Some("moment_gen_pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: "main",
-            },
+            &descriptor::compute_main("moment_gen_pipeline", Some(&pipeline_layout), &shader),
         );
 
         // Create params buffer
-        let params_buffer = tracked_create_buffer(
+        let params_buffer = tracked_empty_uniform_buffer::<MomentGenParams>(
             device,
-            &BufferDescriptor {
-                label: Some("moment_gen_params"),
-                size: std::mem::size_of::<MomentGenParams>() as u64,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "moment_gen_params",
         )?;
 
         Ok(Self {
@@ -162,24 +112,14 @@ impl MomentGenerationPass {
         moment_view: &TextureView,
     ) {
         self.bound_textures = None;
-        self.bind_group = Some(device.create_bind_group(&BindGroupDescriptor {
-            label: Some("moment_gen_bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(depth_view),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(moment_view),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: self.params_buffer.as_entire_binding(),
-                },
-            ],
-        }));
+        self.bind_group = Some(moment_bind_group(
+            device,
+            &self.bind_group_layout,
+            "moment_gen_bind_group",
+            depth_view,
+            moment_view,
+            &self.params_buffer,
+        ));
     }
 
     /// Validate textures and prepare a bind group for checked execution.
@@ -195,16 +135,9 @@ impl MomentGenerationPass {
         let depth = BoundTextureInfo::from_texture(depth_texture);
         let moments = BoundTextureInfo::from_texture(moment_texture);
         validate_bound_textures(depth, moments)?;
-        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("moment_generation_depth_view"),
-            format: Some(TextureFormat::Depth32Float),
-            dimension: Some(TextureViewDimension::D2Array),
-            aspect: wgpu::TextureAspect::DepthOnly,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(depth_texture.depth_or_array_layers()),
-        });
+        let depth_view = depth_texture.create_view(&crate::core::gpu_types::descriptor::depth_array(
+            "moment_generation_depth_view", depth_texture.depth_or_array_layers(),
+        ));
         let moment_view =
             create_moment_storage_view(moment_texture, moment_texture.depth_or_array_layers());
         self.prepare_bind_group(device, &depth_view, &moment_view);
@@ -217,78 +150,6 @@ impl MomentGenerationPass {
     /// This is the legacy view-based API. Callers that own the textures should
     /// prefer [`Self::prepare_textures_checked`] and [`Self::execute_checked`].
     pub fn execute(
-        &self,
-        queue: &Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        technique: ShadowTechnique,
-        cascade_count: u32,
-        shadow_map_size: u32,
-        evsm_positive_exp: f32,
-        evsm_negative_exp: f32,
-    ) {
-        self.encode(
-            queue,
-            encoder,
-            technique,
-            cascade_count,
-            shadow_map_size,
-            evsm_positive_exp,
-            evsm_negative_exp,
-        );
-    }
-
-    /// Validate the bound texture allocation and execute the compute pass.
-    pub fn execute_checked(
-        &self,
-        queue: &Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        technique: ShadowTechnique,
-        cascade_count: u32,
-        shadow_map_size: u32,
-        evsm_positive_exp: f32,
-        evsm_negative_exp: f32,
-    ) -> RenderResult<()> {
-        super::validate_shadow_dimensions(shadow_map_size, cascade_count)?;
-        if !technique.requires_moments() {
-            return Err(RenderError::render(format!(
-                "{} does not produce moment shadows",
-                technique.name()
-            )));
-        }
-        let (depth, moments) = self
-            .bound_textures
-            .ok_or_else(|| RenderError::render("moment textures must be bound before execution"))?;
-        let requested = (shadow_map_size, shadow_map_size, cascade_count);
-        if (depth.width, depth.height, depth.layers) != requested
-            || (moments.width, moments.height, moments.layers) != requested
-        {
-            return Err(RenderError::render(format!(
-                "moment generation texture mismatch: depth={}x{}x{}, moments={}x{}x{}, requested={}x{}x{}",
-                depth.width,
-                depth.height,
-                depth.layers,
-                moments.width,
-                moments.height,
-                moments.layers,
-                shadow_map_size,
-                shadow_map_size,
-                cascade_count
-            )));
-        }
-        validate_bound_textures(depth, moments)?;
-        self.encode(
-            queue,
-            encoder,
-            technique,
-            cascade_count,
-            shadow_map_size,
-            evsm_positive_exp,
-            evsm_negative_exp,
-        );
-        Ok(())
-    }
-
-    fn encode(
         &self,
         queue: &Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -320,80 +181,166 @@ impl MomentGenerationPass {
             .bind_group
             .as_ref()
             .expect("Bind group must be prepared before execution");
+        dispatch_moments(
+            encoder,
+            "moment_generation_pass",
+            &self.pipeline,
+            bind_group,
+            shadow_map_size,
+            cascade_count,
+        );
+    }
 
-        let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("moment_generation_pass"),
-            timestamp_writes: None,
-        });
-
-        compute_pass.set_pipeline(&self.pipeline);
-        compute_pass.set_bind_group(0, bind_group, &[]);
-
-        // Dispatch compute shader (8x8 workgroup size)
-        let workgroup_size = 8;
-        let dispatch_x = (shadow_map_size + workgroup_size - 1) / workgroup_size;
-        let dispatch_y = (shadow_map_size + workgroup_size - 1) / workgroup_size;
-        let dispatch_z = cascade_count;
-
-        compute_pass.dispatch_workgroups(dispatch_x, dispatch_y, dispatch_z);
+    /// Validate the bound texture allocation and execute the compute pass.
+    pub fn execute_checked(
+        &self,
+        queue: &Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        technique: ShadowTechnique,
+        cascade_count: u32,
+        shadow_map_size: u32,
+        evsm_positive_exp: f32,
+        evsm_negative_exp: f32,
+    ) -> RenderResult<()> {
+        super::validate_shadow_dimensions(shadow_map_size, cascade_count)?;
+        reject_if!(!technique.requires_moments() =>
+            RenderError::render(format!("{} does not produce moment shadows", technique.name())));
+        let (depth, moments) = self.bound_textures
+            .or_render_error("moment textures must be bound before execution")?;
+        let requested = (shadow_map_size, shadow_map_size, cascade_count);
+        reject_if!((depth.width, depth.height, depth.layers) != requested
+            || (moments.width, moments.height, moments.layers) != requested =>
+            RenderError::render(format!(
+                "moment generation texture mismatch: depth={}x{}x{}, moments={}x{}x{}, requested={}x{}x{}",
+                depth.width,
+                depth.height,
+                depth.layers,
+                moments.width,
+                moments.height,
+                moments.layers,
+                shadow_map_size,
+                shadow_map_size,
+                cascade_count
+            )));
+        validate_bound_textures(depth, moments)?;
+        self.execute(
+            queue,
+            encoder,
+            technique,
+            cascade_count,
+            shadow_map_size,
+            evsm_positive_exp,
+            evsm_negative_exp,
+        );
+        Ok(())
     }
 }
 
 fn validate_bound_textures(depth: BoundTextureInfo, moments: BoundTextureInfo) -> RenderResult<()> {
     super::validate_shadow_dimensions(depth.width, depth.layers)?;
-    if depth.sample_count != 1 || moments.sample_count != 1 {
-        return Err(RenderError::render(
+    reject_if! {
+        depth.sample_count != 1 || moments.sample_count != 1 => RenderError::render(
             "moment generation textures must be single-sampled",
-        ));
-    }
-    if depth.dimension != wgpu::TextureDimension::D2
-        || moments.dimension != wgpu::TextureDimension::D2
-    {
-        return Err(RenderError::render(
+        ),
+        depth.dimension != wgpu::TextureDimension::D2
+            || moments.dimension != wgpu::TextureDimension::D2 => RenderError::render(
             "moment generation textures must use the D2 texture dimension",
-        ));
-    }
-    if depth.width != depth.height
-        || moments.width != depth.width
-        || moments.height != depth.height
-        || moments.layers != depth.layers
-    {
-        return Err(RenderError::render(format!(
+        ),
+        depth.width != depth.height
+            || moments.width != depth.width
+            || moments.height != depth.height
+            || moments.layers != depth.layers => RenderError::render(format!(
             "moment generation texture mismatch: depth={}x{}x{}, moments={}x{}x{}",
             depth.width, depth.height, depth.layers, moments.width, moments.height, moments.layers
-        )));
-    }
-    if depth.format != TextureFormat::Depth32Float
-        || !depth.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING)
-    {
-        return Err(RenderError::render(
+        )),
+        depth.format != TextureFormat::Depth32Float
+            || !depth.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) => RenderError::render(
             "moment generation depth texture must be sampleable Depth32Float",
-        ));
+        ),
     }
     let required_moment_usage =
         wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
-    if moments.format != TextureFormat::Rgba16Float
-        || !moments.usage.contains(required_moment_usage)
-    {
-        return Err(RenderError::render(
+    reject_if! {
+        moments.format != TextureFormat::Rgba16Float
+            || !moments.usage.contains(required_moment_usage) => RenderError::render(
             "moment generation output must be sampleable and storage-bindable Rgba16Float",
-        ));
+        ),
     }
     Ok(())
 }
 
+pub(super) fn moment_bind_group_layout(
+    device: &Device,
+    label: &str,
+    input_type: TextureSampleType,
+) -> BindGroupLayout {
+    use crate::core::gpu_types::layout;
+    device.bind_group_layout(label, &[
+        layout::sampled_texture(
+            0,
+            ShaderStages::COMPUTE,
+            TextureViewDimension::D2Array,
+            input_type,
+        ),
+        layout::storage_texture(
+            1,
+            ShaderStages::COMPUTE,
+            TextureFormat::Rgba16Float,
+            TextureViewDimension::D2Array,
+            StorageTextureAccess::WriteOnly,
+        ),
+        layout::compute::uniform(2),
+    ])
+}
+
+pub(super) fn moment_bind_group(
+    device: &Device,
+    layout: &BindGroupLayout,
+    label: &str,
+    input: &TextureView,
+    output: &TextureView,
+    params: &TrackedBuffer,
+) -> BindGroup {
+    device.bind_group(label, layout, &[
+        binding::texture(0, input),
+        binding::texture(1, output),
+        binding::resource(2, params.as_entire_binding()),
+    ])
+}
+
+pub(super) fn dispatch_moments(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    pipeline: &ComputePipeline,
+    group: &BindGroup,
+    size: u32,
+    cascades: u32,
+) {
+    use crate::core::gpu_types::descriptor;
+    let mut pass = encoder.begin_compute_pass(&descriptor::compute_pass(label));
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    // Generation and both blur directions use 8 × 8 workgroups.
+    let workgroup_size = 8;
+    let groups = (size + workgroup_size - 1) / workgroup_size;
+    pass.dispatch_workgroups(groups, groups, cascades);
+}
+
 /// Helper to create a storage texture view for moment generation output
 pub fn create_moment_storage_view(moment_texture: &Texture, cascade_count: u32) -> TextureView {
-    moment_texture.create_view(&wgpu::TextureViewDescriptor {
-        label: Some("moment_storage_view"),
-        format: Some(TextureFormat::Rgba16Float),
-        dimension: Some(TextureViewDimension::D2Array),
-        aspect: wgpu::TextureAspect::All,
-        base_mip_level: 0,
-        mip_level_count: Some(1),
-        base_array_layer: 0,
-        array_layer_count: Some(cascade_count),
-    })
+    moment_array_view(moment_texture, "moment_storage_view", cascade_count)
+}
+
+pub(super) fn moment_array_view(
+    moment_texture: &Texture,
+    label: &str,
+    cascade_count: u32,
+) -> TextureView {
+    moment_texture.create_view(&single_mip_array_view(
+        label,
+        TextureFormat::Rgba16Float,
+        cascade_count,
+    ))
 }
 
 #[cfg(test)]

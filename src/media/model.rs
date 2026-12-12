@@ -1,3 +1,4 @@
+use crate::math::{add, cross, scale};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::f32::consts::TAU;
 
@@ -19,6 +20,13 @@ pub enum MediaError {
     InvalidTransport(String),
 }
 
+impl MediaError {
+    message_constructors! {
+        transport => InvalidTransport,
+        density => InvalidDensity,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Rgb([f32; 3]);
 
@@ -27,11 +35,10 @@ impl Rgb {
     pub const ONE: Self = Self([1.0; 3]);
 
     pub fn new(value: [f32; 3], field: &'static str) -> Result<Self, MediaError> {
-        if value.iter().all(|v| v.is_finite() && *v >= 0.0) {
-            Ok(Self(value))
-        } else {
-            Err(MediaError::InvalidSpectrum { field })
-        }
+        result_if!(
+            value.iter().all(|v| v.is_finite() && *v >= 0.0) => Self(value),
+            MediaError::InvalidSpectrum { field },
+        )
     }
 
     pub fn max_component(self) -> f32 {
@@ -76,11 +83,10 @@ pub struct PhaseSample {
 
 impl Phase {
     pub fn henyey_greenstein(g: f32) -> Result<Self, MediaError> {
-        if g.is_finite() && g > -1.0 && g < 1.0 {
-            Ok(Self::HenyeyGreenstein { g })
-        } else {
-            Err(MediaError::InvalidAnisotropy)
-        }
+        result_if!(
+            g.is_finite() && g > -1.0 && g < 1.0 => Self::HenyeyGreenstein { g },
+            MediaError::InvalidAnisotropy,
+        )
     }
 
     pub fn validate(self) -> Result<(), MediaError> {
@@ -92,20 +98,17 @@ impl Phase {
 
     pub fn evaluate(self, cos_theta: f32) -> Result<f32, MediaError> {
         self.validate()?;
-        if !cos_theta.is_finite() {
-            return Err(MediaError::InvalidTransport(
-                "phase cosine must be finite".into(),
-            ));
-        }
+        reject_if!(
+            !cos_theta.is_finite() => MediaError::InvalidTransport("phase cosine must be finite".into())
+        );
         let cosine = f64::from(cos_theta.clamp(-1.0, 1.0));
         let value = match self {
             Self::Isotropic => 1.0 / (4.0 * std::f64::consts::PI),
             Self::HenyeyGreenstein { g } => {
                 let g = f64::from(g);
-                let denominator = if g >= 0.0 {
-                    (1.0 - g).powi(2) + 2.0 * g * (1.0 - cosine)
-                } else {
-                    (1.0 + g).powi(2) - 2.0 * g * (1.0 + cosine)
+                let denominator = select_value! {
+                    g >= 0.0 => (1.0 - g).powi(2) + 2.0 * g * (1.0 - cosine);
+                    otherwise (1.0 + g).powi(2) - 2.0 * g * (1.0 + cosine),
                 };
                 ((1.0 - g) * (1.0 + g))
                     / (4.0 * std::f64::consts::PI * denominator * denominator.sqrt())
@@ -116,11 +119,8 @@ impl Phase {
 
     pub fn sample(self, incident: [f32; 3], u: [f32; 2]) -> Result<PhaseSample, MediaError> {
         self.validate()?;
-        if !u.iter().all(|v| v.is_finite() && (0.0..1.0).contains(v)) {
-            return Err(MediaError::InvalidTransport(
-                "phase samples must lie in [0, 1)".into(),
-            ));
-        }
+        reject_if!(!u.iter().all(|v| v.is_finite() && (0.0..1.0).contains(v)) =>
+            MediaError::InvalidTransport("phase samples must lie in [0, 1)".into()));
         let w = normalize(incident).ok_or_else(|| {
             MediaError::InvalidTransport("incident direction must be finite and nonzero".into())
         })?;
@@ -140,11 +140,8 @@ impl Phase {
         };
         let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
         let phi = TAU * u[1];
-        let helper = if w[2].abs() < 0.999 {
-            [0.0, 0.0, 1.0]
-        } else {
-            [1.0, 0.0, 0.0]
-        };
+        let helper = select_value!(w[2].abs() < 0.999 =>
+            [0.0, 0.0, 1.0]; otherwise [1.0, 0.0, 0.0]);
         let tangent = normalize(cross(helper, w)).ok_or_else(|| {
             MediaError::InvalidTransport("phase frame must have a finite, nonzero tangent".into())
         })?;
@@ -187,12 +184,7 @@ impl<'de> Deserialize<'de> for Medium {
         D: Deserializer<'de>,
     {
         let wire = MediumWire::deserialize(deserializer)?;
-        let medium = Self {
-            sigma_a: wire.sigma_a,
-            sigma_s: wire.sigma_s,
-            phase: wire.phase,
-            density: wire.density,
-        };
+        let medium = record_fields!(Self; (from wire; sigma_a, sigma_s, phase, density));
         medium.validate().map_err(serde::de::Error::custom)?;
         Ok(medium)
     }
@@ -222,41 +214,23 @@ impl Medium {
         self.phase.validate()?;
         self.density.validate()?;
         let maximum_density = self.density.maximum_physical_density()?;
-        if self
-            .sigma_t()
-            .0
-            .into_iter()
-            .any(|sigma| !(sigma * maximum_density).is_finite())
-        {
-            return Err(MediaError::InvalidSpectrum {
-                field: "density * sigma_t",
-            });
-        }
+        reject_if!(self.sigma_t().0.into_iter().any(|sigma| !(sigma * maximum_density).is_finite()) =>
+            MediaError::InvalidSpectrum { field: "density * sigma_t" });
         Ok(())
     }
 
     pub fn sigma_t(&self) -> Rgb {
-        Rgb([
-            self.sigma_a.0[0] + self.sigma_s.0[0],
-            self.sigma_a.0[1] + self.sigma_s.0[1],
-            self.sigma_a.0[2] + self.sigma_s.0[2],
-        ])
+        Rgb([0, 1, 2].map(|i| self.sigma_a.0[i] + self.sigma_s.0[i]))
     }
 
-    pub fn sigma_a(&self) -> Rgb {
-        self.sigma_a
-    }
+    field_getters! {
+        pub fn sigma_a(&self) -> Rgb = sigma_a;
 
-    pub fn sigma_s(&self) -> Rgb {
-        self.sigma_s
-    }
+        pub fn sigma_s(&self) -> Rgb = sigma_s;
 
-    pub fn phase(&self) -> Phase {
-        self.phase
-    }
+        pub fn phase(&self) -> Phase = phase;
 
-    pub fn density(&self) -> &DensityField {
-        &self.density
+        pub fn density(&self) -> &DensityField = &density;
     }
 
     /// Complete deterministic identity used by caches and temporal history.
@@ -274,11 +248,8 @@ impl Medium {
     }
 
     pub fn homogeneous_transmittance(&self, distance: f32) -> Result<Rgb, MediaError> {
-        if !distance.is_finite() || distance < 0.0 {
-            return Err(MediaError::InvalidTransport(
-                "distance must be finite and non-negative".into(),
-            ));
-        }
+        reject_if!(!distance.is_finite() || distance < 0.0 =>
+            MediaError::InvalidTransport("distance must be finite and non-negative".into()));
         let density = match &self.density {
             DensityField::Homogeneous(field) => field.mapping.to_physical(field.authored_density),
             _ => {
@@ -303,11 +274,8 @@ impl Medium {
         cos_theta: f32,
         incident_radiance: [f32; 3],
     ) -> Result<Rgb, MediaError> {
-        if !distance.is_finite() || distance < 0.0 || !cos_theta.is_finite() {
-            return Err(MediaError::InvalidTransport(
-                "slab distance and scattering cosine must be finite".into(),
-            ));
-        }
+        reject_if!(!distance.is_finite() || distance < 0.0 || !cos_theta.is_finite() =>
+            MediaError::InvalidTransport("slab distance and scattering cosine must be finite".into()));
         let incident = Rgb::new(incident_radiance, "incident radiance")?;
         let density = match &self.density {
             DensityField::Homogeneous(field) => field.mapping.to_physical(field.authored_density),
@@ -336,25 +304,7 @@ impl Medium {
 
 pub(crate) fn normalize(v: [f32; 3]) -> Option<[f32; 3]> {
     let length2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-    if !length2.is_finite() || length2 <= 0.0 {
-        return None;
-    }
+    return_if!(!length2.is_finite() || length2 <= 0.0 => None);
     let inv = length2.sqrt().recip();
     Some([v[0] * inv, v[1] * inv, v[2] * inv])
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn scale(v: [f32; 3], s: f32) -> [f32; 3] {
-    [v[0] * s, v[1] * s, v[2] * s]
 }

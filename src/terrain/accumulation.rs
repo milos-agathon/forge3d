@@ -5,12 +5,9 @@
 //!
 //! RELEVANT FILES: src/terrain/renderer.rs, src/terrain/camera.rs
 
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
-use wgpu::{
-    CommandEncoder, Device, Extent3d, Texture, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureUsages, TextureView, TextureViewDescriptor,
-};
+use crate::core::gpu_types::DeviceSetup as _;
+use crate::core::{error::RenderResult, resource_tracker::TrackedTexture};
+use wgpu::{CommandEncoder, Device, Texture, TextureFormat, TextureView, TextureViewDescriptor};
 
 const SPLITMIX64_GAMMA: u64 = 0x9E3779B97F4A7C15;
 
@@ -29,13 +26,15 @@ pub fn frame_seed(base_seed: u64, frame_index: u64) -> u64 {
     splitmix64_finalize(base.wrapping_add(frame_index.wrapping_mul(SPLITMIX64_GAMMA)))
 }
 
-/// Accumulation AA configuration
-#[derive(Debug, Clone, Copy)]
-pub struct AccumulationConfig {
-    /// Number of samples to accumulate (1 = no AA, 16/64/256 typical)
-    pub samples: u32,
-    /// Optional seed for deterministic jitter (None = use default sequence)
-    pub seed: Option<u64>,
+settings_with_defaults! {
+    /// Accumulation AA configuration
+    #[derive(Debug, Clone, Copy)]
+    pub struct AccumulationConfig {
+        /// Number of samples to accumulate (1 = no AA, 16/64/256 typical)
+        pub samples: u32 = 1,
+        /// Optional seed for deterministic jitter (None = use default sequence)
+        pub seed: Option<u64> = None,
+    }
 }
 
 impl AccumulationConfig {
@@ -43,15 +42,6 @@ impl AccumulationConfig {
         Self {
             samples,
             seed: Some(frame_seed(base_seed, frame_index)),
-        }
-    }
-}
-
-impl Default for AccumulationConfig {
-    fn default() -> Self {
-        Self {
-            samples: 1,
-            seed: None,
         }
     }
 }
@@ -78,27 +68,9 @@ impl AccumulationBuffer {
         width: u32,
         height: u32,
     ) -> RenderResult<(TrackedTexture, TextureView)> {
-        let texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some(label),
-                size: Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                // Use Rgba32Float for maximum precision during accumulation
-                format: TextureFormat::Rgba32Float,
-                usage: TextureUsages::RENDER_ATTACHMENT
-                    | TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::COPY_SRC
-                    | TextureUsages::COPY_DST
-                    | TextureUsages::STORAGE_BINDING,
-                view_formats: &[],
-            },
+        // Use Rgba32Float for maximum precision during accumulation
+        let texture = device.tracked_storage_target_transfer(
+            label, [width, height], TextureFormat::Rgba32Float,
         )?;
 
         let view = texture.create_view(&TextureViewDescriptor {
@@ -128,8 +100,7 @@ impl AccumulationBuffer {
 
     /// Reset accumulation for a new render
     pub fn reset(&mut self) {
-        self.current_index = 0;
-        self.sample_count = 0;
+        assign_fields!(self; value 0 => current_index, sample_count);
     }
 
     /// Check if buffer needs resize
@@ -139,17 +110,14 @@ impl AccumulationBuffer {
 
     /// Resize the accumulation buffer
     pub fn resize(&mut self, device: &Device, width: u32, height: u32) -> RenderResult<()> {
-        if !self.needs_resize(width, height) {
-            return Ok(());
-        }
+        return_if!(!self.needs_resize(width, height) => Ok(()));
         *self = Self::new(device, width, height)?;
         Ok(())
     }
 
     /// Clear the accumulation buffer
     pub fn clear(&mut self, _encoder: &mut CommandEncoder) {
-        self.current_index = 0;
-        self.sample_count = 0;
+        assign_fields!(self; value 0 => current_index, sample_count);
     }
 
     /// Increment sample count after accumulation
@@ -218,9 +186,7 @@ impl JitterSequence {
     /// φ₂ = 1.32471795724... (plastic constant)
     /// α₁ = 1/φ₂, α₂ = 1/φ₂²
     fn generate_r2_sequence(count: u32, seed: Option<u64>) -> Vec<(f32, f32)> {
-        if count <= 1 {
-            return vec![(0.0, 0.0)];
-        }
+        return_if!(count <= 1 => vec![(0.0, 0.0)]);
 
         // R2 sequence constants (generalized golden ratio for 2D)
         // φ₂ ≈ 1.32471795724474602596 (plastic constant)
@@ -276,14 +242,12 @@ impl JitterSequence {
         self.offsets[index % self.offsets.len()]
     }
 
-    /// Get total number of samples in sequence
-    pub fn len(&self) -> usize {
-        self.offsets.len()
-    }
+    delegate_methods! {
+        /// Get total number of samples in sequence
+        pub fn len(&self) -> usize => offsets.len;
 
-    /// Check if sequence is empty
-    pub fn is_empty(&self) -> bool {
-        self.offsets.is_empty()
+        /// Check if sequence is empty
+        pub fn is_empty(&self) -> bool => offsets.is_empty;
     }
 }
 
@@ -365,13 +329,8 @@ mod tests {
     #[test]
     fn test_accumulation_buffer_ping_pong_swaps() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        else {
-            return;
-        };
-        let Ok((device, _)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+        let Some((_adapter, device, _)) =
+            crate::core::gpu::default_test_device(&instance, None, None)
         else {
             return;
         };

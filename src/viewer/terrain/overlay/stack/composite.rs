@@ -1,10 +1,12 @@
+use crate::core::gpu_types::{QueueUpload as _, texture_usage};
 use super::OverlayStack;
 use crate::core::color_composite::LinearPremultiplied;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::resource_tracker::{tracked_texture_2d, TrackedTexture};
 use crate::viewer::terrain::overlay::sampling::{
     blend_pixel, sample_bilinear, sample_bilinear_premultiplied,
 };
 use crate::viewer::terrain::overlay::{OverlayData, OverlayLayerGpu};
+use wgpu::{Queue, Sampler, Texture, TextureView};
 
 impl OverlayStack {
     /// Build or rebuild the composite texture from all visible layers.
@@ -13,9 +15,7 @@ impl OverlayStack {
     /// For the initial implementation, we use a simple CPU compositing approach.
     /// A GPU compute pass could be added later for better performance.
     pub fn build_composite(&mut self, target_width: u32, target_height: u32) -> anyhow::Result<()> {
-        if !self.dirty && self.composite_dimensions == (target_width, target_height) {
-            return Ok(());
-        }
+        return_if!(!self.dirty && self.composite_dimensions == (target_width, target_height) => Ok(()));
 
         let visible_layers = visible_layers(&self.layers);
         let visible_layer_count = visible_layers.len();
@@ -43,10 +43,7 @@ impl OverlayStack {
             target_width,
             target_height,
         );
-        println!(
-            "[overlay] Composite non-zero alpha pixels: {} / {}",
-            nonzero, pixel_count
-        );
+        println!("[overlay] Composite non-zero alpha pixels: {nonzero} / {pixel_count}");
 
         self.dirty = false;
 
@@ -58,9 +55,7 @@ impl OverlayStack {
     }
 
     /// Ensure a fallback 1x1 transparent texture exists for when no overlays are present
-    pub fn ensure_fallback_texture(
-        &mut self,
-    ) -> anyhow::Result<(&wgpu::TextureView, &wgpu::Sampler)> {
+    pub fn ensure_fallback_texture(&mut self) -> anyhow::Result<(&TextureView, &Sampler)> {
         if self.composite_texture.is_none() {
             let (texture, view) = create_texture_and_view(
                 &self.device,
@@ -103,19 +98,15 @@ impl OverlayStack {
     }
 
     fn texture_format(&self) -> wgpu::TextureFormat {
-        if self.linear_light {
-            wgpu::TextureFormat::Rgba16Float
-        } else {
-            wgpu::TextureFormat::Rgba8UnormSrgb
-        }
+        select_value!(self.linear_light =>
+            wgpu::TextureFormat::Rgba16Float; otherwise wgpu::TextureFormat::Rgba8UnormSrgb)
     }
 }
 
 fn visible_layers(layers: &[OverlayLayerGpu]) -> Vec<&OverlayLayerGpu> {
-    let mut visible_layers: Vec<_> = layers
-        .iter()
-        .filter(|layer| layer.config.visible && layer.config.opacity > 0.001)
-        .collect();
+    let mut visible_layers: Vec<_> = crate::util::filter_collect(layers.iter(), |layer| {
+        layer.config.visible && layer.config.opacity > 0.001
+    });
     visible_layers.sort_by_key(|layer| layer.config.z_order);
     visible_layers
 }
@@ -129,45 +120,36 @@ fn composite_layers_legacy(
     let mut composite_rgba = vec![0u8; pixel_count * 4];
 
     for layer in visible_layers {
-        let Some((layer_rgba, layer_w, layer_h)) = layer_pixels(layer) else {
-            continue;
-        };
+        let_or!(Some((layer_rgba, layer_w, layer_h)) = layer_pixels(layer) => continue);
 
         let extent = layer.config.extent.unwrap_or([0.0, 0.0, 1.0, 1.0]);
-        let opacity = layer.config.opacity;
-        let blend_mode = layer.config.blend_mode;
+        bind_fields!(layer.config; opacity, blend_mode);
 
-        for y in 0..target_height {
-            for x in 0..target_width {
-                // Sample at pixel centers so a terrain-sized categorical overlay
-                // round-trips without half-texel interpolation drift.
-                let u = (x as f32 + 0.5) / target_width as f32;
-                let v = (y as f32 + 0.5) / target_height as f32;
-                if u < extent[0] || u > extent[2] || v < extent[1] || v > extent[3] {
-                    continue;
-                }
+        for (y, x) in crate::util::grid_indices(0..target_height, 0..target_width) {
+            // Sample at pixel centers so a terrain-sized categorical overlay
+            // round-trips without half-texel interpolation drift.
+            let u = (x as f32 + 0.5) / target_width as f32;
+            let v = (y as f32 + 0.5) / target_height as f32;
+            continue_if!(u < extent[0] || u > extent[2] || v < extent[1] || v > extent[3]);
 
-                let layer_u = (u - extent[0]) / (extent[2] - extent[0]);
-                let layer_v = (v - extent[1]) / (extent[3] - extent[1]);
-                let src = sample_bilinear(layer_rgba, layer_w, layer_h, layer_u, layer_v, opacity);
-                if src[3] < 0.001 {
-                    continue;
-                }
+            let layer_u = (u - extent[0]) / (extent[2] - extent[0]);
+            let layer_v = (v - extent[1]) / (extent[3] - extent[1]);
+            let src = sample_bilinear(layer_rgba, layer_w, layer_h, layer_u, layer_v, opacity);
+            continue_if!(src[3] < 0.001);
 
-                let dst_idx = ((y * target_width + x) * 4) as usize;
-                let dst = [
-                    composite_rgba[dst_idx] as f32 / 255.0,
-                    composite_rgba[dst_idx + 1] as f32 / 255.0,
-                    composite_rgba[dst_idx + 2] as f32 / 255.0,
-                    composite_rgba[dst_idx + 3] as f32 / 255.0,
-                ];
-                let out = blend_pixel(blend_mode, dst, src);
+            let dst_idx = ((y * target_width + x) * 4) as usize;
+            let dst = [
+                composite_rgba[dst_idx] as f32 / 255.0,
+                composite_rgba[dst_idx + 1] as f32 / 255.0,
+                composite_rgba[dst_idx + 2] as f32 / 255.0,
+                composite_rgba[dst_idx + 3] as f32 / 255.0,
+            ];
+            let out = blend_pixel(blend_mode, dst, src);
 
-                composite_rgba[dst_idx] = (out[0].clamp(0.0, 1.0) * 255.0) as u8;
-                composite_rgba[dst_idx + 1] = (out[1].clamp(0.0, 1.0) * 255.0) as u8;
-                composite_rgba[dst_idx + 2] = (out[2].clamp(0.0, 1.0) * 255.0) as u8;
-                composite_rgba[dst_idx + 3] = (out[3].clamp(0.0, 1.0) * 255.0) as u8;
-            }
+            composite_rgba[dst_idx] = (out[0].clamp(0.0, 1.0) * 255.0) as u8;
+            composite_rgba[dst_idx + 1] = (out[1].clamp(0.0, 1.0) * 255.0) as u8;
+            composite_rgba[dst_idx + 2] = (out[2].clamp(0.0, 1.0) * 255.0) as u8;
+            composite_rgba[dst_idx + 3] = (out[3].clamp(0.0, 1.0) * 255.0) as u8;
         }
     }
 
@@ -175,32 +157,26 @@ fn composite_layers_legacy(
 }
 
 fn composite_layers_linear(layers: &[&OverlayLayerGpu], width: u32, height: u32) -> Vec<[u16; 4]> {
-    let layers: Vec<_> = layers
-        .iter()
-        .filter_map(|layer| {
-            let (rgba, w, h) = layer_pixels(layer)?;
-            let extent = layer.config.extent.unwrap_or([0.0, 0.0, 1.0, 1.0]);
-            Some((rgba, w, h, extent, layer.config.opacity))
-        })
-        .collect();
+    let layers: Vec<_> = crate::util::filter_map_collect(layers.iter(), |layer| {
+        let (rgba, w, h) = layer_pixels(layer)?;
+        let extent = layer.config.extent.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        Some((rgba, w, h, extent, layer.config.opacity))
+    });
     let mut composite = Vec::with_capacity(width as usize * height as usize);
-    for y in 0..height {
-        for x in 0..width {
-            let u = (x as f32 + 0.5) / width as f32;
-            let v = (y as f32 + 0.5) / height as f32;
-            let mut destination = LinearPremultiplied::default();
-            for &(rgba, w, h, [left, top, right, bottom], opacity) in &layers {
-                if u < left || u > right || v < top || v > bottom || left >= right || top >= bottom
-                {
-                    continue;
-                }
-                let layer_u = (u - left) / (right - left);
-                let layer_v = (v - top) / (bottom - top);
-                let source = sample_bilinear_premultiplied(rgba, w, h, layer_u, layer_v, opacity);
-                destination = source.over(destination);
+    for (y, x) in crate::util::grid_indices(0..height, 0..width) {
+        let u = (x as f32 + 0.5) / width as f32;
+        let v = (y as f32 + 0.5) / height as f32;
+        let mut destination = LinearPremultiplied::default();
+        for &(rgba, w, h, [left, top, right, bottom], opacity) in &layers {
+            continue_if! {
+                u < left || u > right || v < top || v > bottom || left >= right || top >= bottom,
             }
-            composite.push(destination.rgba16f_bits());
+            let layer_u = (u - left) / (right - left);
+            let layer_v = (v - top) / (bottom - top);
+            let source = sample_bilinear_premultiplied(rgba, w, h, layer_u, layer_v, opacity);
+            destination = source.over(destination);
         }
+        composite.push(destination.rgba16f_bits());
     }
     composite
 }
@@ -222,51 +198,17 @@ fn create_texture_and_view(
     label: &str,
     format: wgpu::TextureFormat,
 ) -> anyhow::Result<(TrackedTexture, wgpu::TextureView)> {
-    let texture = tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
-    )?;
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let texture = tracked_texture_2d(device, label, width, height, format, texture_usage::SAMPLED_UPLOAD)?;
+    let view = texture.default_view();
     Ok((texture, view))
 }
 
-fn upload_texture(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-) {
-    queue.write_texture(
-        wgpu::ImageCopyTexture {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
+fn upload_texture(queue: &Queue, texture: &Texture, rgba: &[u8], width: u32, height: u32) {
+    queue.write_image_2d(
+        &texture,
         rgba,
-        wgpu::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(width * texture.format().block_copy_size(None).unwrap()),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
+        width * texture.format().block_copy_size(None).unwrap(),
+        width,
+        height,
     );
 }

@@ -1,71 +1,51 @@
 use super::*;
 
 impl SsgiRenderer {
-    pub fn get_output(&self) -> &TextureView {
-        &self.ssgi_filtered_view
-    }
+    field_getters! {
+        pub fn get_output(&self) -> &TextureView = &targets.filtered.view;
 
-    pub fn get_output_view(&self) -> &TextureView {
-        &self.ssgi_filtered_view
-    }
+        pub fn get_output_view(&self) -> &TextureView = &targets.filtered.view;
 
-    pub fn get_upscaled_view(&self) -> &TextureView {
-        &self.ssgi_upscaled_view
+        pub fn get_upscaled_view(&self) -> &TextureView = &targets.upscaled.view;
     }
 
     /// Get display-ready output (upscaled if running half-res)
     pub fn get_output_for_display(&self) -> &TextureView {
-        if self.half_res {
-            &self.ssgi_upscaled_view
-        } else {
-            &self.ssgi_filtered_view
-        }
+        select_value!(self.half_res =>
+            &self.targets.upscaled.view; otherwise &self.targets.filtered.view)
     }
 
     pub fn timings_ms(&self) -> (f32, f32, f32, f32) {
-        (
-            self.last_trace_ms,
-            self.last_shade_ms,
-            self.last_temporal_ms,
-            self.last_upsample_ms,
-        )
+        field_values!(tuple self; last_trace_ms, last_shade_ms, last_temporal_ms, last_upsample_ms)
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
-    pub fn is_half_res(&self) -> bool {
-        self.half_res
-    }
+    field_getters! {
+        pub fn is_half_res(&self) -> bool = half_res;
 
-    pub fn hit_texture(&self) -> &Texture {
-        &self.ssgi_hit
-    }
+        pub fn hit_texture(&self) -> &Texture = &targets.hit.texture;
 
-    pub fn filtered_texture(&self) -> &Texture {
-        &self.ssgi_filtered
-    }
+        pub fn filtered_texture(&self) -> &Texture = &targets.filtered.texture;
 
-    pub fn history_texture(&self) -> &Texture {
-        &self.ssgi_history
+        pub fn history_texture(&self) -> &Texture = &targets.history.texture;
     }
 
     pub fn history_allocation_id(&self) -> u64 {
-        self.ssgi_history.ledger_id()
+        self.targets.history.texture.ledger_id()
     }
 
-    pub fn upscaled_texture(&self) -> &Texture {
-        &self.ssgi_upscaled
-    }
+    field_getters! {
+        pub fn upscaled_texture(&self) -> &Texture = &targets.upscaled.texture;
 
-    pub fn get_composited(&self) -> &TextureView {
-        &self.ssgi_composited_view
+        pub fn get_composited(&self) -> &TextureView = &targets.composited.view;
     }
 
     pub fn set_composite_intensity(&mut self, queue: &Queue, intensity: f32) {
         let params: [f32; 4] = [intensity, 0.0, 0.0, 0.0];
-        queue.write_buffer(&self.composite_uniform, 0, bytemuck::cast_slice(&params));
+        queue.write_buffer(&self.buffers.composite_uniform, 0, bytemuck::cast_slice(&params));
     }
 
     pub fn reset_history(&mut self) {

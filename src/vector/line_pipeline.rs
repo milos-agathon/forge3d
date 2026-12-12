@@ -2,9 +2,8 @@
 // GPU pipeline creation for anti-aliased line rendering
 // RELEVANT FILES: shaders/line_aa.wgsl
 
+use crate::core::{gpu_types::DeviceSetup as _, error::RenderError, resource_tracker::TrackedBuffer};
 use super::line_types::LineInstance;
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Bind group helpers
@@ -12,19 +11,10 @@ use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
 
 /// Create uniform bind group layout
 pub fn create_uniform_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("vf.Vector.Line.BindGroupLayout"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        }],
-    })
+    use crate::core::gpu_types::layout;
+    device.bind_group_layout(
+        "vf.Vector.Line.BindGroupLayout", &[layout::uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+    )
 }
 
 /// Create uniform bind group
@@ -33,14 +23,7 @@ pub fn create_uniform_bind_group(
     layout: &wgpu::BindGroupLayout,
     uniform_buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("vf.Vector.Line.BindGroup"),
-        layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: uniform_buffer.as_entire_binding(),
-        }],
-    })
+    device.bind_buffers("vf.Vector.Line.BindGroup", layout, [(0, uniform_buffer)])
 }
 
 /// Create pipeline layout
@@ -48,53 +31,21 @@ pub fn create_pipeline_layout(
     device: &wgpu::Device,
     bind_group_layout: &wgpu::BindGroupLayout,
 ) -> wgpu::PipelineLayout {
-    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("vf.Vector.Line.PipelineLayout"),
-        bind_group_layouts: &[bind_group_layout],
-        push_constant_ranges: &[],
-    })
+    device.pipeline_layout("vf.Vector.Line.PipelineLayout", &[bind_group_layout])
 }
 
 /// Create pick bind group layout (H5)
 pub fn create_pick_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("vf.Vector.Line.PickBindGroupLayout"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-        ],
-    })
+    use crate::core::gpu_types::layout;
+    device.bind_group_layout("vf.Vector.Line.PickBindGroupLayout", &[
+        layout::uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+        layout::uniform(3, wgpu::ShaderStages::FRAGMENT),
+    ])
 }
 
 /// Create pick uniform buffer (H5)
 pub fn create_pick_uniform_buffer(device: &wgpu::Device) -> Result<TrackedBuffer, RenderError> {
-    tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("vf.Vector.Line.PickUniform"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )
+    device.tracked_uniform_upload("vf.Vector.Line.PickUniform", 16)
 }
 
 /// Create pick bind group (H5)
@@ -104,20 +55,10 @@ pub fn create_pick_bind_group(
     uniform_buffer: &wgpu::Buffer,
     pick_uniform_buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("vf.Vector.Line.PickBindGroup"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: pick_uniform_buffer.as_entire_binding(),
-            },
-        ],
-    })
+    device.bind_buffers(
+        "vf.Vector.Line.PickBindGroup", layout,
+        [(0, uniform_buffer), (3, pick_uniform_buffer)],
+    )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -126,203 +67,107 @@ pub fn create_pick_bind_group(
 
 /// Vertex buffer layout for line instances
 pub fn line_instance_layout() -> wgpu::VertexBufferLayout<'static> {
-    wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<LineInstance>() as u64,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &[
-            // start_pos
-            wgpu::VertexAttribute {
-                offset: 0,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Float32x2,
+    const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+        0 => Float32x2, // start_pos
+        1 => Float32x2, // end_pos
+        2 => Float32, // width
+        3 => Float32x4, // color
+        4 => Float32 // miter_limit (+ padding)
+    ];
+    crate::core::gpu_types::descriptor::instance_layout::<LineInstance>(&ATTRIBUTES)
+}
+
+pub(super) fn create_line_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    pass: StripPass,
+) -> wgpu::RenderPipeline {
+    let label = match pass {
+        StripPass::Color { .. } => "vf.Vector.Line.Pipeline",
+        StripPass::Pick => "vf.Vector.Line.PickPipeline",
+        StripPass::Oit => "vf.Vector.Line.OITPipeline",
+    };
+    pass.create(device, shader, layout, label, line_instance_layout())
+}
+
+/// The color, object-ID and transparency variants of the instanced vector strip.
+pub(super) enum StripPass {
+    Color {
+        target_format: wgpu::TextureFormat,
+        sample_count: u32,
+    },
+    Pick,
+    Oit,
+}
+
+impl StripPass {
+    pub(super) fn create(
+        self,
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        label: &str,
+        instance: wgpu::VertexBufferLayout<'_>,
+    ) -> wgpu::RenderPipeline {
+        use crate::core::gpu_types::descriptor;
+
+        let (entry, targets, count, depth_stencil, sample_count) = match self {
+            Self::Color {
+                target_format,
+                sample_count,
+            } => (
+                "fs_main",
+                [
+                    Some(descriptor::blended_color_target(
+                        target_format,
+                        wgpu::BlendState::ALPHA_BLENDING,
+                    )),
+                    None,
+                ],
+                1,
+                None,
+                sample_count,
+            ),
+            Self::Pick => (
+                "fs_pick",
+                [Some(wgpu::TextureFormat::R32Uint.into()), None],
+                1,
+                None,
+                1,
+            ),
+            Self::Oit => (
+                "fs_oit",
+                super::oit::get_mrt_color_targets(),
+                2,
+                Some(descriptor::depth_test(
+                    wgpu::TextureFormat::Depth32Float, true, wgpu::CompareFunction::Always,
+                )),
+                1,
+            ),
+        };
+        crate::core::shader_registry::create_render_pipeline_scoped(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: descriptor::vertex_stage(shader, "vs_main", &[instance]),
+                fragment: Some(descriptor::fragment_stage(shader, entry, &targets[..count])),
+                primitive: strip_primitive_state(),
+                depth_stencil,
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    ..Default::default()
+                },
+                multiview: None,
             },
-            // end_pos
-            wgpu::VertexAttribute {
-                offset: 8,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-            // width
-            wgpu::VertexAttribute {
-                offset: 16,
-                shader_location: 2,
-                format: wgpu::VertexFormat::Float32,
-            },
-            // color
-            wgpu::VertexAttribute {
-                offset: 20,
-                shader_location: 3,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-            // miter_limit (+ padding)
-            wgpu::VertexAttribute {
-                offset: 36,
-                shader_location: 4,
-                format: wgpu::VertexFormat::Float32,
-            },
-        ],
+        )
     }
 }
 
-/// Create the main render pipeline for anti-aliased lines
-pub fn create_render_pipeline(
-    device: &wgpu::Device,
-    shader: &wgpu::ShaderModule,
-    pipeline_layout: &wgpu::PipelineLayout,
-    target_format: wgpu::TextureFormat,
-    sample_count: u32,
-) -> wgpu::RenderPipeline {
-    crate::core::shader_registry::create_render_pipeline_scoped(
-        device,
-        &wgpu::RenderPipelineDescriptor {
-            label: Some("vf.Vector.Line.Pipeline"),
-            layout: Some(pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: "vs_main",
-                buffers: &[line_instance_layout()],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: "fs_main",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState {
-                count: sample_count,
-                ..wgpu::MultisampleState::default()
-            },
-            multiview: None,
-        },
-    )
-}
-
-/// Create the picking pipeline for object selection (H5)
-pub fn create_pick_pipeline(
-    device: &wgpu::Device,
-    shader: &wgpu::ShaderModule,
-    pipeline_layout: &wgpu::PipelineLayout,
-) -> wgpu::RenderPipeline {
-    crate::core::shader_registry::create_render_pipeline_scoped(
-        device,
-        &wgpu::RenderPipelineDescriptor {
-            label: Some("vf.Vector.Line.PickPipeline"),
-            layout: Some(pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: "vs_main",
-                buffers: &[line_instance_layout()],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: "fs_pick",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::R32Uint,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-        },
-    )
-}
-
-/// Create the OIT pipeline with MRT (H4) for transparency
-pub fn create_oit_pipeline(
-    device: &wgpu::Device,
-    shader: &wgpu::ShaderModule,
-    pipeline_layout: &wgpu::PipelineLayout,
-) -> wgpu::RenderPipeline {
-    crate::core::shader_registry::create_render_pipeline_scoped(
-        device,
-        &wgpu::RenderPipelineDescriptor {
-            label: Some("vf.Vector.Line.OITPipeline"),
-            layout: Some(pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: "vs_main",
-                buffers: &[line_instance_layout()],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: "fs_oit",
-                targets: &[
-                    Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                    Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::R16Float,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::Zero,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::Zero,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                ],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Always,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-        },
-    )
+pub(super) fn strip_primitive_state() -> wgpu::PrimitiveState {
+    wgpu::PrimitiveState {
+        topology: wgpu::PrimitiveTopology::TriangleStrip,
+        ..Default::default()
+    }
 }

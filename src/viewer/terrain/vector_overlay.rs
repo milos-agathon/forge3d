@@ -17,54 +17,35 @@ pub(crate) fn build_layer_bvh(
     use crate::accel::cpu_bvh::{build_bvh_cpu, BuildOptions, MeshCPU};
     use crate::accel::types::{Aabb, BvhNode, Triangle};
 
-    if primitive != OverlayPrimitive::Triangles || indices.is_empty() {
-        return None;
-    }
-    let positions = vertices
-        .iter()
-        .map(|vertex| vertex.position)
-        .collect::<Vec<_>>();
-    let triangles = indices
-        .chunks_exact(3)
-        .map(|chunk| [chunk[0], chunk[1], chunk[2]])
-        .collect::<Vec<_>>();
+    return_if!(primitive != OverlayPrimitive::Triangles || indices.is_empty() => None);
+    let positions = crate::util::map_vec(vertices.iter(), |vertex| vertex.position);
+    let triangles =
+        crate::util::map_vec(indices.chunks_exact(3), |chunk| [chunk[0], chunk[1], chunk[2]]);
     let mesh = MeshCPU::new(positions.clone(), triangles.clone());
     let bvh = build_bvh_cpu(&mesh, &BuildOptions::default()).ok()?;
     let mut layer = crate::picking::LayerBvhData::new(layer_id, name.to_string());
-    layer.cpu_nodes = bvh
-        .nodes
-        .iter()
-        .map(|node| BvhNode {
-            aabb: Aabb::new(node.aabb_min, node.aabb_max),
-            kind: u32::from(node.is_leaf()),
-            left_idx: node.left,
-            right_idx: node.right,
-            parent_idx: 0,
-        })
-        .collect();
-    layer.cpu_triangles = bvh
-        .tri_indices
-        .iter()
-        .map(|&tri_idx| {
-            let tri = triangles.get(tri_idx as usize).copied().unwrap_or([0; 3]);
-            Triangle::new(
-                positions.get(tri[0] as usize).copied().unwrap_or([0.0; 3]),
-                positions.get(tri[1] as usize).copied().unwrap_or([0.0; 3]),
-                positions.get(tri[2] as usize).copied().unwrap_or([0.0; 3]),
-            )
-        })
-        .collect();
-    layer.cpu_feature_ids = bvh
-        .tri_indices
-        .iter()
-        .map(|&tri_idx| {
-            triangles
-                .get(tri_idx as usize)
-                .and_then(|tri| vertices.get(tri[0] as usize))
-                .map(|vertex| vertex.feature_id)
-                .unwrap_or(layer_id)
-        })
-        .collect();
+    layer.cpu_nodes = crate::util::map_collect(bvh.nodes.iter(), |node| BvhNode {
+        aabb: Aabb::new(node.aabb_min, node.aabb_max),
+        kind: u32::from(node.is_leaf()),
+        left_idx: node.left,
+        right_idx: node.right,
+        parent_idx: 0,
+    });
+    layer.cpu_triangles = crate::util::map_collect(bvh.tri_indices.iter(), |&tri_idx| {
+        let tri = triangles.get(tri_idx as usize).copied().unwrap_or([0; 3]);
+        Triangle::new(
+            positions.get(tri[0] as usize).copied().unwrap_or([0.0; 3]),
+            positions.get(tri[1] as usize).copied().unwrap_or([0.0; 3]),
+            positions.get(tri[2] as usize).copied().unwrap_or([0.0; 3]),
+        )
+    });
+    layer.cpu_feature_ids = crate::util::map_collect(bvh.tri_indices.iter(), |&tri_idx| {
+        triangles
+            .get(tri_idx as usize)
+            .and_then(|tri| vertices.get(tri[0] as usize))
+            .map(|vertex| vertex.feature_id)
+            .unwrap_or(layer_id)
+    });
     Some(layer)
 }
 
@@ -184,41 +165,23 @@ impl VectorVertex {
     }
 }
 
-/// Vector overlay layer configuration
-#[derive(Clone, Debug)]
-pub struct VectorOverlayLayer {
-    pub name: String,
-    pub source_vertices: Vec<VectorSourceVertex>,
-    pub vertices: Vec<VectorVertex>,
-    pub indices: Vec<u32>,
-    pub primitive: OverlayPrimitive,
-    pub drape: bool,       // If true, drape onto terrain
-    pub drape_offset: f32, // Height above terrain when draped
-    pub opacity: f32,      // 0.0 - 1.0
-    pub depth_bias: f32,   // Z-fighting prevention (0.01 - 1.0)
-    pub line_width: f32,   // For Lines/LineStrip (1.0 - 10.0)
-    pub point_size: f32,   // For Points (1.0 - 20.0)
-    pub visible: bool,
-    pub z_order: i32,
-}
-
-impl Default for VectorOverlayLayer {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            source_vertices: Vec::new(),
-            vertices: Vec::new(),
-            indices: Vec::new(),
-            primitive: OverlayPrimitive::Triangles,
-            drape: false,
-            drape_offset: 0.5,
-            opacity: 1.0,
-            depth_bias: 0.1,
-            line_width: 2.0,
-            point_size: 5.0,
-            visible: true,
-            z_order: 0,
-        }
+settings_with_defaults! {
+    /// Vector overlay layer configuration
+    #[derive(Clone, Debug)]
+    pub struct VectorOverlayLayer {
+        pub name: String = String::new(),
+        pub source_vertices: Vec<VectorSourceVertex> = Vec::new(),
+        pub vertices: Vec<VectorVertex> = Vec::new(),
+        pub indices: Vec<u32> = Vec::new(),
+        pub primitive: OverlayPrimitive = OverlayPrimitive::Triangles,
+        pub drape: bool = false,       // If true, drape onto terrain
+        pub drape_offset: f32 = 0.5, // Height above terrain when draped
+        pub opacity: f32 = 1.0,      // 0.0 - 1.0
+        pub depth_bias: f32 = 0.1,   // Z-fighting prevention (0.01 - 1.0)
+        pub line_width: f32 = 2.0,   // For Lines/LineStrip (1.0 - 10.0)
+        pub point_size: f32 = 5.0,   // For Points (1.0 - 20.0)
+        pub visible: bool = true,
+        pub z_order: i32 = 0,
     }
 }
 
@@ -277,9 +240,7 @@ mod pipelines;
 
 fn sample_heightmap_bilinear(heightmap: &[f32], dims: (u32, u32), u: f32, v: f32, registered: bool) -> f32 {
     let (w, h) = dims;
-    if w == 0 || h == 0 || heightmap.is_empty() {
-        return 0.0;
-    }
+    return_if!(w == 0 || h == 0 || heightmap.is_empty() => 0.0);
 
     // Clamp to valid range
     let u = u.clamp(0.0, 1.0);

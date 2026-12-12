@@ -23,11 +23,7 @@ const EPS: f64 = 1e-9;
 /// Normalize a longitude into (-180, 180].
 fn wrap_lon(x: f64) -> f64 {
     let r = (x + 180.0).rem_euclid(360.0) - 180.0;
-    if r == -180.0 {
-        180.0
-    } else {
-        r
-    }
+    select_value!(r == -180.0 => 180.0; otherwise r)
 }
 
 fn wrap(c: Coord) -> Coord {
@@ -53,9 +49,7 @@ fn line_crosses(pts: &[Coord]) -> bool {
 /// Split an open polyline into 1+ pieces at each antimeridian crossing. Each
 /// crossing edge is cut at ±180 with the latitude linearly interpolated.
 fn split_line(pts: &[Coord]) -> Vec<Vec<Coord>> {
-    if pts.len() < 2 {
-        return vec![wrap_all(pts)];
-    }
+    return_if!(pts.len() < 2 => vec![wrap_all(pts)]);
     let mut segments: Vec<Vec<Coord>> = Vec::new();
     let mut cur: Vec<Coord> = vec![wrap(pts[0])];
     for i in 1..pts.len() {
@@ -64,11 +58,8 @@ fn split_line(pts: &[Coord]) -> Vec<Vec<Coord>> {
         let dlon = b.x - a.x;
         if dlon.abs() > 180.0 {
             // Unwrap b next to a and find where the edge hits ±180.
-            let (b_un_x, bound) = if dlon > 180.0 {
-                (b.x - 360.0, -180.0)
-            } else {
-                (b.x + 360.0, 180.0)
-            };
+            let (b_un_x, bound) = select_value!(dlon > 180.0 =>
+                (b.x - 360.0, -180.0); otherwise (b.x + 360.0, 180.0));
             let t = (bound - a.x) / (b_un_x - a.x);
             let lat = a.y + t * (b.y - a.y);
             cur.push(Coord { x: bound, y: lat });
@@ -85,18 +76,14 @@ fn split_line(pts: &[Coord]) -> Vec<Vec<Coord>> {
     // t = 0 or 1, leaving a zero-length piece. Drop such degenerate pieces so
     // the touching line comes back whole.
     segments.retain(|seg| seg.len() >= 2 && seg.windows(2).any(|w| w[0] != w[1]));
-    if segments.is_empty() {
-        return vec![wrap_all(pts)];
-    }
+    return_if!(segments.is_empty() => vec![wrap_all(pts)]);
     segments
 }
 
 /// Unwrap a ring onto a continuous longitude sheet anchored at its first vertex.
 fn unwrap_ring(ring: &[Coord]) -> Vec<Coord> {
     let mut out: Vec<Coord> = Vec::with_capacity(ring.len());
-    if ring.is_empty() {
-        return out;
-    }
+    return_if!(ring.is_empty() => out);
     let mut prev = wrap_lon(ring[0].x);
     out.push(Coord {
         x: prev,
@@ -122,15 +109,9 @@ fn unwrap_ring(ring: &[Coord]) -> Vec<Coord> {
 /// (keep x ≤ bound if `keep_less`, else x ≥ bound). Returns a closed ring, or
 /// None if the clipped result is degenerate (< 3 distinct vertices).
 fn clip_ring(ring: &[Coord], bound: f64, keep_less: bool) -> Option<Vec<Coord>> {
-    if ring.len() < 4 {
-        return None;
-    }
+    return_if!(ring.len() < 4 => None);
     let inside = |x: f64| {
-        if keep_less {
-            x <= bound + EPS
-        } else {
-            x >= bound - EPS
-        }
+        select_value!(keep_less => x <= bound + EPS; otherwise x >= bound - EPS)
     };
     let intersect = |a: Coord, b: Coord| {
         let t = (bound - a.x) / (b.x - a.x);
@@ -144,24 +125,16 @@ fn clip_ring(ring: &[Coord], bound: f64, keep_less: bool) -> Option<Vec<Coord>> 
         let (a, b) = (w[0], w[1]);
         let (a_in, b_in) = (inside(a.x), inside(b.x));
         if b_in {
-            if !a_in {
-                out.push(intersect(a, b));
-            }
+            apply_if!(!a_in => out.push(intersect(a, b)));
             out.push(b);
         } else if a_in {
             out.push(intersect(a, b));
         }
     }
-    if out.len() < 3 {
-        return None;
-    }
-    if out.first() != out.last() {
-        out.push(out[0]);
-    }
+    return_if!(out.len() < 3 => None);
+    apply_if!(out.first() != out.last() => out.push(out[0]));
     // Reject a sliver whose vertices are all on the clip line.
-    if out.iter().all(|c| (c.x - bound).abs() < EPS) {
-        return None;
-    }
+    return_if!(out.iter().all(|c| (c.x - bound).abs() < EPS) => None);
     Some(out)
 }
 
@@ -171,17 +144,13 @@ fn clip_ring(ring: &[Coord], bound: f64, keep_less: bool) -> Option<Vec<Coord>> 
 /// one, so neither renders as the world-spanning complement. A naive per-vertex
 /// wrap would collapse -180 to +180 and re-introduce the wrap-around edge.
 fn normalize_piece(ring: Vec<Coord>) -> Vec<Coord> {
-    if ring.is_empty() {
-        return ring;
-    }
+    return_if!(ring.is_empty() => ring);
     let mean = ring.iter().map(|c| c.x).sum::<f64>() / ring.len() as f64;
     let shift = -360.0 * ((mean + 180.0) / 360.0).floor();
-    ring.into_iter()
-        .map(|c| Coord {
-            x: c.x + shift,
-            y: c.y,
-        })
-        .collect()
+    crate::util::map_collect(ring.into_iter(), |c| Coord {
+        x: c.x + shift,
+        y: c.y,
+    })
 }
 
 /// Coherent single-polygon fallback for a ring that wrapped edges flagged as
@@ -192,10 +161,7 @@ fn normalize_piece(ring: Vec<Coord>) -> Vec<Coord> {
 /// touches the antimeridian but does not cross it.
 fn coherent_polygon(rings: &[Vec<Coord>]) -> Geometry {
     Geometry::Polygon(
-        rings
-            .iter()
-            .map(|ring| normalize_piece(unwrap_ring(ring)))
-            .collect(),
+        crate::util::map_collect(rings.iter(), |ring| normalize_piece(unwrap_ring(ring))),
     )
 }
 
@@ -213,9 +179,8 @@ fn signed_area(ring: &[Coord]) -> f64 {
 /// fall on. Longitudes are wrapped into (-180, 180] on output.
 fn split_polygon(rings: &[Vec<Coord>]) -> Geometry {
     let wrapped = || -> Vec<Vec<Coord>> { rings.iter().map(|r| wrap_all(r)).collect() };
-    if rings.is_empty() || !rings.iter().any(|r| line_crosses(r)) {
-        return Geometry::Polygon(wrapped());
-    }
+    return_if!(rings.is_empty() || !rings.iter().any(|r| line_crosses(r)) =>
+        Geometry::Polygon(wrapped()));
     let outer = unwrap_ring(&rings[0]);
     let minx = outer.iter().map(|c| c.x).fold(f64::INFINITY, f64::min);
     let maxx = outer.iter().map(|c| c.x).fold(f64::NEG_INFINITY, f64::max);
@@ -246,12 +211,9 @@ fn split_polygon(rings: &[Vec<Coord>]) -> Geometry {
     // Assign each hole to the side(s) it clips into, preserving hole winding.
     for hole in &rings[1..] {
         let hole_un = unwrap_ring(hole);
-        if let Some(hw) = clip_ring(&hole_un, m, true) {
-            sides[0].0.push(normalize_piece(hw));
-        }
-        if let Some(he) = clip_ring(&hole_un, m, false) {
-            sides[1].0.push(normalize_piece(he));
-        }
+        apply_if!(let Some(hw) = clip_ring(&hole_un, m, true) => sides[0].0.push(normalize_piece(hw)));
+        apply_if!(let Some(he) = clip_ring(&hole_un, m, false) =>
+            sides[1].0.push(normalize_piece(he)));
     }
     Geometry::MultiPolygon(sides.into_iter().map(|(rings, _)| rings).collect())
 }
@@ -267,10 +229,9 @@ pub(super) fn split_at_antimeridian(geometry: &Geometry) -> Geometry {
         Geometry::MultiPoint(ps) => Geometry::MultiPoint(wrap_all(ps)),
         Geometry::LineString(pts) => {
             let mut segs = split_line(pts);
-            if segs.len() == 1 {
-                Geometry::LineString(segs.pop().unwrap())
-            } else {
-                Geometry::MultiLineString(segs)
+            select_value! {
+                segs.len() == 1 => Geometry::LineString(segs.pop().unwrap());
+                otherwise Geometry::MultiLineString(segs),
             }
         }
         Geometry::MultiLineString(lines) => {

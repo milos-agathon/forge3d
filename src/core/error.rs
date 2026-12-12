@@ -47,9 +47,7 @@ pyo3::create_exception!(
 impl RenderError {
     /// Convert RenderError to PyErr with categorized prefixes
     pub fn to_py_err(self) -> PyErr {
-        if let Some(code) = self.device_code() {
-            return Self::coded_py_err(code, &self);
-        }
+        apply_if!(let Some(code) = self.device_code() => return Self::coded_py_err(code, &self));
         // Typed exception mappings for the memory-budget and degraded-capability
         // paths so Python callers can catch them precisely.
         #[cfg(feature = "extension-module")]
@@ -84,9 +82,7 @@ impl RenderError {
     }
 
     pub(crate) fn device_code(&self) -> Option<&str> {
-        let Self::Device(message) = self else {
-            return None;
-        };
+        let_or!(Self::Device(message) = self => return None);
         let (code, _) = message.split_once(": ")?;
         matches!(
             code,
@@ -138,3 +134,89 @@ impl From<RenderError> for PyErr {
 
 /// Result type alias for renderer operations
 pub type RenderResult<T> = Result<T, RenderError>;
+
+/// Convert a missing value or an explicitly discarded error to the same diagnostic.
+/// Only failed operations allocate strings or construct Python exceptions.
+pub(crate) trait OrError<T>: Sized {
+    fn or_error<E>(self, failure: impl FnOnce() -> E) -> Result<T, E>;
+
+    fn or_message<E>(self, make: impl FnOnce(String) -> E, message: &str) -> Result<T, E> {
+        self.or_error(|| make(message.to_owned()))
+    }
+
+    fn or_render_error(self, message: &str) -> RenderResult<T> {
+        self.or_error(|| RenderError::render(message))
+    }
+
+    fn or_budget_error(self, message: &str) -> RenderResult<T> {
+        self.or_error(|| RenderError::budget(message))
+    }
+
+    fn or_failure(self, message: &'static str) -> anyhow::Result<T> {
+        self.or_error(|| anyhow::anyhow!(message))
+    }
+
+    fn or_string_error(self, message: &str) -> Result<T, String> {
+        self.or_error(|| message.to_owned())
+    }
+
+    fn or_runtime_error(self, message: &'static str) -> PyResult<T> {
+        self.or_error(|| PyRuntimeError::new_err(message))
+    }
+
+    #[cfg(feature = "extension-module")]
+    fn or_value_error(self, message: &'static str) -> PyResult<T> {
+        self.or_error(|| pyo3::exceptions::PyValueError::new_err(message))
+    }
+}
+
+impl<T> OrError<T> for Option<T> {
+    fn or_error<E>(self, failure: impl FnOnce() -> E) -> Result<T, E> {
+        self.ok_or_else(failure)
+    }
+}
+
+impl<T, F> OrError<T> for Result<T, F> {
+    fn or_error<E>(self, failure: impl FnOnce() -> E) -> Result<T, E> {
+        self.map_err(|_| failure())
+    }
+}
+
+/// Preserve the underlying error text when crossing an API boundary.
+pub(crate) fn error_string(error: impl ToString) -> String {
+    error.to_string()
+}
+
+pub(crate) fn string_context<E: std::fmt::Display>(
+    context: &'static str,
+) -> impl FnOnce(E) -> String {
+    move |error| format!("{context}: {error}")
+}
+
+pub(crate) fn runtime_error(error: impl ToString) -> PyErr {
+    PyRuntimeError::new_err(error.to_string())
+}
+
+#[cfg(feature = "extension-module")]
+pub(crate) fn value_error(error: impl ToString) -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(error.to_string())
+}
+
+/// Include the entire error chain at the Python boundary.
+#[cfg(feature = "extension-module")]
+pub(crate) fn detailed_error(error: impl std::fmt::Display) -> PyErr {
+    PyRuntimeError::new_err(format!("{error:#}"))
+}
+
+#[cfg(feature = "extension-module")]
+pub(crate) fn detailed_context<E: std::fmt::Display>(
+    context: &'static str,
+) -> impl FnOnce(E) -> PyErr {
+    move |error| PyRuntimeError::new_err(format!("{context}: {error:#}"))
+}
+
+pub(crate) fn runtime_context<E: std::fmt::Display>(
+    context: &'static str,
+) -> impl FnOnce(E) -> PyErr {
+    move |error| PyRuntimeError::new_err(format!("{context}: {error}"))
+}

@@ -3,45 +3,29 @@
 //! Provides GPU pipeline for rendering meshes with tangent-space normal mapping
 //! support using the TBN vertex attributes from the mesh module.
 
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
-};
+use crate::core::{gpu_types::{QueueUpload as _, DeviceSetup as _, binding}, error::RenderResult};
+use crate::core::resource_tracker::{tracked_empty_uniform_buffer, TrackedBuffer, TrackedTexture};
 use crate::mesh::TbnVertex;
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use wgpu::{
-    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingResource, BindingType, BufferAddress, BufferBinding,
-    BufferDescriptor, BufferUsages, Device, Queue, RenderPass, RenderPipeline,
-    RenderPipelineDescriptor, SamplerBindingType, Texture, TextureFormat, TextureSampleType,
-    TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    BindGroup, BindGroupLayout, BindingResource, BufferAddress, BufferBinding, Device, Queue,
+    RenderPass, RenderPipeline, Texture, TextureFormat,
 };
 
-/// Uniforms for normal mapping pipeline
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct NormalMappingUniforms {
-    pub model_matrix: [[f32; 4]; 4],
-    pub view_matrix: [[f32; 4]; 4],
-    pub projection_matrix: [[f32; 4]; 4],
-    pub normal_matrix: [[f32; 4]; 4], // Expanded to 4x4 for alignment
-    pub light_direction: [f32; 4],    // w component for strength
-    pub normal_strength: f32,
-    pub _padding: [f32; 3],
-}
-
-impl Default for NormalMappingUniforms {
-    fn default() -> Self {
-        Self {
-            model_matrix: Mat4::IDENTITY.to_cols_array_2d(),
-            view_matrix: Mat4::IDENTITY.to_cols_array_2d(),
-            projection_matrix: Mat4::IDENTITY.to_cols_array_2d(),
-            normal_matrix: Mat4::IDENTITY.to_cols_array_2d(),
-            light_direction: [0.0, -1.0, 0.0, 1.0], // Default downward light
-            normal_strength: 1.0,
-            _padding: [0.0; 3],
-        }
+settings_with_defaults! {
+    /// Uniforms for normal mapping pipeline
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+    pub struct NormalMappingUniforms {
+        pub model_matrix: [[f32; 4]; 4] = Mat4::IDENTITY.to_cols_array_2d(),
+        pub view_matrix: [[f32; 4]; 4] = Mat4::IDENTITY.to_cols_array_2d(),
+        pub projection_matrix: [[f32; 4]; 4] = Mat4::IDENTITY.to_cols_array_2d(),
+        pub normal_matrix: [[f32; 4]; 4] = Mat4::IDENTITY.to_cols_array_2d(), // Expanded to 4x4 for alignment
+        // Default downward light
+        pub light_direction: [f32; 4] = [0.0, -1.0, 0.0, 1.0],    // w component for strength
+        pub normal_strength: f32 = 1.0,
+        pub _padding: [f32; 3] = [0.0; 3],
     }
 }
 
@@ -59,149 +43,60 @@ pub struct NormalMappingPipeline {
 impl NormalMappingPipeline {
     /// Create a new normal mapping pipeline
     pub fn new(device: &Device, surface_format: TextureFormat) -> RenderResult<Self> {
+        use crate::core::gpu_types::{descriptor, layout};
         // Create shader module
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "normal_mapping_shader",
-            include_str!("../shaders/normal_mapping_vertex.wgsl"),
+        let shader = device.registered_shader(
+            "normal_mapping_shader", include_str!("../shaders/normal_mapping_vertex.wgsl"),
         );
 
         // Create bind group layouts
-        let uniforms_bind_group_layout =
-            device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-                label: Some("normal_mapping_uniforms_layout"),
-                entries: &[BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
+        let uniforms_bind_group_layout = device.bind_group_layout(
+            "normal_mapping_uniforms_layout",
+            &[layout::uniform(
+                0,
+                wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            )],
+        );
 
-        let texture_bind_group_layout =
-            device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-                label: Some("normal_mapping_texture_layout"),
-                entries: &[
-                    // Normal map texture
-                    BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: BindingType::Texture {
-                            sample_type: TextureSampleType::Float { filterable: true },
-                            view_dimension: TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // Normal map sampler
-                    BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
+        let texture_bind_group_layout = device.bind_group_layout(
+            "normal_mapping_texture_layout",
+            &[
+                // Normal map texture
+                layout::filterable_texture_2d(0, wgpu::ShaderStages::FRAGMENT),
+                // Normal map sampler
+                layout::filtering_sampler(1, wgpu::ShaderStages::FRAGMENT),
+            ],
+        );
 
         // Create pipeline layout
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("normal_mapping_pipeline_layout"),
-            bind_group_layouts: &[&uniforms_bind_group_layout, &texture_bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        // Define vertex buffer layout for TBN vertices
-        let vertex_buffer_layout = VertexBufferLayout {
-            array_stride: std::mem::size_of::<TbnVertex>() as BufferAddress,
-            step_mode: VertexStepMode::Vertex,
-            attributes: &[
-                // Position
-                VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: VertexFormat::Float32x3,
-                },
-                // UV coordinates
-                VertexAttribute {
-                    offset: 12,
-                    shader_location: 1,
-                    format: VertexFormat::Float32x2,
-                },
-                // Normal
-                VertexAttribute {
-                    offset: 20,
-                    shader_location: 2,
-                    format: VertexFormat::Float32x3,
-                },
-                // Tangent
-                VertexAttribute {
-                    offset: 32,
-                    shader_location: 3,
-                    format: VertexFormat::Float32x3,
-                },
-                // Bitangent
-                VertexAttribute {
-                    offset: 44,
-                    shader_location: 4,
-                    format: VertexFormat::Float32x3,
-                },
-            ],
-        };
+        let pipeline_layout = device.pipeline_layout(
+            "normal_mapping_pipeline_layout", &[&uniforms_bind_group_layout, &texture_bind_group_layout],
+        );
 
         // Create render pipeline
         let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
             device,
-            &RenderPipelineDescriptor {
-                label: Some("normal_mapping_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[vertex_buffer_layout],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            },
+            &descriptor::mesh_color_pipeline(
+                "normal_mapping_pipeline",
+                &pipeline_layout,
+                descriptor::vertex_stage(&shader, "vs_main", &[TbnVertex::buffer_layout()]),
+                descriptor::fragment_stage(
+                    &shader,
+                    "fs_main",
+                    &[Some(descriptor::blended_color_target(
+                        surface_format,
+                        wgpu::BlendState::REPLACE,
+                    ))],
+                ),
+                true,
+                wgpu::CompareFunction::Less,
+            ),
         );
 
         // Create uniforms buffer
-        let uniforms_buffer = tracked_create_buffer(
+        let uniforms_buffer = tracked_empty_uniform_buffer::<NormalMappingUniforms>(
             device,
-            &BufferDescriptor {
-                label: Some("normal_mapping_uniforms"),
-                size: std::mem::size_of::<NormalMappingUniforms>() as BufferAddress,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "normal_mapping_uniforms",
         )?;
 
         Ok(Self {
@@ -223,25 +118,14 @@ impl NormalMappingPipeline {
         indices: &[u32],
     ) -> RenderResult<()> {
         // Create vertex buffer
-        let vertex_buffer = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("normal_mapping_vertices"),
-                size: (vertices.len() * std::mem::size_of::<TbnVertex>()) as BufferAddress,
-                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+        let vertex_buffer = device.tracked_vertex_upload(
+            "normal_mapping_vertices",
+            (vertices.len() * std::mem::size_of::<TbnVertex>()) as BufferAddress,
         )?;
 
         // Create index buffer
-        let index_buffer = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("normal_mapping_indices"),
-                size: (indices.len() * std::mem::size_of::<u32>()) as BufferAddress,
-                usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+        let index_buffer = device.tracked_index_upload(
+            "normal_mapping_indices", (indices.len() * std::mem::size_of::<u32>()) as BufferAddress,
         )?;
 
         self.vertex_buffer = Some(vertex_buffer);
@@ -257,18 +141,18 @@ impl NormalMappingPipeline {
 
     /// Create uniforms bind group
     pub fn create_uniforms_bind_group(&self, device: &Device) -> BindGroup {
-        device.create_bind_group(&BindGroupDescriptor {
-            label: Some("normal_mapping_uniforms_bind_group"),
-            layout: &self.uniforms_bind_group_layout,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::Buffer(BufferBinding {
+        device.bind_group(
+            "normal_mapping_uniforms_bind_group",
+            &self.uniforms_bind_group_layout,
+            &[binding::resource(
+                0,
+                BindingResource::Buffer(BufferBinding {
                     buffer: &self.uniforms_buffer,
                     offset: 0,
                     size: None,
                 }),
-            }],
-        })
+            )],
+        )
     }
 
     /// Create texture bind group for normal map
@@ -280,20 +164,11 @@ impl NormalMappingPipeline {
     ) -> BindGroup {
         let texture_view = normal_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        device.create_bind_group(&BindGroupDescriptor {
-            label: Some("normal_mapping_texture_bind_group"),
-            layout: &self.texture_bind_group_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(&texture_view),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Sampler(sampler),
-                },
-            ],
-        })
+        device.bind_group(
+            "normal_mapping_texture_bind_group",
+            &self.texture_bind_group_layout,
+            &binding::texture_sampler(&texture_view, sampler),
+        )
     }
 
     /// Render with the normal mapping pipeline
@@ -306,8 +181,7 @@ impl NormalMappingPipeline {
         if let (Some(vertex_buffer), Some(index_buffer)) = (&self.vertex_buffer, &self.index_buffer)
         {
             render_pass.set_pipeline(&self.pipeline);
-            render_pass.set_bind_group(0, uniforms_bind_group, &[]);
-            render_pass.set_bind_group(1, texture_bind_group, &[]);
+            bind_groups!(render_pass; 0 => uniforms_bind_group, 1 => texture_bind_group);
             render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
             render_pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             render_pass.draw_indexed(0..self.index_count, 0, 0..1);
@@ -335,59 +209,25 @@ pub fn create_checkerboard_normal_texture(
     queue: &Queue,
     size: u32,
 ) -> RenderResult<TrackedTexture> {
-    let texture = tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some("checkerboard_normal_texture"),
-            size: wgpu::Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
+    let texture = device.tracked_sampled_upload(
+        "checkerboard_normal_texture", [size, size], wgpu::TextureFormat::Rgba8Unorm,
     )?;
 
     // Generate checkerboard normal map data
     let mut data = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let checker = ((x / 8) + (y / 8)) % 2;
-            if checker == 0 {
-                // Flat normal (pointing up in tangent space)
-                data.extend_from_slice(&[128u8, 128u8, 255u8, 255u8]); // (0,0,1) in [0,255]
-            } else {
-                // Perturbed normal (slightly tilted)
-                data.extend_from_slice(&[148u8, 148u8, 235u8, 255u8]); // Slightly off-normal
-            }
+    for (y, x) in crate::util::grid_indices(0..size, 0..size) {
+        let checker = ((x / 8) + (y / 8)) % 2;
+        if checker == 0 {
+            // Flat normal (pointing up in tangent space)
+            data.extend_from_slice(&[128u8, 128u8, 255u8, 255u8]); // (0,0,1) in [0,255]
+        } else {
+            // Perturbed normal (slightly tilted)
+            data.extend_from_slice(&[148u8, 148u8, 235u8, 255u8]); // Slightly off-normal
         }
     }
 
     // Upload texture data
-    queue.write_texture(
-        wgpu::ImageCopyTexture {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &data,
-        wgpu::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(size * 4),
-            rows_per_image: Some(size),
-        },
-        wgpu::Extent3d {
-            width: size,
-            height: size,
-            depth_or_array_layers: 1,
-        },
-    );
+    queue.write_image_2d(&texture, &data, size * 4, size, size);
 
     Ok(texture)
 }

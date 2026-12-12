@@ -284,9 +284,11 @@ mod tests {
         }
     }
 
+    type ReaderRelease = Arc<(Mutex<bool>, Condvar)>;
+
     struct BlockedReader {
         entered: Arc<Barrier>,
-        release: Arc<(Mutex<bool>, Condvar)>,
+        release: ReaderRelease,
     }
     impl HeightReader for BlockedReader {
         fn read_result(
@@ -307,15 +309,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cancellation_retains_capacity_until_terminal_acknowledgement() {
+    fn blocked_loader(limit: usize) -> (Arc<Barrier>, ReaderRelease, AsyncTileLoader) {
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         let loader = AsyncTileLoader::new_with_reader(
             TileBounds::new(Vec2::ZERO, Vec2::ONE),
             Vec2::ONE,
             2,
-            1,
+            limit,
             1,
             Arc::new(BlockedReader {
                 entered: entered.clone(),
@@ -323,15 +324,25 @@ mod tests {
             }),
             CoalescePolicy::PreferFine,
         );
+        (entered, release, loader)
+    }
+
+    fn release_reader(release: &ReaderRelease) {
+        let (lock, cv) = release.as_ref();
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    #[test]
+    fn cancellation_retains_capacity_until_terminal_acknowledgement() {
+        let (entered, release, loader) = blocked_loader(1);
         let first = TileId::new(1, 0, 0);
         let second = TileId::new(1, 1, 0);
         assert!(loader.request(first));
         entered.wait();
         assert_eq!(loader.cancel(&[first]), 1);
         assert!(!loader.request(second), "cancel is not acknowledgement");
-        let (lock, cv) = &*release;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
+        release_reader(&release);
         wait_for("terminal acknowledgement", || {
             loader.drain_completed(1);
             (loader.stats().0 == 0).then_some(())
@@ -341,20 +352,7 @@ mod tests {
 
     #[test]
     fn bounded_cancellation_stress_waits_for_every_terminal_acknowledgement() {
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        let loader = AsyncTileLoader::new_with_reader(
-            TileBounds::new(Vec2::ZERO, Vec2::ONE),
-            Vec2::ONE,
-            2,
-            4,
-            1,
-            Arc::new(BlockedReader {
-                entered: entered.clone(),
-                release: release.clone(),
-            }),
-            CoalescePolicy::PreferFine,
-        );
+        let (entered, release, loader) = blocked_loader(4);
         let admitted = [
             TileId::new(3, 0, 0),
             TileId::new(3, 1, 0),
@@ -370,9 +368,7 @@ mod tests {
         let replacement = TileId::new(3, 4, 0);
         assert!(!loader.request(replacement));
 
-        let (lock, cv) = &*release;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
+        release_reader(&release);
         wait_for("terminal acknowledgement", || {
             loader.drain_completed(4);
             (loader.stats().0 == 0).then_some(())

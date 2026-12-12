@@ -1,3 +1,4 @@
+use crate::core::gpu_types::QueueUpload as _;
 use super::*;
 
 #[pymethods]
@@ -8,11 +9,8 @@ impl TerrainSpike {
         let m = morph.clamp(0.0, 1.0);
         self.globals.lod_morph = m;
         if let Some(cf) = coarse_factor {
-            if !cf.is_finite() || cf < 1.0 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "coarse_factor must be finite and >= 1.0",
-                ));
-            }
+            reject_if!(!cf.is_finite() || cf < 1.0 =>
+                pyo3::exceptions::PyValueError::new_err("coarse_factor must be finite and >= 1.0"));
             self.globals.coarse_factor = cf;
         }
 
@@ -20,8 +18,7 @@ impl TerrainSpike {
         let view = glam::Mat4::from_cols_array_2d(&self.last_uniforms.view);
         let proj = glam::Mat4::from_cols_array_2d(&self.last_uniforms.proj);
         let uniforms = self.globals.to_uniforms(view, proj);
-        self.queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+        self.queue.write_value(&self.ubo, &uniforms);
         self.last_uniforms = uniforms;
         Ok(())
     }
@@ -29,18 +26,14 @@ impl TerrainSpike {
     // E2: Set skirt depth (>=0)
     #[pyo3(text_signature = "($self, depth)")]
     pub fn set_skirt_depth(&mut self, depth: f32) -> PyResult<()> {
-        if !depth.is_finite() || depth < 0.0 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "skirt depth must be finite and >= 0",
-            ));
-        }
+        reject_if!(!depth.is_finite() || depth < 0.0 =>
+            pyo3::exceptions::PyValueError::new_err("skirt depth must be finite and >= 0"));
         self.globals.skirt_depth = depth;
         // Rebuild uniforms with same view/proj but updated tail
         let view = glam::Mat4::from_cols_array_2d(&self.last_uniforms.view);
         let proj = glam::Mat4::from_cols_array_2d(&self.last_uniforms.proj);
         let uniforms = self.globals.to_uniforms(view, proj);
-        self.queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+        self.queue.write_value(&self.ubo, &uniforms);
         self.last_uniforms = uniforms;
         Ok(())
     }
@@ -54,8 +47,7 @@ impl TerrainSpike {
         let view = glam::Mat4::from_cols_array_2d(&self.last_uniforms.view);
         let proj = glam::Mat4::from_cols_array_2d(&self.last_uniforms.proj);
         let uniforms = self.globals.to_uniforms(view, proj);
-        self.queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+        self.queue.write_value(&self.ubo, &uniforms);
         self.last_uniforms = uniforms;
         Ok(())
     }
@@ -70,17 +62,11 @@ impl TerrainSpike {
         top: bool,
     ) -> PyResult<()> {
         let mut mask = 0u32;
-        if left {
-            mask |= 0x1;
-        }
-        if right {
-            mask |= 0x2;
-        }
-        if bottom {
-            mask |= 0x4;
-        }
-        if top {
-            mask |= 0x8;
+        apply_if! {
+            left => mask |= 0x1,
+            right => mask |= 0x2,
+            bottom => mask |= 0x4,
+            top => mask |= 0x8,
         }
         self.set_skirt_mask(mask)
     }
@@ -121,8 +107,7 @@ impl TerrainSpike {
         let uniforms = self.globals.to_uniforms(view, proj);
 
         // Write to UBO
-        self.queue
-            .write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+        self.queue.write_value(&self.ubo, &uniforms);
 
         // Store for debugging
         self.last_uniforms = uniforms;
@@ -147,36 +132,6 @@ impl TerrainSpike {
         &self,
         py: pyo3::Python<'py>,
     ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::types::PyDict>> {
-        let tracker = global_tracker();
-        let metrics = tracker.get_metrics();
-
-        let dict = pyo3::types::PyDict::new_bound(py);
-        dict.set_item("buffer_count", metrics.buffer_count)?;
-        dict.set_item("texture_count", metrics.texture_count)?;
-        dict.set_item("buffer_bytes", metrics.buffer_bytes)?;
-        dict.set_item("texture_bytes", metrics.texture_bytes)?;
-        dict.set_item("host_visible_bytes", metrics.host_visible_bytes)?;
-        dict.set_item("total_bytes", metrics.total_bytes)?;
-        dict.set_item("limit_bytes", metrics.limit_bytes)?;
-        dict.set_item("within_budget", metrics.within_budget)?;
-        dict.set_item("utilization_ratio", metrics.utilization_ratio)?;
-        dict.set_item("resident_tiles", metrics.resident_tiles)?;
-        dict.set_item("resident_tile_bytes", metrics.resident_tile_bytes)?;
-        for (slot, family) in ["albedo", "normal", "mask", "height"].iter().enumerate() {
-            dict.set_item(
-                format!("resident_tiles_{family}"),
-                metrics.resident_tiles_by_family[slot],
-            )?;
-            dict.set_item(
-                format!("resident_bytes_{family}"),
-                metrics.resident_tile_bytes_by_family[slot],
-            )?;
-        }
-        dict.set_item("staging_bytes_in_flight", metrics.staging_bytes_in_flight)?;
-        dict.set_item("staging_ring_count", metrics.staging_ring_count)?;
-        dict.set_item("staging_buffer_size", metrics.staging_buffer_size)?;
-        dict.set_item("staging_buffer_stalls", metrics.staging_buffer_stalls)?;
-
-        Ok(dict)
+        global_tracker().get_metrics().into_py_dict(py, false)
     }
 }

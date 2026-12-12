@@ -33,22 +33,13 @@ const XYZ_TO_LINEAR_SRGB: [[f32; 3]; 3] = [
     [0.055_643_4, -0.204_025_9, 1.057_225_2],
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MieParameters {
-    pub extinction_550_m_inv: f32,
-    pub single_scattering_albedo: f32,
-    pub g: f32,
-    pub angstrom_alpha: f32,
-}
-
-impl Default for MieParameters {
-    fn default() -> Self {
-        Self {
-            extinction_550_m_inv: 2.0e-5,
-            single_scattering_albedo: 0.9,
-            g: 0.8,
-            angstrom_alpha: 1.0,
-        }
+settings_with_defaults! {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct MieParameters {
+        pub extinction_550_m_inv: f32 = 2.0e-5,
+        pub single_scattering_albedo: f32 = 0.9,
+        pub g: f32 = 0.8,
+        pub angstrom_alpha: f32 = 1.0,
     }
 }
 
@@ -96,11 +87,7 @@ pub fn mie_phase_cornette_shanks(cos_theta: f32, g: f32) -> f32 {
 fn integrate_xyz(samples: &[f32]) -> [f32; 3] {
     let mut xyz = [0.0; 3];
     for (i, sample) in samples.iter().copied().enumerate() {
-        let weight = if i == 0 || i + 1 == NUM_WAVELENGTHS {
-            0.5
-        } else {
-            1.0
-        };
+        let weight = select_value!(i == 0 || i + 1 == NUM_WAVELENGTHS => 0.5; otherwise 1.0);
         for (component, value) in xyz.iter_mut().enumerate() {
             *value += sample * CIE_1931_XYZ[i][component] * weight;
         }

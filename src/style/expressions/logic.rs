@@ -1,23 +1,16 @@
 use super::*;
 
-pub(super) fn eval_all(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
+pub(super) fn eval_logical_group(
+    arr: &[Value],
+    ctx: &EvalContext,
+    short_circuit_value: bool,
+) -> Option<Value> {
     for expr in &arr[1..] {
-        let val = dispatch::evaluate_expression(expr, ctx)?;
-        if !val.as_bool().unwrap_or(false) {
-            return Some(Value::Bool(false));
-        }
+        let value = dispatch::evaluate_expression(expr, ctx)?;
+        return_if!(value.as_bool().unwrap_or(false) == short_circuit_value =>
+            Some(Value::Bool(short_circuit_value)));
     }
-    Some(Value::Bool(true))
-}
-
-pub(super) fn eval_any(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    for expr in &arr[1..] {
-        let val = dispatch::evaluate_expression(expr, ctx)?;
-        if val.as_bool().unwrap_or(false) {
-            return Some(Value::Bool(true));
-        }
-    }
-    Some(Value::Bool(false))
+    Some(Value::Bool(!short_circuit_value))
 }
 
 pub(super) fn eval_not(arr: &[Value], ctx: &EvalContext) -> Option<Value> {

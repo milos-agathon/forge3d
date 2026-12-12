@@ -11,10 +11,7 @@ use crate::passes::ssr::SsrStats;
 use anyhow::Context;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::{collections::BTreeMap, fs, io::Write, path::{Path, PathBuf}};
 
 pub use constants::{DEFAULT_REPORT_DIR, META_FILE_NAME};
 pub use defaults::ensure_ssr_defaults;
@@ -44,9 +41,8 @@ where
 
     // M5 status logic
     let final_status = evaluate_m5_status(&meta);
-    if let Some(ssr) = meta.get_mut("ssr").and_then(|v| v.as_object_mut()) {
-        ssr.insert("status".to_string(), json!(final_status));
-    }
+    apply_if!(let Some(ssr) = meta.get_mut("ssr").and_then(|v| v.as_object_mut()) =>
+        ssr.insert("status".to_string(), json!(final_status)));
     meta.insert("ssr_status".to_string(), json!(final_status));
     meta.insert("status".to_string(), json!(final_status));
 
@@ -59,18 +55,14 @@ where
 
 fn insert_shader_hashes(meta: &mut BTreeMap<String, Value>) {
     let mut h = BTreeMap::new();
-    h.insert(
-        "ssao/common.wgsl".to_string(),
-        sha256_hex(include_str!("../../shaders/ssao/common.wgsl")),
-    );
-    h.insert(
-        "ssao/ssao.wgsl".to_string(),
-        sha256_hex(include_str!("../../shaders/ssao/ssao.wgsl")),
-    );
-    h.insert(
-        "ssao/gtao.wgsl".to_string(),
-        sha256_hex(include_str!("../../shaders/ssao/gtao.wgsl")),
-    );
+    repeat_calls! { run [method h => insert];
+        (
+            "ssao/common.wgsl".to_string(),
+            sha256_hex(include_str!("../../shaders/ssao/common.wgsl")),
+        ),
+        ("ssao/ssao.wgsl".to_string(), sha256_hex(include_str!("../../shaders/ssao/ssao.wgsl"))),
+        ("ssao/gtao.wgsl".to_string(), sha256_hex(include_str!("../../shaders/ssao/gtao.wgsl"))),
+    };
     h.insert(
         "ssao/composite.wgsl".to_string(),
         sha256_hex(include_str!("../../shaders/ssao/composite.wgsl")),
@@ -206,11 +198,8 @@ fn extract_stats_values(
 
 fn build_stripe_analysis(ssr: Option<&[f32; 9]>, reference: Option<&[f32; 9]>) -> Value {
     if let (Some(ssr), Some(reference)) = (ssr, reference) {
-        let delta: Vec<f32> = ssr
-            .iter()
-            .zip(reference.iter())
-            .map(|(s, r)| s - r)
-            .collect();
+        let delta: Vec<f32> =
+            crate::util::map_collect(ssr.iter().zip(reference.iter()), |(s, r)| s - r);
         let min_contrast_ref = reference.iter().fold(f32::INFINITY, |a, &b| a.min(b));
         let min_contrast_ssr = ssr.iter().fold(f32::INFINITY, |a, &b| a.min(b));
         json!({

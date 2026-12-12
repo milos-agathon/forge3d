@@ -24,61 +24,39 @@ pub fn classify_ssr_status(
         _ => return SSR_STATUS_TRACE_FAIL_NO_STATS,
     };
 
-    if !stats.hit_rate().is_finite() || stats.hit_rate() < SSR_HIT_RATE_MIN {
-        return SSR_STATUS_TRACE_FAIL_LOW_HIT_RATE;
-    }
+    return_if!(!stats.hit_rate().is_finite() || stats.hit_rate() < SSR_HIT_RATE_MIN =>
+        SSR_STATUS_TRACE_FAIL_LOW_HIT_RATE);
 
     // 2. Fallback (miss vs IBL) metrics
-    if !max_delta_e_miss.is_finite() {
-        return SSR_STATUS_TRACE_FAIL_INVALID;
-    }
-    if max_delta_e_miss > SSR_MAX_DELTA_E_MISS {
-        return SSR_FALLBACK_FAIL_DELTA_E;
-    }
+    return_if! {
+        !max_delta_e_miss.is_finite() => SSR_STATUS_TRACE_FAIL_INVALID,
+        max_delta_e_miss > SSR_MAX_DELTA_E_MISS => SSR_FALLBACK_FAIL_DELTA_E,
 
-    if !min_rgb_miss.is_finite() {
-        return SSR_STATUS_TRACE_FAIL_INVALID;
-    }
-    if min_rgb_miss < SSR_MIN_MISS_RGB {
-        return SSR_FALLBACK_FAIL_MIN_RGB;
+        !min_rgb_miss.is_finite() => SSR_STATUS_TRACE_FAIL_INVALID,
+        min_rgb_miss < SSR_MIN_MISS_RGB => SSR_FALLBACK_FAIL_MIN_RGB,
     }
 
     // 3. Edge streaks
-    if edge_streaks_gt1px > SSR_EDGE_STREAKS_MAX {
-        return SSR_STATUS_TRACE_FAIL_EDGE_STREAKS;
-    }
+    return_if!(edge_streaks_gt1px > SSR_EDGE_STREAKS_MAX => SSR_STATUS_TRACE_FAIL_EDGE_STREAKS);
 
     // 4. Stripe contrast checks
-    let contrast = match stripe_contrast {
-        Some(values) => values,
-        None => return SSR_STRIPE_FAIL_CONTRAST,
-    };
+    let contrast = value_or!(stripe_contrast, values => return SSR_STRIPE_FAIL_CONTRAST);
 
-    if contrast.len() != 9 {
-        return SSR_STRIPE_FAIL_CONTRAST;
-    }
+    return_if!(contrast.len() != 9 => SSR_STRIPE_FAIL_CONTRAST);
 
     // Basic sanity: all SSR contrast values must be finite and strictly > 0
     let ssr_valid = contrast.iter().all(|&v| v.is_finite() && v > 0.0);
-    if !ssr_valid {
-        return SSR_STRIPE_FAIL_CONTRAST;
-    }
+    return_if!(!ssr_valid => SSR_STRIPE_FAIL_CONTRAST);
 
     // Optional sanity for the reference array
     if let Some(reference) = stripe_contrast_reference {
-        if reference.len() != 9 {
-            return SSR_STRIPE_FAIL_CONTRAST;
-        }
+        return_if!(reference.len() != 9 => SSR_STRIPE_FAIL_CONTRAST);
         let ref_valid = reference.iter().all(|&v| v.is_finite() && v > 0.0);
-        if !ref_valid {
-            return SSR_STRIPE_FAIL_CONTRAST;
-        }
+        return_if!(!ref_valid => SSR_STRIPE_FAIL_CONTRAST);
     }
 
     // Monotonicity: SSR contrast decreases as roughness increases
-    if !is_monotonic_decreasing(contrast) {
-        return SSR_STRIPE_FAIL_MONOTONIC;
-    }
+    return_if!(!is_monotonic_decreasing(contrast) => SSR_STRIPE_FAIL_MONOTONIC);
 
     SSR_STATUS_QA_OK
 }
@@ -93,9 +71,7 @@ pub fn is_monotonic_decreasing(values: &[f32]) -> bool {
 /// Parse a 9-element stripe contrast array from JSON
 pub fn parse_stripe_array(value: Option<&Value>) -> Option<[f32; 9]> {
     let arr = value?.as_array()?;
-    if arr.len() != 9 {
-        return None;
-    }
+    return_if!(arr.len() != 9 => None);
     let mut out = [0.0f32; 9];
     for (i, v) in arr.iter().enumerate().take(9) {
         out[i] = v.as_f64()? as f32;
@@ -105,10 +81,9 @@ pub fn parse_stripe_array(value: Option<&Value>) -> Option<[f32; 9]> {
 
 /// Evaluate M5 status from stored meta data
 pub fn evaluate_m5_status(meta: &BTreeMap<String, Value>) -> &'static str {
-    let ssr = match meta.get("ssr").and_then(|v| v.as_object()) {
-        Some(obj) => obj,
-        None => return SSR_STATUS_TRACE_FAIL_NO_STATS,
-    };
+    let ssr = value_or!(
+        meta.get("ssr").and_then(|v| v.as_object()), obj => return SSR_STATUS_TRACE_FAIL_NO_STATS,
+    );
 
     let mut stats = SsrStats::default();
     stats.num_rays = ssr.get("num_rays").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -151,9 +126,7 @@ pub fn evaluate_m5_status(meta: &BTreeMap<String, Value>) -> &'static str {
         min_rgb_miss,
         edge_streaks,
     );
-    if ssr_status != SSR_STATUS_QA_OK {
-        return ssr_status;
-    }
+    return_if!(ssr_status != SSR_STATUS_QA_OK => ssr_status);
 
     // Thickness ablation check
     match ssr.get("thickness_ablation").and_then(|v| v.as_object()) {

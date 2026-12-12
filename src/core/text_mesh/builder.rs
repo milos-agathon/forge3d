@@ -1,5 +1,5 @@
 use super::types::VertexPN;
-use crate::labels::font::outline::PathSink;
+use crate::labels::font::outline::{for_each_segment, PathSink};
 use lyon_path::{math, Path};
 use lyon_tessellation::{
     BuffersBuilder, FillOptions, FillTessellator, FillVertex, FillVertexConstructor, VertexBuffers,
@@ -70,12 +70,10 @@ pub fn build_text_mesh(
 
     // Back face (reverse winding)
     let back_offset = vertices.len() as u32;
-    for v in &buffers.vertices {
-        vertices.push(VertexPN {
-            position: [v.position[0], v.position[1], depth],
-            normal: [0.0, 0.0, -1.0],
-        });
-    }
+    push_each!(vertices, for v in &buffers.vertices => VertexPN {
+        position: [v.position[0], v.position[1], depth],
+        normal: [0.0, 0.0, -1.0],
+    });
     let mut back_tris: Vec<u32> = Vec::with_capacity(indices.len());
     for tri in indices.chunks_exact(3) {
         back_tris.push(back_offset + tri[0]);
@@ -85,83 +83,18 @@ pub fn build_text_mesh(
     indices.extend(back_tris);
 
     // Side walls with geometric bevels: iterate flattened path edges
-    let tol = 0.5f32; // px tolerance for flattening
-    let mut _first_in_subpath = None;
-    let mut _prev = None;
-    for e in path.iter() {
-        match e {
-            lyon_path::Event::Begin { at } => {
-                _first_in_subpath = Some(at);
-                _prev = Some(at);
-            }
-            lyon_path::Event::Line { from, to } => {
-                add_side_bevel_strips(
-                    &mut vertices,
-                    &mut indices,
-                    from,
-                    to,
-                    depth,
-                    bevel_width,
-                    bevel_segments.max(1),
-                );
-                _prev = Some(to);
-            }
-            lyon_path::Event::Quadratic { from, ctrl, to } => {
-                let seg = lyon_geom::QuadraticBezierSegment { from, ctrl, to };
-                seg.for_each_flattened(tol, &mut |ls: &lyon_geom::LineSegment<f32>| {
-                    add_side_bevel_strips(
-                        &mut vertices,
-                        &mut indices,
-                        ls.from,
-                        ls.to,
-                        depth,
-                        bevel_width,
-                        bevel_segments.max(1),
-                    );
-                });
-                _prev = Some(to);
-            }
-            lyon_path::Event::Cubic {
-                from,
-                ctrl1,
-                ctrl2,
-                to,
-            } => {
-                let seg = lyon_geom::CubicBezierSegment {
-                    from,
-                    ctrl1,
-                    ctrl2,
-                    to,
-                };
-                seg.for_each_flattened(tol, &mut |ls: &lyon_geom::LineSegment<f32>| {
-                    add_side_bevel_strips(
-                        &mut vertices,
-                        &mut indices,
-                        ls.from,
-                        ls.to,
-                        depth,
-                        bevel_width,
-                        bevel_segments.max(1),
-                    );
-                });
-                _prev = Some(to);
-            }
-            lyon_path::Event::End { last, first, close } => {
-                if close {
-                    add_side_bevel_strips(
-                        &mut vertices,
-                        &mut indices,
-                        last,
-                        first,
-                        depth,
-                        bevel_width,
-                        bevel_segments.max(1),
-                    );
-                }
-                _first_in_subpath = None;
-                _prev = None;
-            }
-        }
+    for event in path.iter() {
+        for_each_segment(event, 0.5, |line| {
+            add_side_bevel_strips(
+                &mut vertices,
+                &mut indices,
+                line.from,
+                line.to,
+                depth,
+                bevel_width,
+                bevel_segments.max(1),
+            );
+        });
     }
 
     Ok((vertices, indices))
@@ -180,9 +113,7 @@ fn add_side_bevel_strips(
     let p1 = glam::Vec2::new(to.x, to.y);
     let edge = p1 - p0;
     let len = edge.length();
-    if len < 1e-6 {
-        return;
-    }
+    return_if!(len < 1e-6);
     let n = glam::Vec2::new(edge.y / len, -edge.x / len); // outward approx
 
     let bw = bevel_width.max(0.0);
@@ -196,9 +127,7 @@ fn add_side_bevel_strips(
         rings.push((z, off));
     }
     // Add middle section (constant offset) if depth allows
-    if depth > 2.0 * bw {
-        rings.push((depth - bw, n * bw));
-    }
+    apply_if!(depth > 2.0 * bw => rings.push((depth - bw, n * bw)));
     // Back bevel rings from z=depth-bw to z=depth
     for k in (0..=segs).rev() {
         let t = k as f32 / (segs as f32);

@@ -1,31 +1,22 @@
-#[cfg(feature = "extension-module")]
 use anyhow::Result;
-#[cfg(feature = "extension-module")]
 use image::{DynamicImage, GenericImageView};
-#[cfg(feature = "extension-module")]
 use log::{info, warn};
-#[cfg(feature = "extension-module")]
 use sha2::{Digest, Sha256};
-#[cfg(feature = "extension-module")]
 use std::sync::{Arc, Mutex, Weak};
-#[cfg(feature = "extension-module")]
 use wgpu::{
-    AddressMode, Extent3d, FilterMode, ImageDataLayout, Origin3d, SamplerDescriptor,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+    AddressMode, Device, FilterMode, Queue, SamplerDescriptor,
+    TextureDescriptor, TextureFormat, TextureUsages, TextureViewDescriptor,
     TextureViewDimension,
 };
 
 use super::gpu_helpers::{
-    compute_mip_level_count, downgrade_tier, estimate_rgba8_mip_chain, pad_rgba_rows,
-    prepare_layer_mips,
+    compute_mip_level_count, downgrade_tier, estimate_rgba8_mip_chain, prepare_layer_mips,
 };
 use super::MaterialSet;
 use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
 
-#[cfg(feature = "extension-module")]
 pub(crate) const MAX_LAYERS: usize = 4;
 
-#[cfg(feature = "extension-module")]
 pub(crate) struct GpuMaterialSet {
     device: Weak<wgpu::Device>,
     prepared: Arc<PreparedMaterialSet>,
@@ -40,16 +31,12 @@ pub(crate) struct GpuMaterialSet {
 
 
 fn material_texture_descriptor<'a>(width: u32, height: u32, layers: u32, mip_level_count: u32) -> TextureDescriptor<'a> {
-    TextureDescriptor {
-        label: Some("terrain.materials.albedo"),
-        size: Extent3d { width, height, depth_or_array_layers: layers.max(1) },
-        mip_level_count,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba8UnormSrgb,
-        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        view_formats: &[],
-    }
+    crate::core::gpu_types::descriptor::mip_chain(
+        Some("terrain.materials.albedo"),
+        crate::core::texture_layout::extent_3d(width, height, layers.max(1)),
+        mip_level_count, TextureFormat::Rgba8UnormSrgb,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+    )
 }
 
 /// Owned CPU mip pixels and the digest of their exact padded upload bytes.
@@ -70,9 +57,7 @@ impl PreparedMaterialSet {
         encode_untextured_linear: bool,
     ) -> Self {
         let mut layer_count = materials.len();
-        if layer_count == 0 {
-            layer_count = 1;
-        }
+        apply_if!(layer_count == 0 => layer_count = 1);
         if layer_count > MAX_LAYERS {
             warn!(
                 "MaterialSet has {} materials; only the first {} will be used for terrain rendering",
@@ -130,20 +115,16 @@ impl PreparedMaterialSet {
         loop {
             let estimated =
                 estimate_rgba8_mip_chain(resolved_width, resolved_height, layer_count_u32);
-            if estimated <= crate::util::memory_budget::MEMORY_BUDGET_CONSERVATIVE
-                || (resolved_width <= 256 && resolved_height <= 256)
-            {
-                final_bytes = estimated;
-                break;
-            }
+            exit_if!(
+                estimated <= crate::util::memory_budget::MEMORY_BUDGET_CONSERVATIVE
+                    || (resolved_width <= 256 && resolved_height <= 256) => final_bytes = estimated;
+                break,
+            );
 
             let prev = (resolved_width, resolved_height);
             resolved_width = (resolved_width / 2).max(256);
             resolved_height = (resolved_height / 2).max(256);
-            if prev == (resolved_width, resolved_height) {
-                final_bytes = estimated;
-                break;
-            }
+            exit_if!(prev == (resolved_width, resolved_height) => final_bytes = estimated; break);
 
             selected_tier = downgrade_tier(selected_tier);
             mip_level_count = compute_mip_level_count(resolved_width, resolved_height);
@@ -204,7 +185,8 @@ impl PreparedMaterialSet {
             for (mip_level, pixels) in mip_chain.iter_mut().enumerate() {
                 let width = mip_width.max(1);
                 let height = mip_height.max(1);
-                let (padded, padded_bpr) = pad_rgba_rows(width, height, pixels);
+                let (padded, padded_bpr) =
+                    crate::core::texture_layout::pad_material_map_rows(width, height, pixels, 4);
                 // Record the exact bytes submitted, after resolution/mip
                 // selection and deterministic row padding, without retaining
                 // a second CPU copy of the texture.
@@ -216,12 +198,8 @@ impl PreparedMaterialSet {
                 identity.update((padded.len() as u64).to_le_bytes());
                 identity.update(&padded);
                 *pixels = padded;
-                if mip_width > 1 {
-                    mip_width /= 2;
-                }
-                if mip_height > 1 {
-                    mip_height /= 2;
-                }
+                apply_if!(mip_width > 1 => mip_width /= 2);
+                apply_if!(mip_height > 1 => mip_height /= 2)
             }
         }
 
@@ -229,7 +207,6 @@ impl PreparedMaterialSet {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl MaterialSet {
     /// Prepare the same owned pixels while the ordinary device initializes.
     pub(crate) fn prepare_material_upload(&self) -> Option<PreparedMaterialSet> {
@@ -243,11 +220,7 @@ impl MaterialSet {
         Self::gpu_for_device(&self.gpu_cache, device, queue, || prepared).map(|_| ())
     }
 
-    pub(crate) fn gpu(
-        &self,
-        device: &Arc<wgpu::Device>,
-        queue: &wgpu::Queue,
-    ) -> Result<Arc<GpuMaterialSet>> {
+    pub(crate) fn gpu(&self, device: &Arc<Device>, queue: &Queue) -> Result<Arc<GpuMaterialSet>> {
         Self::gpu_for_device(&self.gpu_cache, device, queue, || {
             PreparedMaterialSet::new(&self.materials, &self._texture_paths, false)
         })
@@ -273,9 +246,7 @@ impl MaterialSet {
     ) -> Result<Arc<GpuMaterialSet>> {
         let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(gpu) = cache.as_ref() {
-            if gpu.device.ptr_eq(&Arc::downgrade(device)) {
-                return Ok(gpu.clone());
-            }
+            return_if!(gpu.device.ptr_eq(&Arc::downgrade(device)) => Ok(gpu.clone()));
         }
         let prepared = cache.as_ref().map_or_else(
             || Arc::new(prepare()),
@@ -287,17 +258,14 @@ impl MaterialSet {
     }
 }
 
-#[cfg(feature = "extension-module")]
 impl GpuMaterialSet {
     fn new(
         device: &Arc<wgpu::Device>,
         queue: &wgpu::Queue,
         prepared: Arc<PreparedMaterialSet>,
     ) -> Result<Self> {
-        let target_width = prepared.target_width;
-        let target_height = prepared.target_height;
-        let layer_count = prepared.layer_count;
-        let mip_level_count = prepared.mip_level_count;
+        use crate::core::gpu_types::{descriptor, extent_2d};
+        bind_fields!(prepared; target_width, target_height, layer_count, mip_level_count);
         let mut identity = prepared.identity.clone();
         let layer_count_u32 = layer_count as u32;
         let texture_descriptor = material_texture_descriptor(target_width, target_height, layer_count_u32, mip_level_count);
@@ -310,34 +278,16 @@ impl GpuMaterialSet {
                 let height = mip_height.max(1);
                 let padded_bpr = crate::core::gpu::align_copy_bpr(width * 4);
                 queue.write_texture(
-                    wgpu::ImageCopyTexture {
-                        texture: &texture,
-                        mip_level: mip_level as u32,
-                        origin: Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: layer_idx as u32,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
+                    crate::core::gpu_types::descriptor::image_layer(
+                        &texture, mip_level as u32,
+                        layer_idx as u32,
+                    ),
                     pixels,
-                    ImageDataLayout {
-                        offset: 0,
-                        bytes_per_row: Some(padded_bpr),
-                        rows_per_image: Some(height),
-                    },
-                    Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
+                    descriptor::image_data_layout(padded_bpr, height),
+                    extent_2d(width, height),
                 );
-                if mip_width > 1 {
-                    mip_width /= 2;
-                }
-                if mip_height > 1 {
-                    mip_height /= 2;
-                }
+                apply_if!(mip_width > 1 => mip_width /= 2);
+                apply_if!(mip_height > 1 => mip_height /= 2)
             }
         }
 
@@ -345,11 +295,7 @@ impl GpuMaterialSet {
             label: Some("terrain.materials.albedo.view"),
             format: Some(TextureFormat::Rgba8UnormSrgb),
             dimension: Some(TextureViewDimension::D2Array),
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: None,
-            base_array_layer: 0,
-            array_layer_count: None,
+            ..Default::default()
         };
         let view = texture.create_view(&view_descriptor);
         let descriptor_bytes = format!("{view_descriptor:?}").into_bytes();
@@ -364,11 +310,8 @@ impl GpuMaterialSet {
             mag_filter: crate::core::gpu::deterministic_filter_mode(FilterMode::Linear),
             min_filter: crate::core::gpu::deterministic_filter_mode(FilterMode::Linear),
             mipmap_filter: crate::core::gpu::deterministic_filter_mode(FilterMode::Linear),
-            anisotropy_clamp: if crate::core::gpu::deterministic_mode() {
-                1
-            } else {
-                16
-            },
+            anisotropy_clamp: select_value!(crate::core::gpu::deterministic_mode() =>
+                1; otherwise 16),
             ..Default::default()
         };
         let sampler = device.create_sampler(&sampler_descriptor);
@@ -418,9 +361,8 @@ impl GpuMaterialSet {
         for (tier, dim) in tiers {
             let estimated_bytes = memory_budget::estimate_rgba8_texture(dim, dim, layer_count_u32);
             let reserved_for_ibl = 25 * 1024 * 1024;
-            if estimated_bytes + reserved_for_ibl < memory_budget::MEMORY_BUDGET_CONSERVATIVE {
-                return (dim, tier);
-            }
+            return_if!(estimated_bytes + reserved_for_ibl < memory_budget::MEMORY_BUDGET_CONSERVATIVE =>
+                (dim, tier));
         }
 
         warn!(

@@ -52,10 +52,9 @@ impl BoundingVolume {
             Self::Box(b) => DVec3::new(b.data[0], b.data[1], b.data[2]),
             Self::Sphere(s) => DVec3::new(s.sphere[0], s.sphere[1], s.sphere[2]),
             Self::Region(r) => {
-                let span = if r.region[2] < r.region[0] {
-                    r.region[2] - r.region[0] + std::f64::consts::TAU
-                } else {
-                    r.region[2] - r.region[0]
+                let span = select_value! {
+                    r.region[2] < r.region[0] => r.region[2] - r.region[0] + std::f64::consts::TAU;
+                    otherwise r.region[2] - r.region[0],
                 };
                 let lon = (r.region[0] + span / 2.0 + std::f64::consts::PI)
                     .rem_euclid(std::f64::consts::TAU)
@@ -83,10 +82,9 @@ impl BoundingVolume {
                 // east-west arc shrinks with cos(latitude); use the region's
                 // central latitude and the half-diagonal of the box.
                 const R: f64 = 6_378_137.0;
-                let d_lon = if r.region[2] < r.region[0] {
-                    r.region[2] - r.region[0] + std::f64::consts::TAU
-                } else {
-                    r.region[2] - r.region[0]
+                let d_lon = select_value! {
+                    r.region[2] < r.region[0] => r.region[2] - r.region[0] + std::f64::consts::TAU;
+                    otherwise r.region[2] - r.region[0],
                 };
                 let d_lat = (r.region[3] - r.region[1]).abs();
                 let d_h = (r.region[5] - r.region[4]).abs();

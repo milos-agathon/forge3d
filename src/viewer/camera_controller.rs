@@ -23,36 +23,20 @@ pub enum CoordRole {
 }
 
 /// Why a world-coordinate was rejected at the viewer render-frame boundary.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
 pub enum CameraFrameError {
     /// A component was NaN or infinite.
+    #[error("non_finite_world_coordinate: role={role:?}")]
     NonFinite { role: CoordRole },
     /// A component exceeded [`VIEWER_RENDER_FRAME_MAX_COORD`] after subtraction
     /// by the prospective frame anchor.
+    #[error("out_of_render_frame_residual: role={role:?} residual={residual} bound={max}")]
     OutOfRenderFrame {
         role: CoordRole,
         residual: f64,
         max: f64,
     },
 }
-
-impl std::fmt::Display for CameraFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NonFinite { role } => write!(f, "non_finite_world_coordinate: role={role:?}"),
-            Self::OutOfRenderFrame {
-                role,
-                residual,
-                max,
-            } => write!(
-                f,
-                "out_of_render_frame_residual: role={role:?} residual={residual} bound={max}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for CameraFrameError {}
 
 /// Validate one absolute f64 world point against a copied prospective anchor,
 /// allowing an explicit residual bound. Used where a legitimate *relative*
@@ -64,19 +48,10 @@ pub fn validate_world_point_with_bound(
     anchor: &Anchor,
     max: f64,
 ) -> Result<(), CameraFrameError> {
-    for c in [v.x, v.y, v.z] {
-        if !c.is_finite() {
-            return Err(CameraFrameError::NonFinite { role });
-        }
-    }
+    reject_if!(for c in [v.x, v.y, v.z]; !c.is_finite() => CameraFrameError::NonFinite { role });
     let residual = (v - anchor.origin()).abs().max_element();
-    if residual > max {
-        return Err(CameraFrameError::OutOfRenderFrame {
-            role,
-            residual,
-            max,
-        });
-    }
+    reject_if!(residual > max =>
+        CameraFrameError::OutOfRenderFrame { role, residual, max });
     Ok(())
 }
 
@@ -103,21 +78,12 @@ pub fn validate_camera_pose(
     eye: DVec3,
     target: DVec3,
 ) -> Result<Anchor, CameraFrameError> {
-    if !eye.is_finite() {
-        return Err(CameraFrameError::NonFinite {
-            role: CoordRole::Eye,
-        });
-    }
-    if !target.is_finite() {
-        return Err(CameraFrameError::NonFinite {
-            role: CoordRole::Target,
-        });
-    }
-    if !rebase_focus.is_finite() {
-        return Err(CameraFrameError::NonFinite {
-            role: CoordRole::Target,
-        });
-    }
+    reject_if!(!eye.is_finite() =>
+        CameraFrameError::NonFinite { role: CoordRole::Eye });
+    reject_if!(!target.is_finite() =>
+        CameraFrameError::NonFinite { role: CoordRole::Target });
+    reject_if!(!rebase_focus.is_finite() =>
+        CameraFrameError::NonFinite { role: CoordRole::Target });
     let candidate = prospective_anchor(current_anchor, rebase_focus);
     validate_world_point(CoordRole::Eye, eye, &candidate)?;
     validate_world_point(CoordRole::Target, target, &candidate)?;
@@ -245,29 +211,22 @@ impl FpsCamera {
     }
 }
 
-/// Combined camera controller with mode switching
-#[derive(Clone)]
-pub struct CameraController {
-    mode: CameraMode,
-    orbit: OrbitCamera,
-    fps: FpsCamera,
-    mouse_sensitivity: f32,
-    pub last_mouse_pos: Option<(f32, f32)>,
-    pub mouse_pressed: bool,
+crate::core::record_with_constructor! {
+    /// Combined camera controller with mode switching
+    #[derive(Clone)]
+    pub struct CameraController {
+        mode: CameraMode = CameraMode::Orbit,
+        orbit: OrbitCamera = OrbitCamera::new(DVec3::ZERO, 10.0),
+        fps: FpsCamera = FpsCamera::new(DVec3::new(0.0, 5.0, -10.0)),
+        mouse_sensitivity: f32 = 0.005,
+        pub last_mouse_pos: Option<(f32, f32)> = None,
+        pub mouse_pressed: bool = false,
+    }
+
+    pub fn new();
 }
 
 impl CameraController {
-    pub fn new() -> Self {
-        Self {
-            mode: CameraMode::Orbit,
-            orbit: OrbitCamera::new(DVec3::ZERO, 10.0),
-            fps: FpsCamera::new(DVec3::new(0.0, 5.0, -10.0)),
-            mouse_sensitivity: 0.005,
-            last_mouse_pos: None,
-            mouse_pressed: false,
-        }
-    }
-
     pub fn mode(&self) -> CameraMode {
         self.mode
     }
@@ -290,8 +249,7 @@ impl CameraController {
                 CameraMode::Orbit => {
                     self.orbit.target =
                         self.fps.position + self.fps.forward() * f64::from(self.orbit.distance);
-                    self.orbit.yaw = self.fps.yaw;
-                    self.orbit.pitch = self.fps.pitch;
+                    assign_fields!(self.orbit; from self.fps => yaw, pitch);
                 }
             }
             self.mode = mode;
@@ -339,9 +297,7 @@ impl CameraController {
     }
 
     pub fn handle_mouse_scroll(&mut self, delta: f32) {
-        if let CameraMode::Orbit = self.mode {
-            self.orbit.zoom(delta);
-        }
+        apply_if!(let CameraMode::Orbit = self.mode => self.orbit.zoom(delta));
     }
 
     pub fn try_handle_mouse_scroll(
@@ -357,9 +313,7 @@ impl CameraController {
     }
 
     pub fn handle_pan(&mut self, delta_x: f32, delta_y: f32) {
-        if let CameraMode::Orbit = self.mode {
-            self.orbit.pan(delta_x, delta_y);
-        }
+        apply_if!(let CameraMode::Orbit = self.mode => self.orbit.pan(delta_x, delta_y));
     }
 
     pub fn try_handle_pan(
@@ -483,28 +437,19 @@ impl CameraController {
         self.mode = CameraMode::Orbit;
         self.orbit.target = target;
         self.orbit.distance = distance as f32;
-        self.orbit.yaw = yaw;
-        self.orbit.pitch = pitch;
-        self.orbit.up = if up.length_squared() > 0.0 {
-            up.normalize()
-        } else {
-            Vec3::Y
-        };
+        assign_fields!(self.orbit; locals => yaw, pitch);
+        self.orbit.up = select_value!(up.length_squared() > 0.0 =>
+            up.normalize(); otherwise Vec3::Y);
 
         // Keep FPS roughly in sync too
         self.fps.position = eye;
-        self.fps.yaw = yaw;
-        self.fps.pitch = pitch;
+        assign_fields!(self.fps; locals => yaw, pitch);
         self.fps.up = self.orbit.up;
         Ok(())
     }
 }
 
-impl Default for CameraController {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(CameraController => new());
 
 #[cfg(test)]
 mod tests {

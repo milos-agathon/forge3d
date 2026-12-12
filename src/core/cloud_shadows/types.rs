@@ -1,61 +1,53 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 
-/// Cloud shadow parameters matching WGSL CloudShadowUniforms structure
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct CloudShadowUniforms {
-    // Cloud movement parameters
-    pub cloud_speed: [f32; 2], // Cloud movement speed (x, y)
-    pub time: f32,             // Current time for animation
-    pub cloud_scale: f32,      // Scale of cloud patterns
+settings_with_defaults! {
+    /// Cloud shadow parameters matching WGSL CloudShadowUniforms structure
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+    pub struct CloudShadowUniforms {
+        // Cloud movement parameters
+        // Cloud movement speed (x, y)
+        pub cloud_speed: [f32; 2] = [0.02, 0.01], // Slow drift
+        pub time: f32 = 0.0,             // Current time for animation
+        // Scale of cloud patterns
+        pub cloud_scale: f32 = 2.0, // Medium scale clouds
 
-    // Cloud appearance parameters
-    pub cloud_density: f32,    // Base cloud density [0, 1]
-    pub cloud_coverage: f32,   // Cloud coverage amount [0, 1]
-    pub shadow_intensity: f32, // Shadow strength [0, 1]
-    pub shadow_softness: f32,  // Shadow edge softness
+        // Cloud appearance parameters
 
-    // Texture parameters
-    pub texture_size: [f32; 2],     // Size of cloud shadow texture
-    pub inv_texture_size: [f32; 2], // 1.0 / texture_size
+        // Base cloud density [0, 1]
+        pub cloud_density: f32 = 0.6, // Moderate density
+        // Cloud coverage amount [0, 1]
+        pub cloud_coverage: f32 = 0.4, // 40% coverage
+        // Shadow strength [0, 1]
+        pub shadow_intensity: f32 = 0.7, // Strong shadows
+        // Shadow edge softness
+        pub shadow_softness: f32 = 0.3, // Soft edges
 
-    // Noise parameters
-    pub noise_octaves: u32,   // Number of noise octaves
-    pub noise_frequency: f32, // Base noise frequency
-    pub noise_amplitude: f32, // Noise amplitude
-    pub wind_direction: f32,  // Wind direction in radians
+        // Texture parameters
 
-    // Debug and visualization
-    pub debug_mode: u32,       // Debug visualization mode
-    pub show_clouds_only: u32, // Show only cloud patterns
-    pub _padding: [f32; 2],    // Padding for alignment
-}
+        // Size of cloud shadow texture
+        pub texture_size: [f32; 2] = [512.0, 512.0], // Default texture size
+        pub inv_texture_size: [f32; 2] = [1.0 / 512.0, 1.0 / 512.0], // 1.0 / texture_size
 
-impl Default for CloudShadowUniforms {
-    fn default() -> Self {
-        Self {
-            cloud_speed: [0.02, 0.01], // Slow drift
-            time: 0.0,
-            cloud_scale: 2.0, // Medium scale clouds
+        // Noise parameters
 
-            cloud_density: 0.6,    // Moderate density
-            cloud_coverage: 0.4,   // 40% coverage
-            shadow_intensity: 0.7, // Strong shadows
-            shadow_softness: 0.3,  // Soft edges
+        // Number of noise octaves
+        pub noise_octaves: u32 = 4, // 4 octaves of noise
+        // Base noise frequency
+        pub noise_frequency: f32 = 1.0, // Base frequency
+        // Noise amplitude
+        pub noise_amplitude: f32 = 1.0, // Full amplitude
+        // Wind direction in radians
+        pub wind_direction: f32 = 0.0, // No initial wind
 
-            texture_size: [512.0, 512.0], // Default texture size
-            inv_texture_size: [1.0 / 512.0, 1.0 / 512.0],
+        // Debug and visualization
 
-            noise_octaves: 4,     // 4 octaves of noise
-            noise_frequency: 1.0, // Base frequency
-            noise_amplitude: 1.0, // Full amplitude
-            wind_direction: 0.0,  // No initial wind
-
-            debug_mode: 0,       // Normal rendering
-            show_clouds_only: 0, // Show shadows
-            _padding: [0.0; 2],
-        }
+        // Debug visualization mode
+        pub debug_mode: u32 = 0, // Normal rendering
+        // Show only cloud patterns
+        pub show_clouds_only: u32 = 0, // Show shadows
+        pub _padding: [f32; 2] = [0.0; 2],    // Padding for alignment
     }
 }
 
@@ -73,43 +65,22 @@ pub enum CloudShadowQuality {
 }
 
 impl CloudShadowQuality {
-    /// Get texture size for this quality setting
-    pub fn texture_size(self) -> u32 {
-        match self {
-            CloudShadowQuality::Low => 256,
-            CloudShadowQuality::Medium => 512,
-            CloudShadowQuality::High => 1024,
-            CloudShadowQuality::Ultra => 2048,
-        }
-    }
-
-    /// Get noise octaves for this quality
-    pub fn noise_octaves(self) -> u32 {
-        match self {
-            CloudShadowQuality::Low => 3,
-            CloudShadowQuality::Medium => 4,
-            CloudShadowQuality::High => 5,
-            CloudShadowQuality::Ultra => 6,
-        }
+    enum_properties! {
+        [Low, Medium, High, Ultra];
+        /// Get texture size for this quality setting
+        pub fn texture_size(self) -> u32 = [256, 512, 1024, 2048];
+        /// Get noise octaves for this quality
+        pub fn noise_octaves(self) -> u32 = [3, 4, 5, 6];
     }
 }
 
-/// Cloud shadow animation parameters
-#[derive(Debug, Clone, Copy)]
-pub struct CloudAnimationParams {
-    pub speed: Vec2,         // Cloud movement speed
-    pub wind_direction: f32, // Wind direction in radians
-    pub wind_strength: f32,  // Wind strength multiplier
-    pub turbulence: f32,     // Amount of turbulence
-}
-
-impl Default for CloudAnimationParams {
-    fn default() -> Self {
-        Self {
-            speed: Vec2::new(0.02, 0.01),
-            wind_direction: 0.0,
-            wind_strength: 1.0,
-            turbulence: 0.1,
-        }
+settings_with_defaults! {
+    /// Cloud shadow animation parameters
+    #[derive(Debug, Clone, Copy)]
+    pub struct CloudAnimationParams {
+        pub speed: Vec2 = Vec2::new(0.02, 0.01),         // Cloud movement speed
+        pub wind_direction: f32 = 0.0, // Wind direction in radians
+        pub wind_strength: f32 = 1.0,  // Wind strength multiplier
+        pub turbulence: f32 = 0.1,     // Amount of turbulence
     }
 }

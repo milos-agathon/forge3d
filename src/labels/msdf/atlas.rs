@@ -2,11 +2,9 @@ use super::distance::{
     collision_mask, contains, correct_collision, correct_interpolation_artifacts, edge_distance,
 };
 use super::edge::{color_contours, flatten_path_with_tolerance, Contour, Edge};
-use crate::labels::font::{FontCollection, FontGlyph, TextError};
-use crate::labels::shape::ShapedText;
+use crate::labels::{font::{FontCollection, FontGlyph, TextError}, shape::ShapedText};
 use lyon_path::math::Point;
-use std::collections::BTreeMap;
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 use ttf_parser::GlyphId;
 
 #[derive(Clone, Debug)]
@@ -137,16 +135,12 @@ fn prepare_character(
 }
 
 fn translated(contours: &[Contour], offset: Point) -> Vec<Contour> {
-    contours
-        .iter()
-        .map(|contour| Contour {
-            points: contour
-                .points
-                .iter()
-                .map(|point| Point::new(point.x + offset.x, point.y + offset.y))
-                .collect(),
-        })
-        .collect()
+    crate::util::map_collect(contours.iter(), |contour| Contour {
+        points: crate::util::map_collect(
+            contour.points.iter(),
+            |point| Point::new(point.x + offset.x, point.y + offset.y),
+        ),
+    })
 }
 
 fn field(edges: &[Edge], point: Point, inside: bool) -> ([f32; 3], f32) {
@@ -175,9 +169,7 @@ fn field(edges: &[Edge], point: Point, inside: bool) -> ([f32; 3], f32) {
         }
     }
     for channel in &mut channels {
-        if !channel.is_finite() {
-            *channel = nearest.copysign(sign);
-        }
+        apply_if!(!channel.is_finite() => *channel = nearest.copysign(sign))
     }
     let truth = nearest.copysign(sign);
     (channels, truth)
@@ -226,10 +218,9 @@ fn bake_prepared(
                 let pixel_x = x + local_x;
                 let pixel_y = y + local_y;
                 let sample = Point::new(pixel_x as f32 + 0.5, pixel_y as f32 + 0.5);
-                let (rgb, scalar) = if edges.is_empty() {
-                    ([-px_range; 3], -px_range)
-                } else {
-                    field(&edges, sample, contains(&contours, sample))
+                let (rgb, scalar) = select_value! {
+                    edges.is_empty() => ([-px_range; 3], -px_range);
+                    otherwise field(&edges, sample, contains(&contours, sample)),
                 };
                 fields.push(rgb);
                 scalar_fields.push(scalar);
@@ -244,9 +235,7 @@ fn bake_prepared(
             Point::new(x as f32, y as f32),
         );
         for (index, pixel) in fields.iter_mut().enumerate() {
-            if corrections[index] {
-                *pixel = correct_collision(*pixel, scalar_fields[index]);
-            }
+            apply_if!(corrections[index] => *pixel = correct_collision(*pixel, scalar_fields[index]));
             *pixel = pixel.map(|value| value.clamp(-0.5 * px_range, 0.5 * px_range));
         }
         correct_interpolation_artifacts(
@@ -256,21 +245,19 @@ fn bake_prepared(
             cell_height as usize,
             Point::new(x as f32, y as f32),
         );
-        for local_y in 0..cell_height {
-            for local_x in 0..cell_width {
-                let index = local_y as usize * cell_width as usize + local_x as usize;
-                let pixel_x = x + local_x;
-                let pixel_y = y + local_y;
-                let scalar = scalar_fields[index];
-                let rgb = fields[index];
-                let target = (pixel_y as usize * width as usize + pixel_x as usize) * 3;
-                for channel in 0..3 {
-                    image[target + channel] =
-                        ((0.5 + rgb[channel] / px_range).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                }
-                sdf_image[pixel_y as usize * width as usize + pixel_x as usize] =
-                    ((0.5 + scalar / px_range).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        for (local_y, local_x) in crate::util::grid_indices(0..cell_height, 0..cell_width) {
+            let index = local_y as usize * cell_width as usize + local_x as usize;
+            let pixel_x = x + local_x;
+            let pixel_y = y + local_y;
+            let scalar = scalar_fields[index];
+            let rgb = fields[index];
+            let target = (pixel_y as usize * width as usize + pixel_x as usize) * 3;
+            for channel in 0..3 {
+                image[target + channel] =
+                    ((0.5 + rgb[channel] / px_range).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             }
+            sdf_image[pixel_y as usize * width as usize + pixel_x as usize] =
+                ((0.5 + scalar / px_range).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         }
         glyphs.push(GlyphMetric {
             codepoint: glyph.codepoint,
@@ -310,11 +297,10 @@ pub fn bake_msdf_atlas(
 ) -> Result<BakedMsdfAtlas, TextError> {
     let started = Instant::now();
     let margin = padding + px_range.ceil() as u32;
-    let prepared = characters
-        .iter()
-        .copied()
-        .map(|character| prepare_character(fonts, character, font_size, margin))
-        .collect::<Result<Vec<_>, _>>()?;
+    let prepared = crate::util::try_map_vec(
+        characters.iter().copied(),
+        |character| prepare_character(fonts, character, font_size, margin),
+    )?;
     Ok(bake_prepared(
         started, prepared, font_size, px_range, padding,
     ))
@@ -343,9 +329,8 @@ pub fn bake_msdf_atlas_from_shaped(
             .entry((glyph.font_index, glyph.glyph_id))
             .or_insert(codepoint);
     }
-    let prepared = identities
-        .into_iter()
-        .map(|((font_index, glyph_id), codepoint)| {
+    let prepared =
+        crate::util::try_map_vec(identities.into_iter(), |((font_index, glyph_id), codepoint)| {
             prepare_glyph(
                 &shaped.fonts,
                 font_index,
@@ -354,8 +339,7 @@ pub fn bake_msdf_atlas_from_shaped(
                 font_size,
                 margin,
             )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        })?;
     Ok(bake_prepared(
         started, prepared, font_size, px_range, padding,
     ))

@@ -23,25 +23,13 @@ pub fn calculate_shadow_intensity(base_intensity: f32, sun_elevation: f32) -> f3
 
 /// Create cloud animation preset
 pub fn create_animation_preset(preset_name: &str) -> CloudAnimationParams {
-    match preset_name {
-        "calm" => CloudAnimationParams {
-            speed: Vec2::new(0.005, 0.003),
-            wind_direction: 0.0,
-            wind_strength: 0.2,
-            turbulence: 0.05,
-        },
-        "windy" => CloudAnimationParams {
-            speed: Vec2::new(0.02, 0.01),
-            wind_direction: 45.0_f32.to_radians(),
-            wind_strength: 1.5,
-            turbulence: 0.2,
-        },
-        "stormy" => CloudAnimationParams {
-            speed: Vec2::new(0.05, 0.03),
-            wind_direction: 180.0_f32.to_radians(),
-            wind_strength: 3.0,
-            turbulence: 0.5,
-        },
-        _ => CloudAnimationParams::default(),
+    repeat_calls! { match preset_name;
+        using [record CloudAnimationParams; fields (speed, wind_direction, wind_strength, turbulence)];
+        "calm" => (Vec2::new(0.005, 0.003), 0.0, 0.2, 0.05),
+        "windy" => (Vec2::new(0.02, 0.01), 45.0_f32.to_radians(), 1.5, 0.2),
+        "stormy" => (Vec2::new(0.05, 0.03), 180.0_f32.to_radians(), 3.0, 0.5),
+        ; after {
+            _ => CloudAnimationParams::default(),
+        }
     }
 }

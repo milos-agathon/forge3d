@@ -1,12 +1,13 @@
 //! Physical ORBIS metric capture staged in the final terrain AOV submission.
 
+use crate::core::{error::OrError as _, gpu::read_mapped_vec};
+use crate::core::gpu_types::{DeviceSetup as _, layout::compute::storage as storage_layout_entry};
 use super::{TerrainGeometryProvider, TerrainRenderer, TerrainScene};
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, TrackedBuffer,
-};
+use crate::core::resource_tracker::{tracked_uniform_buffer, StorageBufferUsage, TrackedBuffer};
 use anyhow::{anyhow, ensure, Result};
 use glam::{DMat4, DVec2, DVec3, Vec2, Vec3};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use crate::terrain::render_params::TerrainRenderParams;
 
 const VERTEX_WORDS: u64 = 9;
 const SAMPLE_BYTES: u64 = 48;
@@ -93,14 +94,11 @@ impl TerrainRenderer {
             .as_ref()
             .map_or(0, |pending| pending.frames.len());
         ensure!(pending_frames < 2, "ORBIS physical capture already has two frames");
-        let (frame_anchor_ecef, _) = self
-            .scene
-            .orbis_reanchor_state()
-            .ok_or_else(|| anyhow!("ORBIS capture requires globe streaming reanchor state"))?;
+        let (frame_anchor_ecef, _) = self.scene.orbis_reanchor_state()
+            .or_failure("ORBIS capture requires globe streaming reanchor state")?;
         let local_to_ecef = crate::terrain::clipmap::globe::GlobeFrame::tangent_to_ecef(
             frame_anchor_ecef,
-        )
-        .ok_or_else(|| anyhow!("ORBIS capture could not build its ENU-to-ECEF basis"))?;
+        ).or_failure("ORBIS capture could not build its ENU-to-ECEF basis")?;
         self.scene.orbis_capture_request = Some(OrbisCaptureRequest {
             frame_anchor_ecef,
             camera_ecef,
@@ -110,19 +108,15 @@ impl TerrainRenderer {
     }
 
     pub(crate) fn finish_orbis_physical_capture(&mut self) -> Result<OrbisPhysicalCapture> {
-        let pending = self
-            .scene
-            .orbis_pending_capture
-            .take()
-            .ok_or_else(|| anyhow!("ORBIS physical capture did not reach GPU submission"))?;
+        let pending = self.scene.orbis_pending_capture.take()
+            .or_failure("ORBIS physical capture did not reach GPU submission")?;
         pending.finish(self.scene.device.as_ref())
     }
 
     pub(crate) fn abort_orbis_physical_capture(&mut self) {
         self.scene.orbis_capture_request = None;
-        if let Some(pending) = self.scene.orbis_pending_capture.take() {
-            pending.drain_validation_scopes(self.scene.device.as_ref());
-        }
+        apply_if!(let Some(pending) = self.scene.orbis_pending_capture.take() =>
+            pending.drain_validation_scopes(self.scene.device.as_ref()));
     }
 
     pub(crate) fn allocation_owner(&self) -> crate::core::resource_tracker::AllocationOwner {
@@ -133,14 +127,12 @@ impl TerrainRenderer {
         let info = self.scene.adapter.get_info();
         let (_, software_fallback) = crate::core::gpu::active_adapter_info()
             .filter(|(active, _)| active.name == info.name && active.backend == info.backend)
-            .ok_or_else(|| anyhow!("active adapter identity does not match terrain renderer"))?;
+            .or_failure("active adapter identity does not match terrain renderer")?;
         Ok((info, software_fallback))
     }
 
     pub(crate) fn orbis_reanchor_state(&self) -> Result<(DVec3, f64)> {
-        self.scene
-            .orbis_reanchor_state()
-            .ok_or_else(|| anyhow!("ORBIS globe reanchor state is unavailable"))
+        self.scene.orbis_reanchor_state().or_failure("ORBIS globe reanchor state is unavailable")
     }
 }
 
@@ -202,6 +194,7 @@ impl TerrainScene {
         terrain_bind_group: &wgpu::BindGroup,
         selection: super::geometry::StagedLodSelection,
     ) -> Result<OrbisPendingCapture> {
+        use crate::core::gpu_types::{descriptor, layout};
         let TerrainGeometryProvider::Clipmap {
             vertex_buffer,
             index_buffer,
@@ -218,25 +211,11 @@ impl TerrainScene {
         ensure!(width > 0 && height > 0, "ORBIS capture viewport is empty");
 
         let vertex_bytes = cpu_mesh.vertices.len() as u64 * VERTEX_WORDS * 4;
-        let copied_vertices = tracked_create_buffer(
-            self.device.as_ref(),
-            &wgpu::BufferDescriptor {
-                label: Some("orbis.metric.submitted_vertices"),
-                size: vertex_bytes,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            },
-        )?;
+        let copied_vertices = StorageBufferUsage::COPY_DST
+            .allocate(self.device.as_ref(), "orbis.metric.submitted_vertices", vertex_bytes)?;
         let index_bytes = cpu_mesh.indices.len() as u64 * 4;
-        let copied_indices = tracked_create_buffer(
-            self.device.as_ref(),
-            &wgpu::BufferDescriptor {
-                label: Some("orbis.metric.submitted_indices"),
-                size: index_bytes,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            },
-        )?;
+        let copied_indices = StorageBufferUsage::COPY_DST
+            .allocate(self.device.as_ref(), "orbis.metric.submitted_indices", index_bytes)?;
         let (local_eye, _, _) = Self::build_camera_matrices(params);
         let measured_camera = request.frame_anchor_ecef
             + request
@@ -260,57 +239,27 @@ impl TerrainScene {
         uniforms.extend_from_slice(&request.frame_anchor_ecef.as_vec3().extend(0.0).to_array());
         uniforms.extend_from_slice(&[width as f32, height as f32, cpu_mesh.vertices.len() as f32, 0.0]);
         debug_assert_eq!(uniforms.len(), 40);
-        let uniform_buffer = tracked_create_buffer_init(
+        let uniform_buffer = tracked_uniform_buffer(
             self.device.as_ref(),
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("orbis.metric.uniforms"),
-                contents: bytemuck::cast_slice(&uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
+            "orbis.metric.uniforms",
+            bytemuck::cast_slice(&uniforms),
         )?;
 
         let output_size = cpu_mesh.vertices.len() as u64 * SAMPLE_BYTES;
-        let output = tracked_create_buffer(
-            self.device.as_ref(),
-            &wgpu::BufferDescriptor {
-                label: Some("orbis.metric.projection_output"),
-                size: output_size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )?;
-        let projection_readback = tracked_create_buffer(
-            self.device.as_ref(),
-            &wgpu::BufferDescriptor {
-                label: Some("orbis.metric.projection_readback"),
-                size: output_size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
-        )?;
+        let output = StorageBufferUsage::COPY_SRC
+            .allocate(self.device.as_ref(), "orbis.metric.projection_output", output_size)?;
+        let projection_readback =
+            self.device.as_ref().tracked_readback("orbis.metric.projection_readback", output_size)?;
 
         let depth_bytes_per_row = (width * 4).div_ceil(256) * 256;
         let depth_size = u64::from(depth_bytes_per_row) * u64::from(height);
-        let depth_readback = tracked_create_buffer(
-            self.device.as_ref(),
-            &wgpu::BufferDescriptor {
-                label: Some("orbis.metric.depth_coverage_readback"),
-                size: depth_size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
+        let depth_readback = self.device.as_ref().tracked_readback(
+            "orbis.metric.depth_coverage_readback", depth_size,
         )?;
         let coverage_bytes_per_row = width.div_ceil(256) * 256;
         let coverage_size = u64::from(coverage_bytes_per_row) * u64::from(height);
-        let coverage_readback = tracked_create_buffer(
-            self.device.as_ref(),
-            &wgpu::BufferDescriptor {
-                label: Some("orbis.metric.coverage_readback"),
-                size: coverage_size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
-        )?;
+        let coverage_readback =
+            self.device.as_ref().tracked_readback("orbis.metric.coverage_readback", coverage_size)?;
 
         let header_bytes = std::mem::size_of::<crate::terrain::clipmap::gpu_lod::OutputHeader>() as u64;
         let tile_bytes = u64::from(lod_resources.max_draw_count)
@@ -320,26 +269,17 @@ impl TerrainScene {
         let instance_bytes = u64::from(lod_resources.max_draw_count)
             * std::mem::size_of::<crate::terrain::clipmap::gpu_lod::ClipmapDrawInstance>() as u64;
         let selection_size = header_bytes + tile_bytes + indirect_bytes + instance_bytes;
-        let selection_readback = tracked_create_buffer(
-            self.device.as_ref(),
-            &wgpu::BufferDescriptor {
-                label: Some("orbis.metric.exact_indirect_selection"),
-                size: selection_size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
+        let selection_readback = self.device.as_ref().tracked_readback(
+            "orbis.metric.exact_indirect_selection", selection_size,
         )?;
-        let topology_keys = cpu_mesh
-            .vertices
-            .iter()
-            .enumerate()
-            .map(|(index, vertex)| (index as u32, vertex.ring_index(), vertex.is_skirt()))
-            .collect();
-        let topology_uvs = cpu_mesh
-            .vertices
-            .iter()
-            .map(|vertex| DVec2::new(f64::from(vertex.uv[0]), f64::from(vertex.uv[1])))
-            .collect();
+        let topology_keys = crate::util::map_collect(
+            cpu_mesh.vertices.iter().enumerate(),
+            |(index, vertex)| (index as u32, vertex.ring_index(), vertex.is_skirt()),
+        );
+        let topology_uvs = crate::util::map_collect(
+            cpu_mesh.vertices.iter(),
+            |vertex| DVec2::new(f64::from(vertex.uv[0]), f64::from(vertex.uv[1])),
+        );
         let selected_template_indices = draw_templates.iter().any(|template| template.index_count > 0);
         ensure!(
             selected_template_indices,
@@ -354,59 +294,33 @@ impl TerrainScene {
             label: Some("orbis.metric.probe.shader"),
             source: wgpu::ShaderSource::Wgsl(Self::preprocess_terrain_shader_with_orbis(self.device.as_ref(), false, true).into()),
         });
-        let probe_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("orbis.metric.probe.layout"),
-            entries: &[
-                storage_layout_entry(0, true),
-                storage_layout_entry(1, false),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                storage_layout_entry(3, true),
-                storage_layout_entry(4, true),
-                storage_layout_entry(5, true),
-            ],
+        let probe_layout = self.device.bind_group_layout("orbis.metric.probe.layout", &[
+            storage_layout_entry(0, true),
+            storage_layout_entry(1, false),
+            layout::compute::uniform(2),
+            storage_layout_entry(3, true),
+            storage_layout_entry(4, true),
+            storage_layout_entry(5, true),
+        ]);
+        let empty_layouts = crate::util::map_vec(0..6, |_| {
+            self.device
+                .bind_group_layout("orbis.metric.empty.layout", &[])
         });
-        let empty_layouts = (0..6)
-            .map(|_| self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("orbis.metric.empty.layout"),
-                entries: &[],
-            }))
-            .collect::<Vec<_>>();
-        let empty_bind_groups = empty_layouts
-            .iter()
-            .map(|layout| {
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("orbis.metric.empty.bind_group"),
-                    layout,
-                    entries: &[],
-                })
-            })
-            .collect::<Vec<_>>();
+        let empty_bind_groups = crate::util::map_vec(empty_layouts.iter(), |layout| {
+            self.device
+                .bind_group("orbis.metric.empty.bind_group", layout, &[])
+        });
         let mut layouts = Vec::with_capacity(8);
         layouts.push(&self.bind_group_layout);
         layouts.extend(empty_layouts.iter());
         layouts.push(&probe_layout);
-        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("orbis.metric.probe.pipeline_layout"),
-            bind_group_layouts: &layouts,
-            push_constant_ranges: &[],
-        });
-        let pipeline = match crate::core::shader_registry::try_create_compute_pipeline_scoped(
+        let pipeline_layout = self.device.pipeline_layout("orbis.metric.probe.pipeline_layout", &layouts);
+        let pipeline = match crate::core::shader_registry::try_create_compute_pipeline_for_entry(
             self.device.as_ref(),
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("orbis.metric.probe.pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: "orbis_metric_probe",
-            },
+            "orbis.metric.probe.pipeline",
+            Some(&pipeline_layout),
+            &module,
+            "orbis_metric_probe",
         ) {
             Ok(pipeline) => pipeline,
             Err(message) => {
@@ -418,25 +332,19 @@ impl TerrainScene {
                 ));
             }
         };
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("orbis.metric.probe.bind_group"),
-            layout: &probe_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: copied_vertices.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: uniform_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: lod_resources.output_header.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: lod_resources.indirect_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: copied_indices.as_entire_binding() },
-            ],
-        });
+        let bind_group = self.device.bind_buffers("orbis.metric.probe.bind_group", &probe_layout, [
+            (0, &copied_vertices),
+            (1, &output),
+            (2, &uniform_buffer),
+            (3, &lod_resources.output_header),
+            (4, &lod_resources.indirect_buffer),
+            (5, &copied_indices),
+        ]);
         encoder.copy_buffer_to_buffer(vertex_buffer, 0, &copied_vertices, 0, vertex_bytes);
         encoder.copy_buffer_to_buffer(index_buffer, 0, &copied_indices, 0, index_bytes);
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("orbis.metric.probe"),
-                timestamp_writes: None,
-            });
+            let mut pass =
+                encoder.begin_compute_pass(&descriptor::compute_pass("orbis.metric.probe"));
             crate::core::shader_registry::record_shader_use("orbis.metric.probe.shader");
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, terrain_bind_group, &[]);
@@ -449,21 +357,11 @@ impl TerrainScene {
             // indexed-triangle writers to the same storage element.
             pass.dispatch_workgroups((cpu_mesh.vertices.len() as u32).div_ceil(64), 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&output, 0, &projection_readback, 0, output_size);
-        encoder.copy_buffer_to_buffer(
-            &lod_resources.output_header,
-            0,
-            &selection_readback,
-            0,
-            header_bytes,
-        );
-        encoder.copy_buffer_to_buffer(
-            &lod_resources.output_tiles,
-            0,
-            &selection_readback,
-            header_bytes,
-            tile_bytes,
-        );
+        repeat_calls! { run [method encoder => copy_buffer_to_buffer];
+            (&output, 0, &projection_readback, 0, output_size),
+            (&lod_resources.output_header, 0, &selection_readback, 0, header_bytes),
+            (&lod_resources.output_tiles, 0, &selection_readback, header_bytes, tile_bytes),
+        };
         encoder.copy_buffer_to_buffer(
             &lod_resources.indirect_buffer,
             0,
@@ -480,38 +378,14 @@ impl TerrainScene {
         );
 
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
-                texture: depth_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            wgpu::ImageCopyBuffer {
-                buffer: &depth_readback,
-                layout: wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(depth_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
+            descriptor::image_copy_aspect(depth_texture, wgpu::TextureAspect::DepthOnly),
+            descriptor::image_copy_buffer(&depth_readback, depth_bytes_per_row, height),
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
 
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
-                texture: coverage_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::ImageCopyBuffer {
-                buffer: &coverage_readback,
-                layout: wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(coverage_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
+            coverage_texture.as_image_copy(),
+            descriptor::image_copy_buffer(&coverage_readback, coverage_bytes_per_row, height),
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
 
@@ -569,17 +443,10 @@ impl OrbisPendingCapture {
         );
         crate::core::gpu::wait_for_device_idle(&device);
         let validation = self.pop_validation_errors(device);
-        if !validation.is_empty() {
-            return Err(anyhow!("ORBIS GPU validation failed: {}", validation.join("; ")));
-        }
-        let second = self
-            .frames
-            .pop()
-            .ok_or_else(|| anyhow!("missing second ORBIS capture frame"))?;
-        let first = self
-            .frames
-            .pop()
-            .ok_or_else(|| anyhow!("missing first ORBIS capture frame"))?;
+        reject_if!(!validation.is_empty() =>
+            anyhow!("ORBIS GPU validation failed: {}", validation.join("; ")));
+        let second = self.frames.pop().or_failure("missing second ORBIS capture frame")?;
+        let first = self.frames.pop().or_failure("missing first ORBIS capture frame")?;
         ensure!(
             (second.frame_anchor_ecef - first.frame_anchor_ecef).length() > 0.0,
             "ORBIS two-frame capture did not cross a physical reanchor"
@@ -593,16 +460,10 @@ impl OrbisPendingCapture {
             "ORBIS two submitted selections reused one provenance"
         );
         ensure!(first_selection == second_selection, "ORBIS selected indirect LOD set changed across 2 mm probe");
-        let first_selected = exact_selected_vertex_indices(
-            &first.mesh_indices,
-            first.vertex_count,
-            &first_selection,
-        )?;
-        let second_selected = exact_selected_vertex_indices(
-            &second.mesh_indices,
-            second.vertex_count,
-            &second_selection,
-        )?;
+        repeat_calls! { bind [function exact_selected_vertex_indices; then (?)];
+            first_selected => (&first.mesh_indices, first.vertex_count, &first_selection),
+            second_selected => (&second.mesh_indices, second.vertex_count, &second_selection),
+        };
         ensure!(
             first_selected == second_selected,
             "ORBIS exact selected vertex identities changed across the 2 mm probe"
@@ -613,11 +474,10 @@ impl OrbisPendingCapture {
                 first.topology_keys.get(index) == second.topology_keys.get(index),
                 "ORBIS selected topology key changed at vertex {index}"
             );
-            let (Some(a), Some(b)) =
-                (first.topology_uvs.get(index), second.topology_uvs.get(index))
-            else {
-                return Err(anyhow!("ORBIS selected UV identity {index} is out of range"));
-            };
+            let_or! {
+                (Some(a), Some(b)) = (first.topology_uvs.get(index), second.topology_uvs.get(index)) =>
+                    return Err(anyhow!("ORBIS selected UV identity {index} is out of range")),
+            }
             ensure!(
                 (*a - *b).length() <= 1.0e-7,
                 "ORBIS selected UV identity changed at vertex {index}"
@@ -637,14 +497,9 @@ impl OrbisPendingCapture {
         for &index in &second_selected {
             let a = first_projection[index];
             let b = second_projection[index];
-            if a.skirt || b.skirt {
-                rejected_skirt += 1;
-                continue;
-            }
-            if a.production_w <= 0.0 || b.production_w <= 0.0 {
-                rejected_nonpositive_w += 1;
-                continue;
-            }
+            exit_if!(a.skirt || b.skirt => rejected_skirt += 1; continue);
+            exit_if!(a.production_w <= 0.0 || b.production_w <= 0.0 =>
+                rejected_nonpositive_w += 1; continue);
             if ![a.production, b.production, a.naive, b.naive].iter().all(|p| p.is_finite()) {
                 rejected_nonfinite += 1;
                 continue;
@@ -786,9 +641,8 @@ impl OrbisPendingCapture {
     fn pop_validation_errors(&mut self, device: &wgpu::Device) -> Vec<String> {
         let mut errors = Vec::new();
         while self.validation_scopes > 0 {
-            if let Some(error) = pollster::block_on(device.pop_error_scope()) {
-                errors.push(error.to_string());
-            }
+            apply_if!(let Some(error) = pollster::block_on(device.pop_error_scope()) =>
+                errors.push(error.to_string()));
             self.validation_scopes -= 1;
         }
         errors
@@ -837,13 +691,7 @@ struct SelectedDraw {
 
 fn canonicalize_selected_draws(mut selected: Vec<SelectedDraw>) -> Result<Vec<SelectedDraw>> {
     selected.sort_unstable_by_key(|draw| {
-        (
-            draw.tile_id,
-            draw.selected_lod,
-            draw.first_index,
-            draw.index_count,
-            draw.base_vertex,
-        )
+        field_values!(tuple draw; tile_id, selected_lod, first_index, index_count, base_vertex)
     });
     for pair in selected.windows(2) {
         ensure!(
@@ -879,12 +727,9 @@ fn read_exact_selection(device: &wgpu::Device, frame: &OrbisFrameCapture) -> Res
         ensure!(args.index_count == template.index_count && args.first_index == template.first_index && args.base_vertex == template.base_vertex && args.instance_count == 1, "ORBIS indirect arguments do not match selected template");
         ensure!(args.first_instance == 0 || args.first_instance == index as u32, "ORBIS indirect first-instance provenance is invalid");
         validate_selected_instance(&instance, tile.tile_id, tile.selected_lod)?;
-        selected.push(SelectedDraw {
-            tile_id: tile.tile_id,
-            selected_lod: tile.selected_lod,
-            first_index: template.first_index,
-            index_count: template.index_count,
-            base_vertex: template.base_vertex,
+        selected.push(record_fields! { SelectedDraw;
+            (from tile; tile_id, selected_lod)
+            (from template; first_index, index_count, base_vertex)
         });
     }
     canonicalize_selected_draws(selected)
@@ -914,9 +759,8 @@ fn exact_selected_vertex_indices(
     let mut vertices = BTreeSet::new();
     for draw in selected {
         let start = draw.first_index as usize;
-        let end = start
-            .checked_add(draw.index_count as usize)
-            .ok_or_else(|| anyhow!("ORBIS selected index span overflow"))?;
+        let end = start.checked_add(draw.index_count as usize)
+            .or_failure("ORBIS selected index span overflow")?;
         ensure!(end <= mesh_indices.len(), "ORBIS selected index span is out of range");
         for &raw in &mesh_indices[start..end] {
             let resolved = i64::from(raw) + i64::from(draw.base_vertex);
@@ -1020,10 +864,9 @@ fn validate_mating_world_identity(
 
 fn f32_rounding_ulp(value: f64) -> f64 {
     let magnitude = value.abs();
-    if magnitude < f64::from(f32::MIN_POSITIVE) {
-        f64::from(f32::from_bits(1))
-    } else {
-        magnitude.log2().floor().exp2() * f64::from(f32::EPSILON)
+    select_value! {
+        magnitude < f64::from(f32::MIN_POSITIVE) => f64::from(f32::from_bits(1));
+        otherwise magnitude.log2().floor().exp2() * f64::from(f32::EPSILON),
     }
 }
 
@@ -1085,11 +928,10 @@ fn selected_boundary_components(
                 "ORBIS selected template references an invalid vertex"
             );
             let resolved = resolved.map(Option::unwrap);
-            if resolved
-                .iter()
-                .any(|&index| frame.mesh_vertices[index].is_skirt())
-            {
-                continue;
+            continue_if! {
+                resolved
+                    .iter()
+                    .any(|&index| frame.mesh_vertices[index].is_skirt()),
             }
             for (a, b) in [
                 (resolved[0] as u32, resolved[1] as u32),
@@ -1102,11 +944,10 @@ fn selected_boundary_components(
         let boundary = counts.into_iter().filter_map(|(edge, count)| (count == 1).then_some(edge)).collect::<Vec<_>>();
         for component in edge_components(&boundary) {
             let members = component.iter().copied().collect::<HashSet<_>>();
-            let edges = boundary
-                .iter()
-                .copied()
-                .filter(|(a, b)| members.contains(a) && members.contains(b))
-                .collect::<Vec<_>>();
+            let edges = crate::util::filter_collect::<_, Vec<_>>(
+                boundary.iter().copied(),
+                |(a, b)| members.contains(a) && members.contains(b),
+            );
             let vertices = ordered_boundary_loop(frame, &edges)?;
             let radius = component_radius_vertices(&frame.mesh_vertices, &component);
             let (uv_min, uv_max) = vertices.iter().fold(
@@ -1171,10 +1012,7 @@ fn ordered_boundary_loop(
             .copied()
             .find(|candidate| Some(*candidate) != previous)
             .unwrap_or(neighbors[0]);
-        if next == start {
-            ordered.push(start as usize);
-            break;
-        }
+        exit_if!(next == start => ordered.push(start as usize); break);
         ensure!(
             !ordered.contains(&(next as usize)),
             "ORBIS selected boundary loop is self-intersecting/ambiguous"
@@ -1209,9 +1047,7 @@ fn selected_mating_boundaries(
     let mut used = HashSet::new();
     let mut pairs = Vec::new();
     for (index, component) in components.iter().enumerate() {
-        if used.contains(&index) {
-            continue;
-        }
+        continue_if!(used.contains(&index));
         let candidates = components
             .iter()
             .enumerate()
@@ -1243,46 +1079,30 @@ fn selected_mating_boundaries(
         let other = &components[other_index];
         validate_boundary_identity(frame, projections, component, other)?;
         let other_vertices = aligned_boundary_vertices(frame, component, other)?;
-        let inner = component
-            .vertices
-            .iter()
-            .map(|&vertex| {
-                projected
-                    .get(vertex)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| anyhow!("ORBIS mating boundary projection is missing"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let outer = other_vertices
-            .iter()
-            .map(|&vertex| {
-                projected
-                    .get(vertex)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| anyhow!("ORBIS mating boundary projection is missing"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let inner_depth = component
-            .vertices
-            .iter()
-            .map(|&vertex| {
+        let inner =
+            crate::util::map_collect::<_, _, Result<Vec<_>>>(component.vertices.iter(), |&vertex| {
+                projected.get(vertex).copied().flatten()
+                    .or_failure("ORBIS mating boundary projection is missing")
+            })?;
+        let outer =
+            crate::util::map_collect::<_, _, Result<Vec<_>>>(other_vertices.iter(), |&vertex| {
+                projected.get(vertex).copied().flatten()
+                    .or_failure("ORBIS mating boundary projection is missing")
+            })?;
+        let inner_depth =
+            crate::util::map_collect::<_, _, Result<Vec<_>>>(component.vertices.iter(), |&vertex| {
                 projections
                     .get(vertex)
                     .map(|sample| sample.ndc_depth)
-                    .ok_or_else(|| anyhow!("ORBIS inner mating depth is missing"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let outer_depth = other_vertices
-            .iter()
-            .map(|&vertex| {
+                    .or_failure("ORBIS inner mating depth is missing")
+            })?;
+        let outer_depth =
+            crate::util::map_collect::<_, _, Result<Vec<_>>>(other_vertices.iter(), |&vertex| {
                 projections
                     .get(vertex)
                     .map(|sample| sample.ndc_depth)
-                    .ok_or_else(|| anyhow!("ORBIS outer mating depth is missing"))
-            })
-            .collect::<Result<Vec<_>>>()?;
+                    .or_failure("ORBIS outer mating depth is missing")
+            })?;
         let pair = ProjectedSeamPair {
             inner,
             outer,
@@ -1346,34 +1166,25 @@ fn validate_boundary_identity(
     let mut matches = 0_usize;
     for &a_index in first.vertices.iter().take(first.vertices.len().saturating_sub(1)) {
         let a_uv = frame.topology_uvs[a_index];
-        let Some((b_index, uv_distance)) = second
-            .vertices
-            .iter()
-            .take(second.vertices.len().saturating_sub(1))
-            .map(|b_index| (*b_index, (frame.topology_uvs[*b_index] - a_uv).length()))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-        else {
-            continue;
-        };
-        if uv_distance > 1.0e-7 {
-            continue;
+        let_or! {
+            Some((b_index, uv_distance)) = second
+                .vertices
+                .iter()
+                .take(second.vertices.len().saturating_sub(1))
+                .map(|b_index| (*b_index, (frame.topology_uvs[*b_index] - a_uv).length()))
+                .min_by(|a, b| a.1.total_cmp(&b.1)) => continue,
         }
-        let a = projections
-            .get(a_index)
-            .ok_or_else(|| anyhow!("ORBIS first mating endpoint projection is missing"))?;
-        let b = projections
-            .get(b_index)
-            .ok_or_else(|| anyhow!("ORBIS second mating endpoint projection is missing"))?;
+        continue_if!(uv_distance > 1.0e-7);
+        let a = projections.get(a_index)
+            .or_failure("ORBIS first mating endpoint projection is missing")?;
+        let b = projections.get(b_index)
+            .or_failure("ORBIS second mating endpoint projection is missing")?;
         let world_a = frame.frame_anchor_ecef + frame.local_to_ecef.transform_vector3(a.local);
         let world_b = frame.frame_anchor_ecef + frame.local_to_ecef.transform_vector3(b.local);
-        let cpu_a = frame
-            .mesh_vertices
-            .get(a_index)
-            .ok_or_else(|| anyhow!("ORBIS first mating CPU vertex is out of range"))?;
-        let cpu_b = frame
-            .mesh_vertices
-            .get(b_index)
-            .ok_or_else(|| anyhow!("ORBIS second mating CPU vertex is out of range"))?;
+        let cpu_a = frame.mesh_vertices.get(a_index)
+            .or_failure("ORBIS first mating CPU vertex is out of range")?;
+        let cpu_b = frame.mesh_vertices.get(b_index)
+            .or_failure("ORBIS second mating CPU vertex is out of range")?;
         let base_a = Vec3::from(cpu_a.position).as_dvec3();
         let base_b = Vec3::from(cpu_b.position).as_dvec3();
         let base_world_a =
@@ -1410,35 +1221,15 @@ fn validate_boundary_identity(
     Ok(())
 }
 
-fn storage_layout_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
 fn map_readback(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<Vec<u8>> {
     let slice = buffer.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = tx.send(result);
-    });
+    let rx = crate::core::gpu::map_read_channel(&slice);
     crate::core::gpu::wait_for_device_idle(&device);
-    rx.recv().map_err(|_| anyhow!("ORBIS readback callback dropped"))??;
-    let bytes = slice.get_mapped_range().to_vec();
-    buffer.unmap();
-    Ok(bytes)
+    rx.recv().or_failure("ORBIS readback callback dropped")??;
+    Ok(read_mapped_vec(buffer, &slice))
 }
 
-fn build_camera_matrices_f64(
-    params: &crate::terrain::render_params::TerrainRenderParams,
-) -> (DMat4, DMat4) {
+fn build_camera_matrices_f64(params: &TerrainRenderParams) -> (DMat4, DMat4) {
     let phi = f64::from(params.cam_phi_deg).to_radians();
     let theta = f64::from(params.cam_theta_deg).to_radians();
     let radius = f64::from(params.cam_radius);
@@ -1450,11 +1241,7 @@ fn build_camera_matrices_f64(
             radius * theta.sin() * phi.sin(),
             radius * theta.cos(),
         );
-        let up = if theta.sin().abs() < 1.0e-4 {
-            DVec3::Y
-        } else {
-            DVec3::Z
-        };
+        let up = select_value!(theta.sin().abs() < 1.0e-4 => DVec3::Y; otherwise DVec3::Z);
         (offset, up)
     } else {
         (
@@ -1496,9 +1283,7 @@ fn edge_components(edges: &[(u32, u32)]) -> Vec<Vec<u32>> {
         while let Some(vertex) = queue.pop_front() {
             component.push(vertex);
             for &next in adjacency.get(&vertex).into_iter().flatten() {
-                if unseen.remove(&next) {
-                    queue.push_back(next);
-                }
+                apply_if!(unseen.remove(&next) => queue.push_back(next))
             }
         }
         out.push(component);
@@ -1561,9 +1346,7 @@ fn polyline_lengths(points: &[Vec2]) -> (Vec<f32>, f32) {
 }
 
 fn sample_polyline(points: &[Vec2], cumulative: &[f32], total: f32, t: f32) -> Vec2 {
-    if total <= f32::EPSILON {
-        return points[0];
-    }
+    return_if!(total <= f32::EPSILON => points[0]);
     let distance = t.clamp(0.0, 1.0) * total;
     let upper = cumulative
         .partition_point(|value| *value < distance)
@@ -1574,9 +1357,7 @@ fn sample_polyline(points: &[Vec2], cumulative: &[f32], total: f32, t: f32) -> V
 }
 
 fn sample_polyline_scalar(values: &[f32], cumulative: &[f32], total: f32, t: f32) -> f32 {
-    if total <= f32::EPSILON {
-        return values[0];
-    }
+    return_if!(total <= f32::EPSILON => values[0]);
     let distance = t.clamp(0.0, 1.0) * total;
     let upper = cumulative
         .partition_point(|value| *value < distance)
@@ -1587,9 +1368,7 @@ fn sample_polyline_scalar(values: &[f32], cumulative: &[f32], total: f32, t: f32
 }
 
 fn linearize_depth(depth: f32, clip_near: f64, clip_far: f64) -> Option<f64> {
-    if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
-        return None;
-    }
+    return_if!(!depth.is_finite() || !(0.0..=1.0).contains(&depth) => None);
     let denominator = clip_far - f64::from(depth) * (clip_far - clip_near);
     let linear = clip_near * clip_far / denominator;
     (linear.is_finite() && linear > 0.0).then_some(linear)
@@ -1620,13 +1399,9 @@ fn extrapolate_seam_depth(
     for (index, sample) in samples.iter().enumerate() {
         let mut coefficient = 1.0_f64;
         for (other_index, other) in samples.iter().enumerate() {
-            if index == other_index {
-                continue;
-            }
+            continue_if!(index == other_index);
             let denominator = sample.distance - other.distance;
-            if denominator.abs() <= f64::EPSILON {
-                return None;
-            }
+            return_if!(denominator.abs() <= f64::EPSILON => None);
             coefficient *= -other.distance / denominator;
         }
         estimate += coefficient * sample.linear_depth;
@@ -1674,9 +1449,7 @@ fn analyze_paired_cracks(
     let mut depth_values = Vec::new();
     let mut active_pairs = 0_usize;
     for (pair_index, pair) in pairs.iter().enumerate() {
-        if pair.silhouette {
-            continue;
-        }
+        continue_if!(pair.silhouette);
         active_pairs += 1;
         validate_projected_seam_pair(pair)?;
         let (inner_cumulative, inner_total) = polyline_lengths(&pair.inner);
@@ -1718,37 +1491,32 @@ fn analyze_paired_cracks(
             )) * 0.5;
             let tangent = (next_mid - prev_mid).normalize_or_zero();
             let cross = outer - inner;
-            let normal = if cross.length_squared() > 1.0e-6 {
-                cross.normalize()
-            } else {
-                Vec2::new(-tangent.y, tangent.x).normalize_or_zero()
-            };
+            let normal = select_value!(cross.length_squared() > 1.0e-6 =>
+                cross.normalize(); otherwise Vec2::new(-tangent.y, tangent.x).normalize_or_zero());
             ensure!(normal != Vec2::ZERO, "ORBIS selected seam normal is degenerate");
 
             // Boundary attestation: the linear depth each submitted mating
             // edge claims to render at this seam position. Corridor pixels can
             // only be judged against it; without it no depth classification is
             // possible.
-            let inner_linear = linearize_depth(
-                sample_polyline_scalar(
-                    &pair.inner_depth,
-                    &inner_cumulative,
-                    inner_total,
-                    t,
+            repeat_calls! { bind [function linearize_depth; after (clip_near, clip_far)];
+                inner_linear => (
+                    sample_polyline_scalar(
+                        &pair.inner_depth,
+                        &inner_cumulative,
+                        inner_total,
+                        t,
+                    ),
                 ),
-                clip_near,
-                clip_far,
-            );
-            let outer_linear = linearize_depth(
-                sample_polyline_scalar(
-                    &pair.outer_depth,
-                    &outer_cumulative,
-                    outer_total,
-                    t,
+                outer_linear => (
+                    sample_polyline_scalar(
+                        &pair.outer_depth,
+                        &outer_cumulative,
+                        outer_total,
+                        t,
+                    ),
                 ),
-                clip_near,
-                clip_far,
-            );
+            };
             let attested = match (inner_linear, outer_linear) {
                 (Some(a), Some(b)) => Some((a.min(b), a.max(b))),
                 (Some(v), None) | (None, Some(v)) => Some((v, v)),
@@ -1780,9 +1548,7 @@ fn analyze_paired_cracks(
                 let point = band_start.lerp(band_end, cross_t);
                 let x = point.x.round() as i32;
                 let y = point.y.round() as i32;
-                if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
-                    continue;
-                }
+                continue_if!(x < 0 || y < 0 || x >= width as i32 || y >= height as i32);
                 let pixel = (x as u32, y as u32);
                 sampled.insert(pixel);
                 let coverage_offset =
@@ -1801,17 +1567,13 @@ fn analyze_paired_cracks(
                         .try_into()
                         .unwrap(),
                 );
-                let Some(linear) = linearize_depth(depth, clip_near, clip_far) else {
-                    continue;
-                };
+                let_or!(Some(linear) = linearize_depth(depth, clip_near, clip_far) => continue);
                 depth_values.push(linear);
                 // Depth classification applies only inside the strict band
                 // between the polylines (plus a half-pixel rasterization
                 // allowance): the two-pixel dilation is slop margin where
                 // legitimately different content may abut a surface edge.
-                let Some((attested_lo, attested_hi)) = attested else {
-                    continue;
-                };
+                let_or!(Some((attested_lo, attested_hi)) = attested => continue);
                 let along = f64::from((point.round() - inner).dot(normal));
                 let bound = linear_depth_quantization_bound(linear, clip_near, clip_far)
                     + linear_depth_quantization_bound(attested_lo, clip_near, clip_far)
@@ -1821,9 +1583,7 @@ fn analyze_paired_cracks(
                 // A pixel rendering at the claimed depth anywhere in the
                 // dilated band proves the submitted seam surface is visible;
                 // only then is the side depth-step comparison meaningful.
-                if consistent {
-                    seam_visible = true;
-                }
+                apply_if!(consistent => seam_visible = true);
                 // Only pixel centers strictly interior to the sliver between
                 // the two projected edges are reliable hole evidence. A
                 // center within half a pixel of either claimed edge is edge
@@ -1889,14 +1649,10 @@ fn analyze_paired_cracks(
                     }
                     let pixel_position = Vec2::new(x as f32, y as f32);
                     let distance = f64::from((pixel_position - midpoint).dot(normal));
-                    if distance * f64::from(direction) <= 0.0 {
-                        continue;
-                    }
+                    continue_if!(distance * f64::from(direction) <= 0.0);
                     let coverage_offset =
                         y as usize * coverage_bytes_per_row as usize + x as usize;
-                    if coverage_bytes[coverage_offset] <= 127 {
-                        continue;
-                    }
+                    continue_if!(coverage_bytes[coverage_offset] <= 127);
                     let depth_offset = y as usize * bytes_per_row as usize + x as usize * 4;
                     let mut depth_bytes = [0; 4];
                     depth_bytes.copy_from_slice(&bytes[depth_offset..depth_offset + 4]);
@@ -1946,10 +1702,9 @@ fn analyze_paired_cracks(
                                 clip_far,
                             )
                             + first.distance.abs() * world_units_per_pixel;
-                        if first.linear_depth < attested_lo - bound
-                            || first.linear_depth > attested_hi + bound
-                        {
-                            side.clear();
+                        apply_if! {
+                            first.linear_depth < attested_lo - bound
+                                || first.linear_depth > attested_hi + bound => side.clear(),
                         }
                     }
                 }
@@ -1959,14 +1714,13 @@ fn analyze_paired_cracks(
                     let current = side[index];
                     let jump = (current.linear_depth - previous.linear_depth).abs();
                     let run = (current.distance - previous.distance).abs();
-                    if jump
-                        > previous.quantization
-                            + current.quantization
-                            + run * world_units_per_pixel
-                    {
-                        end = index;
-                        break;
-                    }
+                    exit_if!(
+                        jump
+                            > previous.quantization
+                                + current.quantization
+                                + run * world_units_per_pixel => end = index;
+                        break,
+                    )
                 }
                 side.truncate(end);
                 side
@@ -2074,22 +1828,27 @@ mod tests {
         ((far - near * far / linear) / (far - near)) as f32
     }
 
-    fn seam_fixture(step: bool, holes: &[(u32, u32)]) -> (Vec<u8>, Vec<u8>, u32, u32) {
-        let (width, height) = (64_u32, 64_u32);
-        let row = 256_u32;
+    fn seam_pixels(depth_at: impl Fn(u32, u32) -> f64) -> (Vec<u8>, Vec<u8>, u32) {
+        let (width, height, row) = (64_u32, 64_u32, 256_u32);
         let mut depth = vec![0_u8; row as usize * height as usize];
-        let mut coverage = vec![u8::MAX; row as usize * height as usize];
+        let coverage = vec![u8::MAX; row as usize * height as usize];
         for y in 0..height {
             for x in 0..width {
-                let linear = 100.0
-                    + f64::from(y) * 0.2
-                    + f64::from(x) * 0.1
-                    + if step && x >= 32 { 5.0 } else { 0.0 };
-                let encoded = encode_depth(linear, 0.1, 1000.0).to_le_bytes();
+                let encoded = encode_depth(depth_at(x, y), 0.1, 1000.0).to_le_bytes();
                 let offset = y as usize * row as usize + x as usize * 4;
                 depth[offset..offset + 4].copy_from_slice(&encoded);
             }
         }
+        (depth, coverage, row)
+    }
+
+    fn seam_fixture(step: bool, holes: &[(u32, u32)]) -> (Vec<u8>, Vec<u8>, u32, u32) {
+        let (depth, mut coverage, row) = seam_pixels(|x, y| {
+            100.0
+                + f64::from(y) * 0.2
+                + f64::from(x) * 0.1
+                + if step && x >= 32 { 5.0 } else { 0.0 }
+        });
         for &(x, y) in holes {
             coverage[y as usize * row as usize + x as usize] = 0;
         }
@@ -2097,20 +1856,32 @@ mod tests {
     }
 
     fn smooth_cubic_seam_fixture() -> (Vec<u8>, Vec<u8>, u32, u32) {
-        let (width, height) = (64_u32, 64_u32);
-        let row = 256_u32;
-        let mut depth = vec![0_u8; row as usize * height as usize];
-        let coverage = vec![u8::MAX; row as usize * height as usize];
-        for y in 0..height {
-            for x in 0..width {
-                let dx = f64::from(x) - 32.0;
-                let linear = 100.0 + f64::from(y) * 0.2 + dx * dx * dx * 0.02;
-                let encoded = encode_depth(linear, 0.1, 1000.0).to_le_bytes();
-                let offset = y as usize * row as usize + x as usize * 4;
-                depth[offset..offset + 4].copy_from_slice(&encoded);
-            }
-        }
+        let (depth, coverage, row) = seam_pixels(|x, y| {
+            let dx = f64::from(x) - 32.0;
+            100.0 + f64::from(y) * 0.2 + dx * dx * dx * 0.02
+        });
         (depth, coverage, row, row)
+    }
+
+    fn analyze_seam_fixture(
+        depth: &[u8],
+        coverage: &[u8],
+        depth_row: u32,
+        coverage_row: u32,
+        pairs: &[ProjectedSeamPair],
+    ) -> Result<(u64, u64, f64)> {
+        analyze_paired_cracks(
+            depth,
+            coverage,
+            64,
+            64,
+            depth_row,
+            coverage_row,
+            0.1,
+            1000.0,
+            1.0,
+            pairs,
+        )
     }
 
     fn vertical_pair(silhouette: bool) -> ProjectedSeamPair {
@@ -2160,19 +1931,19 @@ mod tests {
     fn paired_seam_oracle_detects_corridor_endpoints_and_depth_step() {
         let pair = vertical_pair(false);
         let (depth, coverage, drow, crow) = seam_fixture(false, &[]);
-        let green = analyze_paired_cracks(
-            &depth, &coverage, 64, 64, drow, crow, 0.1, 1000.0, 1.0, std::slice::from_ref(&pair),
-        )
-        .unwrap();
+        let green =
+            analyze_seam_fixture(&depth, &coverage, drow, crow, std::slice::from_ref(&pair))
+                .unwrap();
         assert_eq!(green.0, 0);
 
         let corridor = (8..=55).flat_map(|y| [(31, y), (32, y)]).collect::<Vec<_>>();
         let (depth, coverage, drow, crow) = seam_fixture(false, &corridor);
-        assert!(analyze_paired_cracks(
-            &depth, &coverage, 64, 64, drow, crow, 0.1, 1000.0, 1.0, std::slice::from_ref(&pair),
-        )
-        .unwrap()
-        .0 > 0);
+        assert!(
+            analyze_seam_fixture(&depth, &coverage, drow, crow, std::slice::from_ref(&pair))
+                .unwrap()
+                .0
+                > 0
+        );
 
         let vertex_depth = |x: f32, y: f32| {
             encode_depth(100.0 + f64::from(y) * 0.2 + f64::from(x) * 0.1, 0.1, 1000.0)
@@ -2188,22 +1959,24 @@ mod tests {
             .flat_map(|y| (30..=33).map(move |x| (x, y)))
             .collect::<Vec<_>>();
         let (depth, coverage, drow, crow) = seam_fixture(false, &gap);
-        assert!(analyze_paired_cracks(
-            &depth, &coverage, 64, 64, drow, crow, 0.1, 1000.0, 1.0, &[separated],
-        )
-        .unwrap()
-        .0 > 0);
+        assert!(
+            analyze_seam_fixture(&depth, &coverage, drow, crow, &[separated])
+                .unwrap()
+                .0
+                > 0
+        );
 
         let endpoints = (8..=10)
             .chain(53..=55)
             .flat_map(|y| [(31, y), (32, y)])
             .collect::<Vec<_>>();
         let (depth, coverage, drow, crow) = seam_fixture(false, &endpoints);
-        assert!(analyze_paired_cracks(
-            &depth, &coverage, 64, 64, drow, crow, 0.1, 1000.0, 1.0, std::slice::from_ref(&pair),
-        )
-        .unwrap()
-        .0 > 0);
+        assert!(
+            analyze_seam_fixture(&depth, &coverage, drow, crow, std::slice::from_ref(&pair))
+                .unwrap()
+                .0
+                > 0
+        );
 
         // A gap between the projected edges whose interior pixels render
         // content deeper than both submitted surfaces is a crack: the
@@ -2216,11 +1989,12 @@ mod tests {
             silhouette: false,
         };
         let (depth, coverage, drow, crow) = seam_fixture(true, &[]);
-        assert!(analyze_paired_cracks(
-            &depth, &coverage, 64, 64, drow, crow, 0.1, 1000.0, 1.0, &[gapped],
-        )
-        .unwrap()
-        .0 > 0);
+        assert!(
+            analyze_seam_fixture(&depth, &coverage, drow, crow, &[gapped])
+                .unwrap()
+                .0
+                > 0
+        );
     }
 
     #[test]
@@ -2243,19 +2017,9 @@ mod tests {
             })
             .collect();
         let (depth, coverage, drow, crow) = seam_fixture(true, &[]);
-        let result = analyze_paired_cracks(
-            &depth,
-            &coverage,
-            64,
-            64,
-            drow,
-            crow,
-            0.1,
-            1000.0,
-            1.0,
-            std::slice::from_ref(&pair),
-        )
-        .unwrap();
+        let result =
+            analyze_seam_fixture(&depth, &coverage, drow, crow, std::slice::from_ref(&pair))
+                .unwrap();
         assert_eq!(result.0, 0);
     }
 
@@ -2269,11 +2033,9 @@ mod tests {
         pair.inner_depth = pair.inner.iter().map(|_| encode(900.0)).collect();
         pair.outer_depth = pair.outer.iter().map(|_| encode(900.0)).collect();
         let (depth, coverage, drow, crow) = seam_fixture(false, &[]);
-        let result = analyze_paired_cracks(
-            &depth, &coverage, 64, 64, drow, crow, 0.1, 1000.0, 1.0,
-            std::slice::from_ref(&pair),
-        )
-        .unwrap();
+        let result =
+            analyze_seam_fixture(&depth, &coverage, drow, crow, std::slice::from_ref(&pair))
+                .unwrap();
         assert_eq!(result.0, 0, "an occluded seam is not crack evidence");
 
         // The seam surface is visible and attested-consistent, but one side's
@@ -2304,30 +2066,22 @@ mod tests {
                 encode(100.0 + f64::from(point.y) * 0.2 + f64::from(point.x) * 0.1 + 5.0)
             })
             .collect();
-        let result = analyze_paired_cracks(
-            &depth, &coverage, 64, 64, row, row, 0.1, 1000.0, 1.0,
-            std::slice::from_ref(&pair),
-        )
-        .unwrap();
-        assert_eq!(result.0, 0, "a foreign surface past the silhouette is not a crack");
+        let result =
+            analyze_seam_fixture(&depth, &coverage, row, row, std::slice::from_ref(&pair)).unwrap();
+        assert_eq!(
+            result.0, 0,
+            "a foreign surface past the silhouette is not a crack"
+        );
     }
 
     fn seam_fixture_with_far_columns(far: impl Fn(u32, u32) -> bool) -> (Vec<u8>, Vec<u8>, u32) {
-        let (width, height, row) = (64_u32, 64_u32, 256_u32);
-        let mut depth = vec![0_u8; row as usize * height as usize];
-        let coverage = vec![u8::MAX; row as usize * height as usize];
-        for y in 0..height {
-            for x in 0..width {
-                let mut linear = 100.0 + f64::from(y) * 0.2 + f64::from(x) * 0.1;
-                if far(x, y) {
-                    linear += 600.0;
-                }
-                let encoded = encode_depth(linear, 0.1, 1000.0).to_le_bytes();
-                let offset = y as usize * row as usize + x as usize * 4;
-                depth[offset..offset + 4].copy_from_slice(&encoded);
+        seam_pixels(|x, y| {
+            let mut linear = 100.0 + f64::from(y) * 0.2 + f64::from(x) * 0.1;
+            if far(x, y) {
+                linear += 600.0;
             }
-        }
-        (depth, coverage, row)
+            linear
+        })
     }
 
     #[test]
@@ -2338,12 +2092,13 @@ mod tests {
         let pair = vertical_pair(false);
         let (depth, coverage, row) =
             seam_fixture_with_far_columns(|x, y| (31..=32).contains(&x) && (20..=24).contains(&y));
-        let result = analyze_paired_cracks(
-            &depth, &coverage, 64, 64, row, row, 0.1, 1000.0, 1.0,
-            std::slice::from_ref(&pair),
-        )
-        .unwrap();
-        assert!(result.0 >= 5, "covered sliver on a narrow seam was not flagged: {}", result.0);
+        let result =
+            analyze_seam_fixture(&depth, &coverage, row, row, std::slice::from_ref(&pair)).unwrap();
+        assert!(
+            result.0 >= 5,
+            "covered sliver on a narrow seam was not flagged: {}",
+            result.0
+        );
     }
 
     #[test]
@@ -2353,11 +2108,8 @@ mod tests {
         // is treated as a terrain silhouette (as on the physical Rainier probe).
         let pair = vertical_pair(false);
         let (depth, coverage, row) = seam_fixture_with_far_columns(|x, _| x >= 32);
-        let result = analyze_paired_cracks(
-            &depth, &coverage, 64, 64, row, row, 0.1, 1000.0, 1.0,
-            std::slice::from_ref(&pair),
-        )
-        .unwrap();
+        let result =
+            analyze_seam_fixture(&depth, &coverage, row, row, std::slice::from_ref(&pair)).unwrap();
         assert_eq!(result.0, 0, "a silhouette along the seam is not a crack");
     }
 
@@ -2365,20 +2117,13 @@ mod tests {
     fn paired_seam_oracle_accepts_smooth_high_curvature_depth() {
         let pair = vertical_pair(false);
         let (depth, coverage, drow, crow) = smooth_cubic_seam_fixture();
-        let result = analyze_paired_cracks(
-            &depth,
-            &coverage,
-            64,
-            64,
-            drow,
-            crow,
-            0.1,
-            1000.0,
-            1.0,
-            std::slice::from_ref(&pair),
-        )
-        .unwrap();
-        assert_eq!(result.0, 0, "a continuous curved surface is not a seam crack");
+        let result =
+            analyze_seam_fixture(&depth, &coverage, drow, crow, std::slice::from_ref(&pair))
+                .unwrap();
+        assert_eq!(
+            result.0, 0,
+            "a continuous curved surface is not a seam crack"
+        );
     }
 
     #[test]
@@ -2387,16 +2132,22 @@ mod tests {
         let vertex_depth = |x: f32, y: f32| {
             encode_depth(100.0 + f64::from(y) * 0.2 + f64::from(x) * 0.1, 0.1, 1000.0)
         };
-        let pairs = [vertical_pair(true), ProjectedSeamPair {
-            inner: vec![Vec2::new(20.0, 8.0), Vec2::new(20.0, 55.0)],
-            outer: vec![Vec2::new(21.0, 8.0), Vec2::new(21.0, 55.0)],
-            inner_depth: vec![vertex_depth(20.0, 8.0), vertex_depth(20.0, 55.0)],
-            outer_depth: vec![vertex_depth(21.0, 8.0), vertex_depth(21.0, 55.0)],
-            silhouette: false,
-        }];
-        assert_eq!(analyze_paired_cracks(
-            &depth, &coverage, 64, 64, drow, crow, 0.1, 1000.0, 1.0, &pairs,
-        ).unwrap().0, 0);
+        let pairs = [
+            vertical_pair(true),
+            ProjectedSeamPair {
+                inner: vec![Vec2::new(20.0, 8.0), Vec2::new(20.0, 55.0)],
+                outer: vec![Vec2::new(21.0, 8.0), Vec2::new(21.0, 55.0)],
+                inner_depth: vec![vertex_depth(20.0, 8.0), vertex_depth(20.0, 55.0)],
+                outer_depth: vec![vertex_depth(21.0, 8.0), vertex_depth(21.0, 55.0)],
+                silhouette: false,
+            },
+        ];
+        assert_eq!(
+            analyze_seam_fixture(&depth, &coverage, drow, crow, &pairs)
+                .unwrap()
+                .0,
+            0
+        );
         assert!(validate_projected_seam_pair(&ProjectedSeamPair {
             inner: vec![Vec2::ZERO],
             outer: Vec::new(),

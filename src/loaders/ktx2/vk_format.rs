@@ -68,11 +68,8 @@ pub(super) fn vk_format_to_wgpu(vk_format: u32) -> Result<TextureFormat, String>
                 AstcBlock::B12x12,
             ];
             let offset = (vk_format - 157) as usize;
-            let channel = if offset.is_multiple_of(2) {
-                AstcChannel::Unorm
-            } else {
-                AstcChannel::UnormSrgb
-            };
+            let channel = select_value!(offset.is_multiple_of(2) =>
+                AstcChannel::Unorm; otherwise AstcChannel::UnormSrgb);
             Astc {
                 block: BLOCKS[offset / 2],
                 channel,

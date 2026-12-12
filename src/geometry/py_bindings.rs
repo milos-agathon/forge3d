@@ -2,6 +2,7 @@
 // Core PyO3 bindings for geometry operations
 // RELEVANT FILES: python/forge3d/geometry.py
 
+use super::array_convert::read_rows;
 use super::mesh_python::{map_geometry_err, mesh_from_python, mesh_to_python};
 use super::{
     extrude_polygon_with_options, generate_primitive, simplify_mesh, transform, validate_mesh,
@@ -9,7 +10,7 @@ use super::{
     WeldOptions,
 };
 use glam::Vec3;
-use numpy::{PyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyReadonlyArray2};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
@@ -23,20 +24,11 @@ pub fn geometry_extrude_polygon_py(
     height: f32,
     cap_uv_scale: Option<f32>,
 ) -> PyResult<PyObject> {
-    if polygon.shape()[1] != 2 {
-        return Err(PyValueError::new_err("polygon must have shape (N, 2)"));
-    }
-
-    let mut points = Vec::with_capacity(polygon.shape()[0]);
-    for row in polygon.as_array().outer_iter() {
-        points.push([row[0], row[1]]);
-    }
+    let points = read_rows(polygon, "polygon")?;
 
     let mut options = ExtrudeOptions::default();
     options.height = height;
-    if let Some(scale) = cap_uv_scale {
-        options.cap_uv_scale = scale;
-    }
+    apply_if!(let Some(scale) = cap_uv_scale => options.cap_uv_scale = scale);
 
     let mesh = extrude_polygon_with_options(&points, options)
         .map_err(|err| PyValueError::new_err(err.message().to_string()))?;
@@ -70,27 +62,20 @@ pub fn geometry_generate_primitive_py(
             let tuple: (u32, u32) = value.extract()?;
             config.resolution = tuple;
         }
-        if let Some(value) = kwargs.get_item("radial_segments")? {
-            config.radial_segments = value.extract()?;
+        apply_if! {
+            let Some(value) = kwargs.get_item("radial_segments")? =>
+                config.radial_segments = value.extract()?,
+            let Some(value) = kwargs.get_item("rings")? => config.rings = value.extract()?,
+            let Some(value) = kwargs.get_item("height_segments")? =>
+                config.height_segments = value.extract()?,
+            let Some(value) = kwargs.get_item("tube_segments")? =>
+                config.tube_segments = value.extract()?,
+            let Some(value) = kwargs.get_item("radius")? => config.radius = value.extract()?,
+            let Some(value) = kwargs.get_item("tube_radius")? =>
+                config.tube_radius = value.extract()?,
         }
-        if let Some(value) = kwargs.get_item("rings")? {
-            config.rings = value.extract()?;
-        }
-        if let Some(value) = kwargs.get_item("height_segments")? {
-            config.height_segments = value.extract()?;
-        }
-        if let Some(value) = kwargs.get_item("tube_segments")? {
-            config.tube_segments = value.extract()?;
-        }
-        if let Some(value) = kwargs.get_item("radius")? {
-            config.radius = value.extract()?;
-        }
-        if let Some(value) = kwargs.get_item("tube_radius")? {
-            config.tube_radius = value.extract()?;
-        }
-        if let Some(value) = kwargs.get_item("include_caps")? {
-            config.include_caps = value.extract()?;
-        }
+        apply_if!(let Some(value) = kwargs.get_item("include_caps")? =>
+            config.include_caps = value.extract()?);
     }
 
     let mesh = generate_primitive(primitive_kind, config);
@@ -103,16 +88,8 @@ pub fn geometry_validate_mesh_py(
     positions: PyReadonlyArray2<'_, f32>,
     indices: PyReadonlyArray2<'_, u32>,
 ) -> PyResult<PyObject> {
-    if positions.shape()[1] != 3 {
-        return Err(PyValueError::new_err("positions must have shape (N, 3)"));
-    }
-
     let mut mesh = MeshBuffers::new();
-    mesh.positions = positions
-        .as_array()
-        .outer_iter()
-        .map(|row| [row[0], row[1], row[2]])
-        .collect();
+    mesh.positions = read_rows(positions, "positions")?;
     mesh.indices = indices.as_array().iter().copied().collect();
 
     let report = validate_mesh(&mesh);
@@ -121,10 +98,7 @@ pub fn geometry_validate_mesh_py(
     dict.set_item("ok", report.is_clean())?;
 
     let stats = PyDict::new_bound(py);
-    stats.set_item("vertex_count", report.stats.vertex_count)?;
-    stats.set_item("triangle_count", report.stats.triangle_count)?;
-    stats.set_item("bbox_min", report.stats.bbox_min)?;
-    stats.set_item("bbox_max", report.stats.bbox_max)?;
+    set_dict_fields!(stats, report.stats; vertex_count, triangle_count, bbox_min, bbox_max);
     dict.set_item("stats", stats)?;
 
     let issues = PyList::empty_bound(py);
@@ -141,13 +115,11 @@ pub fn geometry_validate_mesh_py(
             }
             MeshValidationIssue::DuplicateVertex { first, duplicate } => {
                 item.set_item("type", "duplicate_vertex")?;
-                item.set_item("first", first)?;
-                item.set_item("duplicate", duplicate)?;
+                set_dict_fields!(item; first, duplicate);
             }
             MeshValidationIssue::NonManifoldEdge { edge, count } => {
                 item.set_item("type", "non_manifold_edge")?;
-                item.set_item("edge", edge)?;
-                item.set_item("count", count)?;
+                set_dict_fields!(item; edge, count);
             }
         }
         issues.append(item)?;
@@ -165,37 +137,18 @@ pub fn geometry_weld_mesh_py(
     uvs: Option<PyReadonlyArray2<'_, f32>>,
     options: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyObject> {
-    if positions.shape()[1] != 3 {
-        return Err(PyValueError::new_err("positions must have shape (N, 3)"));
-    }
-
     let mut mesh = MeshBuffers::new();
-    mesh.positions = positions
-        .as_array()
-        .outer_iter()
-        .map(|row| [row[0], row[1], row[2]])
-        .collect();
+    mesh.positions = read_rows(positions, "positions")?;
     mesh.indices = indices.as_array().iter().copied().collect();
 
-    if let Some(uv_array) = uvs {
-        if uv_array.shape()[1] != 2 {
-            return Err(PyValueError::new_err("uvs must have shape (N, 2)"));
-        }
-        mesh.uvs = uv_array
-            .as_array()
-            .outer_iter()
-            .map(|row| [row[0], row[1]])
-            .collect();
-    }
+    apply_if!(let Some(uv_array) = uvs => mesh.uvs = read_rows(uv_array, "uvs")?);
 
     let mut weld_options = WeldOptions::default();
     if let Some(opts) = options {
-        if let Some(value) = opts.get_item("position_epsilon")? {
-            weld_options.position_epsilon = value.extract()?;
-        }
-        if let Some(value) = opts.get_item("uv_epsilon")? {
-            weld_options.uv_epsilon = value.extract()?;
-        }
+        apply_if!(let Some(value) = opts.get_item("position_epsilon")? =>
+            weld_options.position_epsilon = value.extract()?);
+        apply_if!(let Some(value) = opts.get_item("uv_epsilon")? =>
+            weld_options.uv_epsilon = value.extract()?);
     }
 
     let result = weld_mesh(&mesh, weld_options);

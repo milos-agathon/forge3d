@@ -3,43 +3,18 @@
 //! Writes binary STL from `MeshBuffers`. Computes face normals per triangle.
 //! Optional watertightness check ensures each edge is shared by exactly two triangles.
 
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::{collections::HashMap, fs::File, io::{BufWriter, Write}, path::Path};
 
-use crate::core::error::RenderError;
-use crate::geometry::MeshBuffers;
-
-fn face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
-    let ux = b[0] - a[0];
-    let uy = b[1] - a[1];
-    let uz = b[2] - a[2];
-    let vx = c[0] - a[0];
-    let vy = c[1] - a[1];
-    let vz = c[2] - a[2];
-    // cross(u, v)
-    let nx = uy * vz - uz * vy;
-    let ny = uz * vx - ux * vz;
-    let nz = ux * vy - uy * vx;
-    let len = (nx * nx + ny * ny + nz * nz).sqrt();
-    if len > 0.0 {
-        [nx / len, ny / len, nz / len]
-    } else {
-        [0.0, 0.0, 0.0]
-    }
-}
+use crate::{core::error::RenderError, geometry::{mesh_math::{edge_key, face_normal}, MeshBuffers}};
 
 fn watertight_edge_check(indices: &[u32]) -> bool {
-    if !indices.len().is_multiple_of(3) {
-        return false;
-    }
+    return_if!(!indices.len().is_multiple_of(3) => false);
     let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
     for tri in indices.chunks_exact(3) {
         let tri_edges = [
-            (tri[0].min(tri[1]), tri[0].max(tri[1])),
-            (tri[1].min(tri[2]), tri[1].max(tri[2])),
-            (tri[2].min(tri[0]), tri[2].max(tri[0])),
+            edge_key(tri[0], tri[1]),
+            edge_key(tri[1], tri[2]),
+            edge_key(tri[2], tri[0]),
         ];
         for e in tri_edges.iter() {
             *edges.entry(*e).or_insert(0) += 1;
@@ -61,45 +36,31 @@ pub fn export_stl_binary<P: AsRef<Path>>(
     let mut header = [0u8; 80];
     let tag = b"forge3d stl export";
     header[..tag.len()].copy_from_slice(tag);
-    w.write_all(&header)
-        .map_err(|e| RenderError::io(format!("{}", e)))?;
+    w.write_all(&header).map_err(RenderError::io)?;
 
     // Triangle count (u32 LE)
     w.write_all(&(tri_count as u32).to_le_bytes())
-        .map_err(|e| RenderError::io(format!("{}", e)))?;
+        .map_err(RenderError::io)?;
 
     for tri in mesh.indices.chunks_exact(3) {
-        let a = mesh.positions[tri[0] as usize];
-        let b = mesh.positions[tri[1] as usize];
-        let c = mesh.positions[tri[2] as usize];
-        let n = face_normal(a, b, c);
+        let [a, b, c] = [0, 1, 2].map(|i| mesh.positions[tri[i] as usize]);
+        let n = face_normal(a, b, c, [0.0; 3]);
         for v in [n, a, b, c].iter() {
-            for comp in v.iter() {
-                w.write_all(&comp.to_le_bytes())
-                    .map_err(|e| RenderError::io(format!("{}", e)))?;
-            }
+            try_each!(comp in v.iter() => w.write_all(&comp.to_le_bytes()).map_err(RenderError::io));
         }
         // Attribute byte count (u16)
-        w.write_all(&0u16.to_le_bytes())
-            .map_err(|e| RenderError::io(format!("{}", e)))?;
+        w.write_all(&0u16.to_le_bytes()).map_err(RenderError::io)?;
     }
 
-    let watertight = if validate_watertight {
-        watertight_edge_check(&mesh.indices)
-    } else {
-        false
-    };
+    let watertight = select_value!(validate_watertight =>
+        watertight_edge_check(&mesh.indices); otherwise false);
     Ok(watertight)
 }
 
 // ---------------- PyO3 bridge -----------------
 
 #[cfg(feature = "extension-module")]
-use crate::geometry::mesh_from_python;
-#[cfg(feature = "extension-module")]
-use pyo3::prelude::*;
-#[cfg(feature = "extension-module")]
-use pyo3::types::PyDict;
+use {crate::geometry::mesh_from_python, pyo3::prelude::*, pyo3::types::PyDict};
 
 #[cfg(feature = "extension-module")]
 #[pyfunction]

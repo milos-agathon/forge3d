@@ -8,8 +8,9 @@
 // the supported constructor), uploaded once as an RG32Float mip chain.
 // RELEVANT FILES: src/shaders/hybrid_terrain_traversal.wgsl, src/path_tracing/hybrid_compute/render.rs
 
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::gpu_types::{QueueUpload as _, texture_usage, DeviceSetup as _};
+use crate::core::error::{RenderError, RenderResult};
+use crate::core::resource_tracker::{tracked_texture_2d, tracked_create_texture, TrackedTexture};
 use bytemuck::{Pod, Zeroable};
 use wgpu::{Device, Queue, TextureFormat};
 
@@ -71,41 +72,29 @@ pub use super::terrain_albedo::TerrainAlbedoMap;
 /// Largest half-float `<= v` (NaN passes through).
 pub(crate) fn f16_floor(v: f32) -> half::f16 {
     let h = half::f16::from_f32(v);
-    if h.is_nan() || h.to_f32() <= v {
-        h
-    } else {
-        f16_step_down(h)
-    }
+    select_value!(h.is_nan() || h.to_f32() <= v => h; otherwise f16_step_down(h))
 }
 
 /// Smallest half-float `>= v` (NaN passes through).
 pub(crate) fn f16_ceil(v: f32) -> half::f16 {
     let h = half::f16::from_f32(v);
-    if h.is_nan() || h.to_f32() >= v {
-        h
-    } else {
-        f16_step_up(h)
-    }
+    select_value!(h.is_nan() || h.to_f32() >= v => h; otherwise f16_step_up(h))
 }
 
 fn f16_step_up(h: half::f16) -> half::f16 {
     let b = h.to_bits();
-    if h == half::f16::INFINITY {
-        return h;
-    }
-    if b == 0x8000 {
-        return half::f16::from_bits(0x0001);
+    return_if! {
+        h == half::f16::INFINITY => h,
+        b == 0x8000 => half::f16::from_bits(0x0001),
     }
     half::f16::from_bits(if b & 0x8000 == 0 { b + 1 } else { b - 1 })
 }
 
 fn f16_step_down(h: half::f16) -> half::f16 {
     let b = h.to_bits();
-    if h == half::f16::NEG_INFINITY {
-        return h;
-    }
-    if b == 0x0000 {
-        return half::f16::from_bits(0x8001);
+    return_if! {
+        h == half::f16::NEG_INFINITY => h,
+        b == 0x0000 => half::f16::from_bits(0x8001),
     }
     half::f16::from_bits(if b & 0x8000 == 0 { b - 1 } else { b + 1 })
 }
@@ -129,14 +118,13 @@ impl EarthCurvatureUniforms {
         ray_origin_geodetic: [f64; 2],
         azimuth_deg: f64,
     ) -> Result<Self, RenderError> {
-        if !ray_origin_geodetic[0].is_finite()
-            || !(-90.0..=90.0).contains(&ray_origin_geodetic[0])
-            || !ray_origin_geodetic[1].is_finite()
-            || !(-180.0..=180.0).contains(&ray_origin_geodetic[1])
-        {
-            return Err(RenderError::render(
+        reject_if! {
+            !ray_origin_geodetic[0].is_finite()
+                || !(-90.0..=90.0).contains(&ray_origin_geodetic[0])
+                || !ray_origin_geodetic[1].is_finite()
+                || !(-180.0..=180.0).contains(&ray_origin_geodetic[1]) => RenderError::render(
                 "ray-origin latitude/longitude must be finite and in [-90,90]/[-180,180]",
-            ));
+            ),
         }
         let effective_radius =
             crate::geo::refraction::effective_radius_m(earth, refraction, azimuth_deg)
@@ -209,11 +197,7 @@ pub fn build_minmax_mips(heights: &[f32], w: u32, h: u32) -> Result<MinMaxMips, 
 
 /// Traversal may prune only an entirely empty branch: one valid corner
 /// can still support a hit sufficiently close to that corner.
-pub(crate) fn build_traversal_bounds(
-    heights: &[f32],
-    w: u32,
-    h: u32,
-) -> Result<MinMaxMips, RenderError> {
+pub(crate) fn build_traversal_bounds(heights: &[f32], w: u32, h: u32) -> RenderResult<MinMaxMips> {
     reduce_minmax(heights, w, h, BoundsPolicy::Traverse)
 }
 
@@ -238,21 +222,13 @@ fn reduce_minmax(
     h: u32,
     policy: BoundsPolicy,
 ) -> Result<MinMaxMips, RenderError> {
-    if w < 2 || h < 2 {
-        return Err(RenderError::Upload(format!(
-            "terrain heightfield must be at least 2x2 texels, got {w}x{h}"
-        )));
-    }
-    if heights.len() != (w as usize) * (h as usize) {
-        return Err(RenderError::Upload(format!(
-            "heightfield length {} does not match {w}x{h}",
-            heights.len()
-        )));
-    }
-    if heights.iter().any(|v| v.is_infinite()) || !heights.iter().any(|v| v.is_finite()) {
-        return Err(RenderError::Upload(
+    reject_if! {
+        via RenderError::Upload;
+        w < 2 || h < 2 => format!("terrain heightfield must be at least 2x2 texels, got {w}x{h}"),
+        heights.len() != (w as usize) * (h as usize) =>
+            format!("heightfield length {} does not match {w}x{h}", heights.len()),
+        heights.iter().any(|v| v.is_infinite()) || !heights.iter().any(|v| v.is_finite()) =>
             "terrain heightfield contains non-finite samples".into(),
-        ));
     }
 
     let cw = w - 1;
@@ -261,23 +237,15 @@ fn reduce_minmax(
     let ph = ch.next_power_of_two();
     const EMPTY: [f32; 2] = [f32::INFINITY, f32::NEG_INFINITY];
     let mut level0 = vec![EMPTY; (pw as usize) * (ph as usize)];
-    for y in 0..ch as usize {
-        for x in 0..cw as usize {
-            let i00 = y * w as usize + x;
-            let i10 = i00 + 1;
-            let i01 = i00 + w as usize;
-            let i11 = i01 + 1;
-            let (a, b, c, d) = (heights[i00], heights[i10], heights[i01], heights[i11]);
-            let mut bounds = EMPTY;
-            let mut count = 0;
-            for value in [a, b, c, d].into_iter().filter(|v| v.is_finite()) {
-                count += 1;
-                bounds = [bounds[0].min(value), bounds[1].max(value)];
-            }
-            if policy.covered(count, 4) {
-                level0[y * pw as usize + x] = bounds;
-            }
+    for (y, x) in crate::util::grid_indices(0..ch as usize, 0..cw as usize) {
+        let corners = crate::terrain::masked_height::cell_corners(heights, w as usize, x, y);
+        let mut bounds = EMPTY;
+        let mut count = 0;
+        for value in corners.into_iter().filter(|v| v.is_finite()) {
+            count += 1;
+            bounds = [bounds[0].min(value), bounds[1].max(value)];
         }
+        apply_if!(policy.covered(count, 4) => level0[y * pw as usize + x] = bounds)
     }
 
     let mut levels = vec![level0];
@@ -288,26 +256,22 @@ fn reduce_minmax(
         let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
         let prev = levels.last().unwrap();
         let mut next = vec![EMPTY; (nw as usize) * (nh as usize)];
-        for y in 0..nh as usize {
-            for x in 0..nw as usize {
-                let mut mn = f32::INFINITY;
-                let mut mx = f32::NEG_INFINITY;
-                let (mut count, mut total) = (0, 0);
-                for sy in 2 * y..(2 * y + 2).min(logical_h as usize) {
-                    for sx in 2 * x..(2 * x + 2).min(logical_w as usize) {
-                        let [lo, hi] = prev[sy * lw as usize + sx];
-                        total += 1;
-                        if lo <= hi {
-                            count += 1;
-                            mn = mn.min(lo);
-                            mx = mx.max(hi);
-                        }
+        for (y, x) in crate::util::grid_indices(0..nh as usize, 0..nw as usize) {
+            let mut mn = f32::INFINITY;
+            let mut mx = f32::NEG_INFINITY;
+            let (mut count, mut total) = (0, 0);
+            for sy in 2 * y..(2 * y + 2).min(logical_h as usize) {
+                for sx in 2 * x..(2 * x + 2).min(logical_w as usize) {
+                    let [lo, hi] = prev[sy * lw as usize + sx];
+                    total += 1;
+                    if lo <= hi {
+                        count += 1;
+                        mn = mn.min(lo);
+                        mx = mx.max(hi);
                     }
                 }
-                if policy.covered(count, total) {
-                    next[y * nw as usize + x] = [mn, mx];
-                }
             }
+            apply_if!(policy.covered(count, total) => next[y * nw as usize + x] = [mn, mx])
         }
         levels.push(next);
         dims.push((nw, nh));
@@ -367,6 +331,7 @@ impl TerrainMinMaxPyramid {
         h: u32,
         precision: MinMaxPrecision,
     ) -> Result<Self, RenderError> {
+        use crate::core::gpu_types::{descriptor, extent_2d};
         let mips = build_traversal_bounds(heights, w, h)?;
         let (pot_w, pot_h) = mips.dims[0];
         let (cell_w, cell_h) = (mips.cell_w, mips.cell_h);
@@ -383,48 +348,19 @@ impl TerrainMinMaxPyramid {
             .filter(|v| v.is_finite())
             .fold(f32::NEG_INFINITY, f32::max);
 
-        let height_texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("hybrid-pt-terrain-height"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: if masked.is_some() {
-                    TextureFormat::Rg32Float
-                } else {
-                    TextureFormat::R32Float
-                },
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        let height_texture = tracked_texture_2d(
+            device, "hybrid-pt-terrain-height", w, h,
+            select_value!(masked.is_some() =>
+                TextureFormat::Rg32Float; otherwise TextureFormat::R32Float),
+            texture_usage::SAMPLED_UPLOAD,
         )?;
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &height_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        queue.write_image_2d(
+            &height_texture,
             masked
                 .as_deref()
                 .map(bytemuck::cast_slice)
                 .unwrap_or_else(|| bytemuck::cast_slice(heights)),
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(w * if masked.is_some() { 8 } else { 4 }),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
+            w * if masked.is_some() { 8 } else { 4 }, w, h,
         );
 
         let minmax_f16 = precision == MinMaxPrecision::F16Conservative
@@ -434,19 +370,12 @@ impl TerrainMinMaxPyramid {
             device,
             &wgpu::TextureDescriptor {
                 label: Some("hybrid-pt-terrain-minmax"),
-                size: wgpu::Extent3d {
-                    width: pot_w,
-                    height: pot_h,
-                    depth_or_array_layers: 1,
-                },
+                size: extent_2d(pot_w, pot_h),
                 mip_level_count: mip_count,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: if minmax_f16 {
-                    TextureFormat::Rg16Float
-                } else {
-                    TextureFormat::Rg32Float
-                },
+                format: select_value!(minmax_f16 =>
+                    TextureFormat::Rg16Float; otherwise TextureFormat::Rg32Float),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
@@ -463,27 +392,11 @@ impl TerrainMinMaxPyramid {
                 Vec::new()
             };
             queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &minmax_texture,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                if minmax_f16 {
-                    bytemuck::cast_slice(&packed)
-                } else {
-                    bytemuck::cast_slice(data)
-                },
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(lw * texel_bytes),
-                    rows_per_image: Some(*lh),
-                },
-                wgpu::Extent3d {
-                    width: *lw,
-                    height: *lh,
-                    depth_or_array_layers: 1,
-                },
+                crate::core::gpu_types::descriptor::image_layer(&minmax_texture, level as u32, 0),
+                select_value!(minmax_f16 =>
+                    bytemuck::cast_slice(&packed); otherwise bytemuck::cast_slice(data)),
+                descriptor::image_data_layout(lw * texel_bytes, *lh),
+                extent_2d(*lw, *lh),
             );
             minmax_bytes += (*lw as u64) * (*lh as u64) * u64::from(texel_bytes);
         }
@@ -513,21 +426,17 @@ impl TerrainMinMaxPyramid {
         })
     }
 
-    /// Tracked bytes of the min-max texture alone (all mips).
-    pub fn minmax_bytes(&self) -> u64 {
-        self.minmax_bytes
-    }
+    field_getters! {
+        /// Tracked bytes of the min-max texture alone (all mips).
+        pub fn minmax_bytes(&self) -> u64 = minmax_bytes;
 
-    /// Whether the min-max pyramid is stored as conservative half floats.
-    pub fn minmax_is_f16(&self) -> bool {
-        self.minmax_f16
-    }
+        /// Whether the min-max pyramid is stored as conservative half floats.
+        pub fn minmax_is_f16(&self) -> bool = minmax_f16;
 
-    /// CPU mirror used to derive conservative tile AABBs for raster HZB
-    /// culling. This is the same PROMETHEUS pyramid uploaded above, not a
-    /// separately constructed terrain min-max hierarchy.
-    pub(crate) fn cpu_mips(&self) -> &MinMaxMips {
-        &self.cpu_mips
+        /// CPU mirror used to derive conservative tile AABBs for raster HZB
+        /// culling. This is the same PROMETHEUS pyramid uploaded above, not a
+        /// separately constructed terrain min-max hierarchy.
+        pub(crate) fn cpu_mips(&self) -> &MinMaxMips = &cpu_mips;
     }
 
     /// Uniform block for the traversal kernel; terrain is centered on the
@@ -655,20 +564,15 @@ impl TerrainPtScene {
     ) -> Result<Self, RenderError> {
         let rgba: Option<Vec<f32>> = match albedo_map {
             Some((data, w, h)) => {
-                if w != dem_width || h != dem_height {
-                    return Err(RenderError::Upload(format!(
+                reject_if! {
+                    w != dem_width || h != dem_height => RenderError::Upload(format!(
                         "terrain albedo map dims {w}x{h} must equal the DEM texel dims {dem_width}x{dem_height}"
-                    )));
-                }
-                if data.len() != (w as usize) * (h as usize) * 3 {
-                    return Err(RenderError::Upload(
-                        "terrain albedo map length does not match dims * 3".into(),
-                    ));
+                    )),
+                    data.len() != (w as usize) * (h as usize) * 3 =>
+                        RenderError::upload("terrain albedo map length does not match dims * 3"),
                 }
                 Some(
-                    data.chunks_exact(3)
-                        .flat_map(|c| [c[0], c[1], c[2], 1.0])
-                        .collect(),
+                    crate::util::flat_map_collect(data.chunks_exact(3), |c| [c[0], c[1], c[2], 1.0]),
                 )
             }
             None => None,
@@ -749,30 +653,18 @@ impl TerrainPtScene {
         turbidity: f32,
         minmax: MinMaxPrecision,
     ) -> Result<Self, RenderError> {
-        if !(spacing.0.is_finite() && spacing.0 > 0.0 && spacing.1.is_finite() && spacing.1 > 0.0) {
-            return Err(RenderError::Upload(format!(
-                "terrain spacing must be finite and > 0, got {spacing:?}"
-            )));
-        }
-        if !(exaggeration.is_finite() && exaggeration > 0.0) {
-            return Err(RenderError::Upload(
+        reject_if! {
+            via RenderError::Upload;
+            !(spacing.0.is_finite() && spacing.0 > 0.0 && spacing.1.is_finite() && spacing.1 > 0.0) =>
+                format!("terrain spacing must be finite and > 0, got {spacing:?}"),
+            !(exaggeration.is_finite() && exaggeration > 0.0) =>
                 "terrain exaggeration must be finite and > 0".into(),
-            ));
-        }
-        if albedo.iter().any(|v| !v.is_finite() || *v < 0.0) {
-            return Err(RenderError::Upload(
+            albedo.iter().any(|v| !v.is_finite() || *v < 0.0) =>
                 "terrain albedo must be finite and >= 0".into(),
-            ));
-        }
-        if !(env_intensity.is_finite() && env_intensity >= 0.0) {
-            return Err(RenderError::Upload(
+            !(env_intensity.is_finite() && env_intensity >= 0.0) =>
                 "env intensity must be finite and >= 0".into(),
-            ));
-        }
-        if !(turbidity.is_finite() && turbidity >= 1.0) {
-            return Err(RenderError::Upload(format!(
-                "terrain turbidity must be finite and >= 1, got {turbidity}"
-            )));
+            !(turbidity.is_finite() && turbidity >= 1.0) =>
+                format!("terrain turbidity must be finite and >= 1, got {turbidity}"),
         }
         let pyramid = TerrainMinMaxPyramid::from_heightfield_with_precision(
             device, queue, heights, dem_width, dem_height, minmax,
@@ -789,12 +681,11 @@ impl TerrainPtScene {
             Vec<u8>,
         ) = match albedo_map {
             TerrainAlbedoMap::Rgba8Srgb(data) => {
-                if data.len() != cells * 4 {
-                    return Err(RenderError::Upload(format!(
+                reject_if!(data.len() != cells * 4 =>
+                    RenderError::Upload(format!(
                         "terrain sRGB albedo map must hold {dem_width}x{dem_height}x4 bytes, got {}",
                         data.len()
                     )));
-                }
                 (
                     dem_width,
                     dem_height,
@@ -810,16 +701,13 @@ impl TerrainPtScene {
                          with four channels"
                     )));
                 }
-                if data.chunks_exact(4).any(|rgba| {
+                reject_if!(data.chunks_exact(4).any(|rgba| {
                     rgba.iter().any(|v| !v.is_finite())
                         || rgba[..3].iter().any(|v| *v < 0.0)
                         || !(0.0..=1.0).contains(&rgba[3])
-                }) {
-                    return Err(RenderError::Upload(
-                        "terrain albedo map RGB must be finite and >= 0; alpha must be in [0,1]"
-                            .into(),
-                    ));
-                }
+                }) => RenderError::upload(
+                    "terrain albedo map RGB must be finite and >= 0; alpha must be in [0,1]",
+                ));
                 (
                     dem_width,
                     dem_height,
@@ -836,42 +724,9 @@ impl TerrainPtScene {
                 bytemuck::cast_slice(&[1.0f32; 4]).to_vec(),
             ),
         };
-        let albedo_texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("hybrid-pt-terrain-albedo"),
-                size: wgpu::Extent3d {
-                    width: alb_w,
-                    height: alb_h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: alb_format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )?;
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &albedo_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &alb_bytes,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(alb_w * alb_texel),
-                rows_per_image: Some(alb_h),
-            },
-            wgpu::Extent3d {
-                width: alb_w,
-                height: alb_h,
-                depth_or_array_layers: 1,
-            },
-        );
+        let albedo_texture =
+            device.tracked_sampled_upload("hybrid-pt-terrain-albedo", [alb_w, alb_h], alb_format)?;
+        queue.write_image_2d(&albedo_texture, &alb_bytes, alb_w * alb_texel, alb_w, alb_h);
 
         let (env_texture, env_dims, env_tracked) = upload_environment(device, queue, env_map)?;
 
@@ -902,16 +757,10 @@ impl TerrainPtScene {
         env_map: Option<(&[f32], u32, u32)>,
         env_intensity: f32,
     ) -> Result<(), RenderError> {
-        if !(env_intensity.is_finite() && env_intensity >= 0.0) {
-            return Err(RenderError::Upload(
-                "env intensity must be finite and >= 0".into(),
-            ));
-        }
+        reject_if!(!(env_intensity.is_finite() && env_intensity >= 0.0) =>
+            RenderError::upload("env intensity must be finite and >= 0"));
         let (env_texture, env_dims, env_tracked) = upload_environment(device, queue, env_map)?;
-        self.env_texture = env_texture;
-        self.env_dims = env_dims;
-        self.env_tracked = env_tracked;
-        self.env_intensity = env_intensity;
+        assign_fields!(self; locals => env_texture, env_dims, env_tracked, env_intensity);
         Ok(())
     }
 
@@ -966,15 +815,11 @@ fn upload_environment(
 ) -> Result<(TrackedTexture, (u32, u32), (u32, u32)), RenderError> {
     let (env_data, env_w, env_h, env_dims): (Vec<f32>, u32, u32, (u32, u32)) = match env_map {
         Some((data, w, h)) => {
-            if w == 0 || h == 0 || data.len() != (w as usize) * (h as usize) * 3 {
-                return Err(RenderError::Upload(
+            reject_if! {
+                via RenderError::Upload;
+                w == 0 || h == 0 || data.len() != (w as usize) * (h as usize) * 3 =>
                     "env map dims do not match data length".into(),
-                ));
-            }
-            if data.iter().any(|v| !v.is_finite()) {
-                return Err(RenderError::Upload(
-                    "env map contains non-finite samples".into(),
-                ));
+                data.iter().any(|v| !v.is_finite()) => "env map contains non-finite samples".into(),
             }
             (data.to_vec(), w, h, (w, h))
         }
@@ -982,46 +827,12 @@ fn upload_environment(
         // the constant fallback so both configurations share one code path.
         None => (vec![1.0, 1.0, 1.0], 1, 1, (0, 0)),
     };
-    let env_rgba: Vec<f32> = env_data
-        .chunks_exact(3)
-        .flat_map(|c| [c[0], c[1], c[2], 1.0])
-        .collect();
-    let env_texture = tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some("hybrid-pt-terrain-env"),
-            size: wgpu::Extent3d {
-                width: env_w,
-                height: env_h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TextureFormat::Rgba32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
+    let env_rgba: Vec<f32> =
+        crate::util::flat_map_collect(env_data.chunks_exact(3), |c| [c[0], c[1], c[2], 1.0]);
+    let env_texture = device.tracked_sampled_upload(
+        "hybrid-pt-terrain-env", [env_w, env_h], TextureFormat::Rgba32Float,
     )?;
-    queue.write_texture(
-        wgpu::ImageCopyTexture {
-            texture: &env_texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        bytemuck::cast_slice(&env_rgba),
-        wgpu::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(env_w * 16),
-            rows_per_image: Some(env_h),
-        },
-        wgpu::Extent3d {
-            width: env_w,
-            height: env_h,
-            depth_or_array_layers: 1,
-        },
-    );
+    queue.write_image_2d(&env_texture, bytemuck::cast_slice(&env_rgba), env_w * 16, env_w, env_h);
     Ok((env_texture, env_dims, (env_w, env_h)))
 }
 
@@ -1029,6 +840,7 @@ fn upload_environment(
 mod tests {
     use super::*;
     use crate::core::gpu::try_ctx;
+    use crate::verify::visit_statements;
 
     #[test]
     fn srgb8_albedo_map_costs_four_bytes_per_cell() {
@@ -1362,18 +1174,10 @@ mod tests {
     }
 
     fn slab_xz(ray: ProofRay, x0: f64, x1: f64, z0: f64, z1: f64) -> Option<(f64, f64)> {
-        let x = slab_axis(
-            f64::from(ray.origin[0]),
-            f64::from(ray.direction[0]),
-            x0,
-            x1,
-        )?;
-        let z = slab_axis(
-            f64::from(ray.origin[2]),
-            f64::from(ray.direction[2]),
-            z0,
-            z1,
-        )?;
+        repeat_calls! { bind [function slab_axis; then (?)];
+            x => (f64::from(ray.origin[0]), f64::from(ray.direction[0]), x0, x1),
+            z => (f64::from(ray.origin[2]), f64::from(ray.direction[2]), z0, z1),
+        };
         (x.0.max(z.0) <= x.1.min(z.1)).then_some((x.0.max(z.0), x.1.min(z.1)))
     }
 
@@ -1503,31 +1307,6 @@ mod tests {
         }
     }
 
-    fn visit_statements(block: &naga::Block, visit: &mut impl FnMut(&naga::Statement)) {
-        for statement in block.iter() {
-            visit(statement);
-            match statement {
-                naga::Statement::Block(inner) => visit_statements(inner, visit),
-                naga::Statement::If { accept, reject, .. } => {
-                    visit_statements(accept, visit);
-                    visit_statements(reject, visit);
-                }
-                naga::Statement::Switch { cases, .. } => {
-                    for case in cases {
-                        visit_statements(&case.body, visit);
-                    }
-                }
-                naga::Statement::Loop {
-                    body, continuing, ..
-                } => {
-                    visit_statements(body, visit);
-                    visit_statements(continuing, visit);
-                }
-                _ => {}
-            }
-        }
-    }
-
     fn expression_depends_on(
         function: &naga::Function,
         expression: naga::Handle<naga::Expression>,
@@ -1621,7 +1400,7 @@ mod tests {
         caller_argument: u32,
     ) -> Option<naga::Handle<naga::Expression>> {
         let mut result = None;
-        visit_statements(&function.body, &mut |statement| {
+        visit_statements(&function.body, |statement, _| {
             if let naga::Statement::Call {
                 function: target,
                 arguments,
@@ -1649,7 +1428,7 @@ mod tests {
         expected: bool,
     ) -> Option<naga::Handle<naga::Expression>> {
         let mut result = None;
-        visit_statements(&function.body, &mut |statement| {
+        visit_statements(&function.body, |statement, _| {
             if let naga::Statement::Call {
                 function: target,
                 arguments,
@@ -1674,7 +1453,7 @@ mod tests {
         callee: naga::Handle<naga::Function>,
     ) -> Option<naga::Handle<naga::Expression>> {
         let mut result = None;
-        visit_statements(&function.body, &mut |statement| {
+        visit_statements(&function.body, |statement, _| {
             if let naga::Statement::Call {
                 function: target,
                 result: call_result,
@@ -1694,7 +1473,7 @@ mod tests {
         result: naga::Handle<naga::Expression>,
     ) -> bool {
         let mut feeds = false;
-        visit_statements(&function.body, &mut |statement| {
+        visit_statements(&function.body, |statement, _| {
             let control = match statement {
                 naga::Statement::If { condition, .. } => Some(*condition),
                 naga::Statement::Switch { selector, .. } => Some(*selector),
@@ -1955,7 +1734,7 @@ mod tests {
         loop {
             let before = locals.len();
             let mut reaches = false;
-            visit_statements(&function.body, &mut |statement| {
+            visit_statements(&function.body, |statement, _| {
                 if let naga::Statement::Store { pointer, value } = statement {
                     let tainted = expression_depends_on(
                         function,
@@ -2229,7 +2008,7 @@ mod tests {
             })
             .ok_or("assembled hybrid shader is missing earth_curvature")?;
         let mut return_uses_inv_two_r_prime = false;
-        visit_statements(&height.body, &mut |statement| {
+        visit_statements(&height.body, |statement, _| {
             if let naga::Statement::Return { value: Some(value) } = statement {
                 return_uses_inv_two_r_prime |= expression_depends_on(
                     height,
@@ -2308,7 +2087,7 @@ fn main_helios_production_terrain_trace_proof(@builtin(global_invocation_id) gid
             })
             .ok_or("production GPU proof hit output is missing")?;
         let mut reaches_output = false;
-        visit_statements(&entry.body, &mut |statement| {
+        visit_statements(&entry.body, |statement, _| {
             if let naga::Statement::Store { pointer, value } = statement {
                 reaches_output |= pointer_global(entry, *pointer) == Some(output)
                     && expression_depends_on(entry, *value, &|handle, _| handle == result);

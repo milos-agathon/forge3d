@@ -29,48 +29,33 @@ pub struct PlacementCandidate {
     pub visible: bool,
 }
 
-/// Declutter algorithm configuration.
-#[derive(Debug, Clone)]
-pub struct DeclutterConfig {
-    /// Maximum iterations for annealing.
-    pub max_iterations: usize,
-    /// Initial temperature for annealing.
-    pub initial_temperature: f32,
-    /// Cooling rate (0.9-0.99 typical).
-    pub cooling_rate: f32,
-    /// Weight for overlap penalty in energy function.
-    pub overlap_weight: f32,
-    /// Weight for priority in energy function.
-    pub priority_weight: f32,
-    /// Weight for distance from preferred position.
-    pub distance_weight: f32,
-    /// Random seed for reproducibility.
-    pub seed: u64,
-    /// Margin around labels for collision.
-    pub margin: f32,
-    /// Certified optimality gap tolerance for the optimal solver
-    /// (fraction of the objective upper bound; 0.02 = 2%).
-    pub gap_tolerance: f64,
-    /// Optional deterministic branch-and-bound work budget. `None` means
-    /// unbounded work. A work budget is used instead of a wall-clock limit
-    /// because elapsed time is not a reproducible input to placement.
-    pub node_budget: Option<u64>,
-}
-
-impl Default for DeclutterConfig {
-    fn default() -> Self {
-        Self {
-            max_iterations: 1000,
-            initial_temperature: 100.0,
-            cooling_rate: 0.95,
-            overlap_weight: 10.0,
-            priority_weight: 1.0,
-            distance_weight: 0.5,
-            seed: 42,
-            margin: 2.0,
-            gap_tolerance: 0.02,
-            node_budget: None,
-        }
+settings_with_defaults! {
+    /// Declutter algorithm configuration.
+    #[derive(Debug, Clone)]
+    pub struct DeclutterConfig {
+        /// Maximum iterations for annealing.
+        pub max_iterations: usize = 1000,
+        /// Initial temperature for annealing.
+        pub initial_temperature: f32 = 100.0,
+        /// Cooling rate (0.9-0.99 typical).
+        pub cooling_rate: f32 = 0.95,
+        /// Weight for overlap penalty in energy function.
+        pub overlap_weight: f32 = 10.0,
+        /// Weight for priority in energy function.
+        pub priority_weight: f32 = 1.0,
+        /// Weight for distance from preferred position.
+        pub distance_weight: f32 = 0.5,
+        /// Random seed for reproducibility.
+        pub seed: u64 = 42,
+        /// Margin around labels for collision.
+        pub margin: f32 = 2.0,
+        /// Certified optimality gap tolerance for the optimal solver
+        /// (fraction of the objective upper bound; 0.02 = 2%).
+        pub gap_tolerance: f64 = 0.02,
+        /// Optional deterministic branch-and-bound work budget. `None` means
+        /// unbounded work. A work budget is used instead of a wall-clock limit
+        /// because elapsed time is not a reproducible input to placement.
+        pub node_budget: Option<u64> = None,
     }
 }
 
@@ -145,9 +130,7 @@ fn compute_energy(candidates: &[PlacementCandidate], config: &DeclutterConfig) -
 
     // Distance penalty
     for c in candidates {
-        if c.selected {
-            energy += c.cost * config.distance_weight;
-        }
+        apply_if!(c.selected => energy += c.cost * config.distance_weight)
     }
 
     energy
@@ -177,14 +160,11 @@ fn apply_greedy_selection(candidates: &mut [PlacementCandidate], config: &Declut
     let mut placed_bounds: Vec<[f32; 4]> = Vec::new();
     for index in order {
         let candidate = &candidates[index];
-        if !candidate.visible || selected_labels.contains(&candidate.label_id) {
-            continue;
-        }
-        if placed_bounds
-            .iter()
-            .any(|bounds| boxes_overlap(&candidate.bounds, bounds, config.margin))
-        {
-            continue;
+        continue_if! {
+            !candidate.visible || selected_labels.contains(&candidate.label_id),
+            placed_bounds
+                .iter()
+                .any(|bounds| boxes_overlap(&candidate.bounds, bounds, config.margin)),
         }
         candidates[index].selected = true;
         selected_labels.insert(candidates[index].label_id);
@@ -227,14 +207,13 @@ pub fn declutter_annealing(
     mut candidates: Vec<PlacementCandidate>,
     config: &DeclutterConfig,
 ) -> DeclutterResult {
-    if candidates.is_empty() {
-        return DeclutterResult {
+    return_if!(candidates.is_empty() =>
+        DeclutterResult {
             visible_labels: Vec::new(),
             positions: Vec::new(),
             total_energy: 0.0,
             iterations: 0,
-        };
-    }
+        });
 
     let mut rng = SimpleRng::new(config.seed);
 
@@ -255,14 +234,10 @@ pub fn declutter_annealing(
         if candidates[idx].selected {
             candidates[idx].selected = false;
         } else {
-            if !candidates[idx].visible {
-                continue;
-            }
+            continue_if!(!candidates[idx].visible);
             let selected_label = candidates[idx].label_id;
             for candidate in &mut candidates {
-                if candidate.label_id == selected_label {
-                    candidate.selected = false;
-                }
+                apply_if!(candidate.label_id == selected_label => candidate.selected = false)
             }
             candidates[idx].selected = true;
         }
@@ -304,11 +279,8 @@ pub fn declutter_annealing(
         candidates[i].selected = selected;
     }
 
-    let visible_labels: Vec<u64> = candidates
-        .iter()
-        .filter(|c| c.selected)
-        .map(|c| c.label_id)
-        .collect();
+    let visible_labels: Vec<u64> =
+        crate::util::map_collect(candidates.iter().filter(|c| c.selected), |c| c.label_id);
 
     let positions: Vec<(u64, [f32; 2])> = candidates
         .iter()

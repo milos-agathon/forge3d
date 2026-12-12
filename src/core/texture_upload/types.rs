@@ -1,12 +1,14 @@
-/// Configuration for HDR texture creation
-#[derive(Debug, Clone)]
-pub struct HdrTextureConfig {
-    pub label: Option<String>,
-    pub width: u32,
-    pub height: u32,
-    pub format: HdrFormat,
-    pub usage: wgpu::TextureUsages,
-    pub generate_mipmaps: bool,
+settings_with_defaults! {
+    /// Configuration for HDR texture creation
+    #[derive(Debug, Clone)]
+    pub struct HdrTextureConfig {
+        pub label: Option<String> = None,
+        pub width: u32 = 1,
+        pub height: u32 = 1,
+        pub format: HdrFormat = HdrFormat::Rgba32Float,
+        pub usage: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        pub generate_mipmaps: bool = false,
+    }
 }
 
 /// HDR texture format options
@@ -33,19 +35,6 @@ impl HdrFormat {
         match self {
             HdrFormat::Rgba16Float => "Rgba16Float",
             HdrFormat::Rgba32Float => "Rgba32Float",
-        }
-    }
-}
-
-impl Default for HdrTextureConfig {
-    fn default() -> Self {
-        Self {
-            label: None,
-            width: 1,
-            height: 1,
-            format: HdrFormat::Rgba32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            generate_mipmaps: false,
         }
     }
 }
@@ -77,11 +66,8 @@ impl HdrTexture {
         linear_filtering: bool,
     ) -> crate::core::error::RenderResult<wgpu::Sampler> {
         let g = crate::core::gpu::try_ctx()?;
-        let filter = if linear_filtering {
-            wgpu::FilterMode::Linear
-        } else {
-            wgpu::FilterMode::Nearest
-        };
+        let filter = select_value!(linear_filtering =>
+            wgpu::FilterMode::Linear; otherwise wgpu::FilterMode::Nearest);
 
         Ok(g.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("hdr-texture-sampler"),

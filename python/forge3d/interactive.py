@@ -341,10 +341,7 @@ def handle_map_plate_command(
     plate.add_legend(legend.render(), position="right")
     
     # Generate scale bar
-    if mpp is not None:
-        meters_per_px = mpp
-    else:
-        meters_per_px = ScaleBar.compute_meters_per_pixel(bbox, map_width)
+    meters_per_px = mpp if mpp is not None else ScaleBar.compute_meters_per_pixel(bbox, map_width)
     
     scale_bar = ScaleBar(
         meters_per_pixel=meters_per_px,

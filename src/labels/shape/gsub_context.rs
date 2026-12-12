@@ -1,7 +1,6 @@
 use super::{apply_lookup_at, Glyph, GlyphFilter};
 use crate::labels::shape::TextError;
-use ttf_parser::opentype_layout::ChainedContextLookup;
-use ttf_parser::{Face, Tag};
+use ttf_parser::{opentype_layout::ChainedContextLookup, Face, Tag};
 
 fn backward_matches(
     filter: GlyphFilter<'_>,
@@ -12,12 +11,8 @@ fn backward_matches(
 ) -> bool {
     let mut cursor = before;
     for index in 0..count {
-        let Some(at) = filter.previous(buffer, cursor) else {
-            return false;
-        };
-        if !matches(index, &buffer[at]) {
-            return false;
-        }
+        let_or!(Some(at) = filter.previous(buffer, cursor) => return false);
+        return_if!(!matches(index, &buffer[at]) => false);
         cursor = at;
     }
     true
@@ -34,9 +29,7 @@ fn forward_positions(
     let mut cursor = after;
     for index in 0..count {
         let at = filter.next(buffer, cursor + 1)?;
-        if !matches(index, &buffer[at]) {
-            return None;
-        }
+        return_if!(!matches(index, &buffer[at]) => None);
         positions.push(at);
         cursor = at;
     }
@@ -56,12 +49,11 @@ pub(super) fn apply_chain_context(
 ) -> Result<Option<usize>, TextError> {
     let (records, input_positions) = match context {
         ChainedContextLookup::Format1 { coverage, sets } => {
-            let Some(set) = coverage
-                .get(buffer[position].id)
-                .and_then(|index| sets.get(index))
-            else {
-                return Ok(None);
-            };
+            let_or! {
+                Some(set) = coverage
+                    .get(buffer[position].id)
+                    .and_then(|index| sets.get(index)) => return Ok(None),
+            }
             let mut matched = None;
             for index in 0..set.len() {
                 let Some(rule) = set.get(index) else { continue };
@@ -74,26 +66,21 @@ pub(super) fn apply_chain_context(
                 ) {
                     continue;
                 }
-                let Some(tail) =
-                    forward_positions(filter, buffer, position, rule.input.len(), |i, glyph| {
-                        rule.input.get(i) == Some(glyph.id.0)
-                    })
-                else {
-                    continue;
-                };
-                let end = tail.last().copied().unwrap_or(position);
-                if forward_positions(filter, buffer, end, rule.lookahead.len(), |i, glyph| {
-                    rule.lookahead.get(i) == Some(glyph.id.0)
-                })
-                .is_some()
-                {
-                    matched = Some((rule.lookups, tail));
-                    break;
+                let_or! {
+                    Some(tail) = forward_positions(filter, buffer, position, rule.input.len(), |i, glyph| {
+                            rule.input.get(i) == Some(glyph.id.0)
+                        }) => continue,
                 }
+                let end = tail.last().copied().unwrap_or(position);
+                exit_if!(
+                    forward_positions(filter, buffer, end, rule.lookahead.len(), |i, glyph| {
+                        rule.lookahead.get(i) == Some(glyph.id.0)
+                    })
+                    .is_some() => matched = Some((rule.lookups, tail));
+                    break,
+                )
             }
-            let Some((records, tail)) = matched else {
-                return Ok(None);
-            };
+            let_or!(Some((records, tail)) = matched => return Ok(None));
             let mut positions = vec![position];
             positions.extend(tail);
             (records, positions)
@@ -105,9 +92,7 @@ pub(super) fn apply_chain_context(
             lookahead_classes,
             sets,
         } => {
-            if !coverage.contains(buffer[position].id) {
-                return Ok(None);
-            }
+            return_if!(!coverage.contains(buffer[position].id) => Ok(None));
             let Some(set) = sets.get(input_classes.get(buffer[position].id)) else {
                 return Ok(None);
             };
@@ -123,26 +108,21 @@ pub(super) fn apply_chain_context(
                 ) {
                     continue;
                 }
-                let Some(tail) =
-                    forward_positions(filter, buffer, position, rule.input.len(), |i, glyph| {
-                        rule.input.get(i) == Some(input_classes.get(glyph.id))
-                    })
-                else {
-                    continue;
-                };
-                let end = tail.last().copied().unwrap_or(position);
-                if forward_positions(filter, buffer, end, rule.lookahead.len(), |i, glyph| {
-                    rule.lookahead.get(i) == Some(lookahead_classes.get(glyph.id))
-                })
-                .is_some()
-                {
-                    matched = Some((rule.lookups, tail));
-                    break;
+                let_or! {
+                    Some(tail) = forward_positions(filter, buffer, position, rule.input.len(), |i, glyph| {
+                            rule.input.get(i) == Some(input_classes.get(glyph.id))
+                        }) => continue,
                 }
+                let end = tail.last().copied().unwrap_or(position);
+                exit_if!(
+                    forward_positions(filter, buffer, end, rule.lookahead.len(), |i, glyph| {
+                        rule.lookahead.get(i) == Some(lookahead_classes.get(glyph.id))
+                    })
+                    .is_some() => matched = Some((rule.lookups, tail));
+                    break,
+                )
             }
-            let Some((records, tail)) = matched else {
-                return Ok(None);
-            };
+            let_or!(Some((records, tail)) = matched => return Ok(None));
             let mut positions = vec![position];
             positions.extend(tail);
             (records, positions)
@@ -154,20 +134,19 @@ pub(super) fn apply_chain_context(
             lookahead_coverages,
             lookups,
         } => {
-            if !coverage.contains(buffer[position].id)
-                || !backward_matches(
-                    filter,
-                    buffer,
-                    position,
-                    backtrack_coverages.len(),
-                    |i, glyph| {
-                        backtrack_coverages
-                            .get(i)
-                            .is_some_and(|coverage| coverage.contains(glyph.id))
-                    },
-                )
-            {
-                return Ok(None);
+            return_if! {
+                !coverage.contains(buffer[position].id)
+                    || !backward_matches(
+                        filter,
+                        buffer,
+                        position,
+                        backtrack_coverages.len(),
+                        |i, glyph| {
+                            backtrack_coverages
+                                .get(i)
+                                .is_some_and(|coverage| coverage.contains(glyph.id))
+                        },
+                    ) => Ok(None),
             }
             let Some(tail) = forward_positions(
                 filter,
@@ -183,20 +162,19 @@ pub(super) fn apply_chain_context(
                 return Ok(None);
             };
             let end = tail.last().copied().unwrap_or(position);
-            if forward_positions(
-                filter,
-                buffer,
-                end,
-                lookahead_coverages.len(),
-                |i, glyph| {
-                    lookahead_coverages
-                        .get(i)
-                        .is_some_and(|coverage| coverage.contains(glyph.id))
-                },
-            )
-            .is_none()
-            {
-                return Ok(None);
+            return_if! {
+                forward_positions(
+                    filter,
+                    buffer,
+                    end,
+                    lookahead_coverages.len(),
+                    |i, glyph| {
+                        lookahead_coverages
+                            .get(i)
+                            .is_some_and(|coverage| coverage.contains(glyph.id))
+                    },
+                )
+                .is_none() => Ok(None),
             }
             let mut positions = vec![position];
             positions.extend(tail);
@@ -204,24 +182,17 @@ pub(super) fn apply_chain_context(
         }
     };
 
-    let records: Vec<_> = (0..records.len())
-        .filter_map(|index| records.get(index))
-        .collect();
+    let records: Vec<_> =
+        crate::util::filter_map_collect(0..records.len(), |index| records.get(index));
     let mut positions: Vec<Option<usize>> = input_positions.into_iter().map(Some).collect();
-    let origins: Vec<u64> = positions
-        .iter()
-        .map(|position| buffer[position.expect("matched input")].origin)
-        .collect();
+    let origins: Vec<u64> = crate::util::map_collect(positions.iter(), |position| {
+        buffer[position.expect("matched input")].origin
+    });
     for record in records {
         let sequence_index = usize::from(record.sequence_index);
-        if sequence_index >= positions.len() {
-            return Err(TextError::MalformedOpenType(
-                "GSUB contextual sequence index",
-            ));
-        }
-        let Some(target) = positions[sequence_index] else {
-            continue;
-        };
+        reject_if!(sequence_index >= positions.len() =>
+            TextError::MalformedOpenType("GSUB contextual sequence index"));
+        let_or!(Some(target) = positions[sequence_index] => continue);
         let nested = table
             .lookups
             .get(record.lookup_list_index)

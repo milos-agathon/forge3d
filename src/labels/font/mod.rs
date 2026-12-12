@@ -7,16 +7,22 @@ pub use face::{FaceDescriptor, FaceMetrics, FontCollection, FontGlyph, FontReque
 pub(crate) use fvar::parse_named_instances;
 
 pub(crate) fn to_q26_6(value: i32, units_per_em: u16) -> i32 {
+    rounded_q26_6(value, units_per_em) as i32
+}
+
+// Scaling i32 by 64 and rounding the quotient both fit in i64. GPOS
+// checks the final conversion after applying variation deltas.
+pub(super) fn rounded_q26_6(value: i32, units_per_em: u16) -> i64 {
     let numerator = i64::from(value) * 64;
     let denominator = i64::from(units_per_em);
     let quotient = numerator / denominator;
     let remainder = numerator % denominator;
-    (quotient
+    quotient
         + if remainder.abs() * 2 >= denominator {
             numerator.signum()
         } else {
             0
-        }) as i32
+        }
 }
 
 #[cfg(test)]
@@ -76,22 +82,18 @@ mod tests {
 
     fn variable_demo_font() -> Vec<u8> {
         let mut fvar = Vec::new();
-        fvar.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-        fvar.extend_from_slice(&16u16.to_be_bytes());
-        fvar.extend_from_slice(&2u16.to_be_bytes());
-        fvar.extend_from_slice(&1u16.to_be_bytes());
-        fvar.extend_from_slice(&20u16.to_be_bytes());
-        fvar.extend_from_slice(&1u16.to_be_bytes());
-        fvar.extend_from_slice(&8u16.to_be_bytes());
-        fvar.extend_from_slice(b"wght");
+        extend_slices!(fvar;
+            &0x0001_0000u32.to_be_bytes(), &16u16.to_be_bytes(), &2u16.to_be_bytes(),
+            &1u16.to_be_bytes(), &20u16.to_be_bytes(), &1u16.to_be_bytes(), &8u16.to_be_bytes(),
+            b"wght",
+        );
         for value in [100i32, 400, 900] {
             fvar.extend_from_slice(&(value << 16).to_be_bytes());
         }
-        fvar.extend_from_slice(&0u16.to_be_bytes());
-        fvar.extend_from_slice(&256u16.to_be_bytes());
-        fvar.extend_from_slice(&300u16.to_be_bytes());
-        fvar.extend_from_slice(&0u16.to_be_bytes());
-        fvar.extend_from_slice(&(700i32 << 16).to_be_bytes());
+        extend_slices!(fvar;
+            &0u16.to_be_bytes(), &256u16.to_be_bytes(), &300u16.to_be_bytes(), &0u16.to_be_bytes(),
+            &(700i32 << 16).to_be_bytes(),
+        );
 
         let utf16: Vec<u8> = "Bold".encode_utf16().flat_map(u16::to_be_bytes).collect();
         let mut name = Vec::new();
@@ -104,13 +106,10 @@ mod tests {
 
     fn multi_axis_variable_demo_font() -> Vec<u8> {
         let mut fvar = Vec::new();
-        fvar.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-        fvar.extend_from_slice(&16u16.to_be_bytes());
-        fvar.extend_from_slice(&2u16.to_be_bytes());
-        fvar.extend_from_slice(&2u16.to_be_bytes());
-        fvar.extend_from_slice(&20u16.to_be_bytes());
-        fvar.extend_from_slice(&1u16.to_be_bytes());
-        fvar.extend_from_slice(&12u16.to_be_bytes());
+        extend_slices!(fvar;
+            &0x0001_0000u32.to_be_bytes(), &16u16.to_be_bytes(), &2u16.to_be_bytes(),
+            &2u16.to_be_bytes(), &20u16.to_be_bytes(), &1u16.to_be_bytes(), &12u16.to_be_bytes(),
+        );
         for (tag, min, default, max, name_id) in [
             (*b"wght", 100i32, 400i32, 900i32, 256u16),
             (*b"wdth", 50i32, 100i32, 200i32, 257u16),
@@ -119,8 +118,7 @@ mod tests {
             for value in [min, default, max] {
                 fvar.extend_from_slice(&(value << 16).to_be_bytes());
             }
-            fvar.extend_from_slice(&0u16.to_be_bytes());
-            fvar.extend_from_slice(&name_id.to_be_bytes());
+            extend_slices!(fvar; &0u16.to_be_bytes(), &name_id.to_be_bytes());
         }
         fvar.extend_from_slice(&300u16.to_be_bytes());
         fvar.extend_from_slice(&0u16.to_be_bytes());
@@ -134,8 +132,7 @@ mod tests {
         for positive_end in [8192i16, 4096i16] {
             avar.extend_from_slice(&3u16.to_be_bytes());
             for (from, to) in [(-16384i16, -16384i16), (0, 0), (16384, positive_end)] {
-                avar.extend_from_slice(&from.to_be_bytes());
-                avar.extend_from_slice(&to.to_be_bytes());
+                extend_slices!(avar; &from.to_be_bytes(), &to.to_be_bytes());
             }
         }
 
@@ -179,13 +176,10 @@ mod tests {
         let first = relocated(demo_font(), first_offset);
         let second = relocated(demo_font(), second_offset);
         let mut ttc = Vec::new();
-        ttc.extend_from_slice(b"ttcf");
-        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-        ttc.extend_from_slice(&2u32.to_be_bytes());
-        ttc.extend_from_slice(&first_offset.to_be_bytes());
-        ttc.extend_from_slice(&second_offset.to_be_bytes());
-        ttc.extend_from_slice(&first);
-        ttc.extend_from_slice(&second);
+        extend_slices!(ttc;
+            b"ttcf", &0x0001_0000u32.to_be_bytes(), &2u32.to_be_bytes(),
+            &first_offset.to_be_bytes(), &second_offset.to_be_bytes(), &first, &second,
+        );
         ttc
     }
 

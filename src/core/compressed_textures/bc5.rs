@@ -8,32 +8,22 @@ use super::bc4;
 
 pub fn encode_bc5_rg8(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let expected = width as usize * height as usize * 2;
-    if data.len() != expected {
-        return Err(format!(
-            "BC5 input mismatch: got {} bytes, expected {expected}",
-            data.len()
-        ));
-    }
+    reject_if!(data.len() != expected =>
+        format!("BC5 input mismatch: got {} bytes, expected {expected}", data.len()));
     let red = bc4::encode_channel(data, width, height, 2, 0)?;
     let green = bc4::encode_channel(data, width, height, 2, 1)?;
     let blocks = width.div_ceil(4) as usize * height.div_ceil(4) as usize;
     let mut encoded = Vec::with_capacity(blocks * 16);
     for block in 0..blocks {
-        encoded.extend_from_slice(&red[block * 8..block * 8 + 8]);
-        encoded.extend_from_slice(&green[block * 8..block * 8 + 8]);
+        extend_slices!(encoded; &red[block * 8..block * 8 + 8], &green[block * 8..block * 8 + 8]);
     }
     Ok(encoded)
 }
 
 pub fn decode_bc5_rg8(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let blocks = width.div_ceil(4) as usize * height.div_ceil(4) as usize;
-    if data.len() != blocks * 16 {
-        return Err(format!(
-            "BC5 block payload mismatch: got {} bytes, expected {}",
-            data.len(),
-            blocks * 16
-        ));
-    }
+    reject_if!(data.len() != blocks * 16 =>
+        format!("BC5 block payload mismatch: got {} bytes, expected {}", data.len(), blocks * 16));
     let mut red = Vec::with_capacity(blocks * 8);
     let mut green = Vec::with_capacity(blocks * 8);
     for block in 0..blocks {
@@ -43,9 +33,7 @@ pub fn decode_bc5_rg8(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, S
     let red = bc4::decode_channel(&red, width, height)?;
     let green = bc4::decode_channel(&green, width, height)?;
     let mut decoded = Vec::with_capacity(width as usize * height as usize * 2);
-    for (&r, &g) in red.iter().zip(&green) {
-        decoded.extend_from_slice(&[r, g]);
-    }
+    extend_slices!(decoded, for (&r, &g) in red.iter().zip(&green) => &[r, g]);
     Ok(decoded)
 }
 

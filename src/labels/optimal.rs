@@ -10,12 +10,10 @@
 //! actual geometric conflicts the solver resolved — never a post-hoc
 //! narrative.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use super::declutter::{DeclutterConfig, DeclutterResult, PlacementCandidate};
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{tracked_host_allocation, ResourceHandle};
+use crate::core::{error::RenderError, resource_tracker::{tracked_host_allocation, ResourceHandle}};
 use crate::core::text_overlay::TextInstance;
 
 /// Fixed grid for box coordinates: 1/16 px, so floating-point drift cannot
@@ -84,49 +82,30 @@ pub enum CandidateError {
 
 impl fmt::Display for CandidateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (label_id, candidate_index, reason) = match self {
-            Self::NonFiniteBounds {
-                label_id,
-                candidate_index,
-            } => (*label_id, *candidate_index, "bounds must be finite"),
-            Self::NonFiniteWeight {
-                label_id,
-                candidate_index,
-            } => (*label_id, *candidate_index, "weight must be finite"),
-            Self::NegativeWeight {
-                label_id,
-                candidate_index,
-            } => (*label_id, *candidate_index, "weight must be non-negative"),
-            Self::OutOfRange {
-                label_id,
-                candidate_index,
-            } => (
-                *label_id,
-                *candidate_index,
-                "quantized value is out of range",
-            ),
-            Self::DegenerateBounds {
-                label_id,
-                candidate_index,
-            } => (
-                *label_id,
-                *candidate_index,
-                "bounds must remain non-degenerate after quantization",
-            ),
-            Self::DuplicateIdentity {
-                label_id,
-                candidate_index,
-            } => (
-                *label_id,
-                *candidate_index,
-                "candidate identity is duplicated",
-            ),
-            Self::InvalidConfiguration { field } => {
-                return write!(f, "invalid solver configuration: {field}")
-            }
-            Self::ArithmeticOverflow { context } => {
-                return write!(f, "solver arithmetic overflow: {context}")
-            }
+        macro_rules! candidate_reasons {
+            ($($variant:ident => $reason:literal),+ $(,)?) => {
+                match self {
+                    $(
+                        Self::$variant { label_id, candidate_index } => {
+                            (*label_id, *candidate_index, $reason)
+                        }
+                    )+
+                    Self::InvalidConfiguration { field } => {
+                        return write!(f, "invalid solver configuration: {field}")
+                    }
+                    Self::ArithmeticOverflow { context } => {
+                        return write!(f, "solver arithmetic overflow: {context}")
+                    }
+                }
+            };
+        }
+        let (label_id, candidate_index, reason) = candidate_reasons! {
+            NonFiniteBounds => "bounds must be finite",
+            NonFiniteWeight => "weight must be finite",
+            NegativeWeight => "weight must be non-negative",
+            OutOfRange => "quantized value is out of range",
+            DegenerateBounds => "bounds must remain non-degenerate after quantization",
+            DuplicateIdentity => "candidate identity is duplicated",
         };
         write!(f, "candidate ({label_id}, {candidate_index}): {reason}")
     }
@@ -160,45 +139,35 @@ impl SolverCandidate {
         weight: f64,
         visible: bool,
     ) -> Result<Self, CandidateError> {
-        if !bounds.iter().all(|value| value.is_finite()) {
-            return Err(CandidateError::NonFiniteBounds {
+        reject_if! {
+            !bounds.iter().all(|value| value.is_finite()) => CandidateError::NonFiniteBounds {
                 label_id,
                 candidate_index,
-            });
-        }
-        if !weight.is_finite() {
-            return Err(CandidateError::NonFiniteWeight {
+            },
+            !weight.is_finite() => CandidateError::NonFiniteWeight {
                 label_id,
                 candidate_index,
-            });
-        }
-        if weight < 0.0 {
-            return Err(CandidateError::NegativeWeight {
+            },
+            weight < 0.0 => CandidateError::NegativeWeight {
                 label_id,
                 candidate_index,
-            });
-        }
-        if bounds
-            .iter()
-            .map(|value| *value as f64 * COORD_SCALE)
-            .chain(std::iter::once(weight * WEIGHT_SCALE))
-            .any(|value| value < i64::MIN as f64 || value > i64::MAX as f64)
-        {
-            return Err(CandidateError::OutOfRange {
-                label_id,
-                candidate_index,
-            });
+            },
+            bounds
+                .iter()
+                .map(|value| *value as f64 * COORD_SCALE)
+                .chain(std::iter::once(weight * WEIGHT_SCALE))
+                .any(|value| value < i64::MIN as f64 || value > i64::MAX as f64) =>
+                CandidateError::OutOfRange {
+                    label_id,
+                    candidate_index,
+                },
         }
         let x0 = quantize_coord(bounds[0].min(bounds[2]));
         let y0 = quantize_coord(bounds[1].min(bounds[3]));
         let x1 = quantize_coord(bounds[0].max(bounds[2]));
         let y1 = quantize_coord(bounds[1].max(bounds[3]));
-        if x0 >= x1 || y0 >= y1 {
-            return Err(CandidateError::DegenerateBounds {
-                label_id,
-                candidate_index,
-            });
-        }
+        reject_if!(x0 >= x1 || y0 >= y1 =>
+            CandidateError::DegenerateBounds { label_id, candidate_index });
         Ok(Self {
             label_id,
             candidate_index,
@@ -318,10 +287,8 @@ fn record_committed_selection(
     ordered: &[SolverCandidate],
     margin_q: i64,
 ) -> Result<Vec<RationaleRecord>, CandidateError> {
-    let placed_boxes: Vec<(u64, u32, [i64; 4], i64)> = groups
-        .iter()
-        .enumerate()
-        .filter_map(|(group_pos, group)| {
+    let placed_boxes: Vec<(u64, u32, [i64; 4], i64)> =
+        crate::util::filter_map_collect(groups.iter().enumerate(), |(group_pos, group)| {
             selection[group_pos].map(|pos| {
                 let candidate = &group.candidates[pos];
                 (
@@ -331,8 +298,7 @@ fn record_committed_selection(
                     candidate.weight_q,
                 )
             })
-        })
-        .collect();
+        });
     let placed_keys: Vec<(u64, u32)> = placed_boxes
         .iter()
         .map(|(label_id, candidate_index, _, _)| (*label_id, *candidate_index))
@@ -344,23 +310,19 @@ fn record_committed_selection(
         match selection[group_pos] {
             Some(pos) => {
                 let chosen = &group.candidates[pos];
-                let displaced_candidates: Vec<&SolverCandidate> = ordered
-                    .iter()
-                    .filter(|other| {
+                let displaced_candidates: Vec<&SolverCandidate> =
+                    crate::util::filter_collect(ordered.iter(), |other| {
                         other.visible
                             && other.label_id != group.label_id
                             && !placed_keys.contains(&(other.label_id, other.candidate_index))
                             && boxes_conflict_q(&chosen.bounds_q, &other.bounds_q, margin_q)
-                    })
-                    .collect();
+                    });
                 let mut displaced: Vec<(u64, u32, i128)> = Vec::new();
-                for other in displaced_candidates {
-                    displaced.push((
-                        other.label_id,
-                        other.candidate_index,
-                        overlap_area_q(&chosen.bounds_q, &other.bounds_q)?,
-                    ));
-                }
+                push_each!(displaced, for other in displaced_candidates => (
+                    other.label_id,
+                    other.candidate_index,
+                    overlap_area_q(&chosen.bounds_q, &other.bounds_q)?,
+                ));
                 displaced.sort_unstable();
                 records.push(RationaleRecord::Placed {
                     label_id: group.label_id,
@@ -379,12 +341,10 @@ fn record_committed_selection(
                             .then(b.candidate_index.cmp(&a.candidate_index))
                     })
                     .expect("group is non-empty");
-                let blocking_candidates: Vec<&(u64, u32, [i64; 4], i64)> = placed_boxes
-                    .iter()
-                    .filter(|(_, _, bounds_q, _)| {
+                let blocking_candidates: Vec<&(u64, u32, [i64; 4], i64)> =
+                    crate::util::filter_collect(placed_boxes.iter(), |(_, _, bounds_q, _)| {
                         boxes_conflict_q(&best.bounds_q, bounds_q, margin_q)
-                    })
-                    .collect();
+                    });
                 let mut blocking: Vec<(u64, u32, i128)> = Vec::new();
                 for (label_id, candidate_index, bounds_q, _) in blocking_candidates {
                     blocking.push((
@@ -416,34 +376,30 @@ pub fn declutter_optimal(
     candidates: &[SolverCandidate],
     config: &DeclutterConfig,
 ) -> Result<OptimalOutcome, CandidateError> {
-    if !config.gap_tolerance.is_finite() || !(0.0..=1.0).contains(&config.gap_tolerance) {
-        return Err(CandidateError::InvalidConfiguration {
-            field: "gap_tolerance must be finite and within [0, 1]",
-        });
-    }
-    if !config.margin.is_finite() || config.margin < 0.0 {
-        return Err(CandidateError::InvalidConfiguration {
+    reject_if! {
+        !config.gap_tolerance.is_finite() || !(0.0..=1.0).contains(&config.gap_tolerance) =>
+            CandidateError::InvalidConfiguration {
+                field: "gap_tolerance must be finite and within [0, 1]",
+            },
+        !config.margin.is_finite() || config.margin < 0.0 => CandidateError::InvalidConfiguration {
             field: "margin must be finite and non-negative",
-        });
+        },
     }
     let margin_scaled = f64::from(config.margin) * COORD_SCALE;
-    if margin_scaled > i64::MAX as f64 {
-        return Err(CandidateError::InvalidConfiguration {
+    reject_if!(margin_scaled > i64::MAX as f64 =>
+        CandidateError::InvalidConfiguration {
             field: "margin exceeds the quantized coordinate range",
         });
-    }
     // Deterministic total order over all candidates.
     let mut ordered: Vec<SolverCandidate> = candidates.to_vec();
     ordered.sort_by_key(SolverCandidate::total_order_key);
-    if let Some(pair) = ordered
+    apply_if!(let Some(pair) = ordered
         .windows(2)
-        .find(|pair| pair[0].total_order_key() == pair[1].total_order_key())
-    {
+        .find(|pair| pair[0].total_order_key() == pair[1].total_order_key()) =>
         return Err(CandidateError::DuplicateIdentity {
             label_id: pair[0].label_id,
             candidate_index: pair[0].candidate_index,
-        });
-    }
+        }));
 
     let mut rationale: Vec<RationaleRecord> = Vec::new();
     for candidate in ordered.iter().filter(|candidate| !candidate.visible) {
@@ -462,9 +418,8 @@ pub fn declutter_optimal(
             .push(candidate.clone());
     }
 
-    let mut groups: Vec<LabelGroup> = grouped
-        .into_iter()
-        .map(|(label_id, candidates)| {
+    let mut groups: Vec<LabelGroup> =
+        crate::util::map_collect(grouped.into_iter(), |(label_id, candidates)| {
             let max_weight = candidates
                 .iter()
                 .map(|candidate| i128::from(candidate.weight_q))
@@ -475,8 +430,7 @@ pub fn declutter_optimal(
                 candidates,
                 max_weight,
             }
-        })
-        .collect();
+        });
     // Branch order: strongest label first, then label id (deterministic).
     groups.sort_by(|a, b| {
         b.max_weight
@@ -524,9 +478,8 @@ pub fn declutter_optimal(
     // Greedy incumbent: weight desc, then (label_id, candidate_index).
     let mut greedy_order: Vec<(usize, usize)> = Vec::new();
     for (group_pos, group) in groups.iter().enumerate() {
-        for candidate_pos in 0..group.candidates.len() {
-            greedy_order.push((group_pos, candidate_pos));
-        }
+        push_each!(greedy_order, for candidate_pos in 0..group.candidates.len() =>
+            (group_pos, candidate_pos));
     }
     greedy_order.sort_by(|&(ga, ca), &(gb, cb)| {
         let a = &groups[ga].candidates[ca];
@@ -541,15 +494,12 @@ pub fn declutter_optimal(
     {
         let mut placed_boxes: Vec<[i64; 4]> = Vec::new();
         for (group_pos, candidate_pos) in greedy_order {
-            if best_selection[group_pos].is_some() {
-                continue;
-            }
+            continue_if!(best_selection[group_pos].is_some());
             let candidate = &groups[group_pos].candidates[candidate_pos];
-            if placed_boxes
-                .iter()
-                .any(|placed| boxes_conflict_q(&candidate.bounds_q, placed, margin_q))
-            {
-                continue;
+            continue_if! {
+                placed_boxes
+                    .iter()
+                    .any(|placed| boxes_conflict_q(&candidate.bounds_q, placed, margin_q)),
             }
             best_selection[group_pos] = Some(candidate_pos);
             best_cardinality =
@@ -605,17 +555,13 @@ pub fn declutter_optimal(
             current[depth] = None;
         }
         let options = groups[depth].candidates.len();
-        if stack[depth].cursor > options {
-            stack.pop();
-            continue;
-        }
-        if config
-            .node_budget
-            .is_some_and(|node_budget| nodes_explored >= node_budget)
-        {
-            budget_exceeded = true;
-            break;
-        }
+        exit_if!(stack[depth].cursor > options => stack.pop(); continue);
+        exit_if!(
+            config
+                .node_budget
+                .is_some_and(|node_budget| nodes_explored >= node_budget) => budget_exceeded = true;
+            break,
+        );
         let cursor = stack[depth].cursor;
         stack[depth].cursor += 1;
         nodes_explored += 1;
@@ -637,9 +583,7 @@ pub fn declutter_optimal(
         } else {
             (0, 0, true) // skip
         };
-        if !feasible {
-            continue;
-        }
+        continue_if!(!feasible);
         let bound = committed
             .checked_add(gain)
             .and_then(|value| value.checked_add(suffix_max[depth + 1]))
@@ -664,10 +608,7 @@ pub fn declutter_optimal(
         let within_tolerance = bound < best_objective
             || (bound == best_objective && cardinality_bound <= best_cardinality)
             || tolerance_prunable;
-        if within_tolerance {
-            max_pruned_bound = max_pruned_bound.max(bound);
-            continue;
-        }
+        exit_if!(within_tolerance => max_pruned_bound = max_pruned_bound.max(bound); continue);
         // Commit this option.
         if cursor < options {
             committed = committed
@@ -703,26 +644,17 @@ pub fn declutter_optimal(
     }
 
     let certified = !budget_exceeded;
-    let final_ub = if certified {
-        best_objective.max(max_pruned_bound)
-    } else {
-        root_bound
-    };
-    let gap = if final_ub <= 0 {
-        0.0
-    } else {
-        (final_ub - best_objective) as f64 / final_ub as f64
-    };
+    let final_ub = select_value!(certified =>
+        best_objective.max(max_pruned_bound); otherwise root_bound);
+    let gap = select_value!(final_ub <= 0 =>
+        0.0; otherwise (final_ub - best_objective) as f64 / final_ub as f64);
 
     // Materialize placements sorted by label id.
-    let mut placements: Vec<(u64, u32)> = groups
-        .iter()
-        .enumerate()
-        .filter_map(|(group_pos, group)| {
+    let mut placements: Vec<(u64, u32)> =
+        crate::util::filter_map_collect(groups.iter().enumerate(), |(group_pos, group)| {
             best_selection[group_pos]
                 .map(|pos| (group.label_id, group.candidates[pos].candidate_index))
-        })
-        .collect();
+        });
     placements.sort_unstable();
 
     rationale.extend(best_decisions);
@@ -763,12 +695,10 @@ pub fn declutter_optimal_result(
     let mut positions = Vec::with_capacity(outcome.placements.len());
     for &(label_id, candidate_index) in &outcome.placements {
         visible_labels.push(label_id);
-        if let Some(candidate) = candidates
+        apply_if!(let Some(candidate) = candidates
             .iter()
-            .find(|c| c.label_id == label_id && c.anchor_index == candidate_index)
-        {
-            positions.push((label_id, candidate.position));
-        }
+            .find(|c| c.label_id == label_id && c.anchor_index == candidate_index) =>
+            positions.push((label_id, candidate.position)));
     }
     Ok(DeclutterResult {
         visible_labels,
@@ -801,10 +731,7 @@ pub fn ladder_candidates(
         .iter()
         .enumerate()
         .map(|(index, direction)| {
-            let position = [
-                anchor[0] + direction[0] * offset,
-                anchor[1] + direction[1] * offset,
-            ];
+            let position = [0, 1].map(|i| anchor[i] + direction[i] * offset);
             PlacementCandidate {
                 label_id,
                 anchor_index: index as u32,
@@ -828,13 +755,12 @@ pub fn ladder_candidates(
 /// shaping/GPOS offsets, projection, and scale are already baked into the
 /// [`TextInstance`] rectangle; this adapter only applies its recorded rotation.
 fn rendered_quad_aabb(instance: &TextInstance) -> Option<[f32; 4]> {
-    if !instance.rect_min.iter().all(|value| value.is_finite())
-        || !instance.rect_max.iter().all(|value| value.is_finite())
-        || !instance.rotation.is_finite()
-        || instance.rect_min[0] >= instance.rect_max[0]
-        || instance.rect_min[1] >= instance.rect_max[1]
-    {
-        return None;
+    return_if! {
+        !instance.rect_min.iter().all(|value| value.is_finite())
+            || !instance.rect_max.iter().all(|value| value.is_finite())
+            || !instance.rotation.is_finite()
+            || instance.rect_min[0] >= instance.rect_max[0]
+            || instance.rect_min[1] >= instance.rect_max[1] => None,
     }
     let min_x = f64::from(instance.rect_min[0]);
     let min_y = f64::from(instance.rect_min[1]);
@@ -875,9 +801,7 @@ pub fn candidate_from_rendered_glyphs(
     instances: &[TextInstance],
     priority: i32,
 ) -> Option<PlacementCandidate> {
-    if instances.is_empty() {
-        return None;
-    }
+    return_if!(instances.is_empty() => None);
     let mut bounds = [
         f32::INFINITY,
         f32::INFINITY,

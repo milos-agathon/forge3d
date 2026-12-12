@@ -1,3 +1,4 @@
+use crate::core::error::OrError as _;
 use ndarray::Array3;
 use numpy::{
     IntoPyArray, PyArray1, PyArray3, PyReadonlyArray3, PyReadonlyArrayDyn, PyUntypedArrayMethods,
@@ -109,87 +110,34 @@ impl PySmokeEmitter {
     }
 }
 
-#[pymethods]
-impl PySmokeEmitter {
-    #[getter]
-    fn density_rate(&self) -> f32 {
-        self.inner.density_rate
-    }
+macro_rules! emitter_scalar_properties {
+    ($($field:ident => $setter:ident),+ $(,)?) => {
+        #[pymethods]
+        impl PySmokeEmitter {
+            $(
+                #[getter]
+                fn $field(&self) -> f32 {
+                    self.inner.$field
+                }
 
-    #[setter]
-    fn set_density_rate(&mut self, value: f32) -> PyResult<()> {
-        self.update_validated(|proposed| proposed.density_rate = value)
-    }
+                #[setter]
+                fn $setter(&mut self, value: f32) -> PyResult<()> {
+                    self.update_validated(|proposed| proposed.$field = value)
+                }
+            )+
+        }
+    };
+}
 
-    #[getter]
-    fn temperature_rate(&self) -> f32 {
-        self.inner.temperature_rate
-    }
-
-    #[setter]
-    fn set_temperature_rate(&mut self, value: f32) -> PyResult<()> {
-        self.update_validated(|proposed| proposed.temperature_rate = value)
-    }
-
-    #[getter]
-    fn fuel_rate(&self) -> f32 {
-        self.inner.fuel_rate
-    }
-
-    #[setter]
-    fn set_fuel_rate(&mut self, value: f32) -> PyResult<()> {
-        self.update_validated(|proposed| proposed.fuel_rate = value)
-    }
-
-    #[getter]
-    fn soot_rate(&self) -> f32 {
-        self.inner.soot_rate
-    }
-
-    #[setter]
-    fn set_soot_rate(&mut self, value: f32) -> PyResult<()> {
-        self.update_validated(|proposed| proposed.soot_rate = value)
-    }
-
-    #[getter]
-    fn humidity_rate(&self) -> f32 {
-        self.inner.humidity_rate
-    }
-
-    #[setter]
-    fn set_humidity_rate(&mut self, value: f32) -> PyResult<()> {
-        self.update_validated(|proposed| proposed.humidity_rate = value)
-    }
-
-    #[getter]
-    fn emission_rate(&self) -> f32 {
-        self.inner.emission_rate
-    }
-
-    #[setter]
-    fn set_emission_rate(&mut self, value: f32) -> PyResult<()> {
-        self.update_validated(|proposed| proposed.emission_rate = value)
-    }
-
-    #[getter]
-    fn start_time(&self) -> f32 {
-        self.inner.start_time
-    }
-
-    #[setter]
-    fn set_start_time(&mut self, value: f32) -> PyResult<()> {
-        self.update_validated(|proposed| proposed.start_time = value)
-    }
-
-    #[getter]
-    fn end_time(&self) -> f32 {
-        self.inner.end_time
-    }
-
-    #[setter]
-    fn set_end_time(&mut self, value: f32) -> PyResult<()> {
-        self.update_validated(|proposed| proposed.end_time = value)
-    }
+emitter_scalar_properties! {
+    density_rate => set_density_rate,
+    temperature_rate => set_temperature_rate,
+    fuel_rate => set_fuel_rate,
+    soot_rate => set_soot_rate,
+    humidity_rate => set_humidity_rate,
+    emission_rate => set_emission_rate,
+    start_time => set_start_time,
+    end_time => set_end_time,
 }
 
 #[pyclass(module = "forge3d._forge3d", name = "SmokeStepSettings")]
@@ -387,9 +335,7 @@ impl PySmokeDomain {
             (16, 16, 16),
             1.0e-5,
         )?;
-        let data = density
-            .as_slice()
-            .map_err(|_| PyValueError::new_err("density must be contiguous float32"))?
+        let data = density.as_slice().or_value_error("density must be contiguous float32")?
             .to_vec();
         domain
             .inner
@@ -427,15 +373,12 @@ impl PySmokeDomain {
     fn set_density(&mut self, density: PyReadonlyArray3<'_, f32>) -> PyResult<()> {
         let shape = density.shape();
         let dims = self.inner.dims();
-        if [shape[2], shape[1], shape[0]] != dims {
-            return Err(PyValueError::new_err(format!(
+        reject_if!([shape[2], shape[1], shape[0]] != dims =>
+            PyValueError::new_err(format!(
                 "density shape must be (z={}, y={}, x={})",
                 dims[2], dims[1], dims[0]
             )));
-        }
-        let data = density
-            .as_slice()
-            .map_err(|_| PyValueError::new_err("density must be contiguous float32"))?
+        let data = density.as_slice().or_value_error("density must be contiguous float32")?
             .to_vec();
         self.inner.set_density(data).map_err(PyValueError::new_err)
     }
@@ -443,15 +386,12 @@ impl PySmokeDomain {
     fn set_velocity(&mut self, velocity: PyReadonlyArrayDyn<'_, f32>) -> PyResult<()> {
         let shape = velocity.shape();
         let dims = self.inner.dims();
-        if shape != [dims[2], dims[1], dims[0], 3] {
-            return Err(PyValueError::new_err(format!(
+        reject_if!(shape != [dims[2], dims[1], dims[0], 3] =>
+            PyValueError::new_err(format!(
                 "velocity shape must be (z={}, y={}, x={}, 3)",
                 dims[2], dims[1], dims[0]
             )));
-        }
-        let data = velocity
-            .as_slice()
-            .map_err(|_| PyValueError::new_err("velocity must be contiguous float32"))?
+        let data = velocity.as_slice().or_value_error("velocity must be contiguous float32")?
             .to_vec();
         self.inner.set_velocity(data).map_err(PyValueError::new_err)
     }
@@ -507,14 +447,10 @@ impl PySmokeDomain {
     fn memory_report<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let report = self.inner.memory_report();
         let dict = PyDict::new_bound(py);
-        dict.set_item("voxel_count", report.voxel_count)?;
-        dict.set_item("dense_bytes", report.dense_bytes)?;
-        dict.set_item("active_bricks", report.active_bricks)?;
-        dict.set_item("total_bricks", report.total_bricks)?;
-        dict.set_item("sparse_bytes_estimate", report.sparse_bytes_estimate)?;
-        dict.set_item("utilization", report.utilization)?;
-        dict.set_item("time_seconds", report.time_seconds)?;
-        dict.set_item("frame_index", report.frame_index)?;
+        set_dict_fields!(dict, report;
+            voxel_count, dense_bytes, active_bricks, total_bricks, sparse_bytes_estimate,
+            utilization, time_seconds, frame_index
+        );
         Ok(dict)
     }
 
@@ -523,8 +459,7 @@ impl PySmokeDomain {
         dict.set_item("mass", self.inner.mass())?;
         dict.set_item("max_density", self.inner.max_density())?;
         dict.set_item("divergence_l2", self.inner.divergence_l2())?;
-        dict.set_item("time_seconds", self.inner.time_seconds)?;
-        dict.set_item("frame_index", self.inner.frame_index)?;
+        set_dict_fields!(dict, self.inner; time_seconds, frame_index);
         Ok(dict)
     }
 
@@ -640,12 +575,7 @@ impl PySmokeDomain {
 }
 
 fn parse_emitters(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<SmokeEmitter>> {
-    let Some(obj) = obj else {
-        return Ok(Vec::new());
-    };
-    if obj.is_none() {
-        return Ok(Vec::new());
-    }
+    let_or!(Some(obj) = obj.filter(|v| !v.is_none()) => return Ok(Vec::new()));
     let seq = obj.downcast::<PySequence>()?;
     let mut out = Vec::with_capacity(seq.len()? as usize);
     for item in seq.iter()? {

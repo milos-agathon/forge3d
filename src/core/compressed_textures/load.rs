@@ -16,14 +16,8 @@ impl CompressedImage {
     ) -> Result<Self, String> {
         let start_time = std::time::Instant::now();
 
-        if data.len() != (width * height * 4) as usize {
-            return Err(format!(
-                "Data size {} doesn't match dimensions {}x{}x4",
-                data.len(),
-                width,
-                height
-            ));
-        }
+        reject_if!(data.len() != (width * height * 4) as usize =>
+            format!("Data size {} doesn't match dimensions {}x{}x4", data.len(), width, height));
 
         let format = options.target_format.unwrap_or_else(|| {
             global_format_registry()
@@ -38,16 +32,12 @@ impl CompressedImage {
             .get_format_info(format)
             .ok_or_else(|| format!("Unsupported format: {:?}", format))?;
 
-        if !global_format_registry().is_format_supported(format, &device.features()) {
-            return Err(format!("Format {:?} not supported by device", format));
-        }
+        reject_if!(!global_format_registry().is_format_supported(format, &device.features()) =>
+            format!("Format {:?} not supported by device", format));
 
         let compressed_data = compress_rgba_to_format(data, width, height, format)?;
-        let mip_levels = if options.generate_mipmaps {
-            calculate_mip_levels(width, height)
-        } else {
-            1
-        };
+        let mip_levels = select_value!(options.generate_mipmaps =>
+            calculate_mip_levels(width, height); otherwise 1);
         let _compression_time = start_time.elapsed().as_secs_f64() * 1000.0;
 
         Ok(Self {

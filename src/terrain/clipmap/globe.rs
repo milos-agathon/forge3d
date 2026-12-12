@@ -1,23 +1,34 @@
 use crate::camera::Anchor;
 use glam::{DMat4, DVec3, DVec4, Vec3};
-use std::error::Error;
-use std::fmt;
 
 /// Checked failures at the geodetic/ECEF trust boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobeFrameError {
+    #[error("globe radius must be finite and positive")]
     InvalidRadius,
+    #[error("camera anchor must contain only finite ECEF values")]
     NonFiniteCameraAnchor,
+    #[error("globe camera anchor must be non-zero")]
     ZeroCameraAnchor,
+    #[error("camera anchor magnitude is out of range")]
     CameraAnchorOutOfRange,
+    #[error("camera anchor could not be represented")]
     AnchorUnrepresentable,
+    #[error("longitude must be finite")]
     NonFiniteLongitude,
+    #[error("latitude must be finite")]
     NonFiniteLatitude,
+    #[error("latitude must be in -90..=90 degrees")]
     LatitudeOutOfRange,
+    #[error("altitude must be finite")]
     NonFiniteAltitude,
+    #[error("altitude must be greater than negative globe radius")]
     AltitudeAtOrBelowCenter,
+    #[error("ECEF position must contain only finite values")]
     NonFiniteEcef,
+    #[error("globe ECEF position must be non-zero")]
     ZeroEcef,
+    #[error("ECEF position magnitude is out of range")]
     EcefOutOfRange,
 }
 
@@ -49,18 +60,14 @@ impl GlobeFrame {
 
     /// Create a spherical planetary frame with a caller-supplied radius.
     pub fn globe(radius: f64, camera_anchor: DVec3) -> Result<Self, GlobeFrameError> {
-        if !radius.is_finite() || radius <= 0.0 {
-            return Err(GlobeFrameError::InvalidRadius);
-        }
-        if !camera_anchor.is_finite() {
-            return Err(GlobeFrameError::NonFiniteCameraAnchor);
+        reject_if! {
+            !radius.is_finite() || radius <= 0.0 => GlobeFrameError::InvalidRadius,
+            !camera_anchor.is_finite() => GlobeFrameError::NonFiniteCameraAnchor,
         }
         let camera_distance = camera_anchor.length();
-        if camera_distance == 0.0 {
-            return Err(GlobeFrameError::ZeroCameraAnchor);
-        }
-        if !camera_distance.is_finite() {
-            return Err(GlobeFrameError::CameraAnchorOutOfRange);
+        reject_if! {
+            camera_distance == 0.0 => GlobeFrameError::ZeroCameraAnchor,
+            !camera_distance.is_finite() => GlobeFrameError::CameraAnchorOutOfRange,
         }
         Ok(Self {
             radius,
@@ -72,11 +79,9 @@ impl GlobeFrame {
 
     /// Create an identity local frame for the existing flat clipmap path.
     pub fn flat(camera_anchor: DVec3) -> Result<Self, GlobeFrameError> {
-        if !camera_anchor.is_finite() {
-            return Err(GlobeFrameError::NonFiniteCameraAnchor);
-        }
-        if !camera_anchor.length().is_finite() {
-            return Err(GlobeFrameError::CameraAnchorOutOfRange);
+        reject_if! {
+            !camera_anchor.is_finite() => GlobeFrameError::NonFiniteCameraAnchor,
+            !camera_anchor.length().is_finite() => GlobeFrameError::CameraAnchorOutOfRange,
         }
         Ok(Self {
             radius: Self::WGS84_MEAN_RADIUS_M,
@@ -86,12 +91,10 @@ impl GlobeFrame {
         })
     }
 
-    pub fn radius(&self) -> f64 {
-        self.radius
-    }
+    field_getters! {
+        pub fn radius(&self) -> f64 = radius;
 
-    pub fn mode(&self) -> GlobeMode {
-        self.mode
+        pub fn mode(&self) -> GlobeMode = mode;
     }
 
     pub fn camera_anchor(&self) -> DVec3 {
@@ -100,9 +103,7 @@ impl GlobeFrame {
 
     /// Return the same frame mode and radius anchored at a new camera.
     pub fn reanchored(&self, camera_anchor: DVec3) -> Result<Self, GlobeFrameError> {
-        if !camera_anchor.is_finite() {
-            return Err(GlobeFrameError::NonFiniteCameraAnchor);
-        }
+        reject_if!(!camera_anchor.is_finite() => GlobeFrameError::NonFiniteCameraAnchor);
         match self.mode {
             GlobeMode::Flat => Self::flat(camera_anchor),
             GlobeMode::Globe => Self::globe(self.radius, camera_anchor),
@@ -116,20 +117,12 @@ impl GlobeFrame {
         lat_deg: f64,
         altitude_m: f64,
     ) -> Result<DVec3, GlobeFrameError> {
-        if !lon_deg.is_finite() {
-            return Err(GlobeFrameError::NonFiniteLongitude);
-        }
-        if !lat_deg.is_finite() {
-            return Err(GlobeFrameError::NonFiniteLatitude);
-        }
-        if !(-90.0..=90.0).contains(&lat_deg) {
-            return Err(GlobeFrameError::LatitudeOutOfRange);
-        }
-        if !altitude_m.is_finite() {
-            return Err(GlobeFrameError::NonFiniteAltitude);
-        }
-        if altitude_m <= -self.radius {
-            return Err(GlobeFrameError::AltitudeAtOrBelowCenter);
+        reject_if! {
+            !lon_deg.is_finite() => GlobeFrameError::NonFiniteLongitude,
+            !lat_deg.is_finite() => GlobeFrameError::NonFiniteLatitude,
+            !(-90.0..=90.0).contains(&lat_deg) => GlobeFrameError::LatitudeOutOfRange,
+            !altitude_m.is_finite() => GlobeFrameError::NonFiniteAltitude,
+            altitude_m <= -self.radius => GlobeFrameError::AltitudeAtOrBelowCenter,
         }
         let lon = lon_deg.to_radians();
         let lat = lat_deg.to_radians();
@@ -147,15 +140,11 @@ impl GlobeFrame {
 
     /// Convert ECEF to `(longitude degrees, latitude degrees, altitude metres)`.
     pub fn ecef_to_lonlat_alt(&self, ecef: DVec3) -> Result<DVec3, GlobeFrameError> {
-        if !ecef.is_finite() {
-            return Err(GlobeFrameError::NonFiniteEcef);
-        }
+        reject_if!(!ecef.is_finite() => GlobeFrameError::NonFiniteEcef);
         let distance = ecef.length();
-        if distance == 0.0 {
-            return Err(GlobeFrameError::ZeroEcef);
-        }
-        if !distance.is_finite() {
-            return Err(GlobeFrameError::EcefOutOfRange);
+        reject_if! {
+            distance == 0.0 => GlobeFrameError::ZeroEcef,
+            !distance.is_finite() => GlobeFrameError::EcefOutOfRange,
         }
         Ok(DVec3::new(
             ecef.y.atan2(ecef.x).to_degrees(),
@@ -166,11 +155,9 @@ impl GlobeFrame {
 
     /// Rotate an ECEF vector into the camera's local east/north/up frame.
     pub fn ecef_to_local_vector(&self, vector: DVec3) -> Result<DVec3, GlobeFrameError> {
-        if !vector.is_finite() {
-            return Err(GlobeFrameError::NonFiniteEcef);
-        }
-        if !vector.length().is_finite() {
-            return Err(GlobeFrameError::EcefOutOfRange);
+        reject_if! {
+            !vector.is_finite() => GlobeFrameError::NonFiniteEcef,
+            !vector.length().is_finite() => GlobeFrameError::EcefOutOfRange,
         }
         let local = self.ecef_to_local.transform_vector3(vector);
         local
@@ -188,17 +175,11 @@ impl GlobeFrame {
 
     /// Subtract the f64 camera anchor before the sole f32 render conversion.
     pub fn camera_relative(&self, ecef: DVec3) -> Result<CameraRelative, GlobeFrameError> {
-        if !ecef.is_finite() {
-            return Err(GlobeFrameError::NonFiniteEcef);
-        }
+        reject_if!(!ecef.is_finite() => GlobeFrameError::NonFiniteEcef);
         if self.mode == GlobeMode::Globe {
             let distance = ecef.length();
-            if distance == 0.0 {
-                return Err(GlobeFrameError::ZeroEcef);
-            }
-            if !distance.is_finite() {
-                return Err(GlobeFrameError::EcefOutOfRange);
-            }
+            reject_if!(distance == 0.0 => GlobeFrameError::ZeroEcef);
+            reject_if!(!distance.is_finite() => GlobeFrameError::EcefOutOfRange);
         }
         let local = self.ecef_to_local_vector(ecef - self.anchor.origin())?;
         let position = self
@@ -206,9 +187,7 @@ impl GlobeFrame {
             .to_render_f32(crate::geo::units::SceneCoord::scene(
                 self.anchor.origin() + local,
             ));
-        if !local.is_finite() || !position.is_finite() {
-            return Err(GlobeFrameError::EcefOutOfRange);
-        }
+        reject_if!(!local.is_finite() || !position.is_finite() => GlobeFrameError::EcefOutOfRange);
         let up = match self.mode {
             GlobeMode::Flat => Vec3::Z,
             GlobeMode::Globe => {
@@ -217,35 +196,10 @@ impl GlobeFrame {
                     .normalize()
             }
         };
-        if !up.is_finite() {
-            return Err(GlobeFrameError::EcefOutOfRange);
-        }
+        reject_if!(!up.is_finite() => GlobeFrameError::EcefOutOfRange);
         Ok(CameraRelative { position, up })
     }
 }
-
-impl fmt::Display for GlobeFrameError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::InvalidRadius => "globe radius must be finite and positive",
-            Self::NonFiniteCameraAnchor => "camera anchor must contain only finite ECEF values",
-            Self::ZeroCameraAnchor => "globe camera anchor must be non-zero",
-            Self::CameraAnchorOutOfRange => "camera anchor magnitude is out of range",
-            Self::AnchorUnrepresentable => "camera anchor could not be represented",
-            Self::NonFiniteLongitude => "longitude must be finite",
-            Self::NonFiniteLatitude => "latitude must be finite",
-            Self::LatitudeOutOfRange => "latitude must be in -90..=90 degrees",
-            Self::NonFiniteAltitude => "altitude must be finite",
-            Self::AltitudeAtOrBelowCenter => "altitude must be greater than negative globe radius",
-            Self::NonFiniteEcef => "ECEF position must contain only finite values",
-            Self::ZeroEcef => "globe ECEF position must be non-zero",
-            Self::EcefOutOfRange => "ECEF position magnitude is out of range",
-        };
-        formatter.write_str(message)
-    }
-}
-
-impl Error for GlobeFrameError {}
 
 fn anchor_at(origin: DVec3) -> Result<Anchor, GlobeFrameError> {
     let mut anchor = Anchor::try_with_epsilon(f64::MIN_POSITIVE)

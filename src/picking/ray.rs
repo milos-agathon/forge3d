@@ -2,26 +2,21 @@
 // Ray unprojection utilities for GPU ray picking
 // Part of Plan 2: Standard - GPU Ray Picking + Hover Support
 
-/// A ray in 3D space defined by an origin and direction
-#[derive(Debug, Clone, Copy)]
-pub struct Ray {
-    pub origin: [f32; 3],
-    pub direction: [f32; 3],
+crate::core::record_with_constructor! {
+    /// A ray in 3D space defined by an origin and direction
+    #[derive(Debug, Clone, Copy)]
+    pub struct Ray {
+        pub origin: [f32; 3],
+        pub direction: [f32; 3],
+    }
+    /// Create a new ray
+    pub fn new(fields);
 }
 
 impl Ray {
-    /// Create a new ray
-    pub fn new(origin: [f32; 3], direction: [f32; 3]) -> Self {
-        Self { origin, direction }
-    }
-
     /// Get a point along the ray at parameter t
     pub fn point_at(&self, t: f32) -> [f32; 3] {
-        [
-            self.origin[0] + self.direction[0] * t,
-            self.origin[1] + self.direction[1] * t,
-            self.origin[2] + self.direction[2] * t,
-        ]
+        [0, 1, 2].map(|i| self.origin[i] + self.direction[i] * t)
     }
 }
 
@@ -58,11 +53,7 @@ pub fn unproject_cursor(
     let far_world = transform_point(far_ndc, inv_view_proj);
 
     // Compute direction
-    let direction = normalize([
-        far_world[0] - near_world[0],
-        far_world[1] - near_world[1],
-        far_world[2] - near_world[2],
-    ]);
+    let direction = normalize([0, 1, 2].map(|i| far_world[i] - near_world[i]));
 
     Ray {
         origin: near_world,
@@ -71,39 +62,29 @@ pub fn unproject_cursor(
 }
 
 /// Transform a homogeneous point by a 4x4 matrix and perform perspective divide
-fn transform_point(point: [f32; 4], matrix: [[f32; 4]; 4]) -> [f32; 3] {
-    let x = matrix[0][0] * point[0]
-        + matrix[1][0] * point[1]
-        + matrix[2][0] * point[2]
-        + matrix[3][0] * point[3];
-    let y = matrix[0][1] * point[0]
-        + matrix[1][1] * point[1]
-        + matrix[2][1] * point[2]
-        + matrix[3][1] * point[3];
-    let z = matrix[0][2] * point[0]
-        + matrix[1][2] * point[1]
-        + matrix[2][2] * point[2]
-        + matrix[3][2] * point[3];
-    let w = matrix[0][3] * point[0]
-        + matrix[1][3] * point[1]
-        + matrix[2][3] * point[2]
-        + matrix[3][3] * point[3];
+pub(super) fn transform_point(point: [f32; 4], matrix: [[f32; 4]; 4]) -> [f32; 3] {
+    let [x, y, z, w] = [0, 1, 2, 3].map(|i| {
+        matrix[0][i] * point[0]
+            + matrix[1][i] * point[1]
+            + matrix[2][i] * point[2]
+            + matrix[3][i] * point[3]
+    });
 
-    if w.abs() < 1e-10 {
-        [x, y, z]
-    } else {
-        [x / w, y / w, z / w]
-    }
+    select_value!(w.abs() < 1e-10 => [x, y, z]; otherwise [x / w, y / w, z / w])
 }
 
 /// Normalize a 3D vector
 fn normalize(v: [f32; 3]) -> [f32; 3] {
+    normalize_or(v, [0.0, 0.0, 1.0])
+}
+
+pub(super) fn normalize_up(v: [f32; 3]) -> [f32; 3] {
+    normalize_or(v, [0.0, 1.0, 0.0])
+}
+
+fn normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len < 1e-10 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [v[0] / len, v[1] / len, v[2] / len]
-    }
+    select_value!(len < 1e-10 => fallback; otherwise v.map(|component| component / len))
 }
 
 /// Invert a 4x4 matrix
@@ -111,113 +92,35 @@ fn normalize(v: [f32; 3]) -> [f32; 3] {
 pub fn invert_matrix(m: [[f32; 4]; 4]) -> Option<[[f32; 4]; 4]> {
     let mut inv = [[0.0f32; 4]; 4];
 
-    inv[0][0] =
-        m[1][1] * m[2][2] * m[3][3] - m[1][1] * m[2][3] * m[3][2] - m[2][1] * m[1][2] * m[3][3]
-            + m[2][1] * m[1][3] * m[3][2]
-            + m[3][1] * m[1][2] * m[2][3]
-            - m[3][1] * m[1][3] * m[2][2];
-
-    inv[1][0] =
-        -m[1][0] * m[2][2] * m[3][3] + m[1][0] * m[2][3] * m[3][2] + m[2][0] * m[1][2] * m[3][3]
-            - m[2][0] * m[1][3] * m[3][2]
-            - m[3][0] * m[1][2] * m[2][3]
-            + m[3][0] * m[1][3] * m[2][2];
-
-    inv[2][0] =
-        m[1][0] * m[2][1] * m[3][3] - m[1][0] * m[2][3] * m[3][1] - m[2][0] * m[1][1] * m[3][3]
-            + m[2][0] * m[1][3] * m[3][1]
-            + m[3][0] * m[1][1] * m[2][3]
-            - m[3][0] * m[1][3] * m[2][1];
-
-    inv[3][0] =
-        -m[1][0] * m[2][1] * m[3][2] + m[1][0] * m[2][2] * m[3][1] + m[2][0] * m[1][1] * m[3][2]
-            - m[2][0] * m[1][2] * m[3][1]
-            - m[3][0] * m[1][1] * m[2][2]
-            + m[3][0] * m[1][2] * m[2][1];
-
-    inv[0][1] =
-        -m[0][1] * m[2][2] * m[3][3] + m[0][1] * m[2][3] * m[3][2] + m[2][1] * m[0][2] * m[3][3]
-            - m[2][1] * m[0][3] * m[3][2]
-            - m[3][1] * m[0][2] * m[2][3]
-            + m[3][1] * m[0][3] * m[2][2];
-
-    inv[1][1] =
-        m[0][0] * m[2][2] * m[3][3] - m[0][0] * m[2][3] * m[3][2] - m[2][0] * m[0][2] * m[3][3]
-            + m[2][0] * m[0][3] * m[3][2]
-            + m[3][0] * m[0][2] * m[2][3]
-            - m[3][0] * m[0][3] * m[2][2];
-
-    inv[2][1] =
-        -m[0][0] * m[2][1] * m[3][3] + m[0][0] * m[2][3] * m[3][1] + m[2][0] * m[0][1] * m[3][3]
-            - m[2][0] * m[0][3] * m[3][1]
-            - m[3][0] * m[0][1] * m[2][3]
-            + m[3][0] * m[0][3] * m[2][1];
-
-    inv[3][1] =
-        m[0][0] * m[2][1] * m[3][2] - m[0][0] * m[2][2] * m[3][1] - m[2][0] * m[0][1] * m[3][2]
-            + m[2][0] * m[0][2] * m[3][1]
-            + m[3][0] * m[0][1] * m[2][2]
-            - m[3][0] * m[0][2] * m[2][1];
-
-    inv[0][2] =
-        m[0][1] * m[1][2] * m[3][3] - m[0][1] * m[1][3] * m[3][2] - m[1][1] * m[0][2] * m[3][3]
-            + m[1][1] * m[0][3] * m[3][2]
-            + m[3][1] * m[0][2] * m[1][3]
-            - m[3][1] * m[0][3] * m[1][2];
-
-    inv[1][2] =
-        -m[0][0] * m[1][2] * m[3][3] + m[0][0] * m[1][3] * m[3][2] + m[1][0] * m[0][2] * m[3][3]
-            - m[1][0] * m[0][3] * m[3][2]
-            - m[3][0] * m[0][2] * m[1][3]
-            + m[3][0] * m[0][3] * m[1][2];
-
-    inv[2][2] =
-        m[0][0] * m[1][1] * m[3][3] - m[0][0] * m[1][3] * m[3][1] - m[1][0] * m[0][1] * m[3][3]
-            + m[1][0] * m[0][3] * m[3][1]
-            + m[3][0] * m[0][1] * m[1][3]
-            - m[3][0] * m[0][3] * m[1][1];
-
-    inv[3][2] =
-        -m[0][0] * m[1][1] * m[3][2] + m[0][0] * m[1][2] * m[3][1] + m[1][0] * m[0][1] * m[3][2]
-            - m[1][0] * m[0][2] * m[3][1]
-            - m[3][0] * m[0][1] * m[1][2]
-            + m[3][0] * m[0][2] * m[1][1];
-
-    inv[0][3] =
-        -m[0][1] * m[1][2] * m[2][3] + m[0][1] * m[1][3] * m[2][2] + m[1][1] * m[0][2] * m[2][3]
-            - m[1][1] * m[0][3] * m[2][2]
-            - m[2][1] * m[0][2] * m[1][3]
-            + m[2][1] * m[0][3] * m[1][2];
-
-    inv[1][3] =
-        m[0][0] * m[1][2] * m[2][3] - m[0][0] * m[1][3] * m[2][2] - m[1][0] * m[0][2] * m[2][3]
-            + m[1][0] * m[0][3] * m[2][2]
-            + m[2][0] * m[0][2] * m[1][3]
-            - m[2][0] * m[0][3] * m[1][2];
-
-    inv[2][3] =
-        -m[0][0] * m[1][1] * m[2][3] + m[0][0] * m[1][3] * m[2][1] + m[1][0] * m[0][1] * m[2][3]
-            - m[1][0] * m[0][3] * m[2][1]
-            - m[2][0] * m[0][1] * m[1][3]
-            + m[2][0] * m[0][3] * m[1][1];
-
-    inv[3][3] =
-        m[0][0] * m[1][1] * m[2][2] - m[0][0] * m[1][2] * m[2][1] - m[1][0] * m[0][1] * m[2][2]
-            + m[1][0] * m[0][2] * m[2][1]
-            + m[2][0] * m[0][1] * m[1][2]
-            - m[2][0] * m[0][2] * m[1][1];
+    const REMAINING: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
+    // The inverse uses the transpose of the cofactor matrix.
+    for (column, inverse_row) in inv.iter_mut().enumerate() {
+        let [x, y, z] = REMAINING[column];
+        for (row, cofactor) in inverse_row.iter_mut().enumerate() {
+            let [a, b, c] = REMAINING[row];
+            *cofactor = if (row + column) % 2 == 0 {
+                m[a][x] * m[b][y] * m[c][z] - m[a][x] * m[b][z] * m[c][y]
+                    - m[b][x] * m[a][y] * m[c][z]
+                    + m[b][x] * m[a][z] * m[c][y]
+                    + m[c][x] * m[a][y] * m[b][z]
+                    - m[c][x] * m[a][z] * m[b][y]
+            } else {
+                -m[a][x] * m[b][y] * m[c][z] + m[a][x] * m[b][z] * m[c][y]
+                    + m[b][x] * m[a][y] * m[c][z]
+                    - m[b][x] * m[a][z] * m[c][y]
+                    - m[c][x] * m[a][y] * m[b][z]
+                    + m[c][x] * m[a][z] * m[b][y]
+            };
+        }
+    }
 
     let det = m[0][0] * inv[0][0] + m[0][1] * inv[1][0] + m[0][2] * inv[2][0] + m[0][3] * inv[3][0];
 
-    if det.abs() < 1e-10 {
-        return None;
-    }
+    return_if!(det.abs() < 1e-10 => None);
 
     let inv_det = 1.0 / det;
-    for i in 0..4 {
-        for j in 0..4 {
-            inv[i][j] *= inv_det;
-        }
+    for (i, j) in crate::util::grid_indices(0..4, 0..4) {
+        inv[i][j] *= inv_det;
     }
 
     Some(inv)

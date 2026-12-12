@@ -20,4 +20,8 @@ pub use gbuffer_init::create_gbuffer_resources;
 pub use gi_baseline_init::create_gi_baseline_resources;
 pub use lit_init::create_lit_resources;
 pub use sky_init::{create_sky_resources, sky_output_descriptor};
+pub(super) use gbuffer_init::GBufferResources;
+pub(super) use gi_baseline_init::GiBaselineResources;
+pub(super) use sky_init::SkyResources;
+pub(super) use lit_init::LitResources;
 // viewer_new exports Viewer::new() impl directly

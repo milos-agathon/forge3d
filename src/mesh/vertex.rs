@@ -4,77 +4,31 @@
 
 use bytemuck::{Pod, Zeroable};
 
-/// Vertex with full TBN (Tangent, Bitangent, Normal) attributes for PBR rendering
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Zeroable, Pod)]
-pub struct TbnVertex {
-    /// World space position [x, y, z]
-    pub position: [f32; 3],
-    /// Texture coordinates [u, v]  
-    pub uv: [f32; 2],
-    /// Surface normal [x, y, z]
-    pub normal: [f32; 3],
-    /// Tangent vector [x, y, z]
-    pub tangent: [f32; 3],
-    /// Bitangent vector [x, y, z]
-    pub bitangent: [f32; 3],
+struct_with_constructor! {
+    /// Vertex with full TBN (Tangent, Bitangent, Normal) attributes for PBR rendering
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Zeroable, Pod)]
+    pub struct TbnVertex {
+        /// World space position [x, y, z]
+        pub position: [f32; 3],
+        /// Texture coordinates [u, v]
+        pub uv: [f32; 2],
+        /// Surface normal [x, y, z]
+        pub normal: [f32; 3],
+        /// Tangent vector [x, y, z]
+        pub tangent: [f32; 3],
+        /// Bitangent vector [x, y, z]
+        pub bitangent: [f32; 3],
+    }
+    pub fn new;
 }
 
 impl TbnVertex {
-    pub fn new(
-        position: [f32; 3],
-        uv: [f32; 2],
-        normal: [f32; 3],
-        tangent: [f32; 3],
-        bitangent: [f32; 3],
-    ) -> Self {
-        Self {
-            position,
-            uv,
-            normal,
-            tangent,
-            bitangent,
-        }
-    }
-
     /// Get the vertex buffer layout for wgpu
     pub fn buffer_layout() -> wgpu::VertexBufferLayout<'static> {
-        wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<TbnVertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                // Position
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                // UV
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                // Normal
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 5]>() as wgpu::BufferAddress,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                // Tangent
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 8]>() as wgpu::BufferAddress,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                // Bitangent
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 11]>() as wgpu::BufferAddress,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-            ],
-        }
+        crate::core::gpu_types::descriptor::vertex_layout::<TbnVertex>(
+            &crate::mesh::TBN_VERTEX_ATTRIBUTES,
+        )
     }
 }
 
@@ -110,36 +64,13 @@ impl CompactTbnVertex {
 
     /// Get the vertex buffer layout for wgpu
     pub fn buffer_layout() -> wgpu::VertexBufferLayout<'static> {
-        wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<CompactTbnVertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                // Position
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                // UV
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                // Normal
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 5]>() as wgpu::BufferAddress,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                // Tangent (includes handedness in w component)
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 8]>() as wgpu::BufferAddress,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
-        }
+        const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+            0 => Float32x3, // position
+            1 => Float32x2, // UV
+            2 => Float32x3, // normal
+            3 => Float32x4  // tangent and handedness
+        ];
+        crate::core::gpu_types::descriptor::vertex_layout::<CompactTbnVertex>(&ATTRIBUTES)
     }
 }
 
@@ -150,19 +81,15 @@ pub fn create_tbn_vertices_from_mesh(
 ) -> Vec<TbnVertex> {
     assert_eq!(vertices.len(), tbn_data.len());
 
-    vertices
-        .iter()
-        .zip(tbn_data.iter())
-        .map(|(vertex, tbn)| {
-            TbnVertex::new(
-                vertex.position.to_array(),
-                vertex.uv.to_array(),
-                tbn.normal.to_array(),
-                tbn.tangent.to_array(),
-                tbn.bitangent.to_array(),
-            )
-        })
-        .collect()
+    crate::util::map_collect(vertices.iter().zip(tbn_data.iter()), |(vertex, tbn)| {
+        TbnVertex::new(
+            vertex.position.to_array(),
+            vertex.uv.to_array(),
+            tbn.normal.to_array(),
+            tbn.tangent.to_array(),
+            tbn.bitangent.to_array(),
+        )
+    })
 }
 
 /// Convert TBN mesh data to compact GPU vertex buffers
@@ -172,19 +99,15 @@ pub fn create_compact_tbn_vertices_from_mesh(
 ) -> Vec<CompactTbnVertex> {
     assert_eq!(vertices.len(), tbn_data.len());
 
-    vertices
-        .iter()
-        .zip(tbn_data.iter())
-        .map(|(vertex, tbn)| {
-            CompactTbnVertex::new(
-                vertex.position.to_array(),
-                vertex.uv.to_array(),
-                tbn.normal.to_array(),
-                tbn.tangent.to_array(),
-                tbn.handedness,
-            )
-        })
-        .collect()
+    crate::util::map_collect(vertices.iter().zip(tbn_data.iter()), |(vertex, tbn)| {
+        CompactTbnVertex::new(
+            vertex.position.to_array(),
+            vertex.uv.to_array(),
+            tbn.normal.to_array(),
+            tbn.tangent.to_array(),
+            tbn.handedness,
+        )
+    })
 }
 
 #[cfg(test)]

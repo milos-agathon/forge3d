@@ -1,117 +1,55 @@
 //! DOF pipeline creation and bind group layout.
 
+use crate::core::gpu_types::DeviceSetup as _;
 use wgpu::{
-    BindGroupLayout, ComputePipeline, ComputePipelineDescriptor, Device, PipelineLayoutDescriptor,
-    TextureFormat,
+    BindGroupLayout, ComputePipeline, Device, TextureFormat,
 };
 
 /// Create the DOF bind group layout.
 pub fn create_bind_group_layout(device: &Device) -> BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("dof_bind_group_layout"),
-        entries: &[
-            // Uniforms
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            // Color texture
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            // Depth texture
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            // Sampler
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            // Output storage texture
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: TextureFormat::Rgba16Float,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-                count: None,
-            },
-        ],
-    })
+    use crate::core::gpu_types::layout;
+    device.bind_group_layout("dof_bind_group_layout", &[
+        // Uniforms
+        layout::compute::uniform(0),
+        // Color texture
+        layout::filterable_texture_2d(1, wgpu::ShaderStages::COMPUTE),
+        // Depth texture
+        layout::depth_texture(2, wgpu::ShaderStages::COMPUTE, wgpu::TextureViewDimension::D2),
+        // Sampler
+        layout::filtering_sampler(3, wgpu::ShaderStages::COMPUTE),
+        // Output storage texture
+        layout::compute::write_only_texture_2d(4, TextureFormat::Rgba16Float),
+    ])
 }
 
 /// Create all DOF compute pipelines.
 ///
 /// Returns (gather_pipeline, separable_h_pipeline, separable_v_pipeline).
 pub fn create_pipelines(device: &Device) -> (ComputePipeline, ComputePipeline, ComputePipeline) {
-    let shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "dof_compute_shader",
-        include_str!("../../shaders/dof.wgsl"),
-    );
+    let shader = device.registered_shader("dof_compute_shader", include_str!("../../shaders/dof.wgsl"));
 
     let bind_group_layout = create_bind_group_layout(device);
 
-    let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-        label: Some("dof_pipeline_layout"),
-        bind_group_layouts: &[&bind_group_layout],
-        push_constant_ranges: &[],
-    });
+    let pipeline_layout = device.pipeline_layout("dof_pipeline_layout", &[&bind_group_layout]);
 
-    let gather_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-        device,
-        &ComputePipelineDescriptor {
-            label: Some("dof_gather_pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: "cs_dof",
-        },
-    );
-
-    let separable_h_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-        device,
-        &ComputePipelineDescriptor {
-            label: Some("dof_separable_h_pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: "cs_dof_separable_h",
-        },
-    );
-
-    let separable_v_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-        device,
-        &ComputePipelineDescriptor {
-            label: Some("dof_separable_v_pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: "cs_dof_separable_v",
-        },
-    );
+    repeat_calls! {
+        bind [function crate::core::shader_registry::create_compute_pipeline_for_entry;
+            before (device)
+        ];
+        gather_pipeline => ("dof_gather_pipeline", Some(&pipeline_layout), &shader, "cs_dof"),
+        separable_h_pipeline => (
+            "dof_separable_h_pipeline",
+            Some(&pipeline_layout),
+            &shader,
+            "cs_dof_separable_h",
+        ),
+        separable_v_pipeline => (
+            "dof_separable_v_pipeline",
+            Some(&pipeline_layout),
+            &shader,
+            "cs_dof_separable_v",
+        ),
+    };
 
     (gather_pipeline, separable_h_pipeline, separable_v_pipeline)
 }

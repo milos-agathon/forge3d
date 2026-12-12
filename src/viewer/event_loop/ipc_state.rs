@@ -2,12 +2,9 @@
 // IPC state management for the interactive viewer
 // Extracted from mod.rs as part of the viewer refactoring
 
-use std::collections::VecDeque;
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::{collections::VecDeque, sync::{mpsc, Mutex, OnceLock}};
 
-use super::super::ipc::TerrainVolumetricsReport;
-use super::super::ipc::ViewerStats;
-use super::super::scene_review::SceneReviewSnapshot;
+use super::super::{ipc::{TerrainVolumetricsReport, ViewerStats}, scene_review::SceneReviewSnapshot};
 use super::super::viewer_enums::ViewerCmd;
 use crate::picking::PickEvent;
 
@@ -52,25 +49,20 @@ pub fn get_ipc_stats() -> &'static Mutex<ViewerStats> {
 /// Update IPC stats with current viewer state
 pub fn update_ipc_stats(vb_ready: bool, vertex_count: u32, index_count: u32, scene_has_mesh: bool) {
     if let Ok(mut stats) = get_ipc_stats().lock() {
-        stats.vb_ready = vb_ready;
-        stats.vertex_count = vertex_count;
-        stats.index_count = index_count;
-        stats.scene_has_mesh = scene_has_mesh;
+        assign_fields!(stats; locals => vb_ready, vertex_count, index_count, scene_has_mesh);
     }
 }
 
 /// Update IPC transform stats
 pub fn update_ipc_transform_stats(transform_version: u64, transform_is_identity: bool) {
     if let Ok(mut stats) = get_ipc_stats().lock() {
-        stats.transform_version = transform_version;
-        stats.transform_is_identity = transform_is_identity;
+        assign_fields!(stats; locals => transform_version, transform_is_identity);
     }
 }
 
 pub fn update_ipc_revision_stats(applied_command_revision: u64, rendered_frame_revision: u64) {
     if let Ok(mut stats) = get_ipc_stats().lock() {
-        stats.applied_command_revision = applied_command_revision;
-        stats.rendered_frame_revision = rendered_frame_revision;
+        assign_fields!(stats; locals => applied_command_revision, rendered_frame_revision);
     }
 }
 
@@ -130,8 +122,7 @@ pub fn update_ipc_frame_stats(
     if let Ok(mut stats) = get_ipc_stats().lock() {
         stats.adapter_name.clear();
         stats.adapter_name.push_str(adapter_name);
-        stats.adapter_vendor = adapter_vendor;
-        stats.adapter_device = adapter_device;
+        assign_fields!(stats; locals => adapter_vendor, adapter_device);
         stats.adapter_backend.clear();
         stats.adapter_backend.push_str(adapter_backend);
         stats.adapter_device_type.clear();
@@ -142,42 +133,23 @@ pub fn update_ipc_frame_stats(
         stats.adapter_driver_info.push_str(adapter_driver_info);
         stats.active_camera.clear();
         stats.active_camera.push_str(active_camera);
-        stats.camera_anchor_origin = camera_anchor_origin;
-        stats.camera_rebase_count = camera_rebase_count;
-        stats.history_invalidation_count = history_invalidation_count;
-        stats.last_vector_source_delta = last_vector_source_delta;
-        stats.last_vector_packed_delta = last_vector_packed_delta;
-        stats.vector_source_bytes = vector_source_bytes;
-        stats.vector_render_cache_bytes = vector_render_cache_bytes;
-        stats.vector_gpu_bytes = vector_gpu_bytes;
-        stats.vector_gpu_allocation_ids = vector_gpu_allocation_ids;
-        stats.vector_bvh_cpu_bytes = vector_bvh_cpu_bytes;
-        stats.frame_count = frame_count;
-        stats.taa_enabled = taa_enabled;
-        stats.taa_history_valid = taa_history_valid;
-        stats.ssgi_enabled = ssgi_enabled;
-        stats.ssgi_temporal_enabled = ssgi_temporal_enabled;
-        stats.ssgi_history_valid = ssgi_history_valid;
-        stats.ssr_enabled = ssr_enabled;
-        stats.ssr_history_valid = ssr_history_valid;
-        stats.fog_enabled = fog_enabled;
-        stats.fog_history_valid = fog_history_valid;
-        stats.temporal_history_allocation_ids = temporal_history_allocation_ids;
-        stats.terrain_revision = terrain_revision;
-        stats.terrain_heightmap_allocation_id = terrain_heightmap_allocation_id;
-        stats.terrain_heightmap_bytes = terrain_heightmap_bytes;
-        stats.terrain_shadow_binding_revision = terrain_shadow_binding_revision;
-        stats.point_cloud_point_count = point_cloud_point_count;
-        stats.point_cloud_visible_point_count = point_cloud_visible_point_count;
-        stats.point_cloud_source_bytes = point_cloud_source_bytes;
-        stats.point_cloud_render_cache_bytes = point_cloud_render_cache_bytes;
-        stats.point_cloud_gpu_instance_bytes = point_cloud_gpu_instance_bytes;
-        stats.point_cloud_gpu_instance_id = point_cloud_gpu_instance_id;
+        assign_fields!(stats; locals =>
+            camera_anchor_origin, camera_rebase_count, history_invalidation_count,
+            last_vector_source_delta, last_vector_packed_delta, vector_source_bytes,
+            vector_render_cache_bytes, vector_gpu_bytes, vector_gpu_allocation_ids,
+            vector_bvh_cpu_bytes, frame_count, taa_enabled, taa_history_valid, ssgi_enabled,
+            ssgi_temporal_enabled, ssgi_history_valid, ssr_enabled, ssr_history_valid, fog_enabled,
+            fog_history_valid, temporal_history_allocation_ids, terrain_revision,
+            terrain_heightmap_allocation_id, terrain_heightmap_bytes,
+            terrain_shadow_binding_revision, point_cloud_point_count,
+            point_cloud_visible_point_count, point_cloud_source_bytes,
+            point_cloud_render_cache_bytes, point_cloud_gpu_instance_bytes,
+            point_cloud_gpu_instance_id,
+        );
         stats.tracked_buffer_count = metrics.buffer_count;
         stats.tracked_texture_count = metrics.texture_count;
         stats.tracked_total_bytes = metrics.total_bytes;
-        stats.host_visible_bytes = metrics.host_visible_bytes;
-        stats.peak_host_visible_bytes = metrics.peak_host_visible_bytes;
+        assign_fields!(stats; from metrics => host_visible_bytes, peak_host_visible_bytes);
         stats.host_visible_limit_bytes = metrics.limit_bytes;
         stats.within_host_visible_budget = metrics.within_budget;
     }
@@ -191,9 +163,7 @@ pub fn get_terrain_volumetrics_report() -> &'static Mutex<TerrainVolumetricsRepo
 }
 
 pub fn update_terrain_volumetrics_report(report: TerrainVolumetricsReport) {
-    if let Ok(mut current) = get_terrain_volumetrics_report().lock() {
-        *current = report;
-    }
+    apply_if!(let Ok(mut current) = get_terrain_volumetrics_report().lock() => *current = report)
 }
 
 /// Global TV16 scene-review snapshot for structured IPC queries.
@@ -204,9 +174,7 @@ pub fn get_scene_review_state() -> &'static Mutex<SceneReviewSnapshot> {
 }
 
 pub fn update_scene_review_state(snapshot: SceneReviewSnapshot) {
-    if let Ok(mut current) = get_scene_review_state().lock() {
-        *current = snapshot;
-    }
+    apply_if!(let Ok(mut current) = get_scene_review_state().lock() => *current = snapshot)
 }
 
 /// Bundle save request: (path, optional name)
@@ -219,36 +187,24 @@ static PENDING_BUNDLE_LOAD: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 /// Calling this clears the pending request.
 pub fn take_pending_bundle_save() -> Option<(String, Option<String>)> {
     let lock = PENDING_BUNDLE_SAVE.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = lock.lock() {
-        guard.take()
-    } else {
-        None
-    }
+    select_value!(let Ok(mut guard) = lock.lock() => guard.take(); otherwise None)
 }
 
 /// Set a pending bundle save request.
 pub fn set_pending_bundle_save(path: String, name: Option<String>) {
     let lock = PENDING_BUNDLE_SAVE.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some((path, name));
-    }
+    apply_if!(let Ok(mut guard) = lock.lock() => *guard = Some((path, name)))
 }
 
 /// Get the pending bundle load request (path).
 /// Calling this clears the pending request.
 pub fn take_pending_bundle_load() -> Option<String> {
     let lock = PENDING_BUNDLE_LOAD.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = lock.lock() {
-        guard.take()
-    } else {
-        None
-    }
+    select_value!(let Ok(mut guard) = lock.lock() => guard.take(); otherwise None)
 }
 
 /// Set a pending bundle load request.
 pub fn set_pending_bundle_load(path: String) {
     let lock = PENDING_BUNDLE_LOAD.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some(path);
-    }
+    apply_if!(let Ok(mut guard) = lock.lock() => *guard = Some(path))
 }

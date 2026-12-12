@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl Scene {
     #[new]

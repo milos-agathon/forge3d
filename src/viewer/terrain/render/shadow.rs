@@ -1,3 +1,4 @@
+use crate::core::gpu_types::{QueueUpload as _, RenderPassExt as _};
 use super::*;
 
 impl ViewerTerrainScene {
@@ -11,29 +12,17 @@ impl ViewerTerrainScene {
         render_origin_span: [f32; 4],
     ) {
         // Early exit if shadow infrastructure not ready
-        let csm = match self.csm_renderer.as_mut() {
-            Some(c) => c,
-            None => return,
-        };
+        let csm = value_or!(self.csm_renderer.as_mut(), c => return);
 
-        let terrain = match self.terrain.as_ref() {
-            Some(t) => t,
-            None => return,
-        };
+        let terrain = value_or!(self.terrain.as_ref(), t => return);
 
-        if self.shadow_pipeline.is_none() || self.shadow_bind_groups.is_empty() {
-            return;
-        }
+        return_if!(self.shadow_pipeline.is_none() || self.shadow_bind_groups.is_empty());
 
         let (near_plane, far_plane) = camera_depth_range;
-        if near_plane >= csm.config.max_shadow_distance {
-            csm.uniforms.cascade_count = 0;
-            csm.uniforms.technique_reserved[0] = 0.0;
-            return;
-        }
+        exit_if!(near_plane >= csm.config.max_shadow_distance =>
+            csm.uniforms.cascade_count = 0, csm.uniforms.technique_reserved[0] = 0.0; return);
 
-        let cascade_count = csm.config.cascade_count;
-        let shadow_map_size = csm.config.shadow_map_size;
+        bind_fields!(csm.config; cascade_count, shadow_map_size);
 
         // Mark that shadow passes are running (will be copied to csm_uniforms later)
         csm.uniforms.technique_reserved[0] = 1.0; // Flag: shadow passes executed
@@ -57,10 +46,9 @@ impl ViewerTerrainScene {
 
         // Render each cascade
         for cascade_idx in 0..cascade_count as usize {
-            if cascade_idx >= self.shadow_bind_groups.len()
-                || cascade_idx >= self.shadow_uniform_buffers.len()
-            {
-                break;
+            break_if! {
+                cascade_idx >= self.shadow_bind_groups.len()
+                    || cascade_idx >= self.shadow_uniform_buffers.len(),
             }
 
             // Render with the exact cascade matrix the shading pass will sample.
@@ -90,37 +78,20 @@ impl ViewerTerrainScene {
             };
 
             // Upload uniforms
-            self.queue.write_buffer(
-                &self.shadow_uniform_buffers[cascade_idx],
-                0,
-                bytemuck::cast_slice(&[shadow_uniforms]),
-            );
+            self.queue.write_slice(&self.shadow_uniform_buffers[cascade_idx], &[shadow_uniforms]);
 
             // Get shadow map view for this cascade
             let shadow_map_view = &csm.shadow_map_views[cascade_idx];
 
             // Begin depth-only render pass for this cascade
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(&format!("shadow_depth_pass_cascade_{}", cascade_idx)),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: shadow_map_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let mut render_pass = encoder.depth_pass(
+                &format!("shadow_depth_pass_cascade_{}", cascade_idx), shadow_map_view,
+                wgpu::LoadOp::Clear(1.0),
+            );
 
             let (dense, masked) = self.shadow_pipeline.as_ref().unwrap();
-            render_pass.set_pipeline(if terrain.masked_geometry {
-                masked
-            } else {
-                dense
-            });
+            render_pass.set_pipeline(select_value!(terrain.masked_geometry =>
+                masked; otherwise dense));
             render_pass.set_bind_group(0, &self.shadow_bind_groups[cascade_idx], &[]);
 
             // Draw terrain grid (6 vertices per quad, (grid_res-1)^2 quads)
@@ -136,14 +107,11 @@ impl ViewerTerrainScene {
 
         // Execute moment generation pass for VSM/EVSM/MSM techniques
         // This converts the depth maps into moment statistics
-        let Some(technique) =
-            crate::lighting::shadow::ShadowTechnique::from_name(&self.pbr_config.shadow_technique)
-        else {
-            return;
-        };
-        if !technique.requires_moments() {
-            return;
+        let_or! {
+            Some(technique) = crate::lighting::shadow::ShadowTechnique::from_name(&self.pbr_config.shadow_technique) =>
+                return,
         }
+        return_if!(!technique.requires_moments());
 
         // Prepare and execute moment pass if we have the resources
         let mut disable_failed_blur = false;
@@ -183,9 +151,7 @@ impl ViewerTerrainScene {
                 }
 
                 if crate::shadows::requires_moment_blur(technique) {
-                    let Some(ref mut blur_pass) = self.moment_blur_pass else {
-                        return;
-                    };
+                    let_or!(Some(ref mut blur_pass) = self.moment_blur_pass => return);
                     if let Err(e) = blur_pass.execute(
                         &self.device,
                         &self.queue,
@@ -208,8 +174,6 @@ impl ViewerTerrainScene {
                 }
             }
         }
-        if disable_failed_blur {
-            self.moment_blur_pass = None;
-        }
+        apply_if!(disable_failed_blur => self.moment_blur_pass = None)
     }
 }

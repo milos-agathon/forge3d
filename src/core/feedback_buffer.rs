@@ -4,14 +4,13 @@
 //! Terrain material VT writes feedback entries directly from the render shader,
 //! then this buffer stages the data back to the CPU for residency updates.
 
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
-use crate::core::tile_cache::TileId;
+use crate::core::{error::{error_string, string_context}, gpu::read_mapped, tile_cache::TileId};
+use crate::core::gpu_types::{EncoderCopies as _, DeviceSetup as _};
+use crate::core::resource_tracker::{StorageBufferUsage, TrackedBuffer};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::Mutex;
-use wgpu::{Buffer, BufferDescriptor, BufferUsages, CommandEncoder, Device, Queue};
+use std::sync::{atomic::{AtomicU32, Ordering}, mpsc::{Receiver, TryRecvError}, Mutex};
+use wgpu::{Buffer, BufferSlice, CommandEncoder, Device, Queue};
 
 /// Largest number of slots the bounded feedback set will ever allocate.
 ///
@@ -61,9 +60,7 @@ impl FeedbackLayout {
         let rest = rest / base_pages_y;
         let mip_level = rest % max_mip_levels;
         let logical_material = rest / max_mip_levels;
-        if logical_material >= material_count.saturating_mul(3) {
-            return None;
-        }
+        return_if!(logical_material >= material_count.saturating_mul(3) => None);
         Some(FeedbackEntry {
             tile_x,
             tile_y,
@@ -129,28 +126,12 @@ impl FeedbackBuffer {
         let buffer_size = (capacity as u64 + 2) * 4;
 
         // Create GPU feedback buffer
-        let feedback_buffer = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("FeedbackBuffer_GPU"),
-                size: buffer_size,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        let feedback_buffer = StorageBufferUsage::COPY_SRC_DST
+            .allocate(device, "FeedbackBuffer_GPU", buffer_size).map_err(error_string)?;
 
         // Create CPU readback buffer
-        let readback_buffer = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("FeedbackBuffer_Readback"),
-                size: buffer_size,
-                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        let readback_buffer =
+            device.tracked_readback("FeedbackBuffer_Readback", buffer_size).map_err(error_string)?;
 
         Ok(Self {
             feedback_buffer,
@@ -190,11 +171,8 @@ impl FeedbackBuffer {
 
     /// Copy feedback data to readback buffer
     pub fn prepare_readback(&self, encoder: &mut CommandEncoder) {
-        encoder.copy_buffer_to_buffer(
-            &self.feedback_buffer,
-            0,
-            &self.readback_buffer,
-            0,
+        encoder.copy_buffer_prefix(
+            &self.feedback_buffer, &self.readback_buffer,
             self.feedback_buffer.size(),
         );
     }
@@ -215,54 +193,26 @@ impl FeedbackBuffer {
 
     fn start_readback_if_needed(&self) {
         let mut pending = self.pending_readback.lock().unwrap();
-        if pending.is_some() {
-            return;
-        }
+        return_if!(pending.is_some());
 
         let buffer_slice = self.readback_buffer.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
+        let receiver = crate::core::gpu::map_read_channel(&buffer_slice);
         *pending = Some(receiver);
     }
 
     /// Read feedback data from GPU (async)
     pub async fn read_feedback_async(&self, device: &Device) -> Result<Vec<TileId>, String> {
-        let buffer_slice = self.readback_buffer.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-
-        buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).unwrap();
-        });
-
-        crate::core::gpu::wait_for_device_idle(&device);
-
-        receiver
-            .recv()
-            .map_err(|e| format!("Failed to receive feedback data: {}", e))?
-            .map_err(|e| format!("Failed to map feedback buffer: {:?}", e))?;
-
-        let data = buffer_slice.get_mapped_range();
-        let entries = self.parse_feedback_tile_ids(&data);
-
-        drop(data);
-        self.readback_buffer.unmap();
-
-        Ok(entries)
+        self.read_feedback_direct(device, |data| self.parse_feedback_tile_ids(data))
     }
 
     /// Read feedback data from GPU (blocking)
     pub fn read_feedback(&self, device: &Device, _queue: &Queue) -> Result<Vec<TileId>, String> {
         self.read_feedback_entries(device, _queue).map(|entries| {
-            entries
-                .into_iter()
-                .map(|entry| TileId {
-                    x: entry.tile_x,
-                    y: entry.tile_y,
-                    mip_level: entry.mip_level,
-                })
-                .collect()
+            crate::util::map_collect(entries.into_iter(), |entry| TileId {
+                x: entry.tile_x,
+                y: entry.tile_y,
+                mip_level: entry.mip_level,
+            })
         })
     }
 
@@ -272,27 +222,34 @@ impl FeedbackBuffer {
         device: &Device,
         _queue: &Queue,
     ) -> Result<Vec<FeedbackEntry>, String> {
+        self.read_feedback_direct(device, |data| self.parse_feedback_entries(data))
+    }
+
+    fn read_feedback_direct<T>(
+        &self,
+        device: &Device,
+        decode: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, String> {
         let buffer_slice = self.readback_buffer.slice(..);
         let (sender, receiver) = std::sync::mpsc::channel();
-
         buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
             sender.send(result).unwrap();
         });
+        Self::wait_for_readback(device, receiver)?;
+        Ok(self.decode_readback(buffer_slice, decode))
+    }
 
-        crate::core::gpu::wait_for_device_idle(&device);
+    fn wait_for_readback(
+        device: &Device,
+        receiver: Receiver<Result<(), wgpu::BufferAsyncError>>,
+    ) -> Result<(), String> {
+        crate::core::gpu::wait_for_device_idle(device);
+        receiver.recv().map_err(string_context("Failed to receive feedback data"))?
+            .map_err(|e| format!("Failed to map feedback buffer: {:?}", e))
+    }
 
-        receiver
-            .recv()
-            .map_err(|e| format!("Failed to receive feedback data: {}", e))?
-            .map_err(|e| format!("Failed to map feedback buffer: {:?}", e))?;
-
-        let data = buffer_slice.get_mapped_range();
-        let entries = self.parse_feedback_entries(&data);
-
-        drop(data);
-        self.readback_buffer.unmap();
-
-        Ok(entries)
+    fn decode_readback<T>(&self, slice: BufferSlice<'_>, decode: impl FnOnce(&[u8]) -> T) -> T {
+        read_mapped(&self.readback_buffer, &slice, decode)
     }
 
     pub fn read_feedback_entries_blocking_with_encoding(
@@ -301,32 +258,18 @@ impl FeedbackBuffer {
         encoding: FeedbackEncoding,
     ) -> Result<Vec<FeedbackEntry>, String> {
         let pending = { self.pending_readback.lock().unwrap().take() };
-        let receiver = match pending {
-            Some(receiver) => receiver,
-            None => {
+        let receiver = value_or!(
+            pending, receiver => {
                 let buffer_slice = self.readback_buffer.slice(..);
-                let (sender, receiver) = std::sync::mpsc::channel();
-                buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-                    let _ = sender.send(result);
-                });
+                let receiver = crate::core::gpu::map_read_channel(&buffer_slice);
                 receiver
-            }
-        };
+            },
+        );
 
-        crate::core::gpu::wait_for_device_idle(&device);
-
-        receiver
-            .recv()
-            .map_err(|e| format!("Failed to receive feedback data: {}", e))?
-            .map_err(|e| format!("Failed to map feedback buffer: {:?}", e))?;
-
-        let buffer_slice = self.readback_buffer.slice(..);
-        let data = buffer_slice.get_mapped_range();
-        let entries = self.parse_feedback_entries_with_encoding(&data, encoding);
-
-        drop(data);
-        self.readback_buffer.unmap();
-
+        Self::wait_for_readback(device, receiver)?;
+        let entries = self.decode_readback(self.readback_buffer.slice(..), |data| {
+            self.parse_feedback_entries_with_encoding(data, encoding)
+        });
         Ok(entries)
     }
 
@@ -349,22 +292,19 @@ impl FeedbackBuffer {
         encoding: FeedbackEncoding,
     ) -> Result<Option<Vec<FeedbackEntry>>, String> {
         self.start_readback_if_needed();
-        if self
-            .forced_not_ready_polls
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
-        {
-            return Ok(None);
+        return_if! {
+            self
+                .forced_not_ready_polls
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok() => Ok(None),
         }
         device.poll(wgpu::Maintain::Poll);
 
         let map_result = {
             let mut pending = self.pending_readback.lock().unwrap();
-            let Some(receiver) = pending.as_ref() else {
-                return Ok(None);
-            };
+            let_or!(Some(receiver) = pending.as_ref() => return Ok(None));
             match receiver.try_recv() {
                 Ok(result) => {
                     *pending = None;
@@ -380,13 +320,9 @@ impl FeedbackBuffer {
 
         map_result.map_err(|e| format!("Failed to map feedback buffer: {:?}", e))?;
 
-        let buffer_slice = self.readback_buffer.slice(..);
-        let data = buffer_slice.get_mapped_range();
-        let entries = self.parse_feedback_entries_with_encoding(&data, encoding);
-
-        drop(data);
-        self.readback_buffer.unmap();
-
+        let entries = self.decode_readback(self.readback_buffer.slice(..), |data| {
+            self.parse_feedback_entries_with_encoding(data, encoding)
+        });
         Ok(Some(entries))
     }
 
@@ -450,49 +386,27 @@ impl FeedbackBuffer {
                 // request on readback.
                 let entry_limit = append_count.min(self.capacity) as usize;
                 for (slot, word) in (&mut words).enumerate() {
-                    if slot >= entry_limit {
-                        continue;
-                    }
-                    let Ok(bytes) = <[u8; 4]>::try_from(word) else {
-                        continue;
-                    };
+                    continue_if!(slot >= entry_limit);
+                    let_or!(Ok(bytes) = <[u8; 4]>::try_from(word) => continue);
                     let key = u32::from_le_bytes(bytes);
-                    if key == 0 {
-                        continue;
-                    }
-                    let Some(entry) = self.layout.decode(key) else {
-                        continue;
-                    };
-                    unique_entries.insert((
-                        entry.tile_x,
-                        entry.tile_y,
-                        entry.mip_level,
-                        entry.frame_number,
+                    continue_if!(key == 0);
+                    let_or!(Some(entry) = self.layout.decode(key) => continue);
+                    unique_entries.insert(field_values!(tuple entry;
+                        tile_x, tile_y, mip_level, frame_number,
                     ));
                 }
             }
             FeedbackEncoding::ProvenanceBitset => {
                 for (word_index, word) in (&mut words).enumerate() {
-                    let Ok(bytes) = <[u8; 4]>::try_from(word) else {
-                        continue;
-                    };
+                    let_or!(Ok(bytes) = <[u8; 4]>::try_from(word) => continue);
                     let bits = u32::from_le_bytes(bytes);
-                    if bits == 0 {
-                        continue;
-                    }
+                    continue_if!(bits == 0);
                     for bit in 0..32u32 {
-                        if bits & (1u32 << bit) == 0 {
-                            continue;
-                        }
+                        continue_if!(bits & (1u32 << bit) == 0);
                         let key_index = word_index as u32 * 32 + bit;
-                        let Some(entry) = self.layout.decode(key_index + 1) else {
-                            continue;
-                        };
-                        unique_entries.insert((
-                            entry.tile_x,
-                            entry.tile_y,
-                            entry.mip_level,
-                            entry.frame_number,
+                        let_or!(Some(entry) = self.layout.decode(key_index + 1) => continue);
+                        unique_entries.insert(field_values!(tuple entry;
+                            tile_x, tile_y, mip_level, frame_number,
                         ));
                     }
                 }
@@ -518,14 +432,11 @@ impl FeedbackBuffer {
     }
 
     fn parse_feedback_tile_ids(&self, data: &[u8]) -> Vec<TileId> {
-        self.parse_feedback_entries(data)
-            .into_iter()
-            .map(|entry| TileId {
-                x: entry.tile_x,
-                y: entry.tile_y,
-                mip_level: entry.mip_level,
-            })
-            .collect()
+        crate::util::map_collect(self.parse_feedback_entries(data).into_iter(), |entry| TileId {
+            x: entry.tile_x,
+            y: entry.tile_y,
+            mip_level: entry.mip_level,
+        })
     }
 
     /// Get feedback buffer for direct shader access

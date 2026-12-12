@@ -1,5 +1,4 @@
-use crate::viewer::viewer_types::{ActiveCameraKind, FrameCamera};
-use crate::viewer::Viewer;
+use crate::viewer::{viewer_types::{ActiveCameraKind, FrameCamera}, Viewer};
 
 impl Viewer {
     pub(crate) fn update_frame_anchor_stats(&self, frame: FrameCamera) {
@@ -104,8 +103,8 @@ impl Viewer {
             taa_history_ids[1],
             effect_history_ids[0],
             effect_history_ids[1],
-            self.fog_history.ledger_id(),
-            self.fog_history_half.ledger_id(),
+            self.fog_resources.fog_history.texture.ledger_id(),
+            self.fog_resources.fog_history_half.texture.ledger_id(),
         ];
         crate::viewer::event_loop::update_ipc_frame_stats(
             &self.adapter_name,

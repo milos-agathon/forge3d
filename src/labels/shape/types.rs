@@ -1,7 +1,5 @@
 use crate::labels::font::{FaceDescriptor, FontCollection};
-use std::fmt;
-use std::ops::Range;
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 use ttf_parser::Tag;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,51 +41,30 @@ pub struct ShapedText {
     pub size: f32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(thiserror::Error, Clone, Debug, Eq, PartialEq)]
 pub enum TextError {
+    #[error("OpenType read out of bounds at {offset} for {length} bytes")]
     OutOfBounds {
         offset: usize,
         length: usize,
     },
+    #[error("malformed OpenType {0}")]
     MalformedOpenType(&'static str),
+    #[error("unsupported {table} lookup type {lookup_type} for script {script}")]
     UnsupportedLookup {
         table: &'static str,
         lookup_type: u16,
         script: Tag,
     },
+    #[error("text size must be finite and positive")]
     InvalidSize,
+    #[error("{0}")]
     Font(crate::labels::font::TextError),
+    #[error("{0}")]
     Bidi(String),
+    #[error("unsupported script {0}")]
     UnsupportedScript(String),
 }
-
-impl fmt::Display for TextError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::OutOfBounds { offset, length } => {
-                write!(
-                    f,
-                    "OpenType read out of bounds at {offset} for {length} bytes"
-                )
-            }
-            Self::MalformedOpenType(table) => write!(f, "malformed OpenType {table}"),
-            Self::UnsupportedLookup {
-                table,
-                lookup_type,
-                script,
-            } => write!(
-                f,
-                "unsupported {table} lookup type {lookup_type} for script {script}"
-            ),
-            Self::InvalidSize => write!(f, "text size must be finite and positive"),
-            Self::Font(error) => write!(f, "{error}"),
-            Self::Bidi(message) => f.write_str(message),
-            Self::UnsupportedScript(script) => write!(f, "unsupported script {script}"),
-        }
-    }
-}
-
-impl std::error::Error for TextError {}
 
 #[cfg(test)]
 mod tests {

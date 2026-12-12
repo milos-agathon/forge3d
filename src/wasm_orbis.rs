@@ -112,6 +112,27 @@ impl Registry {
         Some(allocation)
     }
 
+    fn publish_terminal(
+        &mut self,
+        handle: u32,
+        ticket: RequestTicket,
+        transition: impl FnOnce(&mut WasmLoaderFacade) -> bool,
+    ) -> u32 {
+        let Some(facade) = self.loaders.get_mut(&handle) else {
+            return 0;
+        };
+        if !transition(facade) {
+            return 0;
+        }
+        if facade.last_request == Some(ticket) {
+            facade.last_request = None;
+        }
+        if let Some(id) = self.allocation_by_ticket.get(&(handle, ticket)).copied() {
+            let _ = self.take_registered(id, true);
+        }
+        1
+    }
+
     fn release_loader_allocations(&mut self, handle: u32) {
         let ids: Vec<_> = self
             .allocations
@@ -141,6 +162,21 @@ fn ticket_generation(lo: u32, hi: u32) -> u64 {
 
 fn valid_tile(lod: u32, x: u32, y: u32) -> Option<TileId> {
     crate::terrain::planetary_tiles::validate_global_tile_id(lod, x, y).ok()
+}
+
+fn request_ticket(lod: u32, x: u32, y: u32, lo: u32, hi: u32) -> Option<RequestTicket> {
+    Some(RequestTicket {
+        tile_id: valid_tile(lod, x, y)?,
+        generation: ticket_generation(lo, hi),
+    })
+}
+
+fn with_loader<T>(handle: u32, read: impl FnOnce(&WasmLoaderFacade) -> T) -> Option<T> {
+    REGISTRY.with(|registry| registry.borrow().loaders.get(&handle).map(read))
+}
+
+fn with_completion<T>(handle: u32, read: impl FnOnce(&TileData) -> T) -> Option<T> {
+    with_loader(handle, |facade| facade.last_completion.as_ref().map(read)).flatten()
 }
 
 #[no_mangle]
@@ -323,26 +359,15 @@ pub extern "C" fn forge3d_orbis_loader_poll_cancellation(handle: u32) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn forge3d_orbis_loader_last_request(handle: u32, field: u32) -> u32 {
-    REGISTRY.with(|registry| {
-        registry
-            .borrow()
-            .loaders
-            .get(&handle)
-            .map(|facade| ticket_field(facade.last_request, field))
-            .unwrap_or(0)
-    })
+    with_loader(handle, |facade| ticket_field(facade.last_request, field)).unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn forge3d_orbis_loader_last_cancellation(handle: u32, field: u32) -> u32 {
-    REGISTRY.with(|registry| {
-        registry
-            .borrow()
-            .loaders
-            .get(&handle)
-            .map(|facade| ticket_field(facade.last_cancellation, field))
-            .unwrap_or(0)
+    with_loader(handle, |facade| {
+        ticket_field(facade.last_cancellation, field)
     })
+    .unwrap_or(0)
 }
 
 /// Allocate exactly one configured tile payload for the currently polled
@@ -358,15 +383,11 @@ pub extern "C" fn forge3d_orbis_alloc_heights(
     width: u32,
     height: u32,
 ) -> u32 {
-    let Some(tile_id) = valid_tile(lod, x, y) else {
+    let Some(ticket) = request_ticket(lod, x, y, generation_lo, generation_hi) else {
         return 0;
     };
     REGISTRY.with(|registry| {
         let mut registry = registry.borrow_mut();
-        let ticket = RequestTicket {
-            tile_id,
-            generation: ticket_generation(generation_lo, generation_hi),
-        };
         let Some(facade) = registry.loaders.get(&handle) else {
             return 0;
         };
@@ -514,37 +535,21 @@ pub extern "C" fn forge3d_orbis_loader_ack_cancellation(
     generation_lo: u32,
     generation_hi: u32,
 ) -> u32 {
-    let Some(tile_id) = valid_tile(lod, x, y) else {
+    let Some(ticket) = request_ticket(lod, x, y, generation_lo, generation_hi) else {
         return 0;
     };
     REGISTRY.with(|registry| {
-        let mut registry = registry.borrow_mut();
-        let ticket = RequestTicket {
-            tile_id,
-            generation: ticket_generation(generation_lo, generation_hi),
-        };
-        let acknowledged = registry
-            .loaders
-            .get_mut(&handle)
-            .is_some_and(|facade| facade.loader.acknowledge_wasm_cancellation(ticket));
-        if acknowledged {
-            if let Some(facade) = registry.loaders.get_mut(&handle) {
+        registry
+            .borrow_mut()
+            .publish_terminal(handle, ticket, |facade| {
+                if !facade.loader.acknowledge_wasm_cancellation(ticket) {
+                    return false;
+                }
                 if facade.last_cancellation == Some(ticket) {
                     facade.last_cancellation = None;
                 }
-                if facade.last_request == Some(ticket) {
-                    facade.last_request = None;
-                }
-            }
-            if let Some(allocation_id) = registry
-                .allocation_by_ticket
-                .get(&(handle, ticket))
-                .copied()
-            {
-                let _ = registry.take_registered(allocation_id, true);
-            }
-        }
-        acknowledged as u32
+                true
+            })
     })
 }
 
@@ -560,35 +565,15 @@ pub extern "C" fn forge3d_orbis_loader_error(
     generation_hi: u32,
     error_code: u32,
 ) -> u32 {
-    let Some(tile_id) = valid_tile(lod, x, y) else {
+    let Some(ticket) = request_ticket(lod, x, y, generation_lo, generation_hi) else {
         return 0;
     };
     REGISTRY.with(|registry| {
-        let mut registry = registry.borrow_mut();
-        let ticket = RequestTicket {
-            tile_id,
-            generation: ticket_generation(generation_lo, generation_hi),
-        };
-        let accepted = registry
-            .loaders
-            .get_mut(&handle)
-            .is_some_and(|facade| facade.loader.fail_wasm(ticket, error_code));
-        if !accepted {
-            return 0;
-        }
-        if let Some(facade) = registry.loaders.get_mut(&handle) {
-            if facade.last_request == Some(ticket) {
-                facade.last_request = None;
-            }
-        }
-        if let Some(allocation_id) = registry
-            .allocation_by_ticket
-            .get(&(handle, ticket))
-            .copied()
-        {
-            let _ = registry.take_registered(allocation_id, true);
-        }
-        1
+        registry
+            .borrow_mut()
+            .publish_terminal(handle, ticket, |facade| {
+                facade.loader.fail_wasm(ticket, error_code)
+            })
     })
 }
 
@@ -609,21 +594,16 @@ pub extern "C" fn forge3d_orbis_loader_poll_error(handle: u32) -> u32 {
 /// Error fields: lod/x/y/generation-low/generation-high/error-code.
 #[no_mangle]
 pub extern "C" fn forge3d_orbis_loader_last_error(handle: u32, field: u32) -> u32 {
-    REGISTRY.with(|registry| {
-        registry
-            .borrow()
-            .loaders
-            .get(&handle)
-            .and_then(|facade| facade.last_error)
-            .map(|(ticket, code)| {
-                if field == 5 {
-                    code
-                } else {
-                    ticket_field(Some(ticket), field)
-                }
-            })
-            .unwrap_or(0)
-    })
+    with_loader(handle, |facade| facade.last_error)
+        .flatten()
+        .map(|(ticket, code)| {
+            if field == 5 {
+                code
+            } else {
+                ticket_field(Some(ticket), field)
+            }
+        })
+        .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -635,15 +615,11 @@ pub extern "C" fn forge3d_orbis_loader_ack_error(
     generation_lo: u32,
     generation_hi: u32,
 ) -> u32 {
-    let Some(tile_id) = valid_tile(lod, x, y) else {
+    let Some(ticket) = request_ticket(lod, x, y, generation_lo, generation_hi) else {
         return 0;
     };
     REGISTRY.with(|registry| {
         let mut registry = registry.borrow_mut();
-        let ticket = RequestTicket {
-            tile_id,
-            generation: ticket_generation(generation_lo, generation_hi),
-        };
         let Some(facade) = registry.loaders.get_mut(&handle) else {
             return 0;
         };
@@ -789,65 +765,37 @@ pub extern "C" fn forge3d_orbis_loader_resolve_page(
 
 #[no_mangle]
 pub extern "C" fn forge3d_orbis_loader_completion_meta(handle: u32, field: u32) -> u32 {
-    REGISTRY.with(|registry| {
-        let registry = registry.borrow();
-        let Some(tile) = registry
-            .loaders
-            .get(&handle)
-            .and_then(|facade| facade.last_completion.as_ref())
-        else {
-            return 0;
-        };
-        match field {
-            0 => tile.tile_id.lod,
-            1 => tile.tile_id.x,
-            2 => tile.tile_id.y,
-            3 => tile.width,
-            4 => tile.height,
-            5 => tile.height_data.len() as u32,
-            6 => tile.coverage_data.len() as u32,
-            _ => 0,
-        }
+    with_completion(handle, |tile| match field {
+        0 => tile.tile_id.lod,
+        1 => tile.tile_id.x,
+        2 => tile.tile_id.y,
+        3 => tile.width,
+        4 => tile.height,
+        5 => tile.height_data.len() as u32,
+        6 => tile.coverage_data.len() as u32,
+        _ => 0,
     })
+    .unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn forge3d_orbis_loader_completion_coverage_sample(handle: u32, index: u32) -> u32 {
-    REGISTRY.with(|registry| {
-        registry
-            .borrow()
-            .loaders
-            .get(&handle)
-            .and_then(|facade| facade.last_completion.as_ref())
-            .and_then(|tile| tile.coverage_data.get(index as usize))
-            .copied()
-            .map(u32::from)
-            .unwrap_or(u32::MAX)
+    with_completion(handle, |tile| {
+        tile.coverage_data.get(index as usize).copied()
     })
+    .flatten()
+    .map(u32::from)
+    .unwrap_or(u32::MAX)
 }
 
 #[no_mangle]
 pub extern "C" fn forge3d_orbis_loader_completion_sample(handle: u32, index: u32) -> f32 {
-    REGISTRY.with(|registry| {
-        registry
-            .borrow()
-            .loaders
-            .get(&handle)
-            .and_then(|facade| facade.last_completion.as_ref())
-            .and_then(|tile| tile.height_data.get(index as usize))
-            .copied()
-            .unwrap_or(f32::NAN)
-    })
+    with_completion(handle, |tile| tile.height_data.get(index as usize).copied())
+        .flatten()
+        .unwrap_or(f32::NAN)
 }
 
 #[no_mangle]
 pub extern "C" fn forge3d_orbis_loader_pending(handle: u32) -> u32 {
-    REGISTRY.with(|registry| {
-        registry
-            .borrow()
-            .loaders
-            .get(&handle)
-            .map(|facade| facade.loader.stats().0 as u32)
-            .unwrap_or(0)
-    })
+    with_loader(handle, |facade| facade.loader.stats().0 as u32).unwrap_or(0)
 }

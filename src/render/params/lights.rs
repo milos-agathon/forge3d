@@ -1,56 +1,23 @@
-use super::common::normalize_key;
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum LightType {
-    #[serde(alias = "dir")]
-    Directional,
-    #[serde(alias = "point-light")]
-    Point,
-    #[serde(alias = "spot-light")]
-    Spot,
-    #[serde(alias = "area-rect")]
-    AreaRect,
-    #[serde(alias = "area-disk")]
-    AreaDisk,
-    #[serde(alias = "area-sphere")]
-    AreaSphere,
-    #[serde(alias = "environment-map")]
-    Environment,
-}
-
-impl LightType {
-    pub fn canonical(self) -> &'static str {
-        match self {
-            Self::Directional => "directional",
-            Self::Point => "point",
-            Self::Spot => "spot",
-            Self::AreaRect => "area-rect",
-            Self::AreaDisk => "area-disk",
-            Self::AreaSphere => "area-sphere",
-            Self::Environment => "environment",
-        }
+render_parameter_enum! {
+    pub enum LightType {
+        #[serde(alias = "dir")]
+        Directional => "directional" | "dir" | "sun",
+        #[serde(alias = "point-light")]
+        Point => "point" | "pointlight",
+        #[serde(alias = "spot-light")]
+        Spot => "spot" | "spotlight",
+        #[serde(alias = "area-rect")]
+        AreaRect => "area-rect" | "arearect" | "rectlight" | "rect",
+        #[serde(alias = "area-disk")]
+        AreaDisk => "area-disk" | "areadisk" | "disklight" | "disk",
+        #[serde(alias = "area-sphere")]
+        AreaSphere => "area-sphere" | "areasphere" | "spherelight" | "sphere",
+        #[serde(alias = "environment-map")]
+        Environment => "environment" | "env" | "hdri",
     }
-}
-
-impl FromStr for LightType {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let key = normalize_key(value);
-        Ok(match key.as_str() {
-            "directional" | "dir" | "sun" => Self::Directional,
-            "point" | "pointlight" => Self::Point,
-            "spot" | "spotlight" => Self::Spot,
-            "arearect" | "rectlight" | "rect" => Self::AreaRect,
-            "areadisk" | "disklight" | "disk" => Self::AreaDisk,
-            "areasphere" | "spherelight" | "sphere" => Self::AreaSphere,
-            "environment" | "env" | "hdri" => Self::Environment,
-            _ => return Err("unknown light type"),
-        })
-    }
+    error "unknown light type"
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -75,15 +42,14 @@ pub struct LightConfig {
 
 impl LightConfig {
     pub fn directional_default() -> Self {
-        Self {
-            light_type: LightType::Directional,
-            intensity: Self::default_intensity(),
-            color: Self::default_color(),
-            direction: Some([-0.35, -1.0, -0.25]),
-            position: None,
-            cone_angle: None,
-            area_extent: None,
-            hdr_path: None,
+        record_fields! { Self;
+            (fields
+                light_type: LightType::Directional,
+                intensity: Self::default_intensity(),
+                color: Self::default_color(),
+                direction: Some([-0.35, -1.0, -0.25]),
+            )
+            (value None; position, cone_angle, area_extent, hdr_path)
         }
     }
 
@@ -96,31 +62,20 @@ impl LightConfig {
     }
 }
 
-impl Default for LightConfig {
-    fn default() -> Self {
-        Self::directional_default()
-    }
-}
+default_from_constructor!(LightConfig => directional_default());
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LightingParams {
-    #[serde(default)]
-    pub lights: Vec<LightConfig>,
-    #[serde(default = "LightingParams::default_exposure")]
-    pub exposure: f32,
+settings_with_defaults! {
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct LightingParams {
+        #[serde(default)]
+        pub lights: Vec<LightConfig> = vec![LightConfig::default()],
+        #[serde(default = "LightingParams::default_exposure")]
+        pub exposure: f32 = Self::default_exposure(),
+    }
 }
 
 impl LightingParams {
     const fn default_exposure() -> f32 {
         1.0
-    }
-}
-
-impl Default for LightingParams {
-    fn default() -> Self {
-        Self {
-            lights: vec![LightConfig::default()],
-            exposure: Self::default_exposure(),
-        }
     }
 }

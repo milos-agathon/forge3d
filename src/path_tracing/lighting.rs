@@ -2,8 +2,7 @@
 // Area light GPU types and helpers for wavefront path tracing (P3: A4/A20/A25 wiring)
 // RELEVANT FILES: src/shaders/pt_shade.wgsl, src/path_tracing/wavefront/pipeline.rs
 
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{tracked_create_buffer_init, TrackedBuffer};
+use crate::core::{error::RenderError, resource_tracker::{StorageBufferUsage, TrackedBuffer}};
 use bytemuck::{Pod, Zeroable};
 
 /// GPU layout matching WGSL `AreaLight` in pt_shade.wgsl
@@ -54,14 +53,7 @@ pub fn create_area_lights_buffer(
     lights: &[GpuAreaLight],
 ) -> Result<TrackedBuffer, RenderError> {
     let bytes = bytemuck::cast_slice(lights);
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("area-lights-buffer"),
-            contents: bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        },
-    )
+    StorageBufferUsage::COPY_DST.initialize(device, "area-lights-buffer", bytes)
 }
 
 /// Create an empty area lights buffer (0 elements) that still satisfies binding requirements
@@ -102,10 +94,9 @@ impl GpuDirectionalLight {
             + direction[1] * direction[1]
             + direction[2] * direction[2])
             .sqrt();
-        let dir = if len > 0.0 {
-            [direction[0] / len, direction[1] / len, direction[2] / len]
-        } else {
-            [0.0, -1.0, 0.0]
+        let dir = select_value! {
+            len > 0.0 => [direction[0] / len, direction[1] / len, direction[2] / len];
+            otherwise [0.0, -1.0, 0.0],
         };
         Self {
             direction: dir,
@@ -121,14 +112,7 @@ pub fn create_directional_lights_buffer(
     lights: &[GpuDirectionalLight],
 ) -> Result<TrackedBuffer, RenderError> {
     let bytes = bytemuck::cast_slice(lights);
-    tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("directional-lights-buffer"),
-            contents: bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        },
-    )
+    StorageBufferUsage::COPY_DST.initialize(device, "directional-lights-buffer", bytes)
 }
 
 pub fn empty_directional_lights_buffer(

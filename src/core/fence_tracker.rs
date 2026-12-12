@@ -3,44 +3,38 @@
 //! This module provides fence-based synchronization to ensure staging buffers
 //! are not reused before GPU operations complete.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use crate::core::gpu_types::labeled_encoder;
+use std::{collections::HashMap, sync::Arc};
 use wgpu::{Device, Queue, SubmissionIndex};
 
-/// Tracks fence completion for staging buffers
-pub struct FenceTracker {
-    /// Device reference for fence operations
-    device: Arc<Device>,
-    /// Queue reference for fence submission
-    queue: Arc<Queue>,
-    /// Map of buffer index to fence value
-    buffer_fences: HashMap<usize, u64>,
-    /// Map of fence value to submission index
-    fence_submissions: HashMap<u64, SubmissionIndex>,
-    /// Next fence value to use
-    next_fence_value: u64,
+crate::core::record_with_constructor! {
+    /// Tracks fence completion for staging buffers
+    pub struct FenceTracker {
+        /// Device reference for fence operations
+        device: Arc<Device>,
+        /// Queue reference for fence submission
+        queue: Arc<Queue>,
+    }
+    => defaults {
+        /// Map of buffer index to fence value
+        buffer_fences: HashMap<usize, u64> = HashMap::new(),
+        /// Map of fence value to submission index
+        fence_submissions: HashMap<u64, SubmissionIndex> = HashMap::new(),
+        /// Next fence value to use
+        next_fence_value: u64 = 1,
+    }
+    /// Create a new fence tracker
+    pub fn new(fields);
 }
 
 impl FenceTracker {
-    /// Create a new fence tracker
-    pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Self {
-        Self {
-            device,
-            queue,
-            buffer_fences: HashMap::new(),
-            fence_submissions: HashMap::new(),
-            next_fence_value: 1,
-        }
-    }
-
     /// Submit a fence for a specific buffer
     pub fn submit_fence(&mut self, buffer_index: usize, fence_value: u64) {
         // Create a command encoder to submit an empty command buffer with a fence
-        let encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some(&format!("FenceTracker_Buffer_{}", buffer_index)),
-            });
+        let encoder = labeled_encoder(
+            &self.device,
+            &format!("FenceTracker_Buffer_{}", buffer_index),
+        );
 
         // Submit the command buffer and get submission index
         let submission_index = self.queue.submit([encoder.finish()]);
@@ -82,10 +76,8 @@ impl FenceTracker {
 
     /// Wait for a specific fence to complete
     pub fn wait_for_fence(&self, fence_value: u64) {
-        if let Some(submission_index) = self.fence_submissions.get(&fence_value).cloned() {
-            self.device
-                .poll(wgpu::Maintain::WaitForSubmissionIndex(submission_index));
-        }
+        apply_if!(let Some(submission_index) = self.fence_submissions.get(&fence_value).cloned() =>
+            self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission_index)));
     }
 
     /// Wait for all pending fences to complete
@@ -113,21 +105,15 @@ impl FenceTracker {
     }
 }
 
-/// Helper for creating and managing fences during command buffer submission
-pub struct FencedSubmission {
-    /// The fence value associated with this submission
-    pub fence_value: u64,
-    /// The submission index returned by the queue
-    pub submission_index: SubmissionIndex,
-}
-
-impl FencedSubmission {
-    pub fn new(fence_value: u64, submission_index: SubmissionIndex) -> Self {
-        Self {
-            fence_value,
-            submission_index,
-        }
+crate::core::record_with_constructor! {
+    /// Helper for creating and managing fences during command buffer submission
+    pub struct FencedSubmission {
+        /// The fence value associated with this submission
+        pub fence_value: u64,
+        /// The submission index returned by the queue
+        pub submission_index: SubmissionIndex,
     }
+    pub fn new(fields);
 }
 
 /// Extension trait for Queue to simplify fence submission
@@ -166,27 +152,7 @@ impl QueueFenceExt for Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wgpu::{Backends, DeviceDescriptor, Instance, RequestAdapterOptions};
-
-    async fn create_test_device() -> Option<(Arc<Device>, Arc<Queue>)> {
-        let instance = Instance::new(wgpu::InstanceDescriptor {
-            backends: Backends::all(),
-            dx12_shader_compiler: Default::default(),
-            flags: crate::core::gpu::instance_flags(Backends::all()),
-            gles_minor_version: wgpu::Gles3MinorVersion::Automatic,
-        });
-
-        let adapter = instance
-            .request_adapter(&RequestAdapterOptions::default())
-            .await?;
-
-        let (device, queue) = adapter
-            .request_device(&DeviceDescriptor::default(), None)
-            .await
-            .ok()?;
-
-        Some((Arc::new(device), Arc::new(queue)))
-    }
+    use crate::core::gpu::staging_test_device as create_test_device;
 
     #[tokio::test]
     async fn test_fence_tracker_creation() {

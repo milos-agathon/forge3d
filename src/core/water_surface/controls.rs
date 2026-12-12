@@ -1,10 +1,6 @@
+use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _};
 use super::*;
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::tracked_create_texture;
-use wgpu::{
-    BindGroupDescriptor, BindGroupEntry, Extent3d, ImageCopyTexture, ImageDataLayout, Origin3d,
-    TextureDescriptor, TextureDimension, TextureUsages, TextureViewDescriptor,
-};
+use crate::core::{error::RenderResult, gpu_types::binding};
 
 impl WaterSurfaceRenderer {
     pub fn update_params(&mut self, params: WaterSurfaceParams) {
@@ -39,8 +35,7 @@ impl WaterSurfaceRenderer {
     }
 
     pub fn set_tint(&mut self, tint_color: Vec3, tint_strength: f32) {
-        self.params.tint_color = tint_color;
-        self.params.tint_strength = tint_strength;
+        assign_fields!(self.params; locals => tint_color, tint_strength);
         self.update_uniforms();
     }
 
@@ -68,10 +63,9 @@ impl WaterSurfaceRenderer {
         fresnel_power: f32,
         roughness: f32,
     ) {
-        self.params.reflection_strength = reflection_strength;
-        self.params.refraction_strength = refraction_strength;
-        self.params.fresnel_power = fresnel_power;
-        self.params.roughness = roughness;
+        assign_fields!(self.params; locals =>
+            reflection_strength, refraction_strength, fresnel_power, roughness,
+        );
         self.update_uniforms();
     }
 
@@ -106,59 +100,15 @@ impl WaterSurfaceRenderer {
             "mask data must be width*height bytes"
         );
         self.mask_size = (width, height);
-        self.mask_texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("water_mask_texture"),
-                size: Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::R8Unorm,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        self.mask_texture = device.tracked_sampled_upload(
+            "water_mask_texture", [width, height], TextureFormat::R8Unorm,
         )?;
-        self.mask_view = self
-            .mask_texture
-            .create_view(&TextureViewDescriptor::default());
-        self.mask_bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("water_surface_mask_bind_group"),
-            layout: &self.mask_bind_group_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.mask_view),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.mask_sampler),
-                },
-            ],
-        });
-        queue.write_texture(
-            ImageCopyTexture {
-                texture: &self.mask_texture,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(width),
-                rows_per_image: Some(height),
-            },
-            Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+        self.mask_view = self.mask_texture.default_view();
+        self.mask_bind_group = device.bind_group(
+            "water_surface_mask_bind_group", &self.mask_bind_group_layout,
+            &binding::texture_sampler(&self.mask_view, &self.mask_sampler),
         );
+        queue.write_image_2d(&self.mask_texture, data, width, width, height);
         self.uniforms.foam_params[3] = 1.0;
         Ok(())
     }

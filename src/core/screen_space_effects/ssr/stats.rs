@@ -15,25 +15,19 @@ impl SsrRenderer {
             return Ok(());
         }
 
-        let slice = self.counters_readback.slice(..);
-        let (sender, receiver) = oneshot_channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
+        let slice = self.buffers.counters_readback.slice(..);
+        let receiver = crate::core::gpu::map_read_oneshot(&slice);
         crate::core::gpu::wait_for_device_idle(&device);
 
         let map_result = block_on(receiver.receive()).ok_or_else(|| {
-            RenderError::Readback("failed to receive SSR stats map signal".to_string())
+            RenderError::readback("failed to receive SSR stats map signal")
         })?;
         map_result.map_err(|e| RenderError::Readback(format!("SSR stats map failed: {e:?}")))?;
 
         let data = slice.get_mapped_range();
         let words: &[u32] = bytemuck::cast_slice(&data);
-        if words.len() < 5 {
-            return Err(RenderError::Readback(
-                "SSR stats buffer size was smaller than expected".to_string(),
-            ));
-        }
+        reject_if!(words.len() < 5 =>
+            RenderError::readback("SSR stats buffer size was smaller than expected"));
 
         stats.num_rays = words[0];
         stats.num_hits = words[1];
@@ -45,7 +39,7 @@ impl SsrRenderer {
         stats.fallback_ms = self.last_fallback_ms;
 
         drop(data);
-        self.counters_readback.unmap();
+        self.buffers.counters_readback.unmap();
 
         self.stats_readback_pending = false;
 

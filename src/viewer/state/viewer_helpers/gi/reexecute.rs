@@ -1,18 +1,15 @@
+use crate::core::gpu_types::{DeviceSetup as _, labeled_encoder, dispatch_single_group};
 use crate::core::screen_space_effects::ScreenSpaceEffect as SSE;
-use crate::passes::gi::{GiCompositeParams, GiPass};
-use crate::passes::ssr::SsrStats;
+use crate::passes::{gi::{GiCompositeParams, GiPass}, ssr::SsrStats};
 use crate::viewer::Viewer;
 use anyhow::{anyhow, Context};
 
 impl Viewer {
     pub(crate) fn reexecute_gi(&mut self, ssr_stats: Option<&mut SsrStats>) -> anyhow::Result<()> {
-        let depth_view = self.z_view.as_ref().context("Depth view unavailable")?;
+        use crate::core::gpu_types::{descriptor, binding};
+        let depth_view = self.geometry.z_view.as_ref().context("Depth view unavailable")?;
         if let Some(ref mut gi) = self.gi {
-            let mut enc = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("p5.gi.reexec"),
-                });
+            let mut enc = labeled_encoder(&self.device, "p5.gi.reexec");
             gi.advance_frame(&self.queue);
 
             let mut timing_opt = self.gi_timing.as_mut().filter(|t| t.is_supported());
@@ -36,118 +33,51 @@ impl Viewer {
                 .as_ref()
                 .context("IBL sampler unavailable")?;
 
-            let lit_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("viewer.lit.bg.gi_baseline"),
-                layout: &self.lit_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&gi.gbuffer().normal_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&gi.gbuffer().material_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&gi.gbuffer().depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.lit_output_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(env_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Sampler(env_samp),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: self.lit_uniform.as_entire_binding(),
-                    },
-                ],
-            });
+            let lit_bg = self.device.bind_group("viewer.lit.bg.gi_baseline", &self.lit.layout, &[
+                binding::texture(0, &gi.gbuffer().normal_view),
+                binding::texture(1, &gi.gbuffer().material_view),
+                binding::texture(2, &gi.gbuffer().depth_view),
+                binding::texture(3, &self.lit.output.view),
+                binding::texture(4, env_view),
+                binding::sampler(5, env_samp),
+                binding::resource(6, self.lit.uniform.as_entire_binding()),
+            ]);
 
             let gx = (self.config.width + 7) / 8;
             let gy = (self.config.height + 7) / 8;
 
-            let baseline_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("viewer.gi.baseline.bg"),
-                layout: &self.gi_baseline_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.lit_output_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.gi_baseline_hdr_view),
-                    },
-                ],
-            });
+            let baseline_bg = binding::group!(
+                self.device, "viewer.gi.baseline.bg", &self.gi_targets.gi_baseline_bgl;
+                texture 0 => &self.lit.output.view, texture 1 => &self.gi_targets.gi_baseline.view,
+            );
 
             {
-                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("viewer.lit.baseline"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.lit_pipeline);
-                cpass.set_bind_group(0, &lit_bg, &[]);
-                cpass.dispatch_workgroups(gx, gy, 1);
+                let mut cpass =
+                    enc.begin_compute_pass(&descriptor::compute_pass("viewer.lit.baseline"));
+                dispatch_single_group(&mut cpass, &self.lit.pipeline, &lit_bg, [gx, gy, 1]);
             }
 
             {
-                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("viewer.gi.baseline.copy"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.gi_baseline_pipeline);
+                let mut cpass =
+                    enc.begin_compute_pass(&descriptor::compute_pass("viewer.gi.baseline.copy"));
+                cpass.set_pipeline(&self.gi_targets.gi_baseline_pipeline);
                 cpass.set_bind_group(0, &baseline_bg, &[]);
                 cpass.dispatch_workgroups(gx, gy, 1);
             }
 
-            let split_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("viewer.gi.baseline.split.bg"),
-                layout: &self.gi_split_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.lit_output_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&gi.gbuffer().normal_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&gi.gbuffer().material_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.gi_baseline_diffuse_hdr_view,
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.gi_baseline_spec_hdr_view,
-                        ),
-                    },
-                ],
-            });
+            let split_bg = binding::group!(
+                self.device, "viewer.gi.baseline.split.bg", &self.gi_targets.gi_split_bgl;
+                texture 0 => &self.lit.output.view,
+                texture 1 => &gi.gbuffer().normal_view,
+                texture 2 => &gi.gbuffer().material_view,
+                texture 3 => &self.gi_targets.gi_diffuse.view,
+                texture 4 => &self.gi_targets.gi_specular.view,
+            );
 
             {
-                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("viewer.gi.baseline.split"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.gi_split_pipeline);
-                cpass.set_bind_group(0, &split_bg, &[]);
-                cpass.dispatch_workgroups(gx, gy, 1);
+                let mut cpass =
+                    enc.begin_compute_pass(&descriptor::compute_pass("viewer.gi.baseline.split"));
+                dispatch_single_group(&mut cpass, &self.gi_targets.gi_split_pipeline, &split_bg, [gx, gy, 1]);
             }
 
             let (w, h) = (self.config.width, self.config.height);
@@ -167,7 +97,7 @@ impl Viewer {
                 let ssgi_view = gi
                     .ssgi_output_for_display_view()
                     .unwrap_or(&gi.gbuffer().material_view);
-                let ssr_view = gi.ssr_final_view().unwrap_or(&self.lit_output_view);
+                let ssr_view = gi.ssr_final_view().unwrap_or(&self.lit.output.view);
 
                 let params = GiCompositeParams {
                     ao_enable: gi.is_enabled(SSE::SSAO),
@@ -186,15 +116,15 @@ impl Viewer {
                 gi_pass.execute(
                     &self.device,
                     &mut enc,
-                    &self.gi_baseline_hdr_view,
-                    &self.gi_baseline_diffuse_hdr_view,
-                    &self.gi_baseline_spec_hdr_view,
+                    &self.gi_targets.gi_baseline.view,
+                    &self.gi_targets.gi_diffuse.view,
+                    &self.gi_targets.gi_specular.view,
                     ao_view,
                     ssgi_view,
                     ssr_view,
                     &gi.gbuffer().normal_view,
                     &gi.gbuffer().material_view,
-                    &self.gi_output_hdr_view,
+                    &self.gi_targets.gi_output.view,
                     timing_opt.as_deref_mut(),
                 )?;
 
@@ -204,29 +134,23 @@ impl Viewer {
                     ao_view,
                     ssgi_view,
                     ssr_view,
-                    &self.gi_debug_view,
+                    &self.gi_targets.gi_debug.view,
                 )?;
             }
 
-            if let Some(timer) = timing_opt {
-                timer.submit(enc);
-            } else {
-                self.queue.submit(std::iter::once(enc.finish()));
-            }
+            apply_if!(let Some(timer) = timing_opt =>
+                timer.submit(enc); otherwise self.queue.submit(std::iter::once(enc.finish())));
 
             if let Some(timer) = self.gi_timing.as_mut() {
                 if timer.is_supported() {
                     match timer.try_get_results() {
                         Ok(results) => {
-                            self.gi_gpu_hzb_ms = 0.0;
-                            self.gi_gpu_ssao_ms = 0.0;
-                            self.gi_gpu_ssgi_ms = 0.0;
-                            self.gi_gpu_ssr_ms = 0.0;
-                            self.gi_gpu_composite_ms = 0.0;
+                            assign_fields!(self; value 0.0 =>
+                                gi_gpu_hzb_ms, gi_gpu_ssao_ms, gi_gpu_ssgi_ms, gi_gpu_ssr_ms,
+                                gi_gpu_composite_ms,
+                            );
                             for r in results {
-                                if !r.timestamp_valid {
-                                    continue;
-                                }
+                                continue_if!(!r.timestamp_valid);
                                 match r.name.as_str() {
                                     "p5.hzb" => self.gi_gpu_hzb_ms = r.gpu_time_ms,
                                     "p5.ssao" => self.gi_gpu_ssao_ms = r.gpu_time_ms,

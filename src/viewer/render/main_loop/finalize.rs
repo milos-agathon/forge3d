@@ -1,5 +1,4 @@
-use crate::viewer::viewer_enums::{CaptureKind, VizMode};
-use crate::viewer::Viewer;
+use crate::viewer::{viewer_enums::{CaptureKind, VizMode}, Viewer};
 
 impl Viewer {
     pub(super) fn finish_render_frame(

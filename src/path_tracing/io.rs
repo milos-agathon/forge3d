@@ -34,61 +34,35 @@ pub enum AovDataType {
 impl AovData {
     /// Create AOV data from RGBA float buffer
     pub fn from_rgba_f32(kind: AovKind, width: u32, height: u32, data: Vec<f32>) -> Result<Self> {
-        let expected_len = (width * height * 4) as usize;
-        anyhow::ensure!(
-            data.len() == expected_len,
-            "Expected {} floats for {}x{} RGBA data, got {}",
-            expected_len,
-            width,
-            height,
-            data.len()
-        );
-
-        Ok(Self {
-            kind,
-            width,
-            height,
-            data: AovDataType::Float32(data),
-        })
+        Self::from_buffer(kind, width, height, AovDataType::Float32(data))
     }
 
     /// Create AOV data from single channel float buffer
     pub fn from_r_f32(kind: AovKind, width: u32, height: u32, data: Vec<f32>) -> Result<Self> {
-        let expected_len = (width * height) as usize;
-        anyhow::ensure!(
-            data.len() == expected_len,
-            "Expected {} floats for {}x{} single channel data, got {}",
-            expected_len,
-            width,
-            height,
-            data.len()
-        );
-
-        Ok(Self {
-            kind,
-            width,
-            height,
-            data: AovDataType::Float32Single(data),
-        })
+        Self::from_buffer(kind, width, height, AovDataType::Float32Single(data))
     }
 
     /// Create AOV data from single channel uint8 buffer
     pub fn from_r_u8(kind: AovKind, width: u32, height: u32, data: Vec<u8>) -> Result<Self> {
-        let expected_len = (width * height) as usize;
-        anyhow::ensure!(
-            data.len() == expected_len,
-            "Expected {} bytes for {}x{} single channel data, got {}",
-            expected_len,
-            width,
-            height,
-            data.len()
-        );
+        Self::from_buffer(kind, width, height, AovDataType::Uint8Single(data))
+    }
 
+    fn from_buffer(kind: AovKind, width: u32, height: u32, data: AovDataType) -> Result<Self> {
+        let (len, channels, unit, layout) = match &data {
+            AovDataType::Float32(values) => (values.len(), 4, "floats", "RGBA"),
+            AovDataType::Float32Single(values) => (values.len(), 1, "floats", "single channel"),
+            AovDataType::Uint8Single(values) => (values.len(), 1, "bytes", "single channel"),
+        };
+        let expected_len = (width * height * channels) as usize;
+        anyhow::ensure!(
+            len == expected_len,
+            "Expected {expected_len} {unit} for {width}x{height} {layout} data, got {len}"
+        );
         Ok(Self {
             kind,
             width,
             height,
-            data: AovDataType::Uint8Single(data),
+            data,
         })
     }
 }

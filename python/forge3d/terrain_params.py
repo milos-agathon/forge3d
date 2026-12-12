@@ -4,7 +4,7 @@
 # RELEVANT FILES: python/forge3d/__init__.py, tests/test_terrain_params.py, src/session.rs, src/colormap1d.rs
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields as _fields
 import math
 import sys
 import warnings
@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, List, Literal, Optional, Tuple, Sequence
 
 import numpy as np
 from pathlib import Path
+
+from ._checks import reject_if as _reject_if
 
 if TYPE_CHECKING:
     from . import AtmosphereLutHandle
@@ -27,6 +29,50 @@ def _as_f32(value: object) -> float:
 
     with np.errstate(over="ignore", invalid="ignore"):
         return float(np.asarray(value, dtype=np.float32).item())
+
+
+def _at_least(settings, name: str, minimum: float, *others: str) -> None:
+    for field in (name, *others):
+        if getattr(settings, field) < minimum:
+            raise ValueError(f"{field} must be >= {minimum:g}")
+
+
+def _positive(settings, name: str, *others: str, zero: float = 0.0) -> None:
+    for field in (name, *others):
+        if getattr(settings, field) <= zero:
+            raise ValueError(f"{field} must be > 0")
+
+
+def _unit_interval(settings, name: str, *others: str) -> None:
+    for field in (name, *others):
+        if not 0.0 <= getattr(settings, field) <= 1.0:
+            raise ValueError(f"{field} must be in [0, 1]")
+
+
+def _in_range(settings, name: str, minimum: float, maximum: float, *others: str) -> None:
+    for field in (name, *others):
+        if not minimum <= getattr(settings, field) <= maximum:
+            raise ValueError(f"{field} must be in [{minimum}, {maximum}]")
+
+
+def _one_of(settings, name: str, choices: tuple[str, ...] | set[str], *, include_value: bool = False) -> None:
+    if getattr(settings, name) not in choices:
+        message = f"{name} must be one of {choices}"
+        if include_value:
+            message += f", got '{getattr(settings, name)}'"
+        raise ValueError(message)
+
+
+def _rgb_length(settings, name: str) -> None:
+    if len(getattr(settings, name)) != 3:
+        raise ValueError(f"{name} must be (R, G, B)")
+
+
+def _unit_rgb(settings, name: str) -> None:
+    _rgb_length(settings, name)
+    for component in getattr(settings, name):
+        if not 0.0 <= component <= 1.0:
+            raise ValueError(f"{name} components must be in [0, 1]")
 
 
 @dataclass
@@ -44,11 +90,9 @@ class LightSettings:
         if self.light_type not in valid_types:
             raise ValueError(f"Invalid light_type: {self.light_type}")
 
-        if len(self.color) != 3:
-            raise ValueError("color must be [R, G, B]")
+        _reject_if(len(self.color) != 3, "color must be [R, G, B]")
 
-        if self.intensity < 0.0:
-            raise ValueError("intensity must be >= 0")
+        _at_least(self, "intensity", 0.0)
 
 
 @dataclass
@@ -60,8 +104,7 @@ class IblSettings:
     rotation_deg: float
 
     def __post_init__(self) -> None:
-        if self.intensity < 0.0:
-            raise ValueError("intensity must be >= 0")
+        _at_least(self, "intensity", 0.0)
 
 
 @dataclass
@@ -122,14 +165,11 @@ class ShadowSettings:
         valid_resolutions = {512, 1024, 2048, 4096, 8192}
         if self.resolution not in valid_resolutions:
             raise ValueError("resolution must be power of 2 between 512-8192")
-        if not 1 <= self.cascades <= 4:
-            raise ValueError("cascades must be 1-4")
+        _reject_if(not 1 <= self.cascades <= 4, "cascades must be 1-4")
 
-        if self.max_distance <= 0.0:
-            raise ValueError("max_distance must be > 0")
+        _positive(self, "max_distance")
 
-        if self.softness < 0.0:
-            raise ValueError("softness must be >= 0")
+        _at_least(self, "softness", 0.0)
 
         for name, value, allow_zero in (
             ("pcss_light_radius", self.pcss_light_radius, True),
@@ -143,17 +183,13 @@ class ShadowSettings:
                 operator = ">=" if allow_zero else ">"
                 raise ValueError(f"{name} must be {operator} 0")
 
-        if self.intensity < 0.0:
-            raise ValueError("intensity must be >= 0")
+        _at_least(self, "intensity", 0.0)
 
-        if self.min_variance < 0.0:
-            raise ValueError("min_variance must be >= 0")
+        _at_least(self, "min_variance", 0.0)
 
-        if self.light_bleed_reduction < 0.0:
-            raise ValueError("light_bleed_reduction must be >= 0")
+        _at_least(self, "light_bleed_reduction", 0.0)
 
-        if self.evsm_exponent <= 0.0:
-            raise ValueError("evsm_exponent must be > 0")
+        _positive(self, "evsm_exponent")
 
         # Memory budget check (AGENTS.md: ≤512 MiB host-visible heap)
         mem_bytes = self._estimate_memory_bytes()
@@ -164,6 +200,29 @@ class ShadowSettings:
                 f"Shadow resources exceed memory budget: {mem_mib:.1f} MiB > {max_mib:.0f} MiB. "
                 f"Reduce resolution ({self.resolution}) or cascades ({self.cascades})."
             )
+
+    @classmethod
+    def _from_renderer_config(cls, shadow_config=None) -> ShadowSettings:
+        """Translate renderer settings into the terrain shadow-map parameters."""
+        return cls(
+            enabled=shadow_config.enabled if shadow_config else True,
+            technique=shadow_config.technique.upper() if shadow_config else "PCSS",
+            resolution=shadow_config.map_size if shadow_config else 4096,
+            cascades=shadow_config.cascades if shadow_config else 3,
+            max_distance=4000.0,
+            softness=1.5,
+            intensity=0.8,
+            slope_scale_bias=0.001,
+            depth_bias=shadow_config.moment_bias if shadow_config else 0.0005,
+            normal_bias=0.0002,
+            min_variance=1e-4,
+            light_bleed_reduction=0.5,
+            evsm_exponent=40.0,
+            fade_start=1.0,
+            pcss_blocker_radius=shadow_config.pcss_blocker_radius if shadow_config else 6.0,
+            pcss_filter_radius=shadow_config.pcss_filter_radius if shadow_config else 4.0,
+            light_size=shadow_config.light_size if shadow_config else 1.0,
+        )
 
     def _estimate_memory_bytes(self) -> int:
         """Estimate GPU memory for shadow resources."""
@@ -210,15 +269,8 @@ class FogSettings:
     inscatter: Tuple[float, float, float] = (1.0, 1.0, 1.0)
 
     def __post_init__(self) -> None:
-        if self.density < 0.0:
-            raise ValueError("density must be >= 0")
-        if self.height_falloff < 0.0:
-            raise ValueError("height_falloff must be >= 0")
-        if len(self.inscatter) != 3:
-            raise ValueError("inscatter must be (R, G, B)")
-        for c in self.inscatter:
-            if not 0.0 <= c <= 1.0:
-                raise ValueError("inscatter components must be in [0, 1]")
+        _at_least(self, "density", 0.0, "height_falloff")
+        _unit_rgb(self, "inscatter")
 
 
 @dataclass
@@ -238,14 +290,8 @@ class ReflectionSettings:
     water_plane_height: float = 0.0  # Water plane height in world space
 
     def __post_init__(self) -> None:
-        if not 0.0 <= self.intensity <= 1.0:
-            raise ValueError("intensity must be in [0, 1]")
-        if self.fresnel_power < 0.0:
-            raise ValueError("fresnel_power must be >= 0")
-        if self.wave_strength < 0.0:
-            raise ValueError("wave_strength must be >= 0")
-        if self.shore_atten_width < 0.0:
-            raise ValueError("shore_atten_width must be >= 0")
+        _unit_interval(self, "intensity")
+        _at_least(self, "fresnel_power", 0.0, "wave_strength", "shore_atten_width")
 
 
 class _WaterSurfaceGrid(Sequence):
@@ -334,8 +380,7 @@ class WaterSettings:
     optics: Optional[WaterOpticsSettings] = None
 
     def __post_init__(self) -> None:
-        if self.slope_threshold < 0.0:
-            raise ValueError("slope_threshold must be >= 0")
+        _at_least(self, "slope_threshold", 0.0)
         if isinstance(self.optics, dict):
             self.optics = WaterOpticsSettings(**self.optics)
         if self.optics is not None and not isinstance(self.optics, WaterOpticsSettings):
@@ -382,14 +427,10 @@ class BloomSettings:
     radius: float = 1.0  # Blur radius multiplier
 
     def __post_init__(self) -> None:
-        if self.threshold < 0.0:
-            raise ValueError("threshold must be >= 0")
-        if not 0.0 <= self.softness <= 1.0:
-            raise ValueError("softness must be in [0, 1]")
-        if self.intensity < 0.0:
-            raise ValueError("intensity must be >= 0")
-        if self.radius <= 0.0:
-            raise ValueError("radius must be > 0")
+        _at_least(self, "threshold", 0.0)
+        _unit_interval(self, "softness")
+        _at_least(self, "intensity", 0.0)
+        _positive(self, "radius")
 
 
 @dataclass
@@ -411,8 +452,7 @@ class ScreenSpaceSettings:
         for name in ("ssao_radius", "ssao_intensity", "ssgi_intensity", "ssr_intensity"):
             if float(getattr(self, name)) < 0.0:
                 raise ValueError(f"{name} must be non-negative")
-        if not 0.0 <= float(self.temporal_alpha) <= 1.0:
-            raise ValueError("temporal_alpha must be in [0, 1]")
+        _reject_if(not 0.0 <= float(self.temporal_alpha) <= 1.0, "temporal_alpha must be in [0, 1]")
 
 
 @dataclass
@@ -432,16 +472,11 @@ class HeightAoSettings:
     blur: bool = False  # Optional bilateral blur
 
     def __post_init__(self) -> None:
-        if not 0.1 <= self.resolution_scale <= 1.0:
-            raise ValueError("resolution_scale must be in [0.1, 1.0]")
-        if not 1 <= self.directions <= 16:
-            raise ValueError("directions must be in [1, 16]")
-        if not 1 <= self.steps <= 64:
-            raise ValueError("steps must be in [1, 64]")
-        if self.max_distance <= 0.0:
-            raise ValueError("max_distance must be > 0")
-        if not 0.0 <= self.strength <= 2.0:
-            raise ValueError("strength must be in [0.0, 2.0]")
+        _in_range(self, "resolution_scale", 0.1, 1.0)
+        _in_range(self, "directions", 1, 16)
+        _in_range(self, "steps", 1, 64)
+        _positive(self, "max_distance")
+        _in_range(self, "strength", 0.0, 2.0)
 
 
 @dataclass
@@ -465,18 +500,24 @@ class SunVisibilitySettings:
         valid_modes = {"hard", "soft"}
         if self.mode not in valid_modes:
             raise ValueError(f"mode must be one of {valid_modes}, got {self.mode!r}")
-        if not 0.1 <= self.resolution_scale <= 1.0:
-            raise ValueError("resolution_scale must be in [0.1, 1.0]")
-        if not 1 <= self.samples <= 16:
-            raise ValueError("samples must be in [1, 16]")
-        if not 1 <= self.steps <= 64:
-            raise ValueError("steps must be in [1, 64]")
-        if self.max_distance <= 0.0:
-            raise ValueError("max_distance must be > 0")
-        if self.softness < 0.0:
-            raise ValueError("softness must be >= 0")
-        if self.bias < 0.0:
-            raise ValueError("bias must be >= 0")
+        _in_range(self, "resolution_scale", 0.1, 1.0)
+        _in_range(self, "samples", 1, 16)
+        _in_range(self, "steps", 1, 64)
+        _positive(self, "max_distance")
+        _at_least(self, "softness", 0.0, "bias")
+
+
+def _validate_probe_grid(settings, maximum_count: int, count_error: str) -> None:
+    cols, rows = settings.grid_dims
+    if cols < 1 or rows < 1:
+        raise ValueError("grid_dims must be >= (1, 1)")
+    if cols * rows > maximum_count:
+        raise ValueError(count_error)
+
+
+def _validate_probe_spacing(settings) -> None:
+    if settings.spacing is not None and (settings.spacing[0] <= 0.0 or settings.spacing[1] <= 0.0):
+        raise ValueError("spacing must be > 0 when provided")
 
 
 @dataclass
@@ -495,21 +536,13 @@ class ProbeSettings:
 
     def __post_init__(self) -> None:
         if self.enabled:
-            cols, rows = self.grid_dims
-            if cols < 1 or rows < 1:
-                raise ValueError("grid_dims must be >= (1, 1)")
-            if cols * rows > 4096:
-                raise ValueError("grid_dims product must be <= 4096 (probe count limit)")
-            if self.ray_count < 1:
-                raise ValueError("ray_count must be >= 1")
-            if self.spacing is not None and (self.spacing[0] <= 0.0 or self.spacing[1] <= 0.0):
-                raise ValueError("spacing must be > 0 when provided")
-            if self.fallback_blend_distance is not None and self.fallback_blend_distance < 0.0:
-                raise ValueError("fallback_blend_distance must be >= 0")
-            if len(self.sky_color) != 3:
-                raise ValueError("sky_color must be (R, G, B)")
-            if self.sky_intensity < 0.0:
-                raise ValueError("sky_intensity must be >= 0")
+            _validate_probe_grid(self, 4096, "grid_dims product must be <= 4096 (probe count limit)")
+            _at_least(self, "ray_count", 1)
+            _validate_probe_spacing(self)
+            if self.fallback_blend_distance is not None:
+                _at_least(self, "fallback_blend_distance", 0.0)
+            _rgb_length(self, "sky_color")
+            _at_least(self, "sky_intensity", 0.0)
 
 
 @dataclass
@@ -530,21 +563,13 @@ class ReflectionProbeSettings:
 
     def __post_init__(self) -> None:
         if self.enabled:
-            cols, rows = self.grid_dims
-            if cols < 1 or rows < 1:
-                raise ValueError("grid_dims must be >= (1, 1)")
-            if cols * rows > 64:
-                raise ValueError("reflection probe count limit is 64")
+            _validate_probe_grid(self, 64, "reflection probe count limit is 64")
             if self.resolution < 4 or (self.resolution & (self.resolution - 1)) != 0:
                 raise ValueError("resolution must be a power of two >= 4")
-            if self.ray_count < 1:
-                raise ValueError("ray_count must be >= 1")
-            if self.trace_steps < 8:
-                raise ValueError("trace_steps must be >= 8")
-            if self.trace_refine_steps < 0:
-                raise ValueError("trace_refine_steps must be >= 0")
-            if self.spacing is not None and (self.spacing[0] <= 0.0 or self.spacing[1] <= 0.0):
-                raise ValueError("spacing must be > 0 when provided")
+            _at_least(self, "ray_count", 1)
+            _at_least(self, "trace_steps", 8)
+            _at_least(self, "trace_refine_steps", 0)
+            _validate_probe_spacing(self)
             if self.fallback_blend_distance is not None:
                 value = self.fallback_blend_distance
                 if isinstance(value, tuple):
@@ -552,8 +577,7 @@ class ReflectionProbeSettings:
                         raise ValueError("fallback_blend_distance tuple must be >= 0")
                 elif value < 0.0:
                     raise ValueError("fallback_blend_distance must be >= 0")
-            if not 0.0 <= self.strength <= 1.0:
-                raise ValueError("strength must be in [0, 1]")
+            _unit_interval(self, "strength")
 
 
 @dataclass
@@ -592,24 +616,18 @@ class DetailSettings:
     detail_strength: float = 0.0  # DEM-derived detail normal strength (0=off)
 
     def __post_init__(self) -> None:
-        if self.detail_scale <= 0.0:
-            raise ValueError("detail_scale must be > 0")
-        if not 0.0 <= self.normal_strength <= 1.0:
-            raise ValueError("normal_strength must be in [0, 1]")
-        if not 0.0 <= self.albedo_noise <= 0.5:
-            raise ValueError("albedo_noise must be in [0, 0.5]")
-        if self.fade_start < 0.0:
-            raise ValueError("fade_start must be >= 0")
-        if self.fade_end <= self.fade_start:
-            raise ValueError("fade_end must be > fade_start")
+        _positive(self, "detail_scale")
+        _unit_interval(self, "normal_strength")
+        _reject_if(not 0.0 <= self.albedo_noise <= 0.5, "albedo_noise must be in [0, 0.5]")
+        _at_least(self, "fade_start", 0.0)
+        _reject_if(self.fade_end <= self.fade_start, "fade_end must be > fade_start")
         if self.detail_normal_path is not None and (
             not isinstance(self.detail_normal_path, str) or not self.detail_normal_path.strip()
         ):
             raise ValueError("detail_normal_path must be a non-empty string or None")
         if not math.isfinite(self.detail_sigma_px) or self.detail_sigma_px <= 0.0:
             raise ValueError("detail_sigma_px must be finite and > 0")
-        if not 0.0 <= self.detail_strength <= 1.0:
-            raise ValueError("detail_strength must be in [0, 1]")
+        _unit_interval(self, "detail_strength")
         if self.enabled and self.detail_strength > 0.0 and self.detail_normal_path is None:
             raise ValueError("detail_normal_path is required when detail is enabled and detail_strength > 0")
 
@@ -637,12 +655,8 @@ class MaterialNoiseSettings:
     wetness_detail_amplitude: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.macro_scale <= 0.0:
-            raise ValueError("macro_scale must be > 0")
-        if self.detail_scale <= 0.0:
-            raise ValueError("detail_scale must be > 0")
-        if not 1 <= int(self.octaves) <= 8:
-            raise ValueError("octaves must be in [1, 8]")
+        _positive(self, "macro_scale", "detail_scale")
+        _reject_if(not 1 <= int(self.octaves) <= 8, "octaves must be in [1, 8]")
         self.octaves = int(self.octaves)
 
         for name, value in [
@@ -717,53 +731,24 @@ class MaterialLayerSettings:
     albedo_linear_light: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
-        if self.snow_altitude_blend <= 0.0:
-            raise ValueError("snow_altitude_blend must be > 0")
-        if not 0.0 <= self.snow_slope_max <= 90.0:
-            raise ValueError("snow_slope_max must be in [0, 90]")
-        if self.snow_slope_blend <= 0.0:
-            raise ValueError("snow_slope_blend must be > 0")
-        if not 0.0 <= self.snow_aspect_influence <= 1.0:
-            raise ValueError("snow_aspect_influence must be in [0, 1]")
-        if len(self.snow_color) != 3:
-            raise ValueError("snow_color must be (R, G, B)")
-        if not 0.0 <= self.snow_roughness <= 1.0:
-            raise ValueError("snow_roughness must be in [0, 1]")
-        if not 0.0 <= self.snow_subsurface_strength <= 1.0:
-            raise ValueError("snow_subsurface_strength must be in [0, 1]")
-        if len(self.snow_subsurface_tint) != 3:
-            raise ValueError("snow_subsurface_tint must be (R, G, B)")
-        for component in self.snow_subsurface_tint:
-            if not 0.0 <= component <= 1.0:
-                raise ValueError("snow_subsurface_tint components must be in [0, 1]")
+        _positive(self, "snow_altitude_blend")
+        _reject_if(not 0.0 <= self.snow_slope_max <= 90.0, "snow_slope_max must be in [0, 90]")
+        _positive(self, "snow_slope_blend")
+        _unit_interval(self, "snow_aspect_influence")
+        _rgb_length(self, "snow_color")
+        _unit_interval(self, "snow_roughness", "snow_subsurface_strength")
+        _unit_rgb(self, "snow_subsurface_tint")
         
-        if not 0.0 <= self.rock_slope_min <= 90.0:
-            raise ValueError("rock_slope_min must be in [0, 90]")
-        if self.rock_slope_blend <= 0.0:
-            raise ValueError("rock_slope_blend must be > 0")
-        if len(self.rock_color) != 3:
-            raise ValueError("rock_color must be (R, G, B)")
-        if not 0.0 <= self.rock_roughness <= 1.0:
-            raise ValueError("rock_roughness must be in [0, 1]")
-        if not 0.0 <= self.rock_subsurface_strength <= 1.0:
-            raise ValueError("rock_subsurface_strength must be in [0, 1]")
-        if len(self.rock_subsurface_tint) != 3:
-            raise ValueError("rock_subsurface_tint must be (R, G, B)")
-        for component in self.rock_subsurface_tint:
-            if not 0.0 <= component <= 1.0:
-                raise ValueError("rock_subsurface_tint components must be in [0, 1]")
+        _reject_if(not 0.0 <= self.rock_slope_min <= 90.0, "rock_slope_min must be in [0, 90]")
+        _positive(self, "rock_slope_blend")
+        _rgb_length(self, "rock_color")
+        _unit_interval(self, "rock_roughness", "rock_subsurface_strength")
+        _unit_rgb(self, "rock_subsurface_tint")
         
-        if not 0.0 <= self.wetness_strength <= 1.0:
-            raise ValueError("wetness_strength must be in [0, 1]")
-        if not 0.0 <= self.wetness_slope_influence <= 1.0:
-            raise ValueError("wetness_slope_influence must be in [0, 1]")
-        if not 0.0 <= self.wetness_subsurface_strength <= 1.0:
-            raise ValueError("wetness_subsurface_strength must be in [0, 1]")
-        if len(self.wetness_subsurface_tint) != 3:
-            raise ValueError("wetness_subsurface_tint must be (R, G, B)")
-        for component in self.wetness_subsurface_tint:
-            if not 0.0 <= component <= 1.0:
-                raise ValueError("wetness_subsurface_tint components must be in [0, 1]")
+        _unit_interval(self, "wetness_strength")
+        _unit_interval(self, "wetness_slope_influence")
+        _unit_interval(self, "wetness_subsurface_strength")
+        _unit_rgb(self, "wetness_subsurface_tint")
         if not isinstance(self.variation, MaterialNoiseSettings):
             raise ValueError("variation must be a MaterialNoiseSettings instance")
         for name, value in [
@@ -804,20 +789,10 @@ class VectorOverlaySettings:
     contour_color: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.8)
 
     def __post_init__(self) -> None:
-        if self.depth_bias < 0.0:
-            raise ValueError("depth_bias must be >= 0")
-        if self.depth_bias_slope < 0.0:
-            raise ValueError("depth_bias_slope must be >= 0")
-        if self.halo_width < 0.0:
-            raise ValueError("halo_width must be >= 0")
-        if len(self.halo_color) != 4:
-            raise ValueError("halo_color must be (R, G, B, A)")
-        if self.halo_blur < 0.0:
-            raise ValueError("halo_blur must be >= 0")
-        if self.contour_width < 0.0:
-            raise ValueError("contour_width must be >= 0")
-        if len(self.contour_color) != 4:
-            raise ValueError("contour_color must be (R, G, B, A)")
+        _at_least(self, "depth_bias", 0.0, "depth_bias_slope", "halo_width")
+        _reject_if(len(self.halo_color) != 4, "halo_color must be (R, G, B, A)")
+        _at_least(self, "halo_blur", 0.0, "contour_width")
+        _reject_if(len(self.contour_color) != 4, "contour_color must be (R, G, B, A)")
 
 
 @dataclass
@@ -856,8 +831,7 @@ class TonemapSettings:
         valid_operators = {"reinhard", "reinhard_extended", "aces", "uncharted2", "exposure"}
         if self.operator not in valid_operators:
             raise ValueError(f"operator must be one of {valid_operators}, got '{self.operator}'")
-        if self.white_point <= 0.0:
-            raise ValueError("white_point must be > 0")
+        _positive(self, "white_point")
         if self.lut_strength < 0.0 or self.lut_strength > 1.0:
             raise ValueError("lut_strength must be in range [0, 1]")
         if self.temperature < 2000.0 or self.temperature > 12000.0:
@@ -956,17 +930,11 @@ class DofSettings:
     debug_mode: int = 0      # 0=normal, 1=CoC grayscale, 2=field zones
     
     def __post_init__(self) -> None:
-        if self.f_stop <= 0:
-            raise ValueError("f_stop must be > 0")
-        if self.focus_distance <= 0:
-            raise ValueError("focus_distance must be > 0")
-        if self.focal_length <= 0:
-            raise ValueError("focal_length must be > 0")
+        _positive(self, "f_stop", "focus_distance", "focal_length", zero=0)
         
         valid_methods = {"gather", "separable"}
         if self.method not in valid_methods:
             raise ValueError(f"method must be one of {valid_methods}, got '{self.method}'")
-        
         valid_qualities = {"low", "medium", "high", "ultra"}
         if self.quality not in valid_qualities:
             raise ValueError(f"quality must be one of {valid_qualities}, got '{self.quality}'")
@@ -1030,16 +998,13 @@ class MotionBlurSettings:
     seed: Optional[int] = None  # Seed for deterministic sampling (None = default)
     
     def __post_init__(self) -> None:
-        if self.samples < 1:
-            raise ValueError("samples must be >= 1")
-        if self.samples > 64:
-            raise ValueError("samples must be <= 64 (performance limit)")
+        _at_least(self, "samples", 1)
+        _reject_if(self.samples > 64, "samples must be <= 64 (performance limit)")
         if self.shutter_open < 0.0 or self.shutter_open > 1.0:
             raise ValueError("shutter_open must be in [0.0, 1.0]")
         if self.shutter_close < 0.0 or self.shutter_close > 1.0:
             raise ValueError("shutter_close must be in [0.0, 1.0]")
-        if self.shutter_close <= self.shutter_open:
-            raise ValueError("shutter_close must be > shutter_open")
+        _reject_if(self.shutter_close <= self.shutter_open, "shutter_close must be > shutter_open")
     
     @property
     def shutter_angle(self) -> float:
@@ -1082,12 +1047,10 @@ class LensEffectsSettings:
     vignette_softness: float = 0.3   # Falloff softness
     
     def __post_init__(self) -> None:
-        if self.vignette_strength < 0.0:
-            raise ValueError("vignette_strength must be >= 0")
+        _at_least(self, "vignette_strength", 0.0)
         if self.vignette_radius < 0.0 or self.vignette_radius > 1.0:
             raise ValueError("vignette_radius must be in [0.0, 1.0]")
-        if self.vignette_softness < 0.0:
-            raise ValueError("vignette_softness must be >= 0")
+        _at_least(self, "vignette_softness", 0.0)
     
     @property
     def has_distortion(self) -> bool:
@@ -1140,18 +1103,9 @@ class DenoiseSettings:
         valid_methods = ("atrous", "oidn", "none")
         if self.method not in valid_methods:
             raise ValueError(f"method must be one of {valid_methods}")
-        if self.iterations < 1:
-            raise ValueError("iterations must be >= 1")
-        if self.iterations > 10:
-            raise ValueError("iterations must be <= 10 (quality/performance limit)")
-        if self.sigma_color < 0.0:
-            raise ValueError("sigma_color must be >= 0")
-        if self.sigma_normal < 0.0:
-            raise ValueError("sigma_normal must be >= 0")
-        if self.sigma_depth < 0.0:
-            raise ValueError("sigma_depth must be >= 0")
-        if self.edge_stopping < 0.0:
-            raise ValueError("edge_stopping must be >= 0")
+        _at_least(self, "iterations", 1)
+        _reject_if(self.iterations > 10, "iterations must be <= 10 (quality/performance limit)")
+        _at_least(self, "sigma_color", 0.0, "sigma_normal", "sigma_depth", "edge_stopping")
     
     @property
     def uses_guidance(self) -> bool:
@@ -1173,20 +1127,11 @@ class OfflineQualitySettings:
     convergence_ratio: float = 0.95
 
     def __post_init__(self) -> None:
-        if self.target_variance < 0.0:
-            raise ValueError("target_variance must be >= 0")
-        if self.max_samples < 1:
-            raise ValueError("max_samples must be >= 1")
-        if self.min_samples < 1:
-            raise ValueError("min_samples must be >= 1")
-        if self.min_samples > self.max_samples:
-            raise ValueError("min_samples must be <= max_samples")
-        if self.batch_size < 1:
-            raise ValueError("batch_size must be >= 1")
-        if self.tile_size < 1:
-            raise ValueError("tile_size must be >= 1")
-        if not 0.0 <= self.convergence_ratio <= 1.0:
-            raise ValueError("convergence_ratio must be in [0, 1]")
+        _at_least(self, "target_variance", 0.0)
+        _at_least(self, "max_samples", 1, "min_samples")
+        _reject_if(self.min_samples > self.max_samples, "min_samples must be <= max_samples")
+        _at_least(self, "batch_size", 1, "tile_size")
+        _unit_interval(self, "convergence_ratio")
 
 
 @dataclass
@@ -1223,14 +1168,9 @@ class DensityVolumeSettings:
     def __post_init__(self) -> None:
         if self.preset not in self.VALID_PRESETS:
             raise ValueError(f"preset must be one of {sorted(self.VALID_PRESETS)}")
-        if len(self.center) != 3:
-            raise ValueError("center must be (x, y, z)")
-        if len(self.size) != 3:
-            raise ValueError("size must be (x, y, z)")
-        if len(self.resolution) != 3:
-            raise ValueError("resolution must be (x, y, z)")
-        if len(self.wind) != 3:
-            raise ValueError("wind must be (x, y, z)")
+        for name in ("center", "size", "resolution", "wind"):
+            if len(getattr(self, name)) != 3:
+                raise ValueError(f"{name} must be (x, y, z)")
 
         for axis, value in zip(("x", "y", "z"), self.size):
             if value <= 0.0:
@@ -1242,20 +1182,13 @@ class DensityVolumeSettings:
                     f"resolution.{axis} must be in [8, {self.MAX_RESOLUTION_AXIS}]"
                 )
 
-        if self.density_scale < 0.0:
-            raise ValueError("density_scale must be >= 0")
-        if not 0.0 <= self.edge_softness <= 1.0:
-            raise ValueError("edge_softness must be in [0.0, 1.0]")
-        if not 0.0 <= self.noise_strength <= 1.0:
-            raise ValueError("noise_strength must be in [0.0, 1.0]")
-        if not 0.0 <= self.ceiling <= 1.0:
-            raise ValueError("ceiling must be in [0.0, 1.0]")
-        if not 0.05 <= self.plume_spread <= 2.0:
-            raise ValueError("plume_spread must be in [0.05, 2.0]")
-        if self.seed < 0:
-            raise ValueError("seed must be >= 0")
+        _at_least(self, "density_scale", 0.0)
+        _in_range(self, "edge_softness", 0.0, 1.0, "noise_strength", "ceiling")
+        _in_range(self, "plume_spread", 0.05, 2.0)
+        _at_least(self, "seed", 0)
 
 
+# The preset factories forward the arguments named in their public signatures.
 def valley_fog_volume(
     *,
     center: Tuple[float, float, float],
@@ -1268,18 +1201,7 @@ def valley_fog_volume(
     ceiling: float = 0.42,
     seed: int = 0,
 ) -> DensityVolumeSettings:
-    return DensityVolumeSettings(
-        preset="valley_fog",
-        center=center,
-        size=size,
-        resolution=resolution,
-        density_scale=density_scale,
-        edge_softness=edge_softness,
-        noise_strength=noise_strength,
-        floor_offset=floor_offset,
-        ceiling=ceiling,
-        seed=seed,
-    )
+    return DensityVolumeSettings(preset="valley_fog", **locals())
 
 
 def plume_volume(
@@ -1294,18 +1216,7 @@ def plume_volume(
     wind: Tuple[float, float, float] = (0.35, 1.0, -0.1),
     seed: int = 0,
 ) -> DensityVolumeSettings:
-    return DensityVolumeSettings(
-        preset="plume",
-        center=center,
-        size=size,
-        resolution=resolution,
-        density_scale=density_scale,
-        edge_softness=edge_softness,
-        noise_strength=noise_strength,
-        plume_spread=plume_spread,
-        wind=wind,
-        seed=seed,
-    )
+    return DensityVolumeSettings(preset="plume", **locals())
 
 
 def localized_haze_volume(
@@ -1319,17 +1230,7 @@ def localized_haze_volume(
     ceiling: float = 0.65,
     seed: int = 0,
 ) -> DensityVolumeSettings:
-    return DensityVolumeSettings(
-        preset="localized_haze",
-        center=center,
-        size=size,
-        resolution=resolution,
-        density_scale=density_scale,
-        edge_softness=edge_softness,
-        noise_strength=noise_strength,
-        ceiling=ceiling,
-        seed=seed,
-    )
+    return DensityVolumeSettings(preset="localized_haze", **locals())
 
 
 @dataclass
@@ -1375,8 +1276,7 @@ class VolumetricsSettings:
         valid_modes = ("uniform", "height", "exponential")
         if self.mode not in valid_modes:
             raise ValueError(f"mode must be one of {valid_modes}")
-        if self.density < 0.0:
-            raise ValueError("density must be >= 0")
+        _at_least(self, "density", 0.0)
         if self.scattering < 0.0 or self.scattering > 1.0:
             raise ValueError("scattering must be in [0.0, 1.0]")
         if self.absorption < 0.0 or self.absorption > 1.0:
@@ -1538,12 +1438,10 @@ class VTLayerFamily:
             raise ValueError(f"family must be one of {valid_families}")
         if isinstance(self.tile_size, bool) or not isinstance(self.tile_size, Integral):
             raise ValueError("tile_size must be an integer")
-        if self.tile_size < 16:
-            raise ValueError("tile_size must be >= 16")
+        _at_least(self, "tile_size", 16)
         if isinstance(self.tile_border, bool) or not isinstance(self.tile_border, Integral):
             raise ValueError("tile_border must be an integer")
-        if self.tile_border < 0:
-            raise ValueError("tile_border must be >= 0")
+        _at_least(self, "tile_border", 0)
         if (
             not isinstance(self.virtual_size_px, Sequence)
             or isinstance(self.virtual_size_px, (str, bytes))
@@ -1637,16 +1535,13 @@ class TerrainVTSettings:
         if self.enabled and not self.layers:
             raise ValueError("enabled terrain VT requires at least one family")
         families = [l.family for l in self.layers]
-        if len(families) != len(set(families)):
-            raise ValueError("duplicate family in layers")
-        if self.atlas_size < 256:
-            raise ValueError("atlas_size must be >= 256")
+        _reject_if(len(families) != len(set(families)), "duplicate family in layers")
+        _at_least(self, "atlas_size", 256)
         if not math.isfinite(float(self.residency_budget_mb)) or self.residency_budget_mb <= 0:
             raise ValueError("residency_budget_mb must be a positive finite value")
         if self.residency_budget_mb > 512.0:
             raise ValueError("residency_budget_mb must not exceed the 512 MiB host-visible limit")
-        if self.max_mip_levels < 1:
-            raise ValueError("max_mip_levels must be >= 1")
+        _at_least(self, "max_mip_levels", 1)
         for layer in self.layers:
             if self.atlas_size % layer.slot_size != 0:
                 raise ValueError(
@@ -1755,16 +1650,11 @@ class OverlayLayerConfig:
     z_order: int = 0
     
     def __post_init__(self) -> None:
-        if not self.name:
-            raise ValueError("name must be non-empty")
-        if not 0.0 <= self.opacity <= 1.0:
-            raise ValueError("opacity must be in [0.0, 1.0]")
-        valid_blend_modes = {"normal", "multiply", "overlay"}
-        if self.blend_mode not in valid_blend_modes:
-            raise ValueError(f"blend_mode must be one of {valid_blend_modes}, got '{self.blend_mode}'")
+        _reject_if(not self.name, "name must be non-empty")
+        _in_range(self, "opacity", 0.0, 1.0)
+        _one_of(self, "blend_mode", {"normal", "multiply", "overlay"}, include_value=True)
         if self.extent is not None:
-            if len(self.extent) != 4:
-                raise ValueError("extent must be (u_min, v_min, u_max, v_max)")
+            _reject_if(len(self.extent) != 4, "extent must be (u_min, v_min, u_max, v_max)")
             u_min, v_min, u_max, v_max = self.extent
             if u_min >= u_max or v_min >= v_max:
                 raise ValueError("extent must have u_min < u_max and v_min < v_max")
@@ -1797,10 +1687,8 @@ class OverlaySettings:
     resolution_scale: float = 1.0  # Composite texture resolution scale
     
     def __post_init__(self) -> None:
-        if not 0.0 <= self.global_opacity <= 1.0:
-            raise ValueError("global_opacity must be in [0.0, 1.0]")
-        if not 0.1 <= self.resolution_scale <= 2.0:
-            raise ValueError("resolution_scale must be in [0.1, 2.0]")
+        _in_range(self, "global_opacity", 0.0, 1.0)
+        _in_range(self, "resolution_scale", 0.1, 2.0)
         if self.layers is None:
             self.layers = []
     
@@ -1926,16 +1814,10 @@ class VectorOverlayConfig:
     z_order: int = 0
     
     def __post_init__(self) -> None:
-        if not self.name:
-            raise ValueError("name must be non-empty")
-        if not 0.0 <= self.opacity <= 1.0:
-            raise ValueError("opacity must be in [0.0, 1.0]")
-        if not 0.01 <= self.depth_bias <= 1.0:
-            raise ValueError("depth_bias must be in [0.01, 1.0]")
-        if self.line_width < 0.1:
-            raise ValueError("line_width must be >= 0.1")
-        if self.point_size < 0.1:
-            raise ValueError("point_size must be >= 0.1")
+        _reject_if(not self.name, "name must be non-empty")
+        _in_range(self, "opacity", 0.0, 1.0)
+        _in_range(self, "depth_bias", 0.01, 1.0)
+        _at_least(self, "line_width", 0.1, "point_size")
         if not isinstance(self.primitive, PrimitiveType):
             raise ValueError("primitive must be a PrimitiveType enum value")
     
@@ -1976,14 +1858,11 @@ class TriplanarSettings:
     normal_strength: float
 
     def __post_init__(self) -> None:
-        if self.scale <= 0.0:
-            raise ValueError("scale must be > 0")
+        _positive(self, "scale")
 
-        if self.blend_sharpness <= 0.0:
-            raise ValueError("blend_sharpness must be > 0")
+        _positive(self, "blend_sharpness")
 
-        if self.normal_strength < 0.0:
-            raise ValueError("normal_strength must be >= 0")
+        _at_least(self, "normal_strength", 0.0)
 
 
 @dataclass
@@ -2004,20 +1883,28 @@ class PomSettings:
         if self.mode not in valid_modes:
             raise ValueError(f"Invalid mode: {self.mode}")
 
-        if self.scale < 0.0:
-            raise ValueError("scale must be >= 0")
+        _at_least(self, "scale", 0.0)
 
-        if self.min_steps < 1:
-            raise ValueError("min_steps must be >= 1")
+        _at_least(self, "min_steps", 1)
 
-        if self.max_steps < self.min_steps:
-            raise ValueError("max_steps must be >= min_steps")
+        _reject_if(self.max_steps < self.min_steps, "max_steps must be >= min_steps")
 
-        if self.max_steps > 100:
-            raise ValueError("max_steps must be <= 100")
+        _reject_if(self.max_steps > 100, "max_steps must be <= 100")
 
-        if self.refine_steps < 0:
-            raise ValueError("refine_steps must be >= 0")
+        _at_least(self, "refine_steps", 0)
+
+
+def _renderer_pom_defaults() -> dict[str, bool | str | float | int]:
+    return {
+        "enabled": True,
+        "mode": "Occlusion",
+        "scale": 0.04,
+        "min_steps": 12,
+        "max_steps": 40,
+        "refine_steps": 4,
+        "shadow": True,
+        "occlusion": True,
+    }
 
 
 @dataclass
@@ -2029,8 +1916,7 @@ class LodSettings:
     lod0_bias: float
 
     def __post_init__(self) -> None:
-        if self.level < 0:
-            raise ValueError("level must be >= 0")
+        _at_least(self, "level", 0)
 
 
 @dataclass
@@ -2094,8 +1980,7 @@ class SamplingSettings:
             if value not in valid_address:
                 raise ValueError(f"Invalid {name}: {value}")
 
-        if not 1 <= self.anisotropy <= 16:
-            raise ValueError("anisotropy must be 1-16")
+        _reject_if(not 1 <= self.anisotropy <= 16, "anisotropy must be 1-16")
 
 
 @dataclass
@@ -2256,67 +2141,32 @@ class TerrainRenderParams:
     nodata_height_below: Optional[float] = None
 
     def __post_init__(self) -> None:
-        # Default fog to disabled if not provided
-        if self.fog is None:
-            self.fog = FogSettings()
-        # Default reflection to disabled if not provided
-        if self.reflection is None:
-            self.reflection = ReflectionSettings()
-        if self.water is None:
-            self.water = WaterSettings()
-        if self.clouds is None:
-            self.clouds = CloudSettings()
-        # Default detail to disabled if not provided
-        if self.detail is None:
-            self.detail = DetailSettings()
-        # Default height_ao to disabled if not provided
-        if self.height_ao is None:
-            self.height_ao = HeightAoSettings()
-        # Default sun_visibility to disabled if not provided
-        if self.sun_visibility is None:
-            self.sun_visibility = SunVisibilitySettings()
-        # TV5: Default probes to disabled if not provided
-        if self.probes is None:
-            self.probes = ProbeSettings()
-        # Default reflection probes to disabled if not provided
-        if self.reflection_probes is None:
-            self.reflection_probes = ReflectionProbeSettings()
-        # M2: Default bloom to disabled if not provided
-        if self.bloom is None:
-            self.bloom = BloomSettings()
-        # M4: Default materials to disabled if not provided
-        if self.materials is None:
-            self.materials = MaterialLayerSettings()
-        # M5: Default vector overlay to disabled if not provided
-        if self.vector_overlay is None:
-            self.vector_overlay = VectorOverlaySettings()
-        # M6: Default tonemap to ACES if not provided
-        if self.tonemap is None:
-            self.tonemap = TonemapSettings()
-        # M1: Default AOV to disabled if not provided
-        if self.aov is None:
-            self.aov = AovSettings()
-        # M3: Default DoF to disabled if not provided
-        if self.dof is None:
-            self.dof = DofSettings()
-        # M4: Default motion blur to disabled if not provided
-        if self.motion_blur is None:
-            self.motion_blur = MotionBlurSettings()
-        # M5: Default lens effects to disabled if not provided
-        if self.lens_effects is None:
-            self.lens_effects = LensEffectsSettings()
-        # M5: Default denoise to disabled if not provided
-        if self.denoise is None:
-            self.denoise = DenoiseSettings()
-        # M6: Default volumetrics to disabled if not provided
-        if self.volumetrics is None:
-            self.volumetrics = VolumetricsSettings()
-        # M6: Default sky to disabled if not provided
-        if self.sky is None:
-            self.sky = SkySettings()
-        # Default overlay to disabled if not provided
-        if self.overlay is None:
-            self.overlay = OverlaySettings()
+        # Each omitted or explicitly None section gets its own settings instance.
+        for name, factory in (
+            ("fog", FogSettings),
+            ("reflection", ReflectionSettings),
+            ("water", WaterSettings),
+            ("clouds", CloudSettings),
+            ("detail", DetailSettings),
+            ("height_ao", HeightAoSettings),
+            ("sun_visibility", SunVisibilitySettings),
+            ("probes", ProbeSettings),
+            ("reflection_probes", ReflectionProbeSettings),
+            ("bloom", BloomSettings),
+            ("materials", MaterialLayerSettings),
+            ("vector_overlay", VectorOverlaySettings),
+            ("tonemap", TonemapSettings),
+            ("aov", AovSettings),
+            ("dof", DofSettings),
+            ("motion_blur", MotionBlurSettings),
+            ("lens_effects", LensEffectsSettings),
+            ("denoise", DenoiseSettings),
+            ("volumetrics", VolumetricsSettings),
+            ("sky", SkySettings),
+            ("overlay", OverlaySettings),
+        ):
+            if getattr(self, name) is None:
+                setattr(self, name, factory())
         width, height = self.size_px
         if width < 64 or height < 64:
             raise ValueError("size_px must be >= 64x64")
@@ -2324,26 +2174,19 @@ class TerrainRenderParams:
         if width > 8192 or height > 8192:
             raise ValueError("size_px must be <= 8192x8192")
 
-        if self.terrain_span <= 0.0:
-            raise ValueError("terrain_span must be > 0")
+        _positive(self, "terrain_span")
 
-        if not 0.25 <= self.render_scale <= 4.0:
-            raise ValueError("render_scale must be 0.25-4.0")
+        _reject_if(not 0.25 <= self.render_scale <= 4.0, "render_scale must be 0.25-4.0")
 
-        if self.msaa_samples not in {1, 2, 4, 8}:
-            raise ValueError("msaa_samples must be 1, 2, 4, or 8")
+        _reject_if(self.msaa_samples not in {1, 2, 4, 8}, "msaa_samples must be 1, 2, 4, or 8")
 
-        if not 0.1 <= self.z_scale <= 50.0:
-            raise ValueError("z_scale must be 0.1-50.0")
+        _reject_if(not 0.1 <= self.z_scale <= 50.0, "z_scale must be 0.1-50.0")
 
-        if len(self.cam_target) != 3:
-            raise ValueError("cam_target must be [x, y, z]")
+        _reject_if(len(self.cam_target) != 3, "cam_target must be [x, y, z]")
 
-        if self.cam_radius <= 0.0:
-            raise ValueError("cam_radius must be > 0")
+        _positive(self, "cam_radius")
 
-        if not 0.0 <= self.fov_y_deg <= 180.0:
-            raise ValueError("fov_y_deg must be 0-180")
+        _reject_if(not 0.0 <= self.fov_y_deg <= 180.0, "fov_y_deg must be 0-180")
 
         near, far = self.clip
         if near <= 0.0 or near >= far:
@@ -2352,21 +2195,17 @@ class TerrainRenderParams:
         if self.albedo_mode not in {"colormap", "mix", "material"}:
             raise ValueError(f"Invalid albedo_mode: {self.albedo_mode}")
 
-        if not 0.0 <= self.colormap_strength <= 1.0:
-            raise ValueError("colormap_strength must be 0-1")
+        _reject_if(not 0.0 <= self.colormap_strength <= 1.0, "colormap_strength must be 0-1")
 
         self.hue_variation_strength = float(self.hue_variation_strength)
-        if not np.isfinite(self.hue_variation_strength):
-            raise ValueError("hue_variation_strength must be finite")
+        _reject_if(not np.isfinite(self.hue_variation_strength), "hue_variation_strength must be finite")
         self.hue_variation_strength = min(max(self.hue_variation_strength, 0.0), 0.2)
         self.material_slope_bias = float(self.material_slope_bias)
-        if not np.isfinite(self.material_slope_bias):
-            raise ValueError("material_slope_bias must be finite")
+        _reject_if(not np.isfinite(self.material_slope_bias), "material_slope_bias must be finite")
         self.material_slope_bias = min(max(self.material_slope_bias, 0.0), 1.0)
         if self.material_layer_centers is not None:
             centers = tuple(float(value) for value in self.material_layer_centers)
-            if not 1 <= len(centers) <= 4:
-                raise ValueError("material_layer_centers must hold 1 to 4 values")
+            _reject_if(not 1 <= len(centers) <= 4, "material_layer_centers must hold 1 to 4 values")
             if not all(np.isfinite(value) and 0.0 <= value <= 1.0 for value in centers):
                 raise ValueError(
                     "material_layer_centers values must be finite and within [0, 1]"
@@ -2376,8 +2215,7 @@ class TerrainRenderParams:
             self.material_layer_centers = centers
         if self.nodata_height_below is not None:
             self.nodata_height_below = float(self.nodata_height_below)
-            if not np.isfinite(self.nodata_height_below):
-                raise ValueError("nodata_height_below must be finite")
+            _reject_if(not np.isfinite(self.nodata_height_below), "nodata_height_below must be finite")
 
         valid_curve_modes = {"linear", "pow", "smoothstep", "lut"}
         if self.height_curve_mode not in valid_curve_modes:
@@ -2386,11 +2224,9 @@ class TerrainRenderParams:
                 f"got {self.height_curve_mode}"
             )
 
-        if not 0.0 <= self.height_curve_strength <= 1.0:
-            raise ValueError("height_curve_strength must be in [0, 1]")
+        _unit_interval(self, "height_curve_strength")
 
-        if self.height_curve_power <= 0.0:
-            raise ValueError("height_curve_power must be > 0")
+        _positive(self, "height_curve_power")
 
         if self.height_curve_mode == "lut":
             if self.height_curve_lut is None:
@@ -2399,8 +2235,7 @@ class TerrainRenderParams:
             lut = np.asarray(self.height_curve_lut, dtype=np.float32)
             if lut.ndim != 1 or lut.shape[0] != 256:
                 raise ValueError("height_curve_lut must be a 1D float32 array of length 256")
-            if not np.isfinite(lut).all():
-                raise ValueError("height_curve_lut must contain finite values")
+            _reject_if(not np.isfinite(lut).all(), "height_curve_lut must contain finite values")
             if np.any(lut < 0.0) or np.any(lut > 1.0):
                 raise ValueError("height_curve_lut values must be within [0, 1]")
 
@@ -2408,12 +2243,10 @@ class TerrainRenderParams:
             self.height_curve_lut = lut
 
         # P5: Validate ao_weight
-        if not 0.0 <= self.ao_weight <= 1.0:
-            raise ValueError("ao_weight must be 0.0-1.0")
+        _reject_if(not 0.0 <= self.ao_weight <= 1.0, "ao_weight must be 0.0-1.0")
 
         # M1: Validate aa_samples (must be >= 1)
-        if self.aa_samples < 1:
-            raise ValueError("aa_samples must be >= 1")
+        _at_least(self, "aa_samples", 1)
         if self.aa_samples > 4096:
             raise ValueError("aa_samples must be <= 4096 (practical limit for offline rendering)")
 
@@ -2422,8 +2255,7 @@ class TerrainRenderParams:
                 self.terrain_data_revision, Integral
             ):
                 raise ValueError("terrain_data_revision must be an integer or None")
-            if self.terrain_data_revision < 0:
-                raise ValueError("terrain_data_revision must be >= 0")
+            _at_least(self, "terrain_data_revision", 0)
             if self.terrain_data_revision > 0xFFFF_FFFF_FFFF_FFFF:
                 raise ValueError("terrain_data_revision must fit in u64")
         if self.culling not in {"none", "frustum", "hzb_two_phase"}:
@@ -2464,11 +2296,28 @@ def load_height_curve_lut(path: str | Path) -> np.ndarray:
     data = np.asarray(data, dtype=np.float32).reshape(-1)
     if data.shape[0] != 256:
         raise ValueError(f"height_curve_lut must contain 256 entries, found {data.shape[0]} in {p}")
-    if not np.isfinite(data).all():
-        raise ValueError("height_curve_lut must contain finite values")
+    _reject_if(not np.isfinite(data).all(), "height_curve_lut must contain finite values")
     if np.any(data < 0.0) or np.any(data > 1.0):
         raise ValueError("height_curve_lut values must lie within [0, 1]")
     return data
+
+
+_MATERIAL_CONFIG_FIELDS = (
+    "hue_variation_strength", "material_slope_bias", "material_layer_centers", "nodata_height_below",
+)
+
+
+def _terrain_config_fields():
+    for member in _fields(TerrainRenderParams):
+        # The factory groups these fields before the height curve. Keep that
+        # order without changing the order of the public dataclass fields.
+        if member.name == "height_curve_mode":
+            yield from _MATERIAL_CONFIG_FIELDS
+        if member.name not in _MATERIAL_CONFIG_FIELDS:
+            yield member.name
+
+
+_TERRAIN_CONFIG_FIELDS = tuple(_terrain_config_fields())
 
 
 def make_terrain_params_config(
@@ -2563,23 +2412,7 @@ def make_terrain_params_config(
     if shadows is None:
         # Default shadow settings with small bias values for proper depth comparison.
         # Large bias values (e.g., 0.5) cause all fragments to appear lit (no shadows).
-        shadows = ShadowSettings(
-            enabled=True,
-            technique="PCSS",
-            resolution=4096,
-            cascades=3,
-            max_distance=4000.0,
-            softness=1.5,
-            pcss_light_radius=0.0,
-            intensity=0.8,
-            slope_scale_bias=0.001,   # Slope-scaled bias for grazing angles
-            depth_bias=0.0005,        # Base depth bias
-            normal_bias=0.0002,       # Peter-panning offset (bias along normal)
-            min_variance=1e-4,
-            light_bleed_reduction=0.5,
-            evsm_exponent=40.0,
-            fade_start=1.0,
-        )
+        shadows = ShadowSettings._from_renderer_config()
 
     if triplanar is None:
         triplanar = TriplanarSettings(
@@ -2589,16 +2422,7 @@ def make_terrain_params_config(
         )
 
     if pom is None:
-        pom = PomSettings(
-            enabled=True,
-            mode="Occlusion",
-            scale=0.04,
-            min_steps=12,
-            max_steps=40,
-            refine_steps=4,
-            shadow=True,
-            occlusion=True,
-        )
+        pom = PomSettings(**_renderer_pom_defaults())
 
     if lod is None:
         lod = LodSettings(level=0, bias=0.0, lod0_bias=-0.5)
@@ -2629,19 +2453,17 @@ def make_terrain_params_config(
     if clip is None:
         clip = (0.1, 6000.0)
 
-    return TerrainRenderParams(
-        size_px=size_px,
-        render_scale=render_scale,
+    build = TerrainRenderParams
+    # Forward matching factory parameters using the dataclass schema.
+    values = locals().copy()
+    values.update(
         terrain_span=float(terrain_span),
-        msaa_samples=msaa_samples,
-        z_scale=z_scale,
         cam_target=[float(value) for value in cam_target],
         cam_radius=float(cam_radius),
         cam_phi_deg=float(cam_phi_deg),
         cam_theta_deg=float(cam_theta_deg),
         cam_gamma_deg=0.0,
         fov_y_deg=float(fov_y_deg),
-        clip=clip,
         light=LightSettings(
             light_type="Directional",
             azimuth_deg=float(light_azimuth_deg),
@@ -2654,66 +2476,20 @@ def make_terrain_params_config(
             intensity=float(ibl_intensity),
             rotation_deg=0.0,
         ),
-        shadows=shadows,
-        triplanar=triplanar,
-        pom=pom,
-        lod=lod,
-        sampling=sampling,
-        clamp=clamp,
-        overlays=overlays,
-        exposure=exposure,
         gamma=2.2,
-        albedo_mode=albedo_mode,
-        colormap_strength=colormap_strength,
-        hue_variation_strength=hue_variation_strength,
-        material_slope_bias=material_slope_bias,
         material_layer_centers=(
             None if material_layer_centers is None else tuple(material_layer_centers)
         ),
-        nodata_height_below=nodata_height_below,
-        height_curve_mode=height_curve_mode,
-        height_curve_strength=height_curve_strength,
-        height_curve_power=height_curve_power,
-        height_curve_lut=height_curve_lut,
-        lambert_contrast=lambert_contrast,
-        fog=fog,
-        reflection=reflection,
-        water=water,
-        clouds=clouds,
-        ao_weight=ao_weight,
-        detail=detail,
-        height_ao=height_ao,
-        sun_visibility=sun_visibility,
-        probes=probes,
-        reflection_probes=reflection_probes,
         camera_mode=str(camera_mode),
         culling=str(culling),
         shading=str(shading),
         terrain_shading_model=str(terrain_shading_model),
-        vt_store=vt_store,
         prefetch_horizon_ms=float(prefetch_horizon_ms),
         vt_upload_budget_bytes=int(vt_upload_budget_bytes),
         debug_mode=int(debug_mode),
         aa_samples=int(aa_samples),
-        aa_seed=aa_seed,
-        bloom=bloom,
-        screen_space=screen_space,
-        materials=materials,
-        vector_overlay=vector_overlay,
-        tonemap=tonemap,
-        aov=aov,
-        dof=dof,
-        motion_blur=motion_blur,
-        lens_effects=lens_effects,
-        denoise=denoise,
-        volumetrics=volumetrics,
-        sky=sky,
-        vt=vt,
-        overlay=overlay,
-        terrain_crs=terrain_crs,
-        terrain_data_revision=terrain_data_revision,
-        media=media,
     )
+    return build(**{name: values[name] for name in _TERRAIN_CONFIG_FIELDS if name in values})
 
 
 __all__ = [

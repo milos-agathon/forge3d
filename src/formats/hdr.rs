@@ -3,9 +3,7 @@
 //! Supports loading Radiance HDR images with RLE compression and RGBe → linear RGB32F conversion.
 
 use crate::core::error::{RenderError, RenderResult};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::{fs::File, io::{BufRead, BufReader, Read}, path::Path};
 
 /// HDR image data
 #[derive(Debug, Clone)]
@@ -64,9 +62,8 @@ pub fn load_hdr<P: AsRef<Path>>(path: P) -> RenderResult<HdrImage> {
     if bottom_up {
         let row = width as usize;
         let mut flipped = Vec::with_capacity(rgbe_data.len());
-        for start in (0..rgbe_data.len()).step_by(row).rev() {
-            flipped.extend_from_slice(&rgbe_data[start..start + row]);
-        }
+        extend_slices!(flipped, for start in (0..rgbe_data.len()).step_by(row).rev() =>
+            &rgbe_data[start..start + row]);
         rgbe_data = flipped;
     }
 
@@ -89,11 +86,8 @@ fn parse_header<R: BufRead>(reader: &mut R) -> RenderResult<(u32, u32, bool)> {
         .read_line(&mut line)
         .map_err(|e| RenderError::io(format!("Failed to read HDR header: {}", e)))?;
 
-    if !line.starts_with("#?RADIANCE") && !line.starts_with("#?RGBE") {
-        return Err(RenderError::upload(
-            "Invalid HDR file: missing magic header".to_string(),
-        ));
-    }
+    reject_if!(!line.starts_with("#?RADIANCE") && !line.starts_with("#?RGBE") =>
+        RenderError::upload("Invalid HDR file: missing magic header"));
 
     // Read header lines until empty line
     let mut format_found = false;
@@ -111,12 +105,9 @@ fn parse_header<R: BufRead>(reader: &mut R) -> RenderResult<(u32, u32, bool)> {
         }
 
         if line_trimmed.starts_with("FORMAT=") {
-            if line_trimmed != "FORMAT=32-bit_rle_rgbe" && line_trimmed != "FORMAT=32-bit_rle_xyze"
-            {
-                return Err(RenderError::upload(format!(
-                    "Unsupported HDR format: {}",
-                    line_trimmed
-                )));
+            reject_if! {
+                line_trimmed != "FORMAT=32-bit_rle_rgbe" && line_trimmed != "FORMAT=32-bit_rle_xyze" =>
+                    RenderError::upload(format!("Unsupported HDR format: {}", line_trimmed)),
             }
             format_found = true;
         }
@@ -124,11 +115,9 @@ fn parse_header<R: BufRead>(reader: &mut R) -> RenderResult<(u32, u32, bool)> {
         line.clear();
     }
 
-    if !format_found {
-        return Err(RenderError::upload(
-            "HDR file missing FORMAT specification".to_string(),
-        ));
-    }
+    reject_if!(
+        !format_found => RenderError::upload("HDR file missing FORMAT specification")
+    );
 
     // Read resolution line
     line.clear();
@@ -140,12 +129,8 @@ fn parse_header<R: BufRead>(reader: &mut R) -> RenderResult<(u32, u32, bool)> {
 
     // Parse resolution (format: "-Y height +X width" or "+Y height +X width")
     let parts: Vec<&str> = resolution_line.split_whitespace().collect();
-    if parts.len() != 4 {
-        return Err(RenderError::upload(format!(
-            "Invalid HDR resolution line: {}",
-            resolution_line
-        )));
-    }
+    reject_if!(parts.len() != 4 =>
+        RenderError::upload(format!("Invalid HDR resolution line: {}", resolution_line)));
 
     let height = parts[1]
         .parse::<u32>()
@@ -154,11 +139,8 @@ fn parse_header<R: BufRead>(reader: &mut R) -> RenderResult<(u32, u32, bool)> {
         .parse::<u32>()
         .map_err(|_| RenderError::upload(format!("Invalid HDR width: {}", parts[3])))?;
 
-    if width == 0 || height == 0 {
-        return Err(RenderError::upload(
-            "HDR image dimensions cannot be zero".to_string(),
-        ));
-    }
+    reject_if!(width == 0 || height == 0 =>
+        RenderError::upload("HDR image dimensions cannot be zero"));
 
     // The Y sign says which way the scanlines run. "-Y" (the usual case)
     // stores the rows top to bottom; "+Y" stores them bottom to top, so a
@@ -168,8 +150,7 @@ fn parse_header<R: BufRead>(reader: &mut R) -> RenderResult<(u32, u32, bool)> {
         "+Y" => true,
         other => {
             return Err(RenderError::upload(format!(
-                "Invalid HDR Y orientation: {}; expected -Y or +Y",
-                other
+                "Invalid HDR Y orientation: {other}; expected -Y or +Y"
             )))
         }
     };
@@ -192,12 +173,10 @@ fn read_scanlines<R: Read>(reader: &mut R, width: u32, height: u32) -> RenderRes
 /// Read a single HDR scanline
 fn read_scanline<R: Read>(reader: &mut R, width: u32, y: u32) -> RenderResult<Vec<[u8; 4]>> {
     let mut header = [0u8; 4];
-    reader.read_exact(&mut header).map_err(|e| {
-        RenderError::io(format!(
-            "Failed to read scanline header at row {}: {}",
-            y, e
-        ))
-    })?;
+    reader.read_exact(&mut header).map_err(format_error!(block e => RenderError::io;
+        "Failed to read scanline header at row {}: {}",
+        y, e
+    ))?;
 
     // Check if this is a new-style RLE scanline
     if header[0] == 2
@@ -213,11 +192,9 @@ fn read_scanline<R: Read>(reader: &mut R, width: u32, y: u32) -> RenderResult<Ve
         scanline[0] = header; // First pixel is in the header we just read
 
         // Read remaining pixels
-        for pixel in scanline.iter_mut().skip(1) {
-            reader.read_exact(pixel).map_err(|e| {
-                RenderError::io(format!("Failed to read pixel data at row {}: {}", y, e))
-            })?;
-        }
+        try_each!(pixel in scanline.iter_mut().skip(1) => reader.read_exact(pixel).map_err(|e| {
+            RenderError::io(format!("Failed to read pixel data at row {}: {}", y, e))
+        }));
 
         Ok(scanline)
     }
@@ -242,11 +219,8 @@ fn read_rle_scanline<R: Read>(reader: &mut R, width: u32) -> RenderResult<Vec<[u
             if run_length > 128 {
                 // RLE run: repeat next value
                 let repeat_count = (run_length - 128) as usize;
-                if pos + repeat_count > width as usize {
-                    return Err(RenderError::upload(
-                        "HDR RLE run exceeds scanline width".to_string(),
-                    ));
-                }
+                reject_if!(pos + repeat_count > width as usize =>
+                    RenderError::upload("HDR RLE run exceeds scanline width"));
 
                 let mut value = [0u8; 1];
                 reader.read_exact(&mut value).map_err(|e| {
@@ -261,11 +235,8 @@ fn read_rle_scanline<R: Read>(reader: &mut R, width: u32) -> RenderResult<Vec<[u
             } else {
                 // Literal run: copy next values
                 let copy_count = run_length as usize;
-                if pos + copy_count > width as usize {
-                    return Err(RenderError::upload(
-                        "HDR literal run exceeds scanline width".to_string(),
-                    ));
-                }
+                reject_if!(pos + copy_count > width as usize =>
+                    RenderError::upload("HDR literal run exceeds scanline width"));
 
                 for i in 0..copy_count {
                     let mut value = [0u8; 1];
@@ -289,9 +260,7 @@ fn convert_rgbe_to_rgb(rgbe_data: &[[u8; 4]]) -> Vec<f32> {
 
     for &[r, g, b, e] in rgbe_data {
         let (rf, gf, bf) = rgbe_to_rgb(r, g, b, e);
-        rgb_data.push(rf);
-        rgb_data.push(gf);
-        rgb_data.push(bf);
+        push_each!(rgb_data; rf, gf, bf);
     }
 
     rgb_data

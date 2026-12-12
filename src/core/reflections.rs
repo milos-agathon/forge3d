@@ -2,16 +2,12 @@
 // Planar Reflections implementation with render-to-texture and clip plane support (B5)
 // RELEVANT FILES: shaders/planar_reflections.wgsl, python/forge3d/lighting.py, tests/test_b5_reflections.py
 
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
-};
+use crate::core::{gpu_types::DeviceSetup as _, error::RenderResult};
+use crate::core::gpu_types::{RenderPassExt as _, color_attachment as gpu_color_attachment};
+use crate::core::resource_tracker::{tracked_empty_uniform_buffer, TrackedBuffer, TrackedTexture};
 use glam::{Mat4, Vec3};
 use wgpu::{
-    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindingResource, BufferDescriptor,
-    BufferUsages, CommandEncoder, Device, Extent3d, FilterMode, Queue, RenderPass, Sampler,
-    SamplerDescriptor, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-    TextureView, TextureViewDescriptor,
+    BindGroup, CommandEncoder, Device, Queue, RenderPass, Sampler, TextureFormat, TextureView,
 };
 
 // Re-export types and math helpers
@@ -54,73 +50,31 @@ impl PlanarReflectionRenderer {
         let resolution = quality.resolution();
 
         // Create uniform buffer
-        let uniform_buffer = tracked_create_buffer(
+        let uniform_buffer = tracked_empty_uniform_buffer::<PlanarReflectionUniforms>(
             device,
-            &BufferDescriptor {
-                label: Some("planar_reflection_uniforms"),
-                size: std::mem::size_of::<PlanarReflectionUniforms>() as u64,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "planar_reflection_uniforms",
         )?;
 
         // Create reflection render target
-        let reflection_texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("planar_reflection_texture"),
-                size: Extent3d {
-                    width: resolution,
-                    height: resolution,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                // Use 8-bit UNORM for performance; reflection pass content does not require HDR
-                format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        // Use 8-bit UNORM for performance; reflection pass content does not require HDR
+        let reflection_texture = device.tracked_sampled_target(
+            "planar_reflection_texture", [resolution, resolution], TextureFormat::Rgba8Unorm,
         )?;
 
         // Create reflection depth buffer
-        let reflection_depth = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("planar_reflection_depth"),
-                size: Extent3d {
-                    width: resolution,
-                    height: resolution,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Depth32Float,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        let reflection_depth = device.tracked_sampled_target(
+            "planar_reflection_depth", [resolution, resolution], TextureFormat::Depth32Float,
         )?;
 
         // Create texture views
-        let reflection_view = reflection_texture.create_view(&TextureViewDescriptor::default());
-        let reflection_depth_view = reflection_depth.create_view(&TextureViewDescriptor::default());
+        let reflection_view = reflection_texture.default_view();
+        let reflection_depth_view = reflection_depth.default_view();
         let reflection_render_view =
-            reflection_texture.create_view(&TextureViewDescriptor::default());
+            reflection_texture.default_view();
 
         // Create reflection sampler with linear filtering for smooth reflections
-        let reflection_sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("planar_reflection_sampler"),
-            address_mode_u: AddressMode::ClampToEdge,
-            address_mode_v: AddressMode::ClampToEdge,
-            address_mode_w: AddressMode::ClampToEdge,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Linear,
-            compare: None,
-            ..Default::default()
-        });
+        let reflection_sampler =
+            device.linear_sampler("planar_reflection_sampler", wgpu::FilterMode::Linear);
 
         let mut uniforms = PlanarReflectionUniforms::default();
         uniforms.reflection_resolution = resolution as f32;
@@ -182,11 +136,8 @@ impl PlanarReflectionRenderer {
 
     /// Enable/disable reflections
     pub fn set_enabled(&mut self, enabled: bool) {
-        self.uniforms.enable_reflections = if enabled {
-            REFLECTION_ENABLED
-        } else {
-            REFLECTION_DISABLED
-        };
+        self.uniforms.enable_reflections = select_value!(enabled =>
+            REFLECTION_ENABLED; otherwise REFLECTION_DISABLED);
     }
 
     /// Mark uniforms for reflection render pass (clip plane active, no sampling)
@@ -201,67 +152,34 @@ impl PlanarReflectionRenderer {
 
     /// Upload uniform data to GPU
     pub fn upload_uniforms(&self, queue: &Queue) {
-        queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[self.uniforms]),
-        );
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
     }
 
     /// Begin reflection render pass
     pub fn begin_reflection_pass<'a>(&'a self, encoder: &'a mut CommandEncoder) -> RenderPass<'a> {
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("planar_reflection_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.reflection_render_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.reflection_depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        })
+        use crate::core::gpu_types::depth_attachment;
+        encoder.render_pass(
+            "planar_reflection_pass",
+            &[Some(gpu_color_attachment(
+                &self.reflection_render_view,
+                wgpu::LoadOp::Clear(record_fields!(wgpu::Color; (value 0.0; r, g, b, a))),
+            ))],
+            Some(depth_attachment(
+                &self.reflection_depth_view,
+                wgpu::LoadOp::Clear(1.0),
+            )),
+        )
     }
 
     /// Create bind group for reflection resources
     pub fn create_bind_group(&mut self, device: &Device, layout: &wgpu::BindGroupLayout) {
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("planar_reflection_bind_group"),
-            layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(&self.reflection_view),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Sampler(&self.reflection_sampler),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::TextureView(&self.reflection_depth_view),
-                },
-            ],
-        });
+        let bind_group = device.bind_buffer_texture_pair(
+            "planar_reflection_bind_group", layout,
+            &self.uniform_buffer,
+            &self.reflection_view,
+            &self.reflection_sampler,
+            &self.reflection_depth_view,
+        );
 
         self.bind_group = Some(bind_group);
     }

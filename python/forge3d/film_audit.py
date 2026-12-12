@@ -781,6 +781,9 @@ def _find(
                 if j != i
             ]
 
+        def local_limit(floor, nearby, field):
+            return _threshold(floor, [getattr(n, field) for n in nearby], settings.mad_multiplier)
+
         flash_limits = {
             i: cutoff
             for i in range(start + 1, stop - 1)
@@ -788,11 +791,7 @@ def _find(
             and measures[i].flash is not None
             and measures[i].flash
             > (
-                cutoff := _threshold(
-                    settings.flash_floor,
-                    [n.flash for n in neighbors(i)],
-                    settings.mad_multiplier,
-                )
+                cutoff := local_limit(settings.flash_floor, neighbors(i), "flash")
             )
         }
 
@@ -809,16 +808,8 @@ def _find(
                 continue
             m = measures[i]
             nearby = neighbors(i)
-            step_limit = _threshold(
-                settings.lighting_step_floor,
-                [n.lighting_step for n in nearby],
-                settings.mad_multiplier,
-            )
-            drop_limit = _threshold(
-                settings.drop_motion_ratio,
-                [n.drop_ratio for n in nearby],
-                settings.mad_multiplier,
-            )
+            step_limit = local_limit(settings.lighting_step_floor, nearby, "lighting_step")
+            drop_limit = local_limit(settings.drop_motion_ratio, nearby, "drop_ratio")
             if m.lighting_step is not None and m.lighting_step > step_limit:
                 add(i, "lighting_step", m.lighting_step, step_limit)
                 dropped.add(i)
@@ -838,11 +829,7 @@ def _find(
             m = measures[i]
             peak_pop = m.peak_pop
             nearby = neighbors(i)
-            pop_limit = _threshold(
-                settings.pop_floor,
-                [n.peak_pop for n in nearby],
-                settings.mad_multiplier,
-            )
+            pop_limit = local_limit(settings.pop_floor, nearby, "peak_pop")
             if i in duplicate_limits:
                 add(i, "duplicate", m.pair_difference, duplicate_limits[i])
             elif i in flash_limits:

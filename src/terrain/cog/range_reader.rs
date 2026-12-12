@@ -2,10 +2,10 @@
 
 use super::content_range::parse_content_range;
 use super::error::CogError;
+use super::cache::ExistingEntry;
 use super::range_cache::{ByteCache, DiskCache};
 use super::range_stats::RangeReaderStats;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::{path::PathBuf, sync::{atomic::Ordering::Relaxed, Arc, Mutex}};
 
 const DEFAULT_BYTE_CACHE_BUDGET: u64 = 64 * 1024 * 1024;
 
@@ -48,12 +48,8 @@ impl RangeReader {
 
         let response = client.head(url).send().await?;
 
-        if !response.status().is_success() {
-            return Err(CogError::HttpError(format!(
-                "HEAD request failed with status: {}",
-                response.status()
-            )));
-        }
+        reject_if!(!response.status().is_success() =>
+            CogError::HttpError(format!("HEAD request failed with status: {}", response.status())));
 
         let file_size = response
             .headers()
@@ -98,11 +94,9 @@ impl RangeReader {
     ) -> Result<Self, CogError> {
         use std::fs;
         let local_path = PathBuf::from(path);
-        let metadata = fs::metadata(&local_path).map_err(|error| {
-            CogError::InvalidIfd(format!(
-                "cannot stat local COG path {local_path:?}: {error}"
-            ))
-        })?;
+        let metadata = fs::metadata(&local_path).map_err(format_error!(block error => CogError::InvalidIfd;
+            "cannot stat local COG path {local_path:?}: {error}"
+        ))?;
         let file_size = metadata.len();
         let url = format!("file://{}", path);
 
@@ -120,57 +114,44 @@ impl RangeReader {
         })
     }
 
-    /// Get the total file size.
-    pub fn file_size(&self) -> u64 {
-        self.file_size
-    }
+    field_getters! {
+        /// Get the total file size.
+        pub fn file_size(&self) -> u64 = file_size;
 
-    /// Get the URL being read.
-    pub fn url(&self) -> &str {
-        &self.url
+        /// Get the URL being read.
+        pub fn url(&self) -> &str = &url;
     }
 
     /// Read a byte range from the file.
     pub async fn read_range(&self, offset: u64, length: u64) -> Result<Vec<u8>, CogError> {
         // A zero-length read is the empty range by definition: return it without
         // touching the cache or the network.
-        if length == 0 {
-            return Ok(Vec::new());
-        }
+        return_if!(length == 0 => Ok(Vec::new()));
         // Checked arithmetic: a range whose end overflows u64 or exceeds the
         // known file size is invalid before any fetch is issued.
-        let end_exclusive = offset.checked_add(length).ok_or(CogError::InvalidRange {
-            offset,
-            length,
-            file_size: self.file_size,
-        })?;
-        if end_exclusive > self.file_size {
-            return Err(CogError::InvalidRange {
+        offset
+            .checked_add(length)
+            .filter(|end| *end <= self.file_size)
+            .ok_or(CogError::InvalidRange {
                 offset,
                 length,
                 file_size: self.file_size,
-            });
-        }
+            })?;
 
         let cache_key = (offset, length);
-        if let Ok(mut cache) = self.byte_cache.lock() {
-            if let Some(data) = cache.get(&cache_key) {
-                self.stats
-                    .cache_hits
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(data.clone());
-            }
-        }
-        if let Some(disk_cache) = &self.disk_cache {
-            if let Ok(cache) = disk_cache.lock() {
-                if let Some(data) = cache.get(cache_key) {
-                    self.stats
-                        .cache_hits
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(data);
-                }
-            }
-        }
+        let memory_hit = self.byte_cache.lock().ok().and_then(|mut cache| {
+            let data = cache.get(&cache_key)?;
+            self.stats.cache_hits.fetch_add(1, Relaxed);
+            Some(data.clone())
+        });
+        apply_if!(let Some(data) = memory_hit => return Ok(data));
+        let disk_hit = self.disk_cache.as_ref().and_then(|cache| {
+            let cache = cache.lock().ok()?;
+            let data = cache.get(cache_key)?;
+            self.stats.cache_hits.fetch_add(1, Relaxed);
+            Some(data)
+        });
+        apply_if!(let Some(data) = disk_hit => return Ok(data));
 
         let start_time = std::time::Instant::now();
 
@@ -181,28 +162,22 @@ impl RangeReader {
         };
 
         let elapsed_ms = start_time.elapsed().as_millis() as u64;
-        self.stats
-            .requests
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stats.requests.fetch_add(1, Relaxed);
         self.stats
             .bytes_fetched
-            .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        self.stats
-            .total_latency_ms
-            .fetch_add(elapsed_ms, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(data.len() as u64, Relaxed);
+        self.stats.total_latency_ms.fetch_add(elapsed_ms, Relaxed);
 
         if let Ok(mut cache) = self.byte_cache.lock() {
-            cache.insert(cache_key, data.clone());
-            self.stats
-                .cached_bytes
-                .store(cache.used_bytes(), std::sync::atomic::Ordering::Relaxed);
+            cache.insert(cache_key, data.clone(), ExistingEntry::Replace, |data| data.len() as u64);
+            self.stats.cached_bytes.store(cache.used_bytes(), Relaxed);
         }
         if let Some(disk_cache) = &self.disk_cache {
             if let Ok(mut cache) = disk_cache.lock() {
                 cache.insert(cache_key, &data)?;
                 self.stats
                     .disk_cached_bytes
-                    .store(cache.used_bytes(), std::sync::atomic::Ordering::Relaxed);
+                    .store(cache.used_bytes(), Relaxed);
             }
         }
 
@@ -263,18 +238,16 @@ impl RangeReader {
         }
 
         let bytes = response.bytes().await?;
-        if bytes.len() as u64 != length {
-            return Err(CogError::InvalidRangeResponse(format!(
+        reject_if!(bytes.len() as u64 != length =>
+            CogError::InvalidRangeResponse(format!(
                 "206 response body is {} bytes, expected {length}",
                 bytes.len()
             )));
-        }
         Ok(bytes.to_vec())
     }
 
     fn read_local_range(&self, offset: u64, length: u64) -> Result<Vec<u8>, CogError> {
-        use std::fs::File;
-        use std::io::{Read, Seek, SeekFrom};
+        use std::{fs::File, io::{Read, Seek, SeekFrom}};
 
         let path = self.local_path.as_ref().ok_or_else(|| {
             CogError::IoError(std::io::Error::new(
@@ -285,27 +258,21 @@ impl RangeReader {
         let mut file = File::open(path).map_err(|error| {
             CogError::InvalidIfd(format!("cannot open local COG path {path:?}: {error}"))
         })?;
-        file.seek(SeekFrom::Start(offset)).map_err(|error| {
-            CogError::InvalidIfd(format!(
-                "cannot seek to offset {offset} in local COG path {path:?}: {error}"
-            ))
-        })?;
+        file.seek(SeekFrom::Start(offset)).map_err(format_error!(block error => CogError::InvalidIfd;
+            "cannot seek to offset {offset} in local COG path {path:?}: {error}"
+        ))?;
 
         let mut buffer = vec![0u8; length as usize];
-        file.read_exact(&mut buffer).map_err(|error| {
-            CogError::InvalidIfd(format!(
-                "cannot read {length} bytes at offset {offset} from local COG path {path:?}: {error}"
-            ))
-        })?;
+        file.read_exact(&mut buffer).map_err(format_error!(block error => CogError::InvalidIfd;
+            "cannot read {length} bytes at offset {offset} from local COG path {path:?}: {error}"
+        ))?;
         Ok(buffer)
     }
 
     /// Read multiple byte ranges in a single request (if server supports).
     pub async fn read_ranges(&self, ranges: &[(u64, u64)]) -> Result<Vec<Vec<u8>>, CogError> {
         let mut results = Vec::with_capacity(ranges.len());
-        for &(offset, length) in ranges {
-            results.push(self.read_range(offset, length).await?);
-        }
+        push_each!(results, for &(offset, length) in ranges => self.read_range(offset, length).await?);
         Ok(results)
     }
 
@@ -332,9 +299,7 @@ impl RangeReader {
     pub fn clear_cache(&self) {
         if let Ok(mut cache) = self.byte_cache.lock() {
             cache.clear();
-            self.stats
-                .cached_bytes
-                .store(0, std::sync::atomic::Ordering::Relaxed);
+            self.stats.cached_bytes.store(0, Relaxed);
         }
     }
 }

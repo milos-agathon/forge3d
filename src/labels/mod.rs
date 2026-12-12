@@ -53,6 +53,7 @@ pub use optimal::{
 };
 pub use projection::LabelProjector;
 pub use rtree::LabelRTree;
+pub(crate) use types::LabelStyleOverrides;
 pub use types::{
     GlyphPlacement, LabelData, LabelFlags, LabelId, LabelStyle, LeaderLine, LineLabelData,
     LineLabelPlacement,
@@ -62,9 +63,7 @@ pub use typography::{KerningTable, TextCase, TypographySettings};
 use crate::core::text_overlay::{TextInstance, TextOverlayRenderer};
 use crate::labels::font::{FontCollection, FontRequest};
 use glam::{DVec3, Mat4, Vec3};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::Arc};
 use wgpu::{Device, Queue};
 
 fn renderer_channels_from_atlas(channels: u32) -> u32 {
@@ -91,34 +90,30 @@ fn curved_placements_from_authority(
     screen_width: f32,
     screen_height: f32,
 ) -> Result<Vec<GlyphPlacement>, String> {
-    if render_polyline.len() < 2
-        || render_polyline.iter().any(|point| !point.is_finite())
-        || !font_size.is_finite()
-        || font_size <= 0.0
-        || !tracking.is_finite()
-        || !screen_width.is_finite()
-        || screen_width <= 0.0
-        || !screen_height.is_finite()
-        || screen_height <= 0.0
-        || view_proj
-            .to_cols_array()
-            .iter()
-            .any(|component| !component.is_finite())
-    {
-        return Err("curved layout geometry is unavailable".to_owned());
-    }
-    if text.chars().count() != shaped_advances.len()
-        || shaped_advances
-            .iter()
-            .any(|advance| !advance.is_finite() || *advance < 0.0)
-    {
-        return Err("curved layout cannot map the shaped glyph stream one-for-one".to_owned());
+    reject_if! {
+        render_polyline.len() < 2
+            || render_polyline.iter().any(|point| !point.is_finite())
+            || !font_size.is_finite()
+            || font_size <= 0.0
+            || !tracking.is_finite()
+            || !screen_width.is_finite()
+            || screen_width <= 0.0
+            || !screen_height.is_finite()
+            || screen_height <= 0.0
+            || view_proj
+                .to_cols_array()
+                .iter()
+                .any(|component| !component.is_finite()) =>
+            "curved layout geometry is unavailable".to_owned(),
+        text.chars().count() != shaped_advances.len()
+            || shaped_advances
+                .iter()
+                .any(|advance| !advance.is_finite() || *advance < 0.0) =>
+            "curved layout cannot map the shaped glyph stream one-for-one".to_owned(),
     }
 
-    let normalized_advances = shaped_advances
-        .iter()
-        .map(|advance| *advance / font_size)
-        .collect::<Vec<_>>();
+    let normalized_advances =
+        crate::util::map_vec(shaped_advances.iter(), |advance| *advance / font_size);
     let path = curved::SampledPath::from_polyline(render_polyline);
     let layout = curved::layout_curved_text(
         text,
@@ -129,31 +124,24 @@ fn curved_placements_from_authority(
         tracking,
         true,
     );
-    if !layout.success || layout.glyphs.len() != shaped_advances.len() {
-        return Err("curved layout geometry is unavailable for this path".to_owned());
-    }
+    reject_if!(!layout.success || layout.glyphs.len() != shaped_advances.len() =>
+        "curved layout geometry is unavailable for this path".to_owned());
 
     let projected = curved::project_curved_glyphs(&layout, view_proj, screen_width, screen_height);
-    if projected.len() != layout.glyphs.len()
-        || projected.iter().any(|glyph| {
-            !glyph.screen_pos[0].is_finite()
-                || !glyph.screen_pos[1].is_finite()
-                || !glyph.rotation.is_finite()
-                || !glyph.scale.is_finite()
-                || glyph.scale <= 0.0
-        })
-    {
-        return Err("curved projection geometry is unavailable".to_owned());
+    reject_if! {
+        projected.len() != layout.glyphs.len()
+            || projected.iter().any(|glyph| {
+                !glyph.screen_pos[0].is_finite()
+                    || !glyph.screen_pos[1].is_finite()
+                    || !glyph.rotation.is_finite()
+                    || !glyph.scale.is_finite()
+                    || glyph.scale <= 0.0
+            }) => "curved projection geometry is unavailable".to_owned(),
     }
 
-    Ok(projected
-        .into_iter()
-        .map(|glyph| GlyphPlacement {
-            screen_pos: glyph.screen_pos,
-            rotation: glyph.rotation,
-            scale: glyph.scale,
-        })
-        .collect())
+    Ok(crate::util::map_collect(projected.into_iter(), |glyph| {
+        record_fields!(GlyphPlacement; (from glyph; screen_pos, rotation, scale))
+    }))
 }
 
 fn stage_curved_rendered_instances(
@@ -166,10 +154,9 @@ fn stage_curved_rendered_instances(
     let candidate =
         optimal::candidate_from_curved_instances(label_id.0, 0, &instances, priority)
             .ok_or_else(|| "curved atlas produced no valid rendered glyph quads".to_owned())?;
-    if collision.check_collision(candidate.bounds)
-        || !collision.try_insert(label_id.0, candidate.bounds)
-    {
-        return Ok(None);
+    return_if! {
+        collision.check_collision(candidate.bounds)
+            || !collision.try_insert(label_id.0, candidate.bounds) => Ok(None),
     }
     // The candidate borrowed these exact atlas instances; move the same values
     // into the renderer stream rather than laying the glyphs out again.
@@ -194,18 +181,14 @@ fn font_collection_from_metrics(
         .map(str::to_owned)
         .collect::<Vec<_>>();
     if sources.is_empty() {
-        if let Some(source) = value.get("font_source").and_then(|source| source.as_str()) {
-            sources.push(source.to_owned());
-        }
+        apply_if!(let Some(source) = value.get("font_source").and_then(|source| source.as_str()) =>
+            sources.push(source.to_owned()));
     }
-    if sources.is_empty() {
-        return Ok(None);
-    }
+    return_if!(sources.is_empty() => Ok(None));
 
     let base = metrics_path.parent().unwrap_or_else(|| Path::new("."));
-    let requests = sources
-        .into_iter()
-        .map(|source| {
+    let requests =
+        crate::util::map_collect::<_, _, Result<Vec<_>, String>>(sources.into_iter(), |source| {
             let declared = PathBuf::from(&source);
             let basename = declared.file_name().map(PathBuf::from);
             let path = [
@@ -221,12 +204,8 @@ fn font_collection_from_metrics(
                 format!("Failed to read atlas font {}: {error}", path.display())
             })?;
             Ok(FontRequest::from_bytes(path.display().to_string(), bytes))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    FontCollection::load(&requests)
-        .map(Arc::new)
-        .map(Some)
-        .map_err(|error| error.to_string())
+        })?;
+    FontCollection::load(&requests).map(Arc::new).map(Some).map_err(crate::core::error::error_string)
 }
 
 /// Manages screen-space labels with collision detection and depth occlusion.
@@ -441,9 +420,7 @@ impl LabelManager {
     /// Set enabled state.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-        if !enabled {
-            self.reset_layout_output();
-        }
+        apply_if!(!enabled => self.reset_layout_output())
     }
 
     /// Check if labels are enabled.
@@ -492,17 +469,11 @@ impl LabelManager {
         line_height: Option<f32>,
         word_spacing: Option<f32>,
     ) -> TypographySettings {
-        if let Some(value) = tracking {
-            self.typography.tracking = value;
-        }
-        if let Some(value) = kerning {
-            self.typography.kerning = value;
-        }
-        if let Some(value) = line_height {
-            self.typography.line_height = value;
-        }
-        if let Some(value) = word_spacing {
-            self.typography.word_spacing = value;
+        apply_if! {
+            let Some(value) = tracking => self.typography.tracking = value,
+            let Some(value) = kerning => self.typography.kerning = value,
+            let Some(value) = line_height => self.typography.line_height = value,
+            let Some(value) = word_spacing => self.typography.word_spacing = value,
         }
         self.typography
     }
@@ -514,10 +485,8 @@ impl LabelManager {
 
     /// Deterministic layout metric used by tests and validation paths.
     pub fn layout_metric_width(text: &str, font_size: f32, settings: &TypographySettings) -> f32 {
-        let base_advances: Vec<f32> = text
-            .chars()
-            .map(|ch| if ch == ' ' { 0.3 } else { 0.5 })
-            .collect();
+        let base_advances: Vec<f32> =
+            crate::util::map_collect(text.chars(), |ch| if ch == ' ' { 0.3 } else { 0.5 });
         let mut kerning_table = KerningTable::new();
         kerning_table.load_common_latin_pairs();
         typography::compute_advances_with_typography(
@@ -539,11 +508,9 @@ impl LabelManager {
         max_iterations: Option<usize>,
     ) -> (DeclutterAlgorithm, DeclutterConfig) {
         self.declutter_algorithm = algorithm;
-        if let Some(value) = seed {
-            self.declutter_config.seed = value;
-        }
-        if let Some(value) = max_iterations {
-            self.declutter_config.max_iterations = value;
+        apply_if! {
+            let Some(value) = seed => self.declutter_config.seed = value,
+            let Some(value) = max_iterations => self.declutter_config.max_iterations = value,
         }
         (self.declutter_algorithm, self.declutter_config.clone())
     }
@@ -554,14 +521,12 @@ impl LabelManager {
         self.projector = LabelProjector::new(width, height);
     }
 
-    /// Get leader lines for rendering.
-    pub fn leader_lines(&self) -> &[LeaderLine] {
-        &self.leader_lines
-    }
+    field_getters! {
+        /// Get leader lines for rendering.
+        pub fn leader_lines(&self) -> &[LeaderLine] = &leader_lines;
 
-    /// Structured failures from the most recent layout transaction.
-    pub fn layout_diagnostics(&self) -> &[LabelLayoutDiagnostic] {
-        &self.layout_diagnostics
+        /// Structured failures from the most recent layout transaction.
+        pub fn layout_diagnostics(&self) -> &[LabelLayoutDiagnostic] = &layout_diagnostics;
     }
 
     /// Pick a label at the given screen coordinates.
@@ -617,10 +582,7 @@ impl LabelManager {
             render_polyline: Vec<Vec3>,
         }
 
-        if !self.enabled {
-            self.reset_layout_output();
-            return 0;
-        }
+        exit_if!(!self.enabled => self.reset_layout_output(); return 0);
 
         let atlas = self.atlas.as_ref();
 
@@ -643,14 +605,11 @@ impl LabelManager {
             let render_pos =
                 anchor.to_render_f32(crate::geo::units::SceneCoord::scene(label.world_pos));
             // Skip if we've reached max visible
-            if visible_count >= self.max_visible_labels {
-                continue;
-            }
+            continue_if!(visible_count >= self.max_visible_labels);
 
             // Scale filtering: check zoom range
-            if self.current_zoom < label.style.min_zoom || self.current_zoom > label.style.max_zoom
-            {
-                continue;
+            continue_if! {
+                self.current_zoom < label.style.min_zoom || self.current_zoom > label.style.max_zoom,
             }
 
             // Project world position to screen
@@ -673,11 +632,8 @@ impl LabelManager {
 
                     // Fade based on horizon angle
                     let fade_start = label.style.horizon_fade_angle;
-                    if angle_deg.abs() < fade_start {
-                        (angle_deg.abs() / fade_start).clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    }
+                    select_value!(angle_deg.abs() < fade_start =>
+                        (angle_deg.abs() / fade_start).clamp(0.0, 1.0); otherwise 1.0)
                 } else {
                     staged_horizon_angle = 90.0;
                     1.0
@@ -717,17 +673,16 @@ impl LabelManager {
                 let line_range = 0..label.text.chars().count();
                 let line_ranges = std::slice::from_ref(&line_range);
                 let (width, height) = if let (Some(atlas), Some(shaped)) = (atlas, &shaped) {
-                    match atlas.measure_shaped(shaped, line_ranges) {
-                        Ok(measurement) => measurement,
-                        Err(error) => {
+                    value_or!(
+                        atlas.measure_shaped(shaped, line_ranges), measurement, error => {
                             staged_diagnostics.push(LabelLayoutDiagnostic {
                                 label_id: label.id,
                                 stage: "measure",
                                 reason: error,
                             });
                             continue;
-                        }
-                    }
+                        },
+                    )
                 } else if let Some(atlas) = atlas {
                     atlas.measure_text(&label.text, label.style.size)
                 } else {
@@ -758,24 +713,23 @@ impl LabelManager {
                 }
                 color[3] = staged_computed_alpha;
                 let instances = if let (Some(atlas), Some(shaped)) = (atlas, &shaped) {
-                    match atlas.layout_shaped(
-                        shaped,
-                        line_ranges,
-                        screen_pos,
-                        color,
-                        label.style.halo_color,
-                        label.style.halo_width,
-                    ) {
-                        Ok(instances) => instances,
-                        Err(error) => {
+                    value_or!(
+                        atlas.layout_shaped(
+                            shaped,
+                            line_ranges,
+                            screen_pos,
+                            color,
+                            label.style.halo_color,
+                            label.style.halo_width,
+                        ), instances, error => {
                             staged_diagnostics.push(LabelLayoutDiagnostic {
                                 label_id: label.id,
                                 stage: "layout",
                                 reason: error,
                             });
                             continue;
-                        }
-                    }
+                        },
+                    )
                 } else if let Some(atlas) = atlas {
                     atlas.layout_text(
                         &label.text,
@@ -789,11 +743,9 @@ impl LabelManager {
                     Vec::new()
                 };
 
-                if staged_collision.check_collision(bounds) {
-                    continue;
-                }
-                if !staged_collision.try_insert(label.id.0, bounds) {
-                    continue;
+                continue_if! {
+                    staged_collision.check_collision(bounds),
+                    !staged_collision.try_insert(label.id.0, bounds),
                 }
 
                 staged_labels.insert(
@@ -807,39 +759,32 @@ impl LabelManager {
                     },
                 );
                 visible_count += 1;
-                if label.style.flags.leader
-                    && (label.style.offset[0].abs() > 1.0 || label.style.offset[1].abs() > 1.0)
-                {
+                apply_if!(label.style.flags.leader
+                    && (label.style.offset[0].abs() > 1.0 || label.style.offset[1].abs() > 1.0) =>
                     staged_leader_lines.push(create_leader_line(
                         anchor_screen,
                         screen_pos,
                         label.style.halo_color,
                         1.5,
-                    ));
-                }
+                    )));
                 staged_instances.extend(instances);
             }
         }
 
         // Process line labels
         for line_label in self.line_labels.values() {
-            if visible_count >= self.max_visible_labels {
-                continue;
-            }
+            continue_if!(visible_count >= self.max_visible_labels);
 
             // Scale filtering
-            if self.current_zoom < line_label.style.min_zoom
-                || self.current_zoom > line_label.style.max_zoom
-            {
-                continue;
+            continue_if! {
+                self.current_zoom < line_label.style.min_zoom
+                    || self.current_zoom > line_label.style.max_zoom,
             }
 
-            let render_polyline = line_label
-                .polyline
-                .iter()
-                .copied()
-                .map(|world| anchor.to_render_f32(crate::geo::units::SceneCoord::scene(world)))
-                .collect::<Vec<_>>();
+            let render_polyline = crate::util::map_vec(
+                line_label.polyline.iter().copied(),
+                |world| anchor.to_render_f32(crate::geo::units::SceneCoord::scene(world)),
+            );
             let is_curved = line_label.placement == LineLabelPlacement::Along;
             let geometry_kind = if is_curved { "curved" } else { "line" };
 
@@ -859,67 +804,61 @@ impl LabelManager {
                 });
                 continue;
             };
-            let shaped = match shape::shape(
-                &line_label.text,
-                Arc::clone(fonts),
-                line_label.style.size,
-                None,
-                None,
-                &[],
-            ) {
-                Ok(shaped) => shaped,
-                Err(error) => {
+            let shaped = value_or!(
+                shape::shape(
+                    &line_label.text,
+                    Arc::clone(fonts),
+                    line_label.style.size,
+                    None,
+                    None,
+                    &[],
+                ), shaped, error => {
                     staged_diagnostics.push(LabelLayoutDiagnostic {
                         label_id: line_label.id,
                         stage: "shape",
                         reason: error.to_string(),
                     });
                     continue;
-                }
-            };
+                },
+            );
             let line_range = 0..line_label.text.chars().count();
             let line_ranges = std::slice::from_ref(&line_range);
-            let shaped_stream = match positioned::positioned_glyphs(&shaped, line_ranges) {
-                Ok(glyphs) => glyphs,
-                Err(error) => {
+            let shaped_stream = value_or!(
+                positioned::positioned_glyphs(&shaped, line_ranges), glyphs, error => {
                     staged_diagnostics.push(LabelLayoutDiagnostic {
                         label_id: line_label.id,
                         stage: "position",
                         reason: error.to_string(),
                     });
                     continue;
-                }
-            };
-            let advances = shaped_stream
-                .iter()
-                .map(|glyph| glyph.advance[0])
-                .collect::<Vec<_>>();
+                },
+            );
+            let advances = crate::util::map_vec(shaped_stream.iter(), |glyph| glyph.advance[0]);
 
             // `Along` is the production curved-label representation used by
             // AddCurvedLabel. Its existing layout/projection authority places
             // the shaped stream; `Center` retains the straight-line authority.
             let placements = if is_curved {
-                match curved_placements_from_authority(
-                    &line_label.text,
-                    &render_polyline,
-                    &advances,
-                    line_label.style.size,
-                    self.typography.tracking,
-                    line_label.style.color,
-                    view_proj,
-                    screen_w,
-                    screen_h,
-                ) {
-                    Ok(placements) => placements,
-                    Err(reason) => {
+                value_or!(
+                    curved_placements_from_authority(
+                        &line_label.text,
+                        &render_polyline,
+                        &advances,
+                        line_label.style.size,
+                        self.typography.tracking,
+                        line_label.style.color,
+                        view_proj,
+                        screen_w,
+                        screen_h,
+                    ), placements, reason => {
                         staged_diagnostics.push(LabelLayoutDiagnostic {
                             label_id: line_label.id,
                             stage: "authority",
                             reason,
                         });
                         continue;
-                    }
-                }
+                    },
+                )
             } else {
                 compute_line_label_placement(
                     &render_polyline,
@@ -943,16 +882,15 @@ impl LabelManager {
             }
             let mut color = line_label.style.color;
             color[3] = color[3].clamp(0.0, 1.0);
-            let instances = match atlas.layout_shaped_on_placements(
-                &shaped,
-                line_ranges,
-                &placements,
-                color,
-                line_label.style.halo_color,
-                line_label.style.halo_width,
-            ) {
-                Ok(instances) => instances,
-                Err(error) => {
+            let instances = value_or!(
+                atlas.layout_shaped_on_placements(
+                    &shaped,
+                    line_ranges,
+                    &placements,
+                    color,
+                    line_label.style.halo_color,
+                    line_label.style.halo_width,
+                ), instances, error => {
                     staged_diagnostics.push(LabelLayoutDiagnostic {
                         label_id: line_label.id,
                         stage: if is_curved { "authority" } else { "layout" },
@@ -963,8 +901,8 @@ impl LabelManager {
                         },
                     });
                     continue;
-                }
-            };
+                },
+            );
             if is_curved {
                 match stage_curved_rendered_instances(
                     &mut staged_collision,
@@ -985,14 +923,13 @@ impl LabelManager {
                     }
                 }
             } else {
-                let placement_candidate = match optimal::candidate_from_line_instances(
-                    line_label.id.0,
-                    0,
-                    &instances,
-                    line_label.style.priority,
-                ) {
-                    Some(candidate) => candidate,
-                    None => {
+                let placement_candidate = value_or!(
+                    optimal::candidate_from_line_instances(
+                        line_label.id.0,
+                        0,
+                        &instances,
+                        line_label.style.priority,
+                    ), candidate => {
                         staged_diagnostics.push(LabelLayoutDiagnostic {
                             label_id: line_label.id,
                             stage: "bounds",
@@ -1000,12 +937,11 @@ impl LabelManager {
                                 .to_owned(),
                         });
                         continue;
-                    }
-                };
-                if staged_collision.check_collision(placement_candidate.bounds)
-                    || !staged_collision.try_insert(line_label.id.0, placement_candidate.bounds)
-                {
-                    continue;
+                    },
+                );
+                continue_if! {
+                    staged_collision.check_collision(placement_candidate.bounds)
+                        || !staged_collision.try_insert(line_label.id.0, placement_candidate.bounds),
                 }
                 staged_instances.extend(instances);
             }
@@ -1029,18 +965,16 @@ impl LabelManager {
         }
         for (id, state) in staged_labels {
             if let Some(label) = self.labels.get_mut(&id) {
-                label.depth = state.depth;
-                label.horizon_angle = state.horizon_angle;
-                label.computed_alpha = state.computed_alpha;
-                label.render_pos = state.render_pos;
+                assign_fields!(label; from state =>
+                    depth, horizon_angle, computed_alpha, render_pos,
+                );
                 label.screen_pos = Some(state.screen_pos);
                 label.visible = true;
             }
         }
         for (id, state) in staged_line_labels {
             if let Some(line_label) = self.line_labels.get_mut(&id) {
-                line_label.glyph_positions = state.glyph_positions;
-                line_label.render_polyline = state.render_polyline;
+                assign_fields!(line_label; from state => glyph_positions, render_polyline);
                 line_label.visible = true;
             }
         }

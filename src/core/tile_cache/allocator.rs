@@ -31,21 +31,19 @@ impl AtlasAllocator {
         let mut free_slots = Vec::new();
         let used_slots = vec![false; total_slots as usize];
 
-        for y in 0..slots_y {
-            for x in 0..slots_x {
-                let atlas_x = x * slot_size;
-                let atlas_y = y * slot_size;
-                let atlas_u = atlas_x as f32 / atlas_width as f32;
-                let atlas_v = atlas_y as f32 / atlas_height as f32;
+        for (y, x) in crate::util::grid_indices(0..slots_y, 0..slots_x) {
+            let atlas_x = x * slot_size;
+            let atlas_y = y * slot_size;
+            let atlas_u = atlas_x as f32 / atlas_width as f32;
+            let atlas_v = atlas_y as f32 / atlas_height as f32;
 
-                free_slots.push(AtlasSlot {
-                    atlas_x,
-                    atlas_y,
-                    atlas_u,
-                    atlas_v,
-                    mip_bias: 0.0,
-                });
-            }
+            free_slots.push(AtlasSlot {
+                atlas_x,
+                atlas_y,
+                atlas_u,
+                atlas_v,
+                mip_bias: 0.0,
+            });
         }
 
         Self {

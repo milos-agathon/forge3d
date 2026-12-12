@@ -32,9 +32,26 @@ def enumerate_adapters() -> List[Dict]:
     else:
         adapters = []
     probe = device_probe()
-    if isinstance(probe, dict) and probe.get("status") == "ok":
-        return [probe]
-    return adapters
+    return [probe] if isinstance(probe, dict) and probe.get("status") == "ok" else adapters
+
+
+def _call_native_probe(symbol, probe, *args):
+    if not callable(probe):
+        import_error = native_import_error()
+        reason = (
+            f"forge3d._forge3d failed to import: {import_error!r}"
+            if import_error is not None
+            else f"forge3d._forge3d is not available (extension not built) or lacks {symbol}"
+        )
+        return {"status": "native_missing", "reason": reason, "remediation": _REMEDIATION_NATIVE}
+    try:
+        return probe(*args)
+    except Exception as exc:
+        return {
+            "status": "probe_error",
+            "reason": f"native {symbol} raised: {exc!r}",
+            "remediation": _REMEDIATION_ADAPTER,
+        }
 
 
 def device_probe(backend: Optional[str] = None) -> Dict:
@@ -53,29 +70,8 @@ def device_probe(backend: Optional[str] = None) -> Dict:
     Every non-``"ok"`` status includes ``reason`` and ``remediation`` fields.
     """
     native_probe = get_native_symbol("device_probe")
-    if not callable(native_probe):
-        import_error = native_import_error()
-        reason = (
-            f"forge3d._forge3d failed to import: {import_error!r}"
-            if import_error is not None
-            else "forge3d._forge3d is not available (extension not built) or lacks device_probe"
-        )
-        return {
-            "status": "native_missing",
-            "reason": reason,
-            "remediation": _REMEDIATION_NATIVE,
-        }
-    try:
-        if backend is not None:
-            probe = native_probe(backend)
-        else:
-            probe = native_probe()
-    except Exception as exc:
-        return {
-            "status": "probe_error",
-            "reason": f"native device_probe raised: {exc!r}",
-            "remediation": _REMEDIATION_ADAPTER,
-        }
+    args = () if backend is None else (backend,)
+    probe = _call_native_probe("device_probe", native_probe, *args)
     if isinstance(probe, dict) and probe.get("status") not in (None, "ok"):
         probe.setdefault("reason", "no GPU adapter (hardware or software) was found")
         probe.setdefault("remediation", _REMEDIATION_ADAPTER)
@@ -98,26 +94,7 @@ def determinism_probe() -> Dict:
     """
     native = get_native_module()
     native_probe = getattr(native, "determinism_probe", None) if native is not None else None
-    if not callable(native_probe):
-        import_error = native_import_error()
-        reason = (
-            f"forge3d._forge3d failed to import: {import_error!r}"
-            if import_error is not None
-            else "forge3d._forge3d is not available (extension not built) or lacks determinism_probe"
-        )
-        return {
-            "status": "native_missing",
-            "reason": reason,
-            "remediation": _REMEDIATION_NATIVE,
-        }
-    try:
-        return native_probe()
-    except Exception as exc:
-        return {
-            "status": "probe_error",
-            "reason": f"native determinism_probe raised: {exc!r}",
-            "remediation": _REMEDIATION_ADAPTER,
-        }
+    return _call_native_probe("determinism_probe", native_probe)
 
 
 def has_gpu() -> bool:

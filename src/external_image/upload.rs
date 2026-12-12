@@ -1,7 +1,7 @@
 //! GPU texture creation and upload utilities.
 
+use crate::core::{gpu_types::QueueUpload as _, error::RenderResult};
 use super::types::ImageImportConfig;
-use crate::core::error::RenderResult;
 use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
 
 /// Create a texture suitable for image import.
@@ -11,33 +11,23 @@ pub fn create_texture_for_import(
     height: u32,
     config: &ImageImportConfig,
 ) -> RenderResult<TrackedTexture> {
-    let size = wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
-    };
+    use crate::core::gpu_types::extent_2d;
+    let size = extent_2d(width, height);
 
-    let mip_level_count = if config.generate_mipmaps {
-        size.max_mips(wgpu::TextureDimension::D2)
-    } else {
-        1
-    };
+    let mip_level_count = select_value!(config.generate_mipmaps =>
+        size.max_mips(wgpu::TextureDimension::D2); otherwise 1);
 
     let texture = tracked_create_texture(
         device,
-        &wgpu::TextureDescriptor {
-            label: config
+        &crate::core::gpu_types::descriptor::mip_chain(
+            config
                 .label
                 .as_deref()
                 .or(Some("external_image.import_texture")),
             size,
-            mip_level_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: config.target_format,
-            usage: config.usage,
-            view_formats: &[],
-        },
+            mip_level_count, config.target_format,
+            config.usage,
+        ),
     )?;
 
     Ok(texture)
@@ -58,25 +48,7 @@ pub fn upload_rgba_data_to_texture(
 
     if padded_bytes_per_row == unpadded_bytes_per_row {
         // No padding needed - direct upload
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba_data,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(unpadded_bytes_per_row),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        queue.write_image_2d(&texture, rgba_data, unpadded_bytes_per_row, width, height);
     } else {
         // Need padding - create padded buffer
         let padded_size = (padded_bytes_per_row * height) as usize;
@@ -91,25 +63,7 @@ pub fn upload_rgba_data_to_texture(
             padded_data[dst_start..dst_end].copy_from_slice(&rgba_data[src_start..src_end]);
         }
 
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &padded_data,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_bytes_per_row),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        queue.write_image_2d(&texture, &padded_data, padded_bytes_per_row, width, height);
     }
 
     Ok(())

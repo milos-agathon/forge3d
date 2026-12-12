@@ -6,9 +6,7 @@
 use glam::{Vec2, Vec3};
 
 #[cfg(feature = "extension-module")]
-use pyo3::prelude::*;
-#[cfg(feature = "extension-module")]
-use pyo3::types::PyDict;
+use pyo3::{prelude::*, types::PyDict};
 
 /// Vertex data required for TBN calculation
 #[derive(Debug, Clone)]
@@ -53,20 +51,13 @@ impl TbnData {
         }
 
         // Check orthogonality
-        if self.tangent.dot(self.normal).abs() > 1e-3 {
-            return false;
-        }
+        return_if!(self.tangent.dot(self.normal).abs() > 1e-3 => false);
 
         // Check handedness consistency
         let cross = self.tangent.cross(self.bitangent);
-        let computed_handedness = if cross.dot(self.normal) >= 0.0 {
-            1.0
-        } else {
-            -1.0
-        };
-        if (computed_handedness - self.handedness).abs() > 1e-3 {
-            return false;
-        }
+        let computed_handedness = select_value!(cross.dot(self.normal) >= 0.0 =>
+            1.0; otherwise -1.0);
+        return_if!((computed_handedness - self.handedness).abs() > 1e-3 => false);
 
         true
     }
@@ -80,16 +71,8 @@ struct Triangle {
 
 impl Triangle {
     fn new(vertices: &[TbnVertex], indices: [u32; 3]) -> Self {
-        let positions = [
-            vertices[indices[0] as usize].position,
-            vertices[indices[1] as usize].position,
-            vertices[indices[2] as usize].position,
-        ];
-        let uvs = [
-            vertices[indices[0] as usize].uv,
-            vertices[indices[1] as usize].uv,
-            vertices[indices[2] as usize].uv,
-        ];
+        let positions = [0, 1, 2].map(|i| vertices[indices[i] as usize].position);
+        let uvs = [0, 1, 2].map(|i| vertices[indices[i] as usize].uv);
 
         Self { positions, uvs }
     }
@@ -182,11 +165,7 @@ pub fn generate_tbn(vertices: &[TbnVertex], indices: &[u32]) -> Vec<TbnData> {
         // Ensure we have a valid tangent
         let final_tangent = if orthogonal_tangent.length_squared() < 1e-6 {
             // Tangent parallel to normal, construct perpendicular
-            let up = if normal.y.abs() > 0.9 {
-                Vec3::X
-            } else {
-                Vec3::Y
-            };
+            let up = select_value!(normal.y.abs() > 0.9 => Vec3::X; otherwise Vec3::Y);
             up.cross(normal).normalize()
         } else {
             orthogonal_tangent
@@ -207,17 +186,15 @@ pub fn generate_plane_tbn(width: u32, height: u32) -> (Vec<TbnVertex>, Vec<u32>,
     let mut indices = Vec::new();
 
     // Generate grid vertices
-    for y in 0..height {
-        for x in 0..width {
-            let u = x as f32 / (width - 1) as f32;
-            let v = y as f32 / (height - 1) as f32;
+    for (y, x) in crate::util::grid_indices(0..height, 0..width) {
+        let u = x as f32 / (width - 1) as f32;
+        let v = y as f32 / (height - 1) as f32;
 
-            vertices.push(TbnVertex {
-                position: Vec3::new(u * 2.0 - 1.0, 0.0, v * 2.0 - 1.0),
-                normal: Vec3::Y,
-                uv: Vec2::new(u, v),
-            });
-        }
+        vertices.push(TbnVertex {
+            position: Vec3::new(u * 2.0 - 1.0, 0.0, v * 2.0 - 1.0),
+            normal: Vec3::Y,
+            uv: Vec2::new(u, v),
+        });
     }
 
     // Generate indices for triangles
@@ -239,144 +216,32 @@ pub fn generate_plane_tbn(width: u32, height: u32) -> (Vec<TbnVertex>, Vec<u32>,
 
 /// Generate TBN for a unit cube (useful for testing)
 pub fn generate_cube_tbn() -> (Vec<TbnVertex>, Vec<u32>, Vec<TbnData>) {
-    let vertices = vec![
-        // Front face
-        TbnVertex {
-            position: Vec3::new(-1.0, -1.0, 1.0),
-            normal: Vec3::Z,
-            uv: Vec2::new(0.0, 0.0),
-        },
-        TbnVertex {
-            position: Vec3::new(1.0, -1.0, 1.0),
-            normal: Vec3::Z,
-            uv: Vec2::new(1.0, 0.0),
-        },
-        TbnVertex {
-            position: Vec3::new(1.0, 1.0, 1.0),
-            normal: Vec3::Z,
-            uv: Vec2::new(1.0, 1.0),
-        },
-        TbnVertex {
-            position: Vec3::new(-1.0, 1.0, 1.0),
-            normal: Vec3::Z,
-            uv: Vec2::new(0.0, 1.0),
-        },
-        // Back face
-        TbnVertex {
-            position: Vec3::new(1.0, -1.0, -1.0),
-            normal: Vec3::NEG_Z,
-            uv: Vec2::new(0.0, 0.0),
-        },
-        TbnVertex {
-            position: Vec3::new(-1.0, -1.0, -1.0),
-            normal: Vec3::NEG_Z,
-            uv: Vec2::new(1.0, 0.0),
-        },
-        TbnVertex {
-            position: Vec3::new(-1.0, 1.0, -1.0),
-            normal: Vec3::NEG_Z,
-            uv: Vec2::new(1.0, 1.0),
-        },
-        TbnVertex {
-            position: Vec3::new(1.0, 1.0, -1.0),
-            normal: Vec3::NEG_Z,
-            uv: Vec2::new(0.0, 1.0),
-        },
-        // Left face
-        TbnVertex {
-            position: Vec3::new(-1.0, -1.0, -1.0),
-            normal: Vec3::NEG_X,
-            uv: Vec2::new(0.0, 0.0),
-        },
-        TbnVertex {
-            position: Vec3::new(-1.0, -1.0, 1.0),
-            normal: Vec3::NEG_X,
-            uv: Vec2::new(1.0, 0.0),
-        },
-        TbnVertex {
-            position: Vec3::new(-1.0, 1.0, 1.0),
-            normal: Vec3::NEG_X,
-            uv: Vec2::new(1.0, 1.0),
-        },
-        TbnVertex {
-            position: Vec3::new(-1.0, 1.0, -1.0),
-            normal: Vec3::NEG_X,
-            uv: Vec2::new(0.0, 1.0),
-        },
-        // Right face
-        TbnVertex {
-            position: Vec3::new(1.0, -1.0, 1.0),
-            normal: Vec3::X,
-            uv: Vec2::new(0.0, 0.0),
-        },
-        TbnVertex {
-            position: Vec3::new(1.0, -1.0, -1.0),
-            normal: Vec3::X,
-            uv: Vec2::new(1.0, 0.0),
-        },
-        TbnVertex {
-            position: Vec3::new(1.0, 1.0, -1.0),
-            normal: Vec3::X,
-            uv: Vec2::new(1.0, 1.0),
-        },
-        TbnVertex {
-            position: Vec3::new(1.0, 1.0, 1.0),
-            normal: Vec3::X,
-            uv: Vec2::new(0.0, 1.0),
-        },
-        // Bottom face
-        TbnVertex {
-            position: Vec3::new(-1.0, -1.0, -1.0),
-            normal: Vec3::NEG_Y,
-            uv: Vec2::new(0.0, 0.0),
-        },
-        TbnVertex {
-            position: Vec3::new(1.0, -1.0, -1.0),
-            normal: Vec3::NEG_Y,
-            uv: Vec2::new(1.0, 0.0),
-        },
-        TbnVertex {
-            position: Vec3::new(1.0, -1.0, 1.0),
-            normal: Vec3::NEG_Y,
-            uv: Vec2::new(1.0, 1.0),
-        },
-        TbnVertex {
-            position: Vec3::new(-1.0, -1.0, 1.0),
-            normal: Vec3::NEG_Y,
-            uv: Vec2::new(0.0, 1.0),
-        },
-        // Top face
-        TbnVertex {
-            position: Vec3::new(-1.0, 1.0, 1.0),
-            normal: Vec3::Y,
-            uv: Vec2::new(0.0, 0.0),
-        },
-        TbnVertex {
-            position: Vec3::new(1.0, 1.0, 1.0),
-            normal: Vec3::Y,
-            uv: Vec2::new(1.0, 0.0),
-        },
-        TbnVertex {
-            position: Vec3::new(1.0, 1.0, -1.0),
-            normal: Vec3::Y,
-            uv: Vec2::new(1.0, 1.0),
-        },
-        TbnVertex {
-            position: Vec3::new(-1.0, 1.0, -1.0),
-            normal: Vec3::Y,
-            uv: Vec2::new(0.0, 1.0),
-        },
+    let mut vertices = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    // Each face's normal and UV axes preserve its vertex order and winding.
+    let faces = [
+        (Vec3::Z, Vec3::X, Vec3::Y),
+        (Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y),
+        (Vec3::NEG_X, Vec3::Z, Vec3::Y),
+        (Vec3::X, Vec3::NEG_Z, Vec3::Y),
+        (Vec3::NEG_Y, Vec3::X, Vec3::Z),
+        (Vec3::Y, Vec3::X, Vec3::NEG_Z),
     ];
-
-    let indices = vec![
-        // Front
-        0, 1, 2, 2, 3, 0, // Back
-        4, 5, 6, 6, 7, 4, // Left
-        8, 9, 10, 10, 11, 8, // Right
-        12, 13, 14, 14, 15, 12, // Bottom
-        16, 17, 18, 18, 19, 16, // Top
-        20, 21, 22, 22, 23, 20,
-    ];
+    for (normal, right, up) in faces {
+        let base = vertices.len() as u32;
+        let corners = [
+            (normal - right - up, Vec2::ZERO),
+            (normal + right - up, Vec2::X),
+            (normal + right + up, Vec2::ONE),
+            (normal - right + up, Vec2::Y),
+        ];
+        push_each!(vertices, for (position, uv) in corners => TbnVertex {
+            position,
+            normal,
+            uv,
+        });
+        indices.extend([base, base + 1, base + 2, base + 2, base + 3, base]);
+    }
 
     let tbn_data = generate_tbn(&vertices, &indices);
     (vertices, indices, tbn_data)
@@ -399,26 +264,20 @@ fn tbn_result_to_py_dict(
     let dict = PyDict::new_bound(py);
 
     // vertices: list of dicts with position, normal, uv
-    let py_verts: Vec<PyObject> = vertices
-        .iter()
-        .map(|v| {
+    let py_verts: Vec<PyObject> =
+        crate::util::map_collect::<_, _, PyResult<Vec<_>>>(vertices.iter(), |v| {
             let d = PyDict::new_bound(py);
-            d.set_item(
-                "position",
-                vec![
-                    v.position.x as f64,
-                    v.position.y as f64,
-                    v.position.z as f64,
-                ],
-            )?;
-            d.set_item(
-                "normal",
-                vec![v.normal.x as f64, v.normal.y as f64, v.normal.z as f64],
-            )?;
+            set_dict_fields!(d; items
+                "position" => vec![
+                        v.position.x as f64,
+                        v.position.y as f64,
+                        v.position.z as f64,
+                    ],
+                "normal" => vec![v.normal.x as f64, v.normal.y as f64, v.normal.z as f64],
+            );
             d.set_item("uv", vec![v.uv.x as f64, v.uv.y as f64])?;
             Ok(d.into())
-        })
-        .collect::<PyResult<Vec<_>>>()?;
+        })?;
     dict.set_item("vertices", py_verts)?;
 
     // indices: list of ints
@@ -426,30 +285,21 @@ fn tbn_result_to_py_dict(
     dict.set_item("indices", py_indices)?;
 
     // tbn_data: list of dicts with tangent, bitangent, normal, handedness
-    let py_tbn: Vec<PyObject> = tbn_data
-        .iter()
-        .map(|t| {
+    let py_tbn: Vec<PyObject> =
+        crate::util::map_collect::<_, _, PyResult<Vec<_>>>(tbn_data.iter(), |t| {
             let d = PyDict::new_bound(py);
-            d.set_item(
-                "tangent",
-                vec![t.tangent.x as f64, t.tangent.y as f64, t.tangent.z as f64],
-            )?;
-            d.set_item(
-                "bitangent",
-                vec![
-                    t.bitangent.x as f64,
-                    t.bitangent.y as f64,
-                    t.bitangent.z as f64,
-                ],
-            )?;
-            d.set_item(
-                "normal",
-                vec![t.normal.x as f64, t.normal.y as f64, t.normal.z as f64],
-            )?;
+            set_dict_fields!(d; items
+                "tangent" => vec![t.tangent.x as f64, t.tangent.y as f64, t.tangent.z as f64],
+                "bitangent" => vec![
+                        t.bitangent.x as f64,
+                        t.bitangent.y as f64,
+                        t.bitangent.z as f64,
+                    ],
+                "normal" => vec![t.normal.x as f64, t.normal.y as f64, t.normal.z as f64],
+            );
             d.set_item("handedness", t.handedness as f64)?;
             Ok(d.into())
-        })
-        .collect::<PyResult<Vec<_>>>()?;
+        })?;
     dict.set_item("tbn_data", py_tbn)?;
 
     Ok(dict.into())
@@ -468,11 +318,8 @@ pub fn mesh_generate_cube_tbn(py: Python<'_>) -> PyResult<PyObject> {
 #[pyfunction]
 #[pyo3(signature = (width, height))]
 pub fn mesh_generate_plane_tbn(py: Python<'_>, width: u32, height: u32) -> PyResult<PyObject> {
-    if width < 2 || height < 2 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "width and height must be >= 2",
-        ));
-    }
+    reject_if!(width < 2 || height < 2 =>
+        pyo3::exceptions::PyValueError::new_err("width and height must be >= 2"));
     let (verts, indices, tbn) = generate_plane_tbn(width, height);
     tbn_result_to_py_dict(py, &verts, &indices, &tbn)
 }

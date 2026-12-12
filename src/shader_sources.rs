@@ -1,6 +1,6 @@
 //! Renderer-owned WGSL assembly shared with the static verifier.
 
-use crate::core::error::RenderError;
+use crate::core::error::{RenderError, RenderResult};
 
 pub(crate) const RGBA_COMPOSITE: &str = concat!(
     include_str!("shaders/includes/rgba_source_over.wgsl"),
@@ -17,10 +17,9 @@ pub(crate) const CONCORDIA_LABEL_FADE_LINEAR: &str = concat!(
 );
 
 fn strip_includes(source: &str) -> String {
-    source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("#include"))
-        .collect::<Vec<_>>()
+    crate::util::filter_collect::<_, Vec<_>>(source.lines(), |line| {
+        !line.trim_start().starts_with("#include")
+    })
         .join("\n")
 }
 
@@ -46,40 +45,65 @@ pub(crate) const MODULE_REWRITES: &[(&str, &str, &str, &str)] =
     &[("pbr", "src/shaders/shadows.wgsl", "@group(2)", "@group(3)")];
 
 pub(crate) fn assemble_parts(parts: &[SourcePart]) -> String {
-    parts
-        .iter()
-        .map(|part| {
-            if part.strip {
-                strip_includes(part.text)
-            } else {
-                part.text.to_string()
-            }
-        })
+    assemble_parts_after(None, parts)
+}
+
+fn assemble_parts_after(prefix: Option<String>, parts: &[SourcePart]) -> String {
+    prefix
+        .into_iter()
+        .chain(parts.iter().map(|part| {
+            select_value!(part.strip => strip_includes(part.text); otherwise part.text.to_string())
+        }))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-const PART_DET: SourcePart = SourcePart {
-    path: "src/shaders/includes/determinism.wgsl",
-    text: include_str!("shaders/includes/determinism.wgsl"),
-    strip: false,
-};
-#[cfg(test)]
-const PART_TONEMAP_COMMON: SourcePart = SourcePart {
-    path: "src/shaders/includes/tonemap_common.wgsl",
-    text: include_str!("shaders/includes/tonemap_common.wgsl"),
-    strip: false,
-};
-
-fn det_and(path: &'static str, text: &'static str) -> [SourcePart; 2] {
-    [
-        PART_DET,
+// Keep the literal include visible to the shader discovery in build.rs and
+// derive the verifier path from the same file name.
+macro_rules! shader_part {
+    (include_str!($path:literal)) => {
+        shader_part!(include_str!($path), strip = false)
+    };
+    (include_str!($path:literal), strip = $strip:literal) => {
         SourcePart {
-            path,
-            text,
-            strip: false,
-        },
-    ]
+            path: concat!("src/", $path),
+            text: include_str!($path),
+            strip: $strip,
+        }
+    };
+}
+
+const PART_DET: SourcePart = shader_part!(include_str!("shaders/includes/determinism.wgsl"));
+const PART_TONEMAP_COMMON: SourcePart =
+    shader_part!(include_str!("shaders/includes/tonemap_common.wgsl"));
+
+const PART_SHADOW_MOMENTS: SourcePart =
+    shader_part!(include_str!("shaders/includes/shadow_moments.wgsl"));
+const PART_LIGHTS: SourcePart = shader_part!(include_str!("shaders/lights.wgsl"));
+const PART_BRDF_COMMON: SourcePart = shader_part!(include_str!("shaders/brdf/common.wgsl"));
+const PART_BRDF_LAMBERT: SourcePart = shader_part!(include_str!("shaders/brdf/lambert.wgsl"));
+const PART_BRDF_PHONG: SourcePart = shader_part!(include_str!("shaders/brdf/phong.wgsl"));
+const PART_BRDF_OREN_NAYAR: SourcePart = shader_part!(include_str!("shaders/brdf/oren_nayar.wgsl"));
+const PART_BRDF_COOK_TORRANCE: SourcePart =
+    shader_part!(include_str!("shaders/brdf/cook_torrance.wgsl"));
+const PART_BRDF_DISNEY_PRINCIPLED: SourcePart =
+    shader_part!(include_str!("shaders/brdf/disney_principled.wgsl"));
+const PART_BRDF_ASHIKHMIN_SHIRLEY: SourcePart =
+    shader_part!(include_str!("shaders/brdf/ashikhmin_shirley.wgsl"));
+const PART_BRDF_WARD: SourcePart = shader_part!(include_str!("shaders/brdf/ward.wgsl"));
+const PART_BRDF_TOON: SourcePart = shader_part!(include_str!("shaders/brdf/toon.wgsl"));
+const PART_BRDF_MINNAERT: SourcePart = shader_part!(include_str!("shaders/brdf/minnaert.wgsl"));
+const PART_BRDF_DISPATCH: SourcePart =
+    shader_part!(include_str!("shaders/brdf/dispatch.wgsl"), strip = true);
+const PART_LIGHTING: SourcePart = shader_part!(include_str!("shaders/lighting.wgsl"), strip = true);
+const PART_LIGHTING_IBL: SourcePart = shader_part!(include_str!("shaders/lighting_ibl.wgsl"));
+const PART_MASKED_HEIGHT: SourcePart =
+    shader_part!(include_str!("shaders/includes/masked_height.wgsl"));
+#[cfg(test)]
+const PART_SHADOWS: SourcePart = shader_part!(include_str!("shaders/shadows.wgsl"));
+
+fn det_and(part: SourcePart) -> [SourcePart; 2] {
+    [PART_DET, part]
 }
 
 pub(crate) fn hybrid_kernel() -> String {
@@ -96,13 +120,10 @@ pub(crate) fn hybrid_kernel() -> String {
 
 /// Specialize only the terrain reference entry. All other entries, including
 /// ordinary terrain, the inverse shader and splat fusion, keep their original source.
-pub(crate) fn hybrid_categorical_terrain(mut source: String, unlit: bool) -> Result<String, RenderError> {
+pub(crate) fn hybrid_categorical_terrain(mut source: String, unlit: bool) -> RenderResult<String> {
     fn replace(source: &mut String, anchor: &str, replacement: &str) -> Result<(), RenderError> {
-        if source.matches(anchor).count() != 1 {
-            return Err(RenderError::Render(
-                "categorical terrain shader anchor changed".into(),
-            ));
-        }
+        reject_if!(source.matches(anchor).count() != 1 =>
+            RenderError::render("categorical terrain shader anchor changed"));
         *source = source.replacen(anchor, replacement, 1);
         Ok(())
     }
@@ -158,16 +179,13 @@ pub(crate) fn hybrid_categorical_terrain(mut source: String, unlit: bool) -> Res
         let coord = vec2<i32>(gid.xy);
         textureStore(terrain_class_output, coord, vec4<u32>(class_sample.id, 0u, 0u, 0u));"#,
     )?;
-    source.push_str(if unlit {
-        "\nconst TERRAIN_CLASS_UNLIT: bool = true;\n"
-    } else {
-        "\nconst TERRAIN_CLASS_UNLIT: bool = false;\n"
+    source.push_str(select_value! {
+        unlit => "\nconst TERRAIN_CLASS_UNLIT: bool = true;\n";
+        otherwise "\nconst TERRAIN_CLASS_UNLIT: bool = false;\n",
     });
     source.push_str(include_str!("shaders/includes/determinism.wgsl"));
     source.push('\n');
-    source.push_str(include_str!(
-        "shaders/hybrid_terrain_categorical.wgsl"
-    ));
+    source.push_str(include_str!("shaders/hybrid_terrain_categorical.wgsl"));
     Ok(source)
 }
 
@@ -486,225 +504,138 @@ pub(crate) fn fused_kernel() -> Result<String, crate::core::error::RenderError> 
     .join("\n"))
 }
 
-/// AETHER sky module: the established camera/sky ABI plus the spectral LUT
-/// evaluator in its dedicated bind group. The legacy sky module remains a
-/// separate source and cannot accidentally claim AETHER shader provenance.
-pub(crate) fn aether_sky_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/sky.wgsl",
-            text: include_str!("shaders/sky.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/atmosphere/evaluation_core.wgsl",
-            text: include_str!("shaders/atmosphere/evaluation_core.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/atmosphere/scattering.wgsl",
-            text: include_str!("shaders/atmosphere/scattering.wgsl"),
-            strip: false,
-        },
-    ]
+macro_rules! deterministic_sources {
+    ($($(#[$attr:meta])* $assemble:ident, $parts:ident => [$($part:expr),+ $(,)?];)+) => {
+        $(
+            $(#[$attr])*
+            pub(crate) fn $parts() -> &'static [SourcePart] {
+                &[PART_DET, $($part),+]
+            }
+
+            pub(crate) fn $assemble() -> String {
+                assemble_parts($parts())
+            }
+        )+
+    };
 }
 
-pub(crate) fn aether_sky() -> String {
-    assemble_parts(aether_sky_parts())
+deterministic_sources! {
+    /// AETHER sky module: the established camera/sky ABI plus the spectral LUT
+    /// evaluator in its dedicated bind group. The legacy sky module remains a
+    /// separate source and cannot accidentally claim AETHER shader provenance.
+    aether_sky, aether_sky_parts => [
+        shader_part!(include_str!("shaders/sky.wgsl")),
+        shader_part!(include_str!("shaders/atmosphere/evaluation_core.wgsl")),
+        shader_part!(include_str!("shaders/atmosphere/scattering.wgsl")),
+    ];
+
+    /// Display-only AETHER resolve. Atmosphere evaluation itself stays linear HDR
+    /// and reaches the existing tonemap operator unchanged through this assembly.
+    aether_blit, aether_blit_parts => [
+        PART_TONEMAP_COMMON,
+        shader_part!(include_str!("shaders/terrain_aether_blit.wgsl")),
+    ];
+
+    /// Standalone PROMETHEUS aerial post. Keeping this source out of
+    /// `hybrid_kernel()` is the contract that the established traversal and
+    /// accumulation bind-group layouts remain byte-for-byte untouched.
+    prometheus_aerial, prometheus_aerial_parts => [
+        PART_TONEMAP_COMMON,
+        shader_part!(include_str!("shaders/atmosphere/evaluation_core.wgsl")),
+        shader_part!(include_str!("shaders/atmosphere/prometheus_aerial.wgsl")),
+    ];
+
+    terrain_shadow_depth, terrain_shadow_depth_parts => [
+        PART_MASKED_HEIGHT,
+        shader_part!(include_str!("shaders/terrain_shadow_depth.wgsl")),
+    ];
+
+    /// IBL precompute: equirect -> cubemap conversion.
+    ibl_equirect, ibl_equirect_parts => [
+        shader_part!(include_str!("shaders/ibl_equirect.wgsl")),
+    ];
+
+    /// IBL precompute: specular prefilter.
+    ibl_prefilter, ibl_prefilter_parts => [
+        shader_part!(include_str!("shaders/ibl_prefilter.wgsl")),
+    ];
+
+    /// IBL precompute: BRDF integration LUT.
+    ibl_brdf, ibl_brdf_parts => [
+        shader_part!(include_str!("shaders/ibl_brdf.wgsl")),
+    ];
+
+    /// Viewshed analysis compute.
+    viewshed, viewshed_parts => [
+        shader_part!(include_str!("shaders/terrain_viewshed.wgsl")),
+    ];
+
+    /// LIMES vector coverage binning compute.
+    vector_coverage_bin, vector_coverage_bin_parts => [
+        shader_part!(include_str!("shaders/vector_coverage_bin.wgsl")),
+    ];
+
+    /// LIMES vector coverage rasterize.
+    vector_coverage_raster, vector_coverage_raster_parts => [
+        shader_part!(include_str!("shaders/vector_coverage_raster.wgsl")),
+    ];
+
+    /// LIMES vector coverage resolve.
+    vector_coverage_resolve, vector_coverage_resolve_parts => [
+        shader_part!(include_str!("shaders/vector_coverage_resolve.wgsl")),
+    ];
 }
 
 /// Legacy sky module: `sky.wgsl` over the determinism prelude. The file calls
 /// `det_*` helpers, so a raw `include_str!` module fails naga resolution; this
 /// is the production assembly for `terrain.sky.*` and `viewer.sky.*`.
 pub(crate) fn sky_parts() -> Vec<SourcePart> {
-    det_and("src/shaders/sky.wgsl", include_str!("shaders/sky.wgsl")).to_vec()
+    det_and(shader_part!(include_str!("shaders/sky.wgsl"))).to_vec()
 }
 
 pub(crate) fn sky_module() -> String {
     assemble_parts(&sky_parts())
 }
 
-/// Display-only AETHER resolve. Atmosphere evaluation itself stays linear HDR
-/// and reaches the existing tonemap operator unchanged through this assembly.
-pub(crate) fn aether_blit_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/includes/tonemap_common.wgsl",
-            text: include_str!("shaders/includes/tonemap_common.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/terrain_aether_blit.wgsl",
-            text: include_str!("shaders/terrain_aether_blit.wgsl"),
-            strip: false,
-        },
-    ]
-}
-
-pub(crate) fn aether_blit() -> String {
-    assemble_parts(aether_blit_parts())
-}
-
-/// Standalone PROMETHEUS aerial post. Keeping this source out of
-/// `hybrid_kernel()` is the contract that the established traversal and
-/// accumulation bind-group layouts remain byte-for-byte untouched.
-pub(crate) fn prometheus_aerial_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/includes/tonemap_common.wgsl",
-            text: include_str!("shaders/includes/tonemap_common.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/atmosphere/evaluation_core.wgsl",
-            text: include_str!("shaders/atmosphere/evaluation_core.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/atmosphere/prometheus_aerial.wgsl",
-            text: include_str!("shaders/atmosphere/prometheus_aerial.wgsl"),
-            strip: false,
-        },
-    ]
-}
-
-pub(crate) fn prometheus_aerial() -> String {
-    assemble_parts(prometheus_aerial_parts())
+macro_rules! with_lighting_parts {
+    ([$($prefix:expr),* $(,)?], [$($suffix:expr),* $(,)?]) => {
+        [
+            $($prefix,)*
+            PART_LIGHTS,
+            PART_BRDF_COMMON,
+            PART_BRDF_LAMBERT,
+            PART_BRDF_PHONG,
+            PART_BRDF_OREN_NAYAR,
+            PART_BRDF_COOK_TORRANCE,
+            PART_BRDF_DISNEY_PRINCIPLED,
+            PART_BRDF_ASHIKHMIN_SHIRLEY,
+            PART_BRDF_WARD,
+            PART_BRDF_TOON,
+            PART_BRDF_MINNAERT,
+            PART_BRDF_DISPATCH,
+            PART_LIGHTING,
+            PART_LIGHTING_IBL,
+            $($suffix,)*
+        ]
+    };
 }
 
 pub(crate) fn terrain_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/rgba_source_over.wgsl",
-            text: include_str!("shaders/includes/rgba_source_over.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/atmosphere/evaluation_core.wgsl",
-            text: include_str!("shaders/atmosphere/evaluation_core.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/includes/shadow_moments.wgsl",
-            text: include_str!("shaders/includes/shadow_moments.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/lights.wgsl",
-            text: include_str!("shaders/lights.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/common.wgsl",
-            text: include_str!("shaders/brdf/common.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/lambert.wgsl",
-            text: include_str!("shaders/brdf/lambert.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/phong.wgsl",
-            text: include_str!("shaders/brdf/phong.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/oren_nayar.wgsl",
-            text: include_str!("shaders/brdf/oren_nayar.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/cook_torrance.wgsl",
-            text: include_str!("shaders/brdf/cook_torrance.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/disney_principled.wgsl",
-            text: include_str!("shaders/brdf/disney_principled.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/ashikhmin_shirley.wgsl",
-            text: include_str!("shaders/brdf/ashikhmin_shirley.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/ward.wgsl",
-            text: include_str!("shaders/brdf/ward.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/toon.wgsl",
-            text: include_str!("shaders/brdf/toon.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/minnaert.wgsl",
-            text: include_str!("shaders/brdf/minnaert.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/dispatch.wgsl",
-            text: include_str!("shaders/brdf/dispatch.wgsl"),
-            strip: true,
-        },
-        SourcePart {
-            path: "src/shaders/lighting.wgsl",
-            text: include_str!("shaders/lighting.wgsl"),
-            strip: true,
-        },
-        SourcePart {
-            path: "src/shaders/lighting_ibl.wgsl",
-            text: include_str!("shaders/lighting_ibl.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/terrain_noise.wgsl",
-            text: include_str!("shaders/terrain_noise.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/terrain_probes.wgsl",
-            text: include_str!("shaders/terrain_probes.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/includes/tonemap_common.wgsl",
-            text: include_str!("shaders/includes/tonemap_common.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/includes/masked_height.wgsl",
-            text: include_str!("shaders/includes/masked_height.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/terrain_pbr_pom.wgsl",
-            text: include_str!("shaders/terrain_pbr_pom.wgsl"),
-            strip: true,
-        },
-    ]
+    &with_lighting_parts!(
+        [
+            shader_part!(include_str!("shaders/includes/rgba_source_over.wgsl")),
+            PART_DET,
+            shader_part!(include_str!("shaders/atmosphere/evaluation_core.wgsl")),
+            PART_SHADOW_MOMENTS,
+        ],
+        [
+            shader_part!(include_str!("shaders/terrain_noise.wgsl")),
+            shader_part!(include_str!("shaders/terrain_probes.wgsl")),
+            PART_TONEMAP_COMMON,
+            PART_MASKED_HEIGHT,
+            shader_part!(include_str!("shaders/terrain_pbr_pom.wgsl"), strip = true),
+        ]
+    )
 }
 
 /// DIFFERENTIA inverse module: the forward hybrid kernel plus the three
@@ -790,109 +721,13 @@ pub(crate) fn orbis_globe_background() -> &'static str {
     include_str!("shaders/orbis_globe_background.wgsl")
 }
 
-pub(crate) fn terrain_shadow_depth_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/includes/masked_height.wgsl",
-            text: include_str!("shaders/includes/masked_height.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/terrain_shadow_depth.wgsl",
-            text: include_str!("shaders/terrain_shadow_depth.wgsl"),
-            strip: false,
-        },
-    ]
-}
-
-pub(crate) fn terrain_shadow_depth() -> String {
-    assemble_parts(terrain_shadow_depth_parts())
-}
-
-/// IBL precompute: equirect -> cubemap conversion.
-pub(crate) fn ibl_equirect_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/ibl_equirect.wgsl",
-            text: include_str!("shaders/ibl_equirect.wgsl"),
-            strip: false,
-        },
-    ]
-}
-
-pub(crate) fn ibl_equirect() -> String {
-    assemble_parts(ibl_equirect_parts())
-}
-
-/// IBL precompute: specular prefilter.
-pub(crate) fn ibl_prefilter_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/ibl_prefilter.wgsl",
-            text: include_str!("shaders/ibl_prefilter.wgsl"),
-            strip: false,
-        },
-    ]
-}
-
-pub(crate) fn ibl_prefilter() -> String {
-    assemble_parts(ibl_prefilter_parts())
-}
-
-/// IBL precompute: BRDF integration LUT.
-pub(crate) fn ibl_brdf_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/ibl_brdf.wgsl",
-            text: include_str!("shaders/ibl_brdf.wgsl"),
-            strip: false,
-        },
-    ]
-}
-
-pub(crate) fn ibl_brdf() -> String {
-    assemble_parts(ibl_brdf_parts())
-}
-
 /// HDR offscreen resolve tonemap (postprocess_tonemap entry).
 #[cfg(any(test, feature = "enable-hdr-offscreen"))]
 pub(crate) fn hdr_tonemap_parts() -> &'static [SourcePart] {
     &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/includes/tonemap_common.wgsl",
-            text: include_str!("shaders/includes/tonemap_common.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/postprocess_tonemap.wgsl",
-            text: include_str!("shaders/postprocess_tonemap.wgsl"),
-            strip: false,
-        },
+        PART_DET,
+        shader_part!(include_str!("shaders/includes/tonemap_common.wgsl")),
+        shader_part!(include_str!("shaders/postprocess_tonemap.wgsl")),
     ]
 }
 
@@ -904,107 +739,15 @@ pub(crate) fn hdr_tonemap() -> String {
 /// Offline terrain renderer tonemap resolve.
 pub(crate) fn offline_tonemap_parts() -> &'static [SourcePart] {
     &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/includes/tonemap_common.wgsl",
-            text: include_str!("shaders/includes/tonemap_common.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/tonemap_terrain_offline.wgsl",
-            text: include_str!("shaders/tonemap_terrain_offline.wgsl"),
-            strip: false,
-        },
+        PART_DET,
+        shader_part!(include_str!("shaders/includes/tonemap_common.wgsl")),
+        shader_part!(include_str!("shaders/tonemap_terrain_offline.wgsl")),
     ]
 }
 
 #[cfg(feature = "extension-module")]
 pub(crate) fn offline_tonemap() -> String {
     assemble_parts(offline_tonemap_parts())
-}
-
-/// Viewshed analysis compute.
-pub(crate) fn viewshed_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/terrain_viewshed.wgsl",
-            text: include_str!("shaders/terrain_viewshed.wgsl"),
-            strip: false,
-        },
-    ]
-}
-
-pub(crate) fn viewshed() -> String {
-    assemble_parts(viewshed_parts())
-}
-
-/// LIMES vector coverage binning compute.
-pub(crate) fn vector_coverage_bin_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/vector_coverage_bin.wgsl",
-            text: include_str!("shaders/vector_coverage_bin.wgsl"),
-            strip: false,
-        },
-    ]
-}
-
-pub(crate) fn vector_coverage_bin() -> String {
-    assemble_parts(vector_coverage_bin_parts())
-}
-
-/// LIMES vector coverage rasterize.
-pub(crate) fn vector_coverage_raster_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/vector_coverage_raster.wgsl",
-            text: include_str!("shaders/vector_coverage_raster.wgsl"),
-            strip: false,
-        },
-    ]
-}
-
-pub(crate) fn vector_coverage_raster() -> String {
-    assemble_parts(vector_coverage_raster_parts())
-}
-
-/// LIMES vector coverage resolve.
-pub(crate) fn vector_coverage_resolve_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/vector_coverage_resolve.wgsl",
-            text: include_str!("shaders/vector_coverage_resolve.wgsl"),
-            strip: false,
-        },
-    ]
-}
-
-pub(crate) fn vector_coverage_resolve() -> String {
-    assemble_parts(vector_coverage_resolve_parts())
 }
 
 /// Every deterministic-path WGSL assembly is linted through
@@ -1019,26 +762,16 @@ pub(crate) fn vector_coverage_resolve() -> String {
 #[cfg(any(test, all(feature = "enable-pbr", feature = "enable-tbn")))]
 pub(crate) fn pbr() -> String {
     let shadows = crate::shadows::CsmRenderer::shader_source().replace("@group(2)", "@group(3)");
-    [
-        shadows,
-        include_str!("shaders/lights.wgsl").to_string(),
-        include_str!("shaders/brdf/common.wgsl").to_string(),
-        include_str!("shaders/brdf/lambert.wgsl").to_string(),
-        include_str!("shaders/brdf/phong.wgsl").to_string(),
-        include_str!("shaders/brdf/oren_nayar.wgsl").to_string(),
-        include_str!("shaders/brdf/cook_torrance.wgsl").to_string(),
-        include_str!("shaders/brdf/disney_principled.wgsl").to_string(),
-        include_str!("shaders/brdf/ashikhmin_shirley.wgsl").to_string(),
-        include_str!("shaders/brdf/ward.wgsl").to_string(),
-        include_str!("shaders/brdf/toon.wgsl").to_string(),
-        include_str!("shaders/brdf/minnaert.wgsl").to_string(),
-        strip_includes(include_str!("shaders/brdf/dispatch.wgsl")),
-        strip_includes(include_str!("shaders/lighting.wgsl")),
-        include_str!("shaders/lighting_ibl.wgsl").to_string(),
-        include_str!("shaders/includes/tonemap_common.wgsl").to_string(),
-        strip_includes(include_str!("shaders/pbr.wgsl")),
-    ]
-    .join("\n")
+    assemble_parts_after(
+        Some(shadows),
+        &with_lighting_parts!(
+            [],
+            [
+                shader_part!(include_str!("shaders/includes/tonemap_common.wgsl")),
+                shader_part!(include_str!("shaders/pbr.wgsl"), strip = true),
+            ]
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -1092,11 +825,7 @@ pub(crate) fn terrain_bindless() -> String {
 }
 
 fn terrain_base(bindless: bool) -> String {
-    if bindless {
-        terrain_bindless()
-    } else {
-        terrain()
-    }
+    select_value!(bindless => terrain_bindless(); otherwise terrain())
 }
 
 /// TESSELLA pass 1: the shared terrain module plus the visibility-write
@@ -1104,11 +833,9 @@ fn terrain_base(bindless: bool) -> String {
 #[cfg(test)]
 pub(crate) fn terrain_visbuffer_write_parts() -> Vec<SourcePart> {
     let mut parts = terrain_parts().to_vec();
-    parts.push(SourcePart {
-        path: "src/shaders/terrain_visbuffer_write.wgsl",
-        text: include_str!("shaders/terrain_visbuffer_write.wgsl"),
-        strip: false,
-    });
+    parts.push(shader_part!(include_str!(
+        "shaders/terrain_visbuffer_write.wgsl"
+    )));
     parts
 }
 
@@ -1125,11 +852,9 @@ pub(crate) fn terrain_visbuffer_write(bindless: bool) -> String {
 #[cfg(test)]
 pub(crate) fn terrain_visbuffer_resolve_parts() -> Vec<SourcePart> {
     let mut parts = terrain_parts().to_vec();
-    parts.push(SourcePart {
-        path: "src/shaders/terrain_visibility_fullscreen.wgsl",
-        text: include_str!("shaders/terrain_visibility_fullscreen.wgsl"),
-        strip: false,
-    });
+    parts.push(shader_part!(include_str!(
+        "shaders/terrain_visibility_fullscreen.wgsl"
+    )));
     parts
 }
 
@@ -1147,122 +872,20 @@ pub(crate) fn terrain_visbuffer_resolve(bindless: bool) -> String {
 /// assembled text.
 #[cfg(test)]
 pub(crate) fn pbr_parts() -> &'static [SourcePart] {
-    &[
-        SourcePart {
-            path: "src/shaders/includes/determinism.wgsl",
-            text: include_str!("shaders/includes/determinism.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/includes/shadow_moments.wgsl",
-            text: include_str!("shaders/includes/shadow_moments.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/shadows.wgsl",
-            text: include_str!("shaders/shadows.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/lights.wgsl",
-            text: include_str!("shaders/lights.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/common.wgsl",
-            text: include_str!("shaders/brdf/common.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/lambert.wgsl",
-            text: include_str!("shaders/brdf/lambert.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/phong.wgsl",
-            text: include_str!("shaders/brdf/phong.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/oren_nayar.wgsl",
-            text: include_str!("shaders/brdf/oren_nayar.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/cook_torrance.wgsl",
-            text: include_str!("shaders/brdf/cook_torrance.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/disney_principled.wgsl",
-            text: include_str!("shaders/brdf/disney_principled.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/ashikhmin_shirley.wgsl",
-            text: include_str!("shaders/brdf/ashikhmin_shirley.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/ward.wgsl",
-            text: include_str!("shaders/brdf/ward.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/toon.wgsl",
-            text: include_str!("shaders/brdf/toon.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/minnaert.wgsl",
-            text: include_str!("shaders/brdf/minnaert.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/brdf/dispatch.wgsl",
-            text: include_str!("shaders/brdf/dispatch.wgsl"),
-            strip: true,
-        },
-        SourcePart {
-            path: "src/shaders/lighting.wgsl",
-            text: include_str!("shaders/lighting.wgsl"),
-            strip: true,
-        },
-        SourcePart {
-            path: "src/shaders/lighting_ibl.wgsl",
-            text: include_str!("shaders/lighting_ibl.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/includes/tonemap_common.wgsl",
-            text: include_str!("shaders/includes/tonemap_common.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/pbr.wgsl",
-            text: include_str!("shaders/pbr.wgsl"),
-            strip: true,
-        },
-    ]
+    &with_lighting_parts!(
+        [PART_DET, PART_SHADOW_MOMENTS, PART_SHADOWS,],
+        [
+            PART_TONEMAP_COMMON,
+            shader_part!(include_str!("shaders/pbr.wgsl"), strip = true),
+        ]
+    )
 }
 
 /// File composition of the CSM module (same concatenation as
 /// `crate::shadows::CSM_SHADER_SOURCE`).
 #[cfg(test)]
 pub(crate) fn csm_parts() -> &'static [SourcePart] {
-    &[
-        PART_DET,
-        SourcePart {
-            path: "src/shaders/includes/shadow_moments.wgsl",
-            text: include_str!("shaders/includes/shadow_moments.wgsl"),
-            strip: false,
-        },
-        SourcePart {
-            path: "src/shaders/shadows.wgsl",
-            text: include_str!("shaders/shadows.wgsl"),
-            strip: false,
-        },
-    ]
+    &[PART_DET, PART_SHADOW_MOMENTS, PART_SHADOWS]
 }
 
 /// File composition of the tone-mapping module (same concatenation as
@@ -1272,27 +895,18 @@ pub(crate) fn tone_map_parts() -> &'static [SourcePart] {
     &[
         PART_DET,
         PART_TONEMAP_COMMON,
-        SourcePart {
-            path: "src/shaders/tone_map.wgsl",
-            text: include_str!("shaders/tone_map.wgsl"),
-            strip: false,
-        },
+        shader_part!(include_str!("shaders/tone_map.wgsl")),
     ]
 }
 
 pub(crate) fn det_probe_parts() -> Vec<SourcePart> {
-    det_and(
-        "src/shaders/det_probe.wgsl",
-        include_str!("shaders/det_probe.wgsl"),
-    )
-    .to_vec()
+    det_and(shader_part!(include_str!("shaders/det_probe.wgsl"))).to_vec()
 }
 
 pub(crate) fn clipmap_lod_select_parts() -> [SourcePart; 2] {
-    det_and(
-        "src/shaders/clipmap_lod_select.wgsl",
-        include_str!("shaders/clipmap_lod_select.wgsl"),
-    )
+    det_and(shader_part!(include_str!(
+        "shaders/clipmap_lod_select.wgsl"
+    )))
 }
 
 pub(crate) fn clipmap_lod_select() -> String {
@@ -1300,11 +914,7 @@ pub(crate) fn clipmap_lod_select() -> String {
 }
 
 pub(crate) fn det_raster_parts() -> Vec<SourcePart> {
-    det_and(
-        "src/shaders/det_raster.wgsl",
-        include_str!("shaders/det_raster.wgsl"),
-    )
-    .to_vec()
+    det_and(shader_part!(include_str!("shaders/det_raster.wgsl"))).to_vec()
 }
 
 /// Deterministic-path modules as (name, parts) for the span-to-file
@@ -1459,7 +1069,12 @@ mod tests {
         let source = terrain();
         assert!(source.contains("fn sample_height_bilinear_level("));
         assert_eq!(source.matches("textureLoad(height_tex").count(), 5);
-        assert_eq!(source.matches("textureLoad(height_tex, vec2<i32>(x").count(), 4);
+        assert_eq!(
+            source
+                .matches("textureLoad(height_tex, vec2<i32>(x")
+                .count(),
+            4
+        );
         assert!(source.contains("textureLoad(height_tex, clamp(node"));
         assert!(!source.contains("textureSample(height_tex"));
         assert!(!source.contains("textureSampleLevel(height_tex"));
@@ -1488,7 +1103,12 @@ mod tests {
         assert!(!resolve.contains("textureSample(height_tex"));
         assert!(!resolve.contains("textureSampleLevel(height_tex"));
         assert_eq!(resolve.matches("textureLoad(height_tex").count(), 5);
-        assert_eq!(resolve.matches("textureLoad(height_tex, vec2<i32>(x").count(), 4);
+        assert_eq!(
+            resolve
+                .matches("textureLoad(height_tex, vec2<i32>(x")
+                .count(),
+            4
+        );
         assert!(resolve.contains("textureLoad(height_tex, clamp(node"));
         assert!(resolve
             .contains("let h_fine = clipmap_sample_height_level(uv, fine_level, height_dims);"));
@@ -1637,7 +1257,9 @@ mod fused_kernel_tests {
             "the helper has one definition and one caller: lighting keeps nearest"
         );
         assert!(
-            source.contains("if (ew <= 256u || eh == 0u) {\n        return terrain_env_effective(dir);"),
+            source.contains(
+                "if (ew <= 256u || eh == 0u) {\n        return terrain_env_effective(dir);"
+            ),
             "the 256-wide analytic bake must fall through to the base lookup"
         );
     }
@@ -1850,9 +1472,10 @@ pub(crate) mod csm_wgsl_layout {
                 let (element, count) = inner
                     .rsplit_once(',')
                     .unwrap_or_else(|| panic!("malformed WGSL array type: {other}"));
-                let count: usize = count.trim().parse().unwrap_or_else(|_| {
-                    panic!("malformed WGSL array element count in {other}")
-                });
+                let count: usize = count
+                    .trim()
+                    .parse()
+                    .unwrap_or_else(|_| panic!("malformed WGSL array element count in {other}"));
                 type_size(element.trim(), cascade_bytes) * count
             }
             other => panic!("unhandled WGSL type in CSM layout: {other}"),

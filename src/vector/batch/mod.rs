@@ -11,9 +11,8 @@ pub use aabb::AABB;
 pub use frustum::Frustum;
 pub use stats::BatchingStats;
 
-use crate::core::error::RenderError;
-use crate::vector::api::{PointDef, PolygonDef, PolylineDef, VectorId};
-use crate::vector::layer::Layer;
+use crate::core::error::{RenderError, OrError as _};
+use crate::vector::{api::{PointDef, PolygonDef, PolylineDef, VectorId}, layer::Layer};
 use glam::{Mat4, Vec2};
 
 /// Batched primitive data ready for rendering.
@@ -80,15 +79,14 @@ impl BatchManager {
     /// Add a polygon primitive for batching.
     pub fn add_polygon(&mut self, id: VectorId, polygon: PolygonDef) -> Result<(), RenderError> {
         let aabb = AABB::from_points(&polygon.exterior)
-            .ok_or_else(|| RenderError::Upload("Empty polygon exterior".to_string()))?;
+            .ok_or_else(|| RenderError::upload("Empty polygon exterior"))?;
         self.polygon_data.push((id, polygon, aabb));
         Ok(())
     }
 
     /// Add a line primitive for batching.
     pub fn add_line(&mut self, id: VectorId, line: PolylineDef) -> Result<(), RenderError> {
-        let aabb = AABB::from_points(&line.path)
-            .ok_or_else(|| RenderError::Upload("Empty line path".to_string()))?;
+        let aabb = AABB::from_points(&line.path).or_message(RenderError::Upload, "Empty line path")?;
         self.line_data.push((id, line, aabb));
         Ok(())
     }
@@ -120,10 +118,7 @@ impl BatchManager {
         self.stats.culling_time_ms += poly_stats.2;
         batches.extend(
             self.create_batches(
-                visible_polygons
-                    .into_iter()
-                    .map(|(id, _, aabb)| (id, aabb))
-                    .collect(),
+                crate::util::map_collect(visible_polygons.into_iter(), |(id, _, aabb)| (id, aabb)),
                 PrimitiveType::Polygon,
                 Layer::Background,
             ),
@@ -136,10 +131,7 @@ impl BatchManager {
         self.stats.culling_time_ms += line_stats.2;
         batches.extend(
             self.create_batches(
-                visible_lines
-                    .into_iter()
-                    .map(|(id, _, aabb)| (id, aabb))
-                    .collect(),
+                crate::util::map_collect(visible_lines.into_iter(), |(id, _, aabb)| (id, aabb)),
                 PrimitiveType::Line,
                 Layer::Vector,
             ),
@@ -152,10 +144,7 @@ impl BatchManager {
         self.stats.culling_time_ms += point_stats.2;
         batches.extend(
             self.create_batches(
-                visible_points
-                    .into_iter()
-                    .map(|(id, _, aabb)| (id, aabb))
-                    .collect(),
+                crate::util::map_collect(visible_points.into_iter(), |(id, _, aabb)| (id, aabb)),
                 PrimitiveType::Point,
                 Layer::Points,
             ),
@@ -173,9 +162,7 @@ impl BatchManager {
         primitive_type: PrimitiveType,
         layer: Layer,
     ) -> Vec<Batch> {
-        if primitives.is_empty() {
-            return Vec::new();
-        }
+        return_if!(primitives.is_empty() => Vec::new());
 
         let mut batches = Vec::new();
         let mut current_batch_ids = Vec::new();
@@ -206,7 +193,7 @@ impl BatchManager {
             });
         }
 
-        if !current_batch_ids.is_empty() {
+        apply_if!(!current_batch_ids.is_empty() =>
             batches.push(Batch {
                 layer,
                 primitive_type,
@@ -214,8 +201,7 @@ impl BatchManager {
                 primitive_ids: current_batch_ids,
                 vertex_count: 0,
                 instance_count: 0,
-            });
-        }
+            }));
 
         batches
     }
@@ -225,14 +211,12 @@ impl BatchManager {
         &self.stats
     }
 
-    /// Set maximum primitives per batch.
-    pub fn set_max_batch_size(&mut self, size: usize) {
-        self.max_batch_size = size;
-    }
+    field_setters! {
+        /// Set maximum primitives per batch.
+        pub fn set_max_batch_size(&mut self, size: usize) => max_batch_size;
 
-    /// Set area difference threshold for batching.
-    pub fn set_area_threshold(&mut self, threshold: f32) {
-        self.area_threshold = threshold;
+        /// Set area difference threshold for batching.
+        pub fn set_area_threshold(&mut self, threshold: f32) => area_threshold;
     }
 }
 

@@ -62,6 +62,19 @@ pub fn colormap_supported() -> Vec<&'static str> {
     SUPPORTED.to_vec()
 }
 
+/// Read three channels with one or two hexadecimal digits per channel.
+pub(crate) fn hex_rgb_channels(
+    hex: &str,
+    digits: usize,
+) -> Result<[u8; 3], std::num::ParseIntError> {
+    let scale = if digits == 1 { 17 } else { 1 };
+    let channel = |index: usize| {
+        let start = index * digits;
+        u8::from_str_radix(&hex[start..start + digits], 16).map(|byte| byte * scale)
+    };
+    Ok([channel(0)?, channel(1)?, channel(2)?])
+}
+
 /// Decode embedded PNG to raw RGBA8 bytes (sRGB encoded)
 pub fn decode_png_rgba8(name: &str) -> Result<Vec<u8>, String> {
     let png_bytes = resolve_bytes(name)?;
@@ -79,31 +92,35 @@ pub fn to_linear_u8_rgba(src_srgb_rgba8: &[u8]) -> Vec<u8> {
         let r_srgb = chunk[0] as f32 / 255.0;
         let g_srgb = chunk[1] as f32 / 255.0;
         let b_srgb = chunk[2] as f32 / 255.0;
-        let a = chunk[3]; // Alpha unchanged
-
-        let r_linear = if r_srgb <= 0.04045 {
-            r_srgb / 12.92
-        } else {
-            ((r_srgb + 0.055) / 1.055).powf(2.4)
-        };
-        let g_linear = if g_srgb <= 0.04045 {
-            g_srgb / 12.92
-        } else {
-            ((g_srgb + 0.055) / 1.055).powf(2.4)
-        };
-        let b_linear = if b_srgb <= 0.04045 {
-            b_srgb / 12.92
-        } else {
-            ((b_srgb + 0.055) / 1.055).powf(2.4)
-        };
-
-        result.push((r_linear.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-        result.push((g_linear.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-        result.push((b_linear.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-        result.push(a);
+        for channel in [r_srgb, g_srgb, b_srgb] {
+            let linear = crate::core::color_composite::srgb_to_linear(channel);
+            result.push((linear.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+        }
+        result.push(chunk[3]); // Alpha unchanged
     }
 
     result
+}
+
+/// Sample a nonempty color ramp using the first matching interval between stops.
+pub(crate) fn interpolate_color_stops<Stop, Color>(
+    stops: &[(f32, Stop)],
+    value: f32,
+    color: impl Fn(usize) -> Color,
+    interpolate: impl Fn(Color, Color, f32) -> Color,
+) -> Color {
+    return_if!(value <= stops[0].0 => color(0));
+    let last = stops.len() - 1;
+    return_if!(value >= stops[last].0 => color(last));
+    for (index, pair) in stops.windows(2).enumerate() {
+        let (start, end) = (pair[0].0, pair[1].0);
+        if value >= start && value <= end {
+            let weight = select_value!(end > start =>
+                (value - start) / (end - start); otherwise 0.0);
+            return interpolate(color(index), color(index + 1), weight);
+        }
+    }
+    color(last)
 }
 
 /// O3: Compressed texture integration for colormaps
@@ -142,23 +159,18 @@ fn expand_colormap_for_compression(
     target_width: u32,
     target_height: u32,
 ) -> Result<Vec<u8>, String> {
-    if colormap_data.len() != 256 * 4 {
-        return Err("Invalid colormap data size".to_string());
-    }
+    reject_if!(colormap_data.len() != 256 * 4 => "Invalid colormap data size".to_string());
 
     let mut expanded = vec![0u8; (target_width * target_height * 4) as usize];
 
     // Replicate the 1D colormap vertically to create a 2D texture
-    for y in 0..target_height {
-        for x in 0..target_width {
-            let src_offset = (x * 4) as usize;
-            let dst_offset = ((y * target_width + x) * 4) as usize;
+    for (y, x) in crate::util::grid_indices(0..target_height, 0..target_width) {
+        let src_offset = (x * 4) as usize;
+        let dst_offset = ((y * target_width + x) * 4) as usize;
 
-            if src_offset + 3 < colormap_data.len() && dst_offset + 3 < expanded.len() {
-                expanded[dst_offset..dst_offset + 4]
-                    .copy_from_slice(&colormap_data[src_offset..src_offset + 4]);
-            }
-        }
+        apply_if!(src_offset + 3 < colormap_data.len() && dst_offset + 3 < expanded.len() =>
+            expanded[dst_offset..dst_offset + 4]
+            .copy_from_slice(&colormap_data[src_offset..src_offset + 4]));
     }
 
     Ok(expanded)
@@ -201,17 +213,14 @@ pub fn check_compressed_colormap_support(device: &wgpu::Device) -> Vec<String> {
     let mut supported_formats = Vec::new();
 
     // Check BC formats
-    if registry.is_format_supported(wgpu::TextureFormat::Bc1RgbaUnorm, &features) {
-        supported_formats.push("BC1 (4:1 compression)".to_string());
-    }
-    if registry.is_format_supported(wgpu::TextureFormat::Bc7RgbaUnorm, &features) {
-        supported_formats.push("BC7 (high quality)".to_string());
-    }
+    apply_if!(registry.is_format_supported(wgpu::TextureFormat::Bc1RgbaUnorm, &features) =>
+        supported_formats.push("BC1 (4:1 compression)".to_string()));
+    apply_if!(registry.is_format_supported(wgpu::TextureFormat::Bc7RgbaUnorm, &features) =>
+        supported_formats.push("BC7 (high quality)".to_string()));
 
     // Check ETC2 formats
-    if registry.is_format_supported(wgpu::TextureFormat::Etc2Rgba8Unorm, &features) {
-        supported_formats.push("ETC2 (mobile optimized)".to_string());
-    }
+    apply_if!(registry.is_format_supported(wgpu::TextureFormat::Etc2Rgba8Unorm, &features) =>
+        supported_formats.push("ETC2 (mobile optimized)".to_string()));
 
     supported_formats
 }

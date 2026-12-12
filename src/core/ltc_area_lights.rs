@@ -1,9 +1,12 @@
 // B14: Rect Area Lights (LTC) - Linearly Transformed Cosines Implementation
 // Provides physically accurate real-time rectangular area lighting using LTC approximation
 
+use crate::core::gpu_types::DeviceSetup as _;
 use std::sync::Arc;
 
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer, TrackedTexture};
+use crate::core::resource_tracker::{
+    tracked_empty_uniform_buffer, StorageBufferUsage, TrackedBuffer, TrackedTexture,
+};
 
 // Re-export types and LUT helpers
 pub use super::ltc_lut::{compute_ltc_matrix, create_ltc_matrix_texture, create_ltc_scale_texture};
@@ -38,18 +41,11 @@ pub struct LTCRectAreaLightRenderer {
 impl LTCRectAreaLightRenderer {
     /// Create a new LTC rect area light renderer
     pub fn new(device: Arc<wgpu::Device>, max_lights: usize) -> Result<Self, String> {
+        use crate::core::gpu_types::layout;
         let uniforms = LTCUniforms::default();
 
         // Create uniform buffer
-        let uniform_buffer = tracked_create_buffer(
-            &device,
-            &wgpu::BufferDescriptor {
-                label: Some("LTC Uniforms"),
-                size: std::mem::size_of::<LTCUniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )
+        let uniform_buffer = tracked_empty_uniform_buffer::<LTCUniforms>(&device, "LTC Uniforms")
         .map_err(|e| e.to_string())?;
 
         // Create LTC lookup textures
@@ -59,75 +55,28 @@ impl LTCRectAreaLightRenderer {
         // Create sampler for LTC lookup
         let ltc_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("LTC Sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            compare: None,
-            lod_min_clamp: 0.0,
             lod_max_clamp: 0.0,
             ..Default::default()
         });
 
         // Create bind group layout
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("LTC Rect Area Lights"),
-            entries: &[
-                // Binding 0: Light data storage buffer
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // Binding 1: LTC uniforms
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // Binding 2: LTC matrix texture
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Binding 3: LTC scale texture
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Binding 4: LTC sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let bind_group_layout = device.bind_group_layout("LTC Rect Area Lights", &[
+            // Binding 0: Light data storage buffer
+            layout::read_only_storage(0, wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE),
+            // Binding 1: LTC uniforms
+            layout::uniform(
+                1,
+                wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+            ),
+            // Binding 2: LTC matrix texture
+            layout::filterable_texture_2d(2, wgpu::ShaderStages::FRAGMENT),
+            // Binding 3: LTC scale texture
+            layout::filterable_texture_2d(3, wgpu::ShaderStages::FRAGMENT),
+            // Binding 4: LTC sampler
+            layout::filtering_sampler(4, wgpu::ShaderStages::FRAGMENT),
+        ]);
 
         Ok(Self {
             device,
@@ -146,12 +95,8 @@ impl LTCRectAreaLightRenderer {
 
     /// Add a rectangular area light
     pub fn add_light(&mut self, mut light: RectAreaLight) -> Result<usize, String> {
-        if self.lights.len() >= self.max_lights {
-            return Err(format!(
-                "Maximum number of lights ({}) exceeded",
-                self.max_lights
-            ));
-        }
+        reject_if!(self.lights.len() >= self.max_lights =>
+            format!("Maximum number of lights ({}) exceeded", self.max_lights));
 
         light.validate()?;
         light.update_normal();
@@ -165,9 +110,7 @@ impl LTCRectAreaLightRenderer {
 
     /// Remove light by index
     pub fn remove_light(&mut self, index: usize) -> Result<(), String> {
-        if index >= self.lights.len() {
-            return Err("Light index out of bounds".to_string());
-        }
+        reject_if!(index >= self.lights.len() => "Light index out of bounds".to_string());
 
         self.lights.remove(index);
         self.uniforms.light_count = self.lights.len() as u32;
@@ -176,9 +119,7 @@ impl LTCRectAreaLightRenderer {
 
     /// Update light by index
     pub fn update_light(&mut self, index: usize, mut light: RectAreaLight) -> Result<(), String> {
-        if index >= self.lights.len() {
-            return Err("Light index out of bounds".to_string());
-        }
+        reject_if!(index >= self.lights.len() => "Light index out of bounds".to_string());
 
         light.validate()?;
         light.update_normal();
@@ -208,28 +149,18 @@ impl LTCRectAreaLightRenderer {
         // Update light buffer
         let buffer_size = (self.max_lights * std::mem::size_of::<RectAreaLight>()) as u64;
 
-        if self.light_buffer.is_none() || buffer_size > 0 {
+        apply_if!(self.light_buffer.is_none() || buffer_size > 0 =>
             self.light_buffer = Some(
-                tracked_create_buffer(
-                    &self.device,
-                    &wgpu::BufferDescriptor {
-                        label: Some("LTC Rect Area Lights"),
-                        size: buffer_size,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    },
-                )
+                StorageBufferUsage::COPY_DST
+                    .allocate(&self.device, "LTC Rect Area Lights", buffer_size)
                 .map_err(|e| e.to_string())?,
-            );
-        }
+            ));
 
         if let Some(buffer) = &self.light_buffer {
             // Prepare light data with padding
             let mut buffer_data = vec![RectAreaLight::default(); self.max_lights];
             for (i, light) in self.lights.iter().enumerate() {
-                if i < self.max_lights {
-                    buffer_data[i] = *light;
-                }
+                apply_if!(i < self.max_lights => buffer_data[i] = *light)
             }
 
             // Upload light data
@@ -250,40 +181,20 @@ impl LTCRectAreaLightRenderer {
 
     /// Update the bind group with current resources
     fn update_bind_group(&mut self) {
+        use crate::core::gpu_types::binding;
         if let Some(light_buffer) = &self.light_buffer {
-            let matrix_view = self
-                .ltc_matrix_texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            let scale_view = self
-                .ltc_scale_texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
+            let matrix_view = self.ltc_matrix_texture.default_view();
+            let scale_view = self.ltc_scale_texture.default_view();
 
-            self.bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("LTC Rect Area Lights Bind Group"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: light_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.uniform_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&matrix_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&scale_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Sampler(&self.ltc_sampler),
-                    },
+            self.bind_group = Some(self.device.bind_group(
+                "LTC Rect Area Lights Bind Group", &self.bind_group_layout, &[
+                    binding::resource(0, light_buffer.as_entire_binding()),
+                    binding::resource(1, self.uniform_buffer.as_entire_binding()),
+                    binding::texture(2, &matrix_view),
+                    binding::texture(3, &scale_view),
+                    binding::sampler(4, &self.ltc_sampler),
                 ],
-            }));
+            ));
         }
     }
 

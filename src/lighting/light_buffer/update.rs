@@ -17,13 +17,8 @@ impl LightBuffer {
         queue: &Queue,
         lights: &[Light],
     ) -> Result<(), String> {
-        if lights.len() > MAX_LIGHTS {
-            return Err(format!(
-                "Too many lights: {} (max {})",
-                lights.len(),
-                MAX_LIGHTS
-            ));
-        }
+        reject_if!(lights.len() > MAX_LIGHTS =>
+            format!("Too many lights: {} (max {})", lights.len(), MAX_LIGHTS));
 
         // Get current buffer
         let buffer = &self.buffers[self.frame_index];
@@ -51,25 +46,7 @@ impl LightBuffer {
         // P1-07: Store copy for debug inspection
         self.last_uploaded_lights = lights.to_vec();
 
-        // Recreate bind group for current frame
-        self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("Light Bind Group Frame {}", self.frame_index)),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: count_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.environment_stub.as_entire_binding(),
-                },
-            ],
-        }));
+        self.bind_current_frame(device, &format!("Light Bind Group Frame {}", self.frame_index));
 
         Ok(())
     }

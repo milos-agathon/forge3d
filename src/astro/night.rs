@@ -108,9 +108,7 @@ fn star_display_energy(relative_irradiance: f32) -> f32 {
 
 /// K&S phase attenuation plus standard-atmosphere extinction, in lux.
 pub fn moon_illuminance_lux(phase_angle_deg: f64, altitude_deg: f64) -> f64 {
-    if altitude_deg <= 0.0 {
-        return 0.0;
-    }
+    return_if!(altitude_deg <= 0.0 => 0.0);
     let phase = phase_angle_deg.abs().clamp(0.0, 180.0);
     let phase_attenuation = 10.0_f64.powf(-0.4 * (0.026 * phase + 4.0e-9 * phase.powi(4)));
     let zenith = (90.0 - altitude_deg.clamp(0.0, 90.0)).to_radians();

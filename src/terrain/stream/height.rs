@@ -1,15 +1,18 @@
 use super::config::MosaicConfig;
 use super::residency::{EvictionPolicy, HeightPageResidency};
-use super::util::{copy_rows_with_padding, padded_bytes_per_row};
+use super::util::{
+    copy_rows_with_padding, mosaic_sampler, mosaic_texture, padded_bytes_per_row, padded_rows,
+    tile_destination,
+};
 use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::resource_tracker::TrackedTexture;
+use crate::core::texture_layout::image_data_layout;
 use crate::terrain::tiling::TileId;
 use half::f16;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use wgpu::{
-    CommandEncoder, Extent3d, ImageCopyBuffer, ImageCopyTexture, ImageDataLayout, Origin3d, Queue,
-    Sampler, SamplerDescriptor, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    CommandEncoder, ImageCopyBuffer, ImageDataLayout, Queue, Sampler, TextureFormat, TextureUsages,
     TextureView,
 };
 
@@ -63,72 +66,25 @@ impl HeightMosaic {
         } else {
             TextureFormat::R32Float
         };
-        let texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some(if use_rg16f {
-                    "terrain-height-mosaic-rg16f"
-                } else {
-                    "terrain-height-mosaic-r32f"
-                }),
-                size: Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format,
-                usage: TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::COPY_DST
-                    | if use_rg16f {
-                        TextureUsages::empty()
-                    } else {
-                        // F3DZ compute decode writes R32Float pages straight
-                        // into this atlas, without a CPU height array.
-                        TextureUsages::STORAGE_BINDING
-                    },
-                view_formats: &[],
-            },
-        )?;
+        let (label, storage_usage) = if use_rg16f {
+            ("terrain-height-mosaic-rg16f", TextureUsages::empty())
+        } else {
+            // F3DZ compute decode writes R32Float pages straight
+            // into this atlas, without a CPU height array.
+            ("terrain-height-mosaic-r32f", TextureUsages::STORAGE_BINDING)
+        };
+        let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | storage_usage;
+        let texture = mosaic_texture(device, label, (w, h), format, usage)?;
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let coverage_texture = tracked_create_texture(
+        let coverage_texture = mosaic_texture(
             device,
-            &TextureDescriptor {
-                label: Some("terrain-height-coverage-mosaic-r8"),
-                size: Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::R8Unorm,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+            "terrain-height-coverage-mosaic-r8",
+            (w, h),
+            TextureFormat::R8Unorm,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
         )?;
         let coverage_view = coverage_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("terrain-height-mosaic-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: if want_filter {
-                wgpu::FilterMode::Linear
-            } else {
-                wgpu::FilterMode::Nearest
-            },
-            min_filter: if want_filter {
-                wgpu::FilterMode::Linear
-            } else {
-                wgpu::FilterMode::Nearest
-            },
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let sampler = mosaic_sampler(device, "terrain-height-mosaic-sampler", want_filter);
         Ok(Self {
             texture,
             view,
@@ -207,51 +163,18 @@ impl HeightMosaic {
         height_data: &[f32],
     ) -> Result<(u32, u32), String> {
         let prepared = self.prepare_tile_upload(id, height_data)?;
+        let origin = self.config.tile_origin(prepared.sx, prepared.sy);
         queue.write_texture(
-            ImageCopyTexture {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: Origin3d {
-                    x: prepared.sx * self.config.tile_size_px,
-                    y: prepared.sy * self.config.tile_size_px,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
+            tile_destination(&self.texture, origin),
             &prepared.bytes,
-            ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(prepared.padded_bytes_per_row),
-                rows_per_image: Some(prepared.rows),
-            },
-            Extent3d {
-                width: self.config.tile_size_px,
-                height: self.config.tile_size_px,
-                depth_or_array_layers: 1,
-            },
+            image_data_layout(prepared.padded_bytes_per_row, prepared.rows),
+            self.config.tile_extent(),
         );
         queue.write_texture(
-            ImageCopyTexture {
-                texture: &self.coverage_texture,
-                mip_level: 0,
-                origin: Origin3d {
-                    x: prepared.sx * self.config.tile_size_px,
-                    y: prepared.sy * self.config.tile_size_px,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
+            tile_destination(&self.coverage_texture, origin),
             &prepared.coverage_bytes,
-            ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(prepared.coverage_padded_bytes_per_row),
-                rows_per_image: Some(prepared.rows),
-            },
-            Extent3d {
-                width: self.config.tile_size_px,
-                height: self.config.tile_size_px,
-                depth_or_array_layers: 1,
-            },
+            image_data_layout(prepared.coverage_padded_bytes_per_row, prepared.rows),
+            self.config.tile_extent(),
         );
         Ok((prepared.sx, prepared.sy))
     }
@@ -299,53 +222,22 @@ impl HeightMosaic {
         let (sx, sy) = self.allocate_slot(id)?;
 
         let rows_per_image = self.config.tile_size_px;
-        let unpadded_bpr = if self.format == TextureFormat::Rg16Float {
-            4 * self.config.tile_size_px // 2 channels * 2 bytes
-        } else {
-            4 * self.config.tile_size_px // 4 bytes per f32
-        };
+        // R32Float and RG16Float both store four bytes per texel.
+        let unpadded_bpr = 4 * self.config.tile_size_px;
         let padded_bpr = padded_bytes_per_row(unpadded_bpr);
         let coverage_padded_bpr = padded_bytes_per_row(self.config.tile_size_px);
 
-        let bytes_ref: Cow<[u8]> = if self.format == TextureFormat::Rg16Float {
-            #[repr(C)]
-            #[derive(Copy, Clone)]
-            struct Rg16 {
-                r: f16,
-                g: f16,
-            }
-            unsafe impl bytemuck::Zeroable for Rg16 {}
-            unsafe impl bytemuck::Pod for Rg16 {}
-
-            let mut tmp: Vec<Rg16> = Vec::with_capacity(sz);
-            for &h in height_data.iter() {
-                tmp.push(Rg16 {
-                    r: f16::from_f32(h),
-                    g: f16::from_f32(0.0),
-                });
-            }
-            let mut vec_u8 = bytemuck::cast_slice(&tmp).to_vec();
-            if padded_bpr != unpadded_bpr {
-                vec_u8 = copy_rows_with_padding(
-                    &vec_u8,
-                    unpadded_bpr as usize,
-                    padded_bpr as usize,
-                    rows_per_image as usize,
-                );
-            }
-            Cow::Owned(vec_u8)
+        let pack_rows = |bytes: &[u8]| {
+            padded_rows(bytes, unpadded_bpr, padded_bpr, rows_per_image).into_owned()
+        };
+        let bytes = if self.format == TextureFormat::Rg16Float {
+            let texels: Vec<[u16; 2]> = height_data
+                .iter()
+                .map(|&h| [f16::from_f32(h).to_bits(), 0])
+                .collect();
+            pack_rows(bytemuck::cast_slice(&texels))
         } else {
-            let src_bytes = bytemuck::cast_slice(height_data);
-            if padded_bpr != unpadded_bpr {
-                Cow::Owned(copy_rows_with_padding(
-                    src_bytes,
-                    unpadded_bpr as usize,
-                    padded_bpr as usize,
-                    rows_per_image as usize,
-                ))
-            } else {
-                Cow::Borrowed(src_bytes)
-            }
+            pack_rows(bytemuck::cast_slice(height_data))
         };
 
         self.f3dz_sources.remove(&id);
@@ -359,7 +251,7 @@ impl HeightMosaic {
             id,
             sx,
             sy,
-            bytes: bytes_ref.into_owned(),
+            bytes,
             coverage_bytes,
             padded_bytes_per_row: padded_bpr,
             coverage_padded_bytes_per_row: coverage_padded_bpr,
@@ -375,55 +267,28 @@ impl HeightMosaic {
         coverage_staging_offset: u64,
         prepared: &PreparedHeightUpload,
     ) {
+        let origin = self.config.tile_origin(prepared.sx, prepared.sy);
         encoder.copy_buffer_to_texture(
             ImageCopyBuffer {
                 buffer: staging,
                 layout: ImageDataLayout {
                     offset: staging_offset,
-                    bytes_per_row: Some(prepared.padded_bytes_per_row),
-                    rows_per_image: Some(prepared.rows),
+                    ..image_data_layout(prepared.padded_bytes_per_row, prepared.rows)
                 },
             },
-            ImageCopyTexture {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: Origin3d {
-                    x: prepared.sx * self.config.tile_size_px,
-                    y: prepared.sy * self.config.tile_size_px,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            Extent3d {
-                width: self.config.tile_size_px,
-                height: self.config.tile_size_px,
-                depth_or_array_layers: 1,
-            },
+            tile_destination(&self.texture, origin),
+            self.config.tile_extent(),
         );
         encoder.copy_buffer_to_texture(
             ImageCopyBuffer {
                 buffer: staging,
                 layout: ImageDataLayout {
                     offset: coverage_staging_offset,
-                    bytes_per_row: Some(prepared.coverage_padded_bytes_per_row),
-                    rows_per_image: Some(prepared.rows),
+                    ..image_data_layout(prepared.coverage_padded_bytes_per_row, prepared.rows)
                 },
             },
-            ImageCopyTexture {
-                texture: &self.coverage_texture,
-                mip_level: 0,
-                origin: Origin3d {
-                    x: prepared.sx * self.config.tile_size_px,
-                    y: prepared.sy * self.config.tile_size_px,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            Extent3d {
-                width: self.config.tile_size_px,
-                height: self.config.tile_size_px,
-                depth_or_array_layers: 1,
-            },
+            tile_destination(&self.coverage_texture, origin),
+            self.config.tile_extent(),
         );
     }
 
@@ -452,7 +317,7 @@ impl HeightMosaic {
         let decoder = crate::codec::f3dz::gpu::F3dzGpuDecoder::new(device)
             .map_err(|error| error.to_string())?;
         let (sx, sy) = self.allocate_slot(id)?;
-        let origin = (sx * self.config.tile_size_px, sy * self.config.tile_size_px);
+        let origin = self.config.tile_origin(sx, sy);
         if let Err(error) =
             decoder.decode_into_atlas(device, queue, compressed, &self.texture, origin)
         {
@@ -470,27 +335,10 @@ impl HeightMosaic {
             self.config.tile_size_px as usize,
         );
         queue.write_texture(
-            ImageCopyTexture {
-                texture: &self.coverage_texture,
-                mip_level: 0,
-                origin: Origin3d {
-                    x: origin.0,
-                    y: origin.1,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
+            tile_destination(&self.coverage_texture, origin),
             &coverage,
-            ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(coverage_row),
-                rows_per_image: Some(self.config.tile_size_px),
-            },
-            Extent3d {
-                width: self.config.tile_size_px,
-                height: self.config.tile_size_px,
-                depth_or_array_layers: 1,
-            },
+            image_data_layout(coverage_row, self.config.tile_size_px),
+            self.config.tile_extent(),
         );
         self.f3dz_sources.insert(
             id,

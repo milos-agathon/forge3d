@@ -49,11 +49,7 @@ impl SunPosition {
 
 /// Calculate Julian Day from year, month, day, and fractional hour (UTC)
 fn julian_day(year: i32, month: u32, day: u32, hour: f64) -> f64 {
-    let (y, m) = if month <= 2 {
-        (year - 1, month + 12)
-    } else {
-        (year, month)
-    };
+    let (y, m) = select_value!(month <= 2 => (year - 1, month + 12); otherwise (year, month));
 
     let a = (y as f64 / 100.0).floor();
     let b = 2.0 - a + (a / 4.0).floor();
@@ -176,22 +172,14 @@ fn solar_azimuth(lat: f64, zenith: f64, decl: f64, ha: f64) -> f64 {
     let cos_az_den = lat_rad.cos() * zenith_rad.sin();
 
     let cos_az = if cos_az_den.abs() < 1e-10 {
-        if cos_az_num >= 0.0 {
-            1.0
-        } else {
-            -1.0
-        }
+        select_value!(cos_az_num >= 0.0 => 1.0; otherwise -1.0)
     } else {
         (cos_az_num / cos_az_den).clamp(-1.0, 1.0)
     };
 
     let az = cos_az.acos().to_degrees();
 
-    if ha > 0.0 {
-        (az + 180.0) % 360.0
-    } else {
-        (540.0 - az) % 360.0
-    }
+    select_value!(ha > 0.0 => (az + 180.0) % 360.0; otherwise (540.0 - az) % 360.0)
 }
 
 /// Calculate sun position for a given location and UTC datetime
@@ -256,29 +244,17 @@ pub fn sun_position_from_iso(
     datetime_utc: &str,
 ) -> Result<SunPosition, String> {
     let parts: Vec<&str> = datetime_utc.split('T').collect();
-    if parts.len() != 2 {
-        return Err(format!(
-            "Invalid datetime format: expected 'YYYY-MM-DDTHH:MM:SS', got '{}'",
-            datetime_utc
-        ));
-    }
+    reject_if!(parts.len() != 2 =>
+        format!("Invalid datetime format: expected 'YYYY-MM-DDTHH:MM:SS', got '{}'", datetime_utc));
 
     let date_parts: Vec<&str> = parts[0].split('-').collect();
-    if date_parts.len() != 3 {
-        return Err(format!(
-            "Invalid date format: expected 'YYYY-MM-DD', got '{}'",
-            parts[0]
-        ));
-    }
+    reject_if!(date_parts.len() != 3 =>
+        format!("Invalid date format: expected 'YYYY-MM-DD', got '{}'", parts[0]));
 
     let time_str = parts[1].trim_end_matches('Z');
     let time_parts: Vec<&str> = time_str.split(':').collect();
-    if time_parts.len() < 2 {
-        return Err(format!(
-            "Invalid time format: expected 'HH:MM' or 'HH:MM:SS', got '{}'",
-            time_str
-        ));
-    }
+    reject_if!(time_parts.len() < 2 =>
+        format!("Invalid time format: expected 'HH:MM' or 'HH:MM:SS', got '{}'", time_str));
 
     let year: i32 = date_parts[0]
         .parse()
@@ -307,17 +283,11 @@ pub fn sun_position_from_iso(
         0
     };
 
-    if month < 1 || month > 12 {
-        return Err(format!("Month must be 1-12, got {}", month));
-    }
-    if day < 1 || day > 31 {
-        return Err(format!("Day must be 1-31, got {}", day));
-    }
-    if hour > 23 {
-        return Err(format!("Hour must be 0-23, got {}", hour));
-    }
-    if minute > 59 {
-        return Err(format!("Minute must be 0-59, got {}", minute));
+    reject_if! {
+        month < 1 || month > 12 => format!("Month must be 1-12, got {}", month),
+        day < 1 || day > 31 => format!("Day must be 1-31, got {}", day),
+        hour > 23 => format!("Hour must be 0-23, got {}", hour),
+        minute > 59 => format!("Minute must be 0-59, got {}", minute),
     }
 
     Ok(sun_position(

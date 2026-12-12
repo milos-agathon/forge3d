@@ -5,9 +5,11 @@
 //! subject to the aggregate bounds declared in `assets/astro/MANIFEST.toml`;
 //! exact L/B/R counts by power are published there and locked by tests.
 
-use super::AstroError;
+use super::{
+    assets::{cached_asset, AssetReader},
+    AstroError,
+};
 use glam::DVec3;
-use std::io::{Cursor, Read};
 use std::sync::OnceLock;
 
 const DATA: &[u8] = include_bytes!("../../assets/astro/vsop87d.bin");
@@ -96,95 +98,42 @@ pub fn earth_velocity(jd_tt: f64) -> Result<DVec3, AstroError> {
 
 fn theory() -> Result<&'static Theory, AstroError> {
     static THEORY: OnceLock<Result<Theory, AstroError>> = OnceLock::new();
-    THEORY
-        .get_or_init(|| parse_bytes(DATA))
-        .as_ref()
-        .map_err(Clone::clone)
+    cached_asset(&THEORY, || parse_bytes(DATA))
 }
 
 fn parse_bytes(data: &[u8]) -> Result<Theory, AstroError> {
-    let mut input = Cursor::new(data);
-    let mut magic = [0; 8];
-    input
-        .read_exact(&mut magic)
-        .map_err(|_| AstroError::InvalidData("vsop87d.bin"))?;
-    if &magic != b"F3DVSOP1" {
-        return Err(AstroError::InvalidData("vsop87d.bin"));
-    }
-    let body_count = read_u32(&mut input)? as usize;
-    let section_count = read_u32(&mut input)? as usize;
+    let mut input = AssetReader::new(data, "vsop87d.bin", b"F3DVSOP1")?;
+    let body_count = u32::from_le_bytes(input.read()?) as usize;
+    let section_count = u32::from_le_bytes(input.read()?) as usize;
     let mut bodies = Vec::with_capacity(body_count);
     for _ in 0..body_count {
-        let mut name = [0; 3];
-        input
-            .read_exact(&mut name)
-            .map_err(|_| AstroError::InvalidData("vsop87d.bin"))?;
-        let count = read_u8(&mut input)? as usize;
+        let name = input.read()?;
+        let count = u8::from_le_bytes(input.read()?) as usize;
         let mut sections = Vec::with_capacity(count);
-        for _ in 0..count {
-            sections.push(read_u32(&mut input)? as usize);
-        }
+        push_each! { sections, for _ in 0..count => u32::from_le_bytes(input.read()?) as usize }
         bodies.push(BodySeries { name, sections });
     }
     let mut sections = Vec::with_capacity(section_count);
     for _ in 0..section_count {
-        let coordinate = read_u8(&mut input)? as usize;
-        let power = read_u8(&mut input)? as i32;
-        let _reserved = read_u16(&mut input)?;
-        let count = read_u32(&mut input)? as usize;
-        if coordinate > 2 {
-            return Err(AstroError::InvalidData("vsop87d.bin"));
-        }
+        let coordinate = u8::from_le_bytes(input.read()?) as usize;
+        let power = u8::from_le_bytes(input.read()?) as i32;
+        let _reserved = u16::from_le_bytes(input.read()?);
+        let count = u32::from_le_bytes(input.read()?) as usize;
+        reject_if!(coordinate > 2 => input.invalid());
         let mut terms = Vec::with_capacity(count);
-        for _ in 0..count {
-            terms.push(Term {
-                amplitude: read_f64(&mut input)?,
-                phase: read_f64(&mut input)?,
-                frequency: read_f64(&mut input)?,
-            });
-        }
+        push_each!(terms, for _ in 0..count => Term {
+            amplitude: f64::from_le_bytes(input.read()?),
+            phase: f64::from_le_bytes(input.read()?),
+            frequency: f64::from_le_bytes(input.read()?),
+        });
         sections.push(Section {
             coordinate,
             power,
             terms,
         });
     }
-    if input.position() != data.len() as u64 {
-        return Err(AstroError::InvalidData("vsop87d.bin"));
-    }
+    input.finish()?;
     Ok(Theory { bodies, sections })
-}
-
-fn read_u8(input: &mut Cursor<&[u8]>) -> Result<u8, AstroError> {
-    let mut bytes = [0; 1];
-    input
-        .read_exact(&mut bytes)
-        .map_err(|_| AstroError::InvalidData("vsop87d.bin"))?;
-    Ok(bytes[0])
-}
-
-fn read_u16(input: &mut Cursor<&[u8]>) -> Result<u16, AstroError> {
-    let mut bytes = [0; 2];
-    input
-        .read_exact(&mut bytes)
-        .map_err(|_| AstroError::InvalidData("vsop87d.bin"))?;
-    Ok(u16::from_le_bytes(bytes))
-}
-
-fn read_u32(input: &mut Cursor<&[u8]>) -> Result<u32, AstroError> {
-    let mut bytes = [0; 4];
-    input
-        .read_exact(&mut bytes)
-        .map_err(|_| AstroError::InvalidData("vsop87d.bin"))?;
-    Ok(u32::from_le_bytes(bytes))
-}
-
-fn read_f64(input: &mut Cursor<&[u8]>) -> Result<f64, AstroError> {
-    let mut bytes = [0; 8];
-    input
-        .read_exact(&mut bytes)
-        .map_err(|_| AstroError::InvalidData("vsop87d.bin"))?;
-    Ok(f64::from_le_bytes(bytes))
 }
 
 #[cfg(test)]

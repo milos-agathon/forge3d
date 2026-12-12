@@ -33,7 +33,6 @@ pub(crate) fn configure_csm(
 // -------------------------
 // C1: Engine info (context)
 // -------------------------
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn set_csm_enabled(enabled: bool) -> PyResult<()> {
     let mut state = GLOBAL_CSM_STATE.lock().expect("csm state poisoned");
@@ -41,7 +40,6 @@ pub(crate) fn set_csm_enabled(enabled: bool) -> PyResult<()> {
     Ok(())
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn set_csm_light_direction(direction: (f32, f32, f32)) -> PyResult<()> {
     let mut state = GLOBAL_CSM_STATE.lock().expect("csm state poisoned");
@@ -49,7 +47,6 @@ pub(crate) fn set_csm_light_direction(direction: (f32, f32, f32)) -> PyResult<()
     Ok(())
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn set_csm_pcf_kernel(kernel_size: u32) -> PyResult<()> {
     let mut state = GLOBAL_CSM_STATE.lock().expect("csm state poisoned");
@@ -59,7 +56,6 @@ pub(crate) fn set_csm_pcf_kernel(kernel_size: u32) -> PyResult<()> {
     Ok(())
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn set_csm_bias_params(
     depth_bias: f32,
@@ -73,7 +69,6 @@ pub(crate) fn set_csm_bias_params(
     Ok(())
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn set_csm_debug_mode(mode: u32) -> PyResult<()> {
     let mut state = GLOBAL_CSM_STATE.lock().expect("csm state poisoned");
@@ -81,14 +76,12 @@ pub(crate) fn set_csm_debug_mode(mode: u32) -> PyResult<()> {
     Ok(())
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn get_csm_cascade_info() -> PyResult<Vec<(f32, f32, f32)>> {
     let state = GLOBAL_CSM_STATE.lock().expect("csm state poisoned");
     Ok(state.cascade_info())
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn validate_csm_peter_panning() -> PyResult<bool> {
     let state = GLOBAL_CSM_STATE.lock().expect("csm state poisoned");

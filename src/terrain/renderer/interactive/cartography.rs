@@ -1,20 +1,20 @@
+use crate::core::gpu_types::{DeviceSetup as _, layout as gpu_layout};
 use super::*;
+use once_cell::sync::OnceCell;
 
-/// Accumulate premultiplied layers in FP32. GPU raster sources use a blendable
-/// attachment and complete framebuffer-sized images can be sampled directly.
-pub(super) struct Cartography {
-    pub(super) output: Arc<TrackedTexture>,
-    working: Option<FloatStack>,
+crate::core::record_with_constructor! {
+    /// Accumulate premultiplied layers in FP32. GPU raster sources use a blendable
+    /// attachment and complete framebuffer-sized images can be sampled directly.
+    pub(super) struct Cartography {
+        pub(super) output: Arc<TrackedTexture>,
+    }
+    => defaults {
+        working: Option<FloatStack> = None,
+    }
+    pub(super) fn new(fields);
 }
 
 impl Cartography {
-    pub(super) fn new(output: Arc<TrackedTexture>) -> Self {
-        Self {
-            output,
-            working: None,
-        }
-    }
-
     pub(super) fn layer(
         &mut self,
         scene: &TerrainScene,
@@ -25,7 +25,8 @@ impl Cartography {
         let stack = self.stack(scene)?;
         let source = stack.raster_source(scene)?;
         rasterize(encoder, source)?;
-        stack.blend(scene, encoder, opacity, None)
+        stack.front = stack.blend(scene, encoder, opacity, source)?;
+        Ok(())
     }
 
     pub(super) fn blend_image(
@@ -34,18 +35,20 @@ impl Cartography {
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::TextureView,
     ) -> Result<()> {
-        self.stack(scene)?.blend(scene, encoder, 1.0, Some(source))
+        let stack = self.stack(scene)?;
+        stack.front = stack.blend(scene, encoder, 1.0, source)?;
+        Ok(())
     }
 
     fn stack(&mut self, scene: &TerrainScene) -> Result<&mut FloatStack> {
-        if self.working.is_none() {
-            self.working = Some(FloatStack::new(
+        Ok(match self.working {
+            Some(ref mut stack) => stack,
+            None => self.working.insert(FloatStack::new(
                 scene,
                 self.output.width(),
                 self.output.height(),
-            )?);
-        }
-        Ok(self.working.as_mut().expect("float cartography allocated"))
+            )?),
+        })
     }
 
     pub(super) fn publish(
@@ -53,9 +56,8 @@ impl Cartography {
         scene: &TerrainScene,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()> {
-        if let Some(stack) = self.working.take() {
-            self.output = stack.publish(scene, encoder, &self.output)?;
-        }
+        apply_if!(let Some(stack) = self.working.take() =>
+            self.output = stack.publish(scene, encoder, &self.output)?);
         Ok(())
     }
 
@@ -66,7 +68,7 @@ impl Cartography {
 
 struct FloatStack {
     extent: [u32; 2],
-    source: Option<(TrackedTexture, wgpu::TextureView)>,
+    source: OnceCell<(TrackedTexture, wgpu::TextureView)>,
     layers: [wgpu::TextureView; 2],
     _layer_textures: [TrackedTexture; 2],
     front: usize,
@@ -76,27 +78,22 @@ struct FloatStack {
 
 const SHADER: &str = "concordia.label_fade.linear.shader";
 pub(super) const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+pub(super) fn source_format(linear_light: bool) -> wgpu::TextureFormat {
+    select_value!(linear_light => SOURCE_FORMAT; otherwise wgpu::TextureFormat::Rgba8Unorm)
+}
 const ACCUMULATION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
 impl FloatStack {
     fn new(scene: &TerrainScene, width: u32, height: u32) -> Result<Self> {
         let texture = |label, format, usage| {
-            tracked_create_texture(
+            crate::core::resource_tracker::tracked_texture_2d(
                 &scene.device,
-                &wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: usage | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
+                label,
+                width,
+                height,
+                format,
+                usage | wgpu::TextureUsages::TEXTURE_BINDING,
             )
         };
         let accumulation = || {
@@ -108,14 +105,12 @@ impl FloatStack {
         };
         // WebGPU initializes the first sampled accumulation texture to zero.
         let layers = [accumulation()?, accumulation()?];
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            &scene.device,
-            SHADER,
-            crate::shader_sources::CONCORDIA_LABEL_FADE_LINEAR,
+        let shader = scene.device.registered_shader(
+            SHADER, crate::shader_sources::CONCORDIA_LABEL_FADE_LINEAR,
         );
         Ok(Self {
             extent: [width, height],
-            source: None,
+            source: OnceCell::new(),
             layers: layers
                 .each_ref()
                 .map(|layer| layer.create_view(&Default::default())),
@@ -132,43 +127,26 @@ impl FloatStack {
         })
     }
 
-    fn raster_source(&mut self, scene: &TerrainScene) -> Result<&wgpu::TextureView> {
-        if self.source.is_none() {
+    fn raster_source(&self, scene: &TerrainScene) -> Result<&wgpu::TextureView> {
+        let (_, view) = self.source.get_or_try_init(|| -> Result<_> {
             let [width, height] = self.extent;
-            let image = tracked_create_texture(
-                &scene.device,
-                &wgpu::TextureDescriptor {
-                    label: Some("concordia.cartography.source"),
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: SOURCE_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
+            let image = scene.device.tracked_sampled_target(
+                "concordia.cartography.source", [width, height], SOURCE_FORMAT,
             )?;
             let view = image.create_view(&Default::default());
-            self.source = Some((image, view));
-        }
-        Ok(&self.source.as_ref().expect("raster source allocated").1)
+            Ok((image, view))
+        })?;
+        Ok(view)
     }
 
     fn blend(
-        &mut self,
+        &self,
         scene: &TerrainScene,
         encoder: &mut wgpu::CommandEncoder,
         opacity: f32,
-        source: Option<&wgpu::TextureView>,
-    ) -> Result<()> {
+        source: &wgpu::TextureView,
+    ) -> Result<usize> {
         let next = 1 - self.front;
-        let source =
-            source.unwrap_or_else(|| &self.source.as_ref().expect("raster source allocated").1);
         self.dispatch(
             scene,
             encoder,
@@ -177,8 +155,7 @@ impl FloatStack {
             [&self.layers[self.front], source],
             (3, &self.layers[next]),
         )?;
-        self.front = next;
-        Ok(())
+        Ok(next)
     }
 
     fn publish(
@@ -212,41 +189,22 @@ impl FloatStack {
         input: [&wgpu::TextureView; 2],
         output: (u32, &wgpu::TextureView),
     ) -> Result<()> {
+        use crate::core::gpu_types::{binding, descriptor};
         let [width, height] = self.extent;
-        let params = tracked_create_buffer_init(
-            &scene.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("concordia.cartography.params"),
-                contents: bytemuck::bytes_of(&[opacity.to_bits(), width, height, 0]),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
+        let params = scene.device.tracked_uniform(
+            "concordia.cartography.params", &[opacity.to_bits(), width, height, 0],
         )?;
-        let group = scene.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(SHADER),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(input[0]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(input[1]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: output.0,
-                    resource: wgpu::BindingResource::TextureView(output.1),
-                },
+        let group = scene.device.bind_group(
+            SHADER,
+            &pipeline.get_bind_group_layout(0),
+            &[
+                binding::texture(0, input[0]),
+                binding::texture(1, input[1]),
+                binding::resource(2, params.as_entire_binding()),
+                binding::texture(output.0, output.1),
             ],
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(SHADER),
-            timestamp_writes: None,
-        });
+        );
+        let mut pass = encoder.begin_compute_pass(&descriptor::compute_pass(SHADER));
         crate::core::shader_registry::record_shader_use(SHADER);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
@@ -262,56 +220,19 @@ fn pipeline(
     output_binding: u32,
     format: wgpu::TextureFormat,
 ) -> wgpu::ComputePipeline {
-    let binding = |binding, ty| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty,
-        count: None,
-    };
-    let sampled = wgpu::BindingType::Texture {
-        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-        view_dimension: wgpu::TextureViewDimension::D2,
-        multisampled: false,
-    };
-    let group = scene
-        .device
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(SHADER),
-            entries: &[
-                binding(0, sampled),
-                binding(1, sampled),
-                binding(
-                    2,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(16),
-                    },
-                ),
-                binding(
-                    output_binding,
-                    wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                ),
-            ],
-        });
-    let layout = scene
-        .device
-        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(SHADER),
-            bind_group_layouts: &[&group],
-            push_constant_ranges: &[],
-        });
+    use crate::core::gpu_types::{descriptor, layout::compute};
+    let group = scene.device.bind_group_layout(
+        SHADER,
+        &[
+            sampled(0),
+            sampled(1),
+            gpu_layout::uniform_with_size(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferSize::new(16)),
+            compute::write_only_texture_2d(output_binding, format),
+        ],
+    );
+    let layout = scene.device.pipeline_layout(SHADER, &[&group]);
     crate::core::shader_registry::create_compute_pipeline_scoped(
         &scene.device,
-        &wgpu::ComputePipelineDescriptor {
-            label: Some(SHADER),
-            layout: Some(&layout),
-            module: shader,
-            entry_point: entry,
-        },
+        &descriptor::compute_pipeline(SHADER, Some(&layout), shader, entry),
     )
 }

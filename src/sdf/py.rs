@@ -1,5 +1,5 @@
+use crate::core::error::OrError as _;
 use glam::Vec3;
-use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
@@ -160,13 +160,18 @@ pub struct PySdfSceneBuilder {
 
 impl PySdfSceneBuilder {
     fn take_builder(&mut self) -> PyResult<SdfSceneBuilder> {
-        self.builder
-            .take()
-            .ok_or_else(|| PyRuntimeError::new_err("builder consumed"))
+        self.builder.take().or_runtime_error("builder consumed")
     }
 
     fn put_builder(&mut self, builder: SdfSceneBuilder) {
         self.builder = Some(builder);
+    }
+
+    fn edit_builder(&mut self, edit: impl FnOnce(&mut SdfSceneBuilder) -> u32) -> PyResult<u32> {
+        let mut builder = self.take_builder()?;
+        let node = edit(&mut builder);
+        self.put_builder(builder);
+        Ok(node)
     }
 }
 
@@ -186,10 +191,7 @@ impl PySdfSceneBuilder {
         radius: f32,
         material_id: u32,
     ) -> PyResult<u32> {
-        let builder = self.take_builder()?;
-        let (builder, node) = builder.add_sphere(center.into(), radius, material_id);
-        self.put_builder(builder);
-        Ok(node)
+        self.edit_builder(|builder| builder.add_sphere_mut(center.into(), radius, material_id))
     }
 
     pub fn smooth_intersection(
@@ -199,10 +201,9 @@ impl PySdfSceneBuilder {
         smoothing: f32,
         material_id: u32,
     ) -> PyResult<u32> {
-        let builder = self.take_builder()?;
-        let (builder, node) = builder.smooth_intersection(left, right, smoothing, material_id);
-        self.put_builder(builder);
-        Ok(node)
+        self.edit_builder(|builder| {
+            builder.smooth_intersection_mut(left, right, smoothing, material_id)
+        })
     }
 
     pub fn smooth_subtraction(
@@ -212,10 +213,9 @@ impl PySdfSceneBuilder {
         smoothing: f32,
         material_id: u32,
     ) -> PyResult<u32> {
-        let builder = self.take_builder()?;
-        let (builder, node) = builder.smooth_subtraction(left, right, smoothing, material_id);
-        self.put_builder(builder);
-        Ok(node)
+        self.edit_builder(|builder| {
+            builder.smooth_subtraction_mut(left, right, smoothing, material_id)
+        })
     }
 
     pub fn add_box(
@@ -224,11 +224,7 @@ impl PySdfSceneBuilder {
         extents: (f32, f32, f32),
         material_id: u32,
     ) -> PyResult<u32> {
-        let mut builder = self.take_builder()?;
-        let node = builder.add_box_mut(center.into(), extents.into(), material_id);
-        let result = Ok(node);
-        self.put_builder(builder);
-        result
+        self.edit_builder(|builder| builder.add_box_mut(center.into(), extents.into(), material_id))
     }
 
     pub fn add_cylinder(
@@ -238,11 +234,9 @@ impl PySdfSceneBuilder {
         height: f32,
         material_id: u32,
     ) -> PyResult<u32> {
-        let mut builder = self.take_builder()?;
-        let node = builder.add_cylinder_mut(center.into(), radius, height, material_id);
-        let result = Ok(node);
-        self.put_builder(builder);
-        result
+        self.edit_builder(|builder| {
+            builder.add_cylinder_mut(center.into(), radius, height, material_id)
+        })
     }
 
     pub fn add_plane(
@@ -251,11 +245,7 @@ impl PySdfSceneBuilder {
         distance: f32,
         material_id: u32,
     ) -> PyResult<u32> {
-        let mut builder = self.take_builder()?;
-        let node = builder.add_plane_mut(normal.into(), distance, material_id);
-        let result = Ok(node);
-        self.put_builder(builder);
-        result
+        self.edit_builder(|builder| builder.add_plane_mut(normal.into(), distance, material_id))
     }
 
     pub fn add_torus(
@@ -265,11 +255,9 @@ impl PySdfSceneBuilder {
         minor_radius: f32,
         material_id: u32,
     ) -> PyResult<u32> {
-        let mut builder = self.take_builder()?;
-        let node = builder.add_torus_mut(center.into(), major_radius, minor_radius, material_id);
-        let result = Ok(node);
-        self.put_builder(builder);
-        result
+        self.edit_builder(|builder| {
+            builder.add_torus_mut(center.into(), major_radius, minor_radius, material_id)
+        })
     }
 
     pub fn add_capsule(
@@ -279,18 +267,13 @@ impl PySdfSceneBuilder {
         radius: f32,
         material_id: u32,
     ) -> PyResult<u32> {
-        let mut builder = self.take_builder()?;
-        let node = builder.add_capsule_mut(point_a.into(), point_b.into(), radius, material_id);
-        let result = Ok(node);
-        self.put_builder(builder);
-        result
+        self.edit_builder(|builder| {
+            builder.add_capsule_mut(point_a.into(), point_b.into(), radius, material_id)
+        })
     }
 
     pub fn union(&mut self, left: u32, right: u32, material_id: u32) -> PyResult<u32> {
-        let builder = self.take_builder()?;
-        let (builder, node) = builder.union(left, right, material_id);
-        self.put_builder(builder);
-        Ok(node)
+        self.edit_builder(|builder| builder.union_mut(left, right, material_id))
     }
 
     pub fn smooth_union(
@@ -300,24 +283,15 @@ impl PySdfSceneBuilder {
         smoothing: f32,
         material_id: u32,
     ) -> PyResult<u32> {
-        let builder = self.take_builder()?;
-        let (builder, node) = builder.smooth_union(left, right, smoothing, material_id);
-        self.put_builder(builder);
-        Ok(node)
+        self.edit_builder(|builder| builder.smooth_union_mut(left, right, smoothing, material_id))
     }
 
     pub fn subtract(&mut self, left: u32, right: u32, material_id: u32) -> PyResult<u32> {
-        let builder = self.take_builder()?;
-        let (builder, node) = builder.subtract(left, right, material_id);
-        self.put_builder(builder);
-        Ok(node)
+        self.edit_builder(|builder| builder.subtract_mut(left, right, material_id))
     }
 
     pub fn intersect(&mut self, left: u32, right: u32, material_id: u32) -> PyResult<u32> {
-        let builder = self.take_builder()?;
-        let (builder, node) = builder.intersect(left, right, material_id);
-        self.put_builder(builder);
-        Ok(node)
+        self.edit_builder(|builder| builder.intersect_mut(left, right, material_id))
     }
 
     pub fn build(&mut self) -> PyResult<PySdfScene> {

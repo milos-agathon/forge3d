@@ -2,11 +2,11 @@
 // ID buffer rendering pass for feature picking
 // Renders feature IDs to an R32Uint texture for GPU-based picking
 
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
+use crate::core::{gpu_types::{DeviceSetup as _, RenderPassExt as _}, error::RenderResult};
+use crate::core::resource_tracker::{TrackedBuffer, TrackedTexture};
+use wgpu::{
+    BindGroup, BindGroupLayout, CommandEncoder, Device, RenderPass, RenderPipeline, TextureView,
 };
-use wgpu::{BindGroup, BindGroupLayout, Device, RenderPipeline, TextureView};
 
 /// Vertex format for ID buffer rendering
 #[repr(C)]
@@ -28,18 +28,11 @@ impl IdVertex {
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<IdVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Uint32,
-                },
-            ],
+            attributes: &repeat_calls! { array
+                using [record wgpu::VertexAttribute; fields (offset, shader_location, format)];
+                (0, 0, wgpu::VertexFormat::Float32x3),
+                (12, 1, wgpu::VertexFormat::Uint32),
+            },
         }
     }
 }
@@ -53,143 +46,110 @@ pub struct IdBufferUniforms {
     pub _pad: [f32; 3],
 }
 
-/// ID buffer render pass resources
-pub struct IdBufferPass {
-    id_texture: TrackedTexture,
-    id_view: TextureView,
-    _depth_texture: TrackedTexture,
-    depth_view: TextureView,
-    pipeline: RenderPipeline,
-    _bind_group_layout: BindGroupLayout,
-    uniform_buffer: TrackedBuffer,
-    bind_group: BindGroup,
-    width: u32,
-    height: u32,
+pub(super) enum IdPassKind {
+    Full,
+    Tile,
 }
 
-impl IdBufferPass {
-    /// Create a new ID buffer pass
-    pub fn new(device: &Device, width: u32, height: u32) -> RenderResult<Self> {
-        let id_texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("id_buffer_texture"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Uint,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
+struct IdPassLabels {
+    texture: &'static str,
+    depth: &'static str,
+    shader: &'static str,
+    bind_group_layout: &'static str,
+    uniform_buffer: &'static str,
+    bind_group: &'static str,
+    pipeline_layout: &'static str,
+    pipeline: &'static str,
+}
+
+macro_rules! id_pass_labels {
+    ($prefix:literal, $uniform_buffer:literal) => {
+        IdPassLabels {
+            texture: concat!($prefix, "_texture"),
+            depth: concat!($prefix, "_depth"),
+            shader: concat!($prefix, "_shader"),
+            bind_group_layout: concat!($prefix, "_bind_group_layout"),
+            uniform_buffer: $uniform_buffer,
+            bind_group: concat!($prefix, "_bind_group"),
+            pipeline_layout: concat!($prefix, "_pipeline_layout"),
+            pipeline: concat!($prefix, "_pipeline"),
+        }
+    };
+}
+
+pub(super) struct IdPassResources {
+    pub(super) id_texture: TrackedTexture,
+    pub(super) id_view: TextureView,
+    _depth_texture: TrackedTexture,
+    pub(super) depth_view: TextureView,
+    pub(super) pipeline: RenderPipeline,
+    _bind_group_layout: BindGroupLayout,
+    pub(super) uniform_buffer: TrackedBuffer,
+    pub(super) bind_group: BindGroup,
+}
+
+impl IdPassResources {
+    pub(super) fn new(
+        device: &Device,
+        width: u32,
+        height: u32,
+        kind: IdPassKind,
+        source: &str,
+        uniform_size: u64,
+    ) -> RenderResult<Self> {
+        use crate::core::gpu_types::{descriptor, layout};
+        use crate::core::shader_registry::{
+            create_labeled_shader_module, create_render_pipeline_scoped,
+        };
+
+        let (labels, vertex_entry, fragment_entry) = match kind {
+            IdPassKind::Full => (
+                id_pass_labels!("id_buffer", "id_buffer_uniforms"),
+                "vs_id",
+                "fs_id",
+            ),
+            IdPassKind::Tile => (
+                id_pass_labels!("tile_id", "tile_id_uniform_buffer"),
+                "vs_main",
+                "fs_main",
+            ),
+        };
+        let id_texture = device.tracked_readback_target(
+            labels.texture, [width, height], wgpu::TextureFormat::R32Uint,
         )?;
+        let id_view = id_texture.default_view();
 
-        let id_view = id_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let depth_texture = tracked_create_texture(
-            device,
-            &wgpu::TextureDescriptor {
-                label: Some("id_buffer_depth"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            },
+        let depth_texture = device.tracked_attachment(
+            labels.depth, [width, height], wgpu::TextureFormat::Depth32Float,
         )?;
+        let depth_view = depth_texture.default_view();
 
-        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("id_buffer_bind_group_layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
-        let uniform_buffer = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("id_buffer_uniforms"),
-                size: std::mem::size_of::<IdBufferUniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("id_buffer_bind_group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
-
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "id_buffer_shader",
-            ID_BUFFER_SHADER,
+        let create_shader = || create_labeled_shader_module(device, labels.shader, source);
+        let early_shader = matches!(kind, IdPassKind::Tile).then(create_shader);
+        let bind_group_layout = device.bind_group_layout(
+            labels.bind_group_layout, &[layout::uniform(0, wgpu::ShaderStages::VERTEX)],
         );
+        let uniform_buffer = device.tracked_uniform_upload(labels.uniform_buffer, uniform_size)?;
+        let bind_group =
+            device.bind_buffers(labels.bind_group, &bind_group_layout, [(0, &uniform_buffer)]);
+        let shader = early_shader.unwrap_or_else(create_shader);
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("id_buffer_pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
+        let pipeline_layout = device.pipeline_layout(labels.pipeline_layout, &[&bind_group_layout]);
+        let pipeline = create_render_pipeline_scoped(
             device,
             &wgpu::RenderPipelineDescriptor {
-                label: Some("id_buffer_pipeline"),
+                label: Some(labels.pipeline),
                 layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_id",
-                    buffers: &[IdVertex::desc()],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_id",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::R32Uint,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    unclipped_depth: false,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
+                vertex: descriptor::vertex_stage(&shader, vertex_entry, &[IdVertex::desc()]),
+                fragment: Some(descriptor::fragment_stage(
+                    &shader,
+                    fragment_entry,
+                    &[Some(wgpu::TextureFormat::R32Uint.into())],
+                )),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(descriptor::depth_test(
+                    wgpu::TextureFormat::Depth32Float, true, wgpu::CompareFunction::Less,
+                )),
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
             },
@@ -204,39 +164,77 @@ impl IdBufferPass {
             _bind_group_layout: bind_group_layout,
             uniform_buffer,
             bind_group,
+        })
+    }
+
+    pub(super) fn begin_pass<'a>(
+        &'a self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        label: &str,
+        depth_store: wgpu::StoreOp,
+    ) -> wgpu::RenderPass<'a> {
+        use crate::core::gpu_types::color_attachment;
+
+        encoder.render_pass(
+            label,
+            &[Some(color_attachment(
+                &self.id_view,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            ))],
+            Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: depth_store,
+                }),
+                stencil_ops: None,
+            }),
+        )
+    }
+}
+
+/// ID buffer render pass resources
+pub struct IdBufferPass {
+    resources: IdPassResources,
+    width: u32,
+    height: u32,
+}
+
+impl IdBufferPass {
+    /// Create a new ID buffer pass
+    pub fn new(device: &Device, width: u32, height: u32) -> RenderResult<Self> {
+        Ok(Self {
+            resources: IdPassResources::new(
+                device,
+                width,
+                height,
+                IdPassKind::Full,
+                ID_BUFFER_SHADER,
+                std::mem::size_of::<IdBufferUniforms>() as u64,
+            )?,
             width,
             height,
         })
     }
 
-    /// Get the ID texture
-    pub fn id_texture(&self) -> &wgpu::Texture {
-        &self.id_texture
-    }
+    field_getters! {
+        /// Get the ID texture
+        pub fn id_texture(&self) -> &wgpu::Texture = &resources.id_texture;
 
-    /// Get the ID texture view
-    pub fn id_view(&self) -> &TextureView {
-        &self.id_view
-    }
+        /// Get the ID texture view
+        pub fn id_view(&self) -> &TextureView = &resources.id_view;
 
-    /// Get the depth texture view
-    pub fn depth_view(&self) -> &TextureView {
-        &self.depth_view
-    }
+        /// Get the depth texture view
+        pub fn depth_view(&self) -> &TextureView = &resources.depth_view;
 
-    /// Get the render pipeline
-    pub fn pipeline(&self) -> &RenderPipeline {
-        &self.pipeline
-    }
+        /// Get the render pipeline
+        pub fn pipeline(&self) -> &RenderPipeline = &resources.pipeline;
 
-    /// Get the bind group
-    pub fn bind_group(&self) -> &BindGroup {
-        &self.bind_group
-    }
+        /// Get the bind group
+        pub fn bind_group(&self) -> &BindGroup = &resources.bind_group;
 
-    /// Get the uniform buffer
-    pub fn uniform_buffer(&self) -> &wgpu::Buffer {
-        &self.uniform_buffer
+        /// Get the uniform buffer
+        pub fn uniform_buffer(&self) -> &wgpu::Buffer = &resources.uniform_buffer;
     }
 
     /// Get dimensions
@@ -251,40 +249,13 @@ impl IdBufferPass {
             depth_bias,
             _pad: [0.0; 3],
         };
-        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
+        queue.write_buffer(&self.resources.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
     }
 
     /// Begin render pass and return the render pass
-    pub fn begin_render_pass<'a>(
-        &'a self,
-        encoder: &'a mut wgpu::CommandEncoder,
-    ) -> wgpu::RenderPass<'a> {
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("id_buffer_render_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.id_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        })
+    pub fn begin_render_pass<'a>(&'a self, encoder: &'a mut CommandEncoder) -> RenderPass<'a> {
+        self.resources
+            .begin_pass(encoder, "id_buffer_render_pass", wgpu::StoreOp::Store)
     }
 }
 

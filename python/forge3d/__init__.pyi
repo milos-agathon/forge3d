@@ -4,11 +4,13 @@
 # RELEVANT FILES: python/forge3d/__init__.py, python/forge3d/config.py, src/render/params.rs, examples/terrain_demo.py
 # ruff: noqa: F401
 from __future__ import annotations
-from typing import Tuple, Optional, Sequence, Any, Dict, List, Literal, Mapping, Callable, NoReturn
+from typing import Tuple, Optional, Sequence, Any, Dict, List, Literal, Mapping, Callable, NoReturn, TypedDict
+from typing_extensions import Unpack
 import os
 import numpy as np
 from os import PathLike
 from . import gis
+from .animation import CameraAnimation as CameraAnimation, CameraKeyframe as CameraKeyframe, CameraState as CameraState
 from . import cinema as cinema
 from . import film_audit as film_audit
 from .cinema import Subject as Subject, FramingSpec as FramingSpec, Shot as Shot, ShotPlan as ShotPlan, CinemaInfeasible as CinemaInfeasible, CinemaNativeUnavailable as CinemaNativeUnavailable, plan as plan_shots
@@ -788,62 +790,6 @@ class AovFrame:
     def save_all(self, output_dir: PathLikeStr, base_name: str) -> None: ...
     def save_exr(self, path: PathLikeStr, beauty_frame: Frame) -> None: ...
 
-class CameraKeyframe:
-    @property
-    def time(self) -> float: ...
-    @property
-    def phi_deg(self) -> float: ...
-    @property
-    def theta_deg(self) -> float: ...
-    @property
-    def radius(self) -> float: ...
-    @property
-    def fov_deg(self) -> float: ...
-    @property
-    def target(self) -> Optional[Tuple[float, float, float]]: ...
-    def __init__(
-        self,
-        time: float,
-        phi: float,
-        theta: float,
-        radius: float,
-        fov: float,
-        target: Optional[Tuple[float, float, float]] = ...,
-    ) -> None: ...
-
-class CameraState:
-    @property
-    def phi_deg(self) -> float: ...
-    @property
-    def theta_deg(self) -> float: ...
-    @property
-    def radius(self) -> float: ...
-    @property
-    def fov_deg(self) -> float: ...
-    @property
-    def target(self) -> Optional[Tuple[float, float, float]]: ...
-
-class CameraAnimation:
-    @property
-    def duration(self) -> float: ...
-    @property
-    def keyframe_count(self) -> int: ...
-    def __init__(self) -> None: ...
-    def add_keyframe(
-        self,
-        time: float,
-        phi: float,
-        theta: float,
-        radius: float,
-        fov: float,
-        target: Optional[Tuple[float, float, float]] = ...,
-    ) -> None: ...
-    def get_keyframes(self) -> list[CameraKeyframe]: ...
-    def replace_keyframes(self, keyframes: Sequence[CameraKeyframe]) -> None: ...
-    def clear_keyframes(self) -> None: ...
-    def get_frame_count(self, fps: int) -> int: ...
-    def evaluate(self, time: float) -> Optional[CameraState]: ...
-
 class GlobeMetrics:
     @property
     def max_vertex_jitter_px(self) -> float: ...
@@ -1149,15 +1095,7 @@ def render_offline(
     cache: str | PathLikeStr | None = ...,
 ) -> OfflineResult: ...
 
-def oidn_available() -> bool: ...
-def oidn_denoise(
-    beauty: np.ndarray,
-    albedo: Optional[np.ndarray] = ...,
-    normal: Optional[np.ndarray] = ...,
-    *,
-    hdr: bool = ...,
-    quality: str = ...,
-) -> np.ndarray: ...
+from .denoise_oidn import oidn_available as oidn_available, oidn_denoise as oidn_denoise
 
 # --- SDF types (P0.3) ---
 
@@ -1266,62 +1204,51 @@ def vector_render_analytic_py(
 
 def vector_coverage_primitives_py(scene_json: str) -> Dict[str, Any]: ...
 
+class _VectorRenderOptions(TypedDict, total=False):
+    points_xy: Optional[Sequence[Tuple[float, float]]]
+    polylines: Optional[Sequence[Sequence[Tuple[float, float]]]]
+    certificate: bool | str | PathLikeStr | None
+    cache: str | PathLikeStr | None
+
+class _VectorOitOptions(_VectorRenderOptions, total=False):
+    point_rgba: Optional[Sequence[Tuple[float, float, float, float]]]
+    point_size: Optional[Sequence[float]]
+    polyline_rgba: Optional[Sequence[Tuple[float, float, float, float]]]
+    stroke_width: Optional[Sequence[float]]
+
+
 def vector_render_oit_py(
     width: int,
     height: int,
     *,
-    points_xy: Optional[Sequence[Tuple[float, float]]] = ...,
-    point_rgba: Optional[Sequence[Tuple[float, float, float, float]]] = ...,
-    point_size: Optional[Sequence[float]] = ...,
-    polylines: Optional[Sequence[Sequence[Tuple[float, float]]]] = ...,
-    polyline_rgba: Optional[Sequence[Tuple[float, float, float, float]]] = ...,
-    stroke_width: Optional[Sequence[float]] = ...,
-    certificate: bool | str | PathLikeStr | None = ...,
-    cache: str | PathLikeStr | None = ...,
     linear_light: bool = ...,
+    **options: Unpack[_VectorOitOptions],
 ) -> np.ndarray: ...  # uint8 by default, straight linear float32 when opted in
 
 def vector_render_oit_edl_py(
     width: int,
     height: int,
     *,
-    points_xy: Optional[Sequence[Tuple[float, float]]] = ...,
-    point_rgba: Optional[Sequence[Tuple[float, float, float, float]]] = ...,
-    point_size: Optional[Sequence[float]] = ...,
-    polylines: Optional[Sequence[Sequence[Tuple[float, float]]]] = ...,
-    polyline_rgba: Optional[Sequence[Tuple[float, float, float, float]]] = ...,
-    stroke_width: Optional[Sequence[float]] = ...,
     edl_strength: float = ...,
     edl_radius_px: float = ...,
-    certificate: bool | str | PathLikeStr | None = ...,
-    cache: str | PathLikeStr | None = ...,
     linear_light: bool = ...,
+    **options: Unpack[_VectorOitOptions],
 ) -> np.ndarray: ...  # uint8 by default, straight linear float32 when opted in
 
 def vector_render_pick_map_py(
     width: int,
     height: int,
     *,
-    points_xy: Optional[Sequence[Tuple[float, float]]] = ...,
-    polylines: Optional[Sequence[Sequence[Tuple[float, float]]]] = ...,
     base_pick_id: Optional[int] = ...,
-    certificate: bool | str | PathLikeStr | None = ...,
-    cache: str | PathLikeStr | None = ...,
+    **options: Unpack[_VectorRenderOptions],
 ) -> np.ndarray: ...  # (H,W) uint32
 
 def vector_render_oit_and_pick_py(
     width: int,
     height: int,
     *,
-    points_xy: Optional[Sequence[Tuple[float, float]]] = ...,
-    point_rgba: Optional[Sequence[Tuple[float, float, float, float]]] = ...,
-    point_size: Optional[Sequence[float]] = ...,
-    polylines: Optional[Sequence[Sequence[Tuple[float, float]]]] = ...,
-    polyline_rgba: Optional[Sequence[Tuple[float, float, float, float]]] = ...,
-    stroke_width: Optional[Sequence[float]] = ...,
     base_pick_id: Optional[int] = ...,
-    certificate: bool | str | PathLikeStr | None = ...,
-    cache: str | PathLikeStr | None = ...,
+    **options: Unpack[_VectorOitOptions],
 ) -> Tuple[np.ndarray, np.ndarray]: ...  # (H,W,4) uint8, (H,W) uint32
 
 def composite_rgba_over(bottom: np.ndarray, top: np.ndarray, *, premultiplied: bool = ...) -> np.ndarray: ...  # (H,W,4) uint8
@@ -1492,7 +1419,6 @@ def utilization_ratio() -> float: ...
 def override_memory_limit(limit_bytes: int) -> None: ...
 
 # Timing API
-from typing import TypedDict
 
 class _Stats(TypedDict):
     min_ms: float

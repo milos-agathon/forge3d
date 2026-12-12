@@ -2,6 +2,7 @@
 // Hybrid traversal combining SDF raymarching with BVH mesh traversal
 // Provides unified intersection testing for both analytic SDFs and polygonal meshes
 
+use crate::core::gpu_types::DeviceSetup as _;
 use std::sync::Arc;
 
 use once_cell::sync::OnceCell;
@@ -9,7 +10,7 @@ use once_cell::sync::OnceCell;
 use crate::accel::BvhHandle;
 use crate::core::error::{RenderError, RenderResult};
 use crate::core::gpu::{try_ctx_generation, GpuGeneration, GpuHandleGeneration};
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
+use crate::core::resource_tracker::{StorageBufferUsage, TrackedBuffer};
 use crate::sdf::SdfScene;
 
 // Re-export types from hybrid_types
@@ -43,15 +44,7 @@ pub struct HybridScene {
 fn dummy_storage_buffer(generation: &GpuHandleGeneration) -> RenderResult<&wgpu::Buffer> {
     let device = generation.device()?;
     let tracked = generation.hybrid_dummy_storage.get_or_try_init(|| {
-        tracked_create_buffer(
-            &device,
-            &wgpu::BufferDescriptor {
-                label: Some("hybrid-dummy-storage"),
-                size: 64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            },
-        )
+        StorageBufferUsage::NO_COPY.allocate(&device, "hybrid-dummy-storage", 64)
     })?;
     Ok(tracked.inner())
 }
@@ -103,8 +96,7 @@ impl HybridScene {
         indices: Vec<u32>,
         bvh: BvhHandle,
     ) -> Result<(), RenderError> {
-        self.vertices = vertices;
-        self.indices = indices;
+        assign_fields!(self; locals => vertices, indices);
         self.bvh = Some(bvh);
 
         // Invalidate GPU buffers so they get recreated
@@ -147,18 +139,14 @@ impl HybridScene {
         // Test SDF geometry using raymarching
         if self.has_sdf() {
             if let Some(sdf_hit) = self.raymarch_sdf(ray) {
-                if sdf_hit.t < result.t {
-                    result = sdf_hit;
-                }
+                apply_if!(sdf_hit.t < result.t => result = sdf_hit)
             }
         }
 
         // Test mesh geometry using BVH traversal
         if self.has_mesh() {
             if let Some(mesh_hit) = self.intersect_mesh(ray) {
-                if mesh_hit.t < result.t {
-                    result = mesh_hit;
-                }
+                apply_if!(mesh_hit.t < result.t => result = mesh_hit)
             }
         }
 
@@ -236,17 +224,13 @@ impl HybridScene {
 
     /// Upload SDF data to GPU buffers
     pub fn upload_sdf_to_gpu(&mut self) -> Result<(), RenderError> {
-        if !self.has_sdf() {
-            return Ok(());
-        }
+        return_if!(!self.has_sdf() => Ok(()));
         let context = try_ctx_generation()?;
         self.upload_sdf_on(&context)
     }
 
     fn upload_sdf_on(&mut self, context: &GpuGeneration) -> RenderResult<()> {
-        if !self.has_sdf() {
-            return Ok(());
-        }
+        return_if!(!self.has_sdf() => Ok(()));
         context.check_handle()?;
         let device = &context.device;
 
@@ -256,34 +240,21 @@ impl HybridScene {
         let nodes_data: Vec<u8> = Vec::new();
 
         // Create buffers
-        let primitives_buffer = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("hybrid-sdf-primitives"),
-                size: primitives_data.len().max(4) as u64, // Ensure minimum size
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+        // Ensure minimum size
+        let primitives_buffer = device.tracked_storage_upload(
+            "hybrid-sdf-primitives", primitives_data.len().max(4) as u64,
         )?;
 
-        let nodes_buffer = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("hybrid-sdf-nodes"),
-                size: nodes_data.len().max(4) as u64, // Ensure minimum size
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        // Ensure minimum size
+        let nodes_buffer =
+            device.tracked_storage_upload("hybrid-sdf-nodes", nodes_data.len().max(4) as u64)?;
 
         // Upload data if not empty
-        if !primitives_data.is_empty() {
-            context
+        apply_if! {
+            !primitives_data.is_empty() => context
                 .queue
-                .write_buffer(&primitives_buffer, 0, &primitives_data);
-        }
-        if !nodes_data.is_empty() {
-            context.queue.write_buffer(&nodes_buffer, 0, &nodes_data);
+                .write_buffer(&primitives_buffer, 0, &primitives_data),
+            !nodes_data.is_empty() => context.queue.write_buffer(&nodes_buffer, 0, &nodes_data),
         }
 
         context.check_live()?;
@@ -299,17 +270,13 @@ impl HybridScene {
 
     /// Upload mesh data to GPU buffers
     pub fn upload_mesh_to_gpu(&mut self) -> Result<(), RenderError> {
-        if !self.has_mesh() {
-            return Ok(());
-        }
+        return_if!(!self.has_mesh() => Ok(()));
         let context = try_ctx_generation()?;
         self.upload_mesh_on(&context)
     }
 
     pub(crate) fn upload_mesh_on(&mut self, context: &GpuGeneration) -> RenderResult<()> {
-        if !self.has_mesh() {
-            return Ok(());
-        }
+        return_if!(!self.has_mesh() => Ok(()));
 
         context.check_handle()?;
         let device = &context.device;
@@ -332,41 +299,26 @@ impl HybridScene {
                     }
                 }
             }
-            None => return Err(RenderError::Upload("No BVH available".into())),
+            None => return Err(RenderError::upload("No BVH available")),
         };
 
         // Create buffers
-        let vertices_buffer = tracked_create_buffer(
+        let vertices_buffer = StorageBufferUsage::COPY_DST.allocate(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("hybrid-mesh-vertices"),
-                size: vertices_data.len().max(std::mem::size_of::<Vertex>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "hybrid-mesh-vertices",
+            vertices_data.len().max(std::mem::size_of::<Vertex>()) as u64,
         )?;
 
-        let indices_buffer = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("hybrid-mesh-indices"),
-                size: indices_data.len().max(4) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let indices_buffer = StorageBufferUsage::COPY_DST
+            .allocate(device, "hybrid-mesh-indices", indices_data.len().max(4) as u64)?;
 
-        let bvh_buffer = tracked_create_buffer(
+        let bvh_buffer = StorageBufferUsage::COPY_DST.allocate(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("hybrid-mesh-bvh"),
-                size: bvh_data
+            "hybrid-mesh-bvh",
+            bvh_data
                     .len()
                     .max(std::mem::size_of::<crate::accel::cpu_bvh::BvhNode>())
                     as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
         )?;
 
         // Upload data
@@ -392,9 +344,7 @@ impl HybridScene {
     /// Prepare all GPU resources for rendering
     pub fn prepare_gpu_resources(&mut self) -> Result<(), RenderError> {
         self.binding_owner.take();
-        if !self.has_sdf() && !self.has_mesh() {
-            return Ok(());
-        }
+        return_if!(!self.has_sdf() && !self.has_mesh() => Ok(()));
         let context = try_ctx_generation()?;
         self.upload_sdf_on(&context)?;
         self.upload_mesh_on(&context)
@@ -434,16 +384,10 @@ impl HybridScene {
         } else {
             let uploaded = self.mesh_buffers.as_ref().map(|mesh| &mesh.vertices_buffer);
             let dummy = dummy_storage_buffer(self.binding_generation(uploaded)?)?;
-            Ok(vec![
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: dummy.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: dummy.as_entire_binding(),
-                },
-            ])
+            Ok(repeat_calls! { vec using [record wgpu::BindGroupEntry; fields (binding, resource)];
+                (0, dummy.as_entire_binding()),
+                (1, dummy.as_entire_binding()),
+            })
         }
     }
 
@@ -490,29 +434,16 @@ impl HybridScene {
                 )?,
             };
             let dummy = dummy_storage_buffer(generation)?;
-            Ok(vec![
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: dummy.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: dummy.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: dummy.as_entire_binding(),
-                },
-            ])
+            Ok(repeat_calls! { vec using [record wgpu::BindGroupEntry; fields (binding, resource)];
+                (0, dummy.as_entire_binding()),
+                (1, dummy.as_entire_binding()),
+                (2, dummy.as_entire_binding()),
+            })
         }
     }
 }
 
-impl Default for HybridScene {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(HybridScene => new());
 
 #[cfg(test)]
 mod tests {

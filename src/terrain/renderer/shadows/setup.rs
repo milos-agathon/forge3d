@@ -28,16 +28,13 @@ impl TerrainScene {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()> {
-        let Some(moment_pass) = self.moment_pass.as_mut() else {
-            return Ok(());
-        };
-        let Some(moment_texture) = self.csm_renderer.evsm_maps.as_ref() else {
-            return Ok(());
-        };
+        let_or! {
+            Some(moment_pass) = self.moment_pass.as_mut() => return Ok(()),
+            Some(moment_texture) = self.csm_renderer.evsm_maps.as_ref() => return Ok(()),
+        }
 
         let technique = crate::lighting::types::ShadowTechnique::from_u32(self.shadow_technique);
-        let cascade_count = self.csm_renderer.config.cascade_count;
-        let shadow_map_size = self.csm_renderer.config.shadow_map_size;
+        bind_fields!(self.csm_renderer.config; cascade_count, shadow_map_size);
         let positive_exponent = self.csm_renderer.uniforms.evsm_positive_exp;
         let negative_exponent = self.csm_renderer.uniforms.evsm_negative_exp;
         moment_pass.prepare_textures_checked(
@@ -54,7 +51,7 @@ impl TerrainScene {
             positive_exponent,
             negative_exponent,
         )?;
-        if let Some(blur_pass) = self.moment_blur_pass.as_mut() {
+        apply_if!(let Some(blur_pass) = self.moment_blur_pass.as_mut() =>
             blur_pass.execute(
                 &self.device,
                 &self.queue,
@@ -65,8 +62,7 @@ impl TerrainScene {
                 crate::shadows::DEFAULT_MOMENT_BLUR_RADIUS,
                 technique,
                 positive_exponent,
-            )?;
-        }
+            )?);
         log::debug!(
             target: "terrain.shadow",
             "Executed moment generation pass for technique {} with {} cascades",
@@ -94,13 +90,12 @@ impl TerrainScene {
             settings.cascades,
             requires_moments,
         )?;
-        if requested_bytes > crate::shadows::MAX_SHADOW_ALLOCATION_BYTES {
-            return Err(crate::core::error::RenderError::budget(format!(
+        reject_if!(requested_bytes > crate::shadows::MAX_SHADOW_ALLOCATION_BYTES =>
+            crate::core::error::RenderError::budget(format!(
                 "shadow resources require {:.1} MiB, exceeding the 512 MiB terrain shadow budget",
                 requested_bytes as f64 / (1024.0 * 1024.0)
             ))
             .into());
-        }
         let atlas_mismatch = self.csm_renderer.allocation_size != settings.resolution
             || self.csm_renderer.allocation_layers != settings.cascades
             || self.csm_renderer.evsm_maps.is_some() != requires_moments;
@@ -122,23 +117,19 @@ impl TerrainScene {
     pub(in crate::terrain::renderer) fn prepare_shadow_setup(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
+        timing: &mut Option<crate::core::gpu_timing::GpuTimingManager>,
         params: &crate::terrain::render_params::TerrainRenderParams,
         decoded: &crate::terrain::render_params::DecodedTerrainSettings,
-        heightmap_view: &wgpu::TextureView,
+        heights: &super::super::draw::UploadedHeightInputs,
         height_curve_view: &wgpu::TextureView,
-        heightmap_width: u32,
-        heightmap_height: u32,
     ) -> Result<ShadowSetup> {
-        self.prepare_shadow_setup_with_mode(
-            encoder,
-            params,
-            decoded,
-            heightmap_view,
-            height_curve_view,
-            heightmap_width,
-            heightmap_height,
-            false,
-        )
+        let scope = ts_begin(timing, encoder, "terrain.shadow");
+        let setup = self.prepare_shadow_setup_with_mode(
+            encoder, params, decoded, &heights.heightmap_view, height_curve_view,
+            heights.width, heights.height, false,
+        )?;
+        ts_end(timing, encoder, scope, 0);
+        Ok(setup)
     }
 
     pub(in crate::terrain::renderer) fn prepare_interactive_shadow_setup(
@@ -245,9 +236,8 @@ impl TerrainScene {
             .take(cascade_count.saturating_sub(1) as usize)
         {
             let clamped = (*split).min(shadow_far);
-            if clamped > *cascade_splits.last().unwrap_or(&params.clip.0) {
-                cascade_splits.push(clamped);
-            }
+            apply_if!(clamped > *cascade_splits.last().unwrap_or(&params.clip.0) =>
+                cascade_splits.push(clamped));
         }
         while cascade_splits.len() < cascade_count as usize {
             let last = *cascade_splits.last().unwrap_or(&params.clip.0);
@@ -255,11 +245,9 @@ impl TerrainScene {
             let step = (shadow_far - last) / remaining.max(1) as f32;
             cascade_splits.push((last + step).min(shadow_far));
         }
-        if cascade_splits.len() == cascade_count as usize {
+        apply_if!(cascade_splits.len() == cascade_count as usize =>
             cascade_splits.push(shadow_far);
-        } else {
-            *cascade_splits.last_mut().unwrap() = shadow_far;
-        }
+            otherwise *cascade_splits.last_mut().unwrap() = shadow_far);
 
         self.csm_renderer.config.cascade_count = cascade_count;
         self.csm_renderer.config.cascade_splits = cascade_splits.clone();
@@ -283,11 +271,10 @@ impl TerrainScene {
                 technique_enum
             );
         }
-        if requires_moment_blur && self.moment_blur_pass.is_none() {
-            self.moment_blur_pass = Some(crate::shadows::ShadowBlurPass::new(&self.device)?);
-        }
-        if !requires_moment_blur {
-            self.moment_blur_pass = None;
+        apply_if! {
+            requires_moment_blur && self.moment_blur_pass.is_none() =>
+                self.moment_blur_pass = Some(crate::shadows::ShadowBlurPass::new(&self.device)?),
+            !requires_moment_blur => self.moment_blur_pass = None,
         }
         if !requires_moments && self.moment_pass.is_some() {
             self.moment_pass = None;
@@ -299,8 +286,7 @@ impl TerrainScene {
             _ => 3,
         };
         let (technique_params, technique_reserved) = terrain_shadow_uniform_params(shadow_settings);
-        self.csm_renderer.uniforms.technique_params = technique_params;
-        self.csm_renderer.uniforms.technique_reserved = technique_reserved;
+        assign_fields!(self.csm_renderer.uniforms; locals => technique_params, technique_reserved);
 
         log::info!(
             target: "terrain.shadow",
@@ -360,11 +346,8 @@ impl TerrainScene {
         };
 
         Ok(ShadowSetup {
-            eye: if shared_frame {
-                super::super::interactive::camera_matrices(params).0
-            } else {
-                eye
-            },
+            eye: select_value!(shared_frame =>
+                super::super::interactive::camera_matrices(params).0; otherwise eye),
             view_matrix,
             proj_matrix,
             height_exag,

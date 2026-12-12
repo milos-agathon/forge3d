@@ -59,6 +59,7 @@ impl CategoricalRaster {
         priorities: Option<(&[u32], f64)>,
         content_hash: &mut Sha256,
     ) -> anyhow::Result<Self> {
+        use crate::core::gpu_types::{descriptor, extent_2d};
         let (height, width) = classes.dim();
         let limit = device.limits().max_texture_dimension_2d as usize;
         anyhow::ensure!(
@@ -82,11 +83,9 @@ impl CategoricalRaster {
             + pyramid.scratch_indices() * (size_of::<usize>() + size_of::<u32>());
         let _scratch =
             tracked_host_allocation(scratch_bytes as u64, "terrain.categorical.pyramid")?;
-        if mip_levels.is_some() {
+        apply_if!(mip_levels.is_some() =>
             content_hash.update(b"forge3d.categorical.warped-area-majority.v1");
-        } else {
-            content_hash.update(b"forge3d.categorical.area-majority.v1");
-        }
+            otherwise content_hash.update(b"forge3d.categorical.area-majority.v1"));
         content_hash.update((width as u32).to_le_bytes());
         content_hash.update((height as u32).to_le_bytes());
         if let Some((order, minimum)) = priorities {
@@ -101,30 +100,15 @@ impl CategoricalRaster {
             let level_width = level_width as u32;
             let level_height = level_height as u32;
             let bytes = bytemuck::cast_slice(&texels);
-            if level == 0 || mip_levels.is_some() {
-                content_hash.update(bytes);
-            }
+            apply_if!(level == 0 || mip_levels.is_some() => content_hash.update(bytes));
             queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &texture,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
+                crate::core::gpu_types::descriptor::image_layer(&texture, level as u32, 0),
                 bytes,
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(level_width * 4),
-                    rows_per_image: Some(level_height),
-                },
-                wgpu::Extent3d {
-                    width: level_width,
-                    height: level_height,
-                    depth_or_array_layers: 1,
-                },
+                descriptor::image_data_layout(level_width * 4, level_height),
+                extent_2d(level_width, level_height),
             );
         }
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = texture.default_view();
         Ok(Self {
             storage: CategoricalStorage::Resident {
                 _texture: texture,
@@ -182,21 +166,13 @@ pub(crate) fn create_id_texture(
     height: u32,
     levels: u32,
 ) -> anyhow::Result<TrackedTexture> {
+    use crate::core::gpu_types::extent_2d;
     Ok(tracked_create_texture(
         device,
-        &wgpu::TextureDescriptor {
-            label: Some("terrain.categorical.ids"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: levels,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
+        &crate::core::gpu_types::descriptor::mip_chain(
+            Some("terrain.categorical.ids"), extent_2d(width, height),
+            levels, wgpu::TextureFormat::R32Uint,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        ),
     )?)
 }

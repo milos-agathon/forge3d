@@ -3,71 +3,52 @@
 //! Provides practical split schemes for dividing the view frustum into shadow cascades
 //! using a combination of uniform and logarithmic distributions controlled by lambda parameter.
 
-use glam::Vec4Swizzles;
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Vec4Swizzles, Mat4, Vec3, Vec4};
 
-/// Configuration for cascade splitting
-#[derive(Debug, Clone)]
-pub struct CascadeSplitConfig {
-    /// Number of cascades (minimum 3, maximum 8)
-    pub cascade_count: u32,
+settings_with_defaults! {
+    /// Configuration for cascade splitting
+    #[derive(Debug, Clone)]
+    pub struct CascadeSplitConfig {
+        /// Number of cascades (minimum 3, maximum 8)
+        pub cascade_count: u32 = 4,
 
-    /// Lambda parameter [0,1] for uniform/logarithmic mixing
-    /// 0.0 = pure uniform split, 1.0 = pure logarithmic split
-    pub lambda: f32,
+        /// Lambda parameter [0,1] for uniform/logarithmic mixing
+        /// 0.0 = pure uniform split, 1.0 = pure logarithmic split
+        pub lambda: f32 = 0.5, // Balanced uniform/logarithmic split
 
-    /// Near distance of the camera frustum
-    pub near_distance: f32,
+        /// Near distance of the camera frustum
+        pub near_distance: f32 = 0.1,
 
-    /// Far distance of the camera frustum
-    pub far_distance: f32,
+        /// Far distance of the camera frustum
+        pub far_distance: f32 = 100.0,
 
-    /// Additional padding factor for cascade boundaries
-    pub boundary_padding: f32,
-}
-
-impl Default for CascadeSplitConfig {
-    fn default() -> Self {
-        Self {
-            cascade_count: 4,
-            lambda: 0.5, // Balanced uniform/logarithmic split
-            near_distance: 0.1,
-            far_distance: 100.0,
-            boundary_padding: 1.1, // 10% padding
-        }
+        /// Additional padding factor for cascade boundaries
+        pub boundary_padding: f32 = 1.1, // 10% padding
     }
 }
 
-/// Represents a single shadow cascade
-#[derive(Debug, Clone)]
-pub struct ShadowCascade {
-    /// Near distance of this cascade
-    pub near_distance: f32,
+crate::core::record_with_constructor! {
+    /// Represents a single shadow cascade
+    #[derive(Debug, Clone)]
+    pub struct ShadowCascade {
+        /// Near distance of this cascade
+        pub near_distance: f32 = 0.0,
 
-    /// Far distance of this cascade
-    pub far_distance: f32,
+        /// Far distance of this cascade
+        pub far_distance: f32 = 0.0,
 
-    /// Light-space projection matrix for this cascade
-    pub light_projection: Mat4,
+        /// Light-space projection matrix for this cascade
+        pub light_projection: Mat4 = Mat4::ZERO,
 
-    /// Texel size in world space for this cascade
-    pub texel_size: f32,
+        /// Texel size in world space for this cascade
+        pub texel_size: f32 = 0.0,
 
-    /// Cascade index (0-based)
-    pub cascade_index: u32,
-}
+        /// Cascade index (0-based)
+        pub cascade_index: u32 = 0,
+    }
 
-impl ShadowCascade {
     /// Create a zeroed shadow cascade
-    pub fn zeroed() -> Self {
-        Self {
-            near_distance: 0.0,
-            far_distance: 0.0,
-            light_projection: Mat4::ZERO,
-            texel_size: 0.0,
-            cascade_index: 0,
-        }
-    }
+    pub fn zeroed();
 }
 
 /// Calculate cascade split distances using practical logarithmic-uniform mixing
@@ -91,11 +72,8 @@ pub fn calculate_cascade_splits(config: &CascadeSplitConfig) -> Vec<f32> {
 
         // Logarithmic splits are undefined for a non-positive near plane.
         // Fall back to the uniform term instead of producing NaNs.
-        let log_split = if lambda > 0.0 && near > 0.0 && far > near {
-            near * (far / near).powf(i_norm)
-        } else {
-            uniform_split
-        };
+        let log_split = select_value!(lambda > 0.0 && near > 0.0 && far > near =>
+            near * (far / near).powf(i_norm); otherwise uniform_split);
 
         // Mix uniform and logarithmic
         let mixed_split = lambda * log_split + (1.0 - lambda) * uniform_split;
@@ -301,28 +279,19 @@ pub fn get_split_distances(config: &CascadeSplitConfig) -> Vec<f32> {
 
 /// Validate cascade configuration
 pub fn validate_config(config: &CascadeSplitConfig) -> Result<(), String> {
-    if config.cascade_count < 3 {
-        return Err("Cascade count must be at least 3".to_string());
-    }
+    reject_if! {
+        config.cascade_count < 3 => "Cascade count must be at least 3".to_string(),
 
-    if config.cascade_count > 8 {
-        return Err("Cascade count cannot exceed 8".to_string());
-    }
+        config.cascade_count > 8 => "Cascade count cannot exceed 8".to_string(),
 
-    if config.near_distance <= 0.0 {
-        return Err("Near distance must be positive".to_string());
-    }
+        config.near_distance <= 0.0 => "Near distance must be positive".to_string(),
 
-    if config.far_distance <= config.near_distance {
-        return Err("Far distance must be greater than near distance".to_string());
-    }
+        config.far_distance <= config.near_distance =>
+            "Far distance must be greater than near distance".to_string(),
 
-    if config.lambda < 0.0 || config.lambda > 1.0 {
-        return Err("Lambda must be in range [0,1]".to_string());
-    }
+        config.lambda < 0.0 || config.lambda > 1.0 => "Lambda must be in range [0,1]".to_string(),
 
-    if config.boundary_padding < 1.0 {
-        return Err("Boundary padding must be >= 1.0".to_string());
+        config.boundary_padding < 1.0 => "Boundary padding must be >= 1.0".to_string(),
     }
 
     Ok(())

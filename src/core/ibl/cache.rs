@@ -1,4 +1,6 @@
+use crate::core::error::string_context;
 use super::*;
+use wgpu::{Device, Queue};
 
 impl IBLRenderer {
     pub fn configure_cache<P: AsRef<Path>>(
@@ -10,9 +12,8 @@ impl IBLRenderer {
             .canonicalize()
             .unwrap_or_else(|_| hdr_path.to_path_buf());
         let dir = dir.as_ref();
-        if !dir.exists() {
-            fs::create_dir_all(dir).map_err(|e| format!("Failed to create cache dir: {e}"))?;
-        }
+        apply_if!(!dir.exists() =>
+            fs::create_dir_all(dir).map_err(string_context("Failed to create cache dir"))?);
         self.cache = Some(IblCacheConfig {
             dir: dir.to_path_buf(),
             hdr_path: canonical.to_string_lossy().into_owned(),
@@ -28,16 +29,12 @@ impl IBLRenderer {
     }
 
     pub(super) fn invalidate_cache_key(&mut self) {
-        if let Some(ref mut cfg) = self.cache {
-            cfg.cache_key = None;
-        }
+        apply_if!(let Some(ref mut cfg) = self.cache => cfg.cache_key = None)
     }
 
     fn ensure_cache_key(&mut self) {
         if let Some(ref mut cfg) = self.cache {
-            if cfg.cache_key.is_some() || cfg.hdr_width == 0 || cfg.hdr_height == 0 {
-                return;
-            }
+            return_if!(cfg.cache_key.is_some() || cfg.hdr_width == 0 || cfg.hdr_height == 0);
             let mut hasher = Sha256::new();
             hasher.update(&cfg.hdr_path);
             hasher.update(cfg.hdr_width.to_le_bytes());
@@ -65,13 +62,8 @@ impl IBLRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<bool, String> {
-        let path = match self.cache_path() {
-            Some(path) => path,
-            None => return Ok(false),
-        };
-        if !path.exists() {
-            return Ok(false);
-        }
+        let path = value_or!(self.cache_path(), path => return Ok(false));
+        return_if!(!path.exists() => Ok(false));
 
         let mut reader = BufReader::new(
             File::open(&path)
@@ -79,42 +71,32 @@ impl IBLRenderer {
         );
 
         let mut magic = [0u8; 8];
-        reader
-            .read_exact(&mut magic)
-            .map_err(|e| format!("Failed to read IBL cache magic: {e}"))?;
-        if &magic != CACHE_MAGIC {
-            return Err(format!("Invalid IBL cache magic in '{}'", path.display()));
-        }
+        reader.read_exact(&mut magic).map_err(string_context("Failed to read IBL cache magic"))?;
+        reject_if!(&magic != CACHE_MAGIC => format!("Invalid IBL cache magic in '{}'", path.display()));
 
         let mut version_bytes = [0u8; 4];
-        reader
-            .read_exact(&mut version_bytes)
-            .map_err(|e| format!("Failed to read IBL cache version: {e}"))?;
+        reader.read_exact(&mut version_bytes)
+            .map_err(string_context("Failed to read IBL cache version"))?;
         let version = u32::from_le_bytes(version_bytes);
-        if version != CACHE_VERSION {
-            return Ok(false);
-        }
+        return_if!(version != CACHE_VERSION => Ok(false));
 
         let mut meta_len_bytes = [0u8; 4];
-        reader
-            .read_exact(&mut meta_len_bytes)
-            .map_err(|e| format!("Failed to read IBL cache metadata length: {e}"))?;
+        reader.read_exact(&mut meta_len_bytes)
+            .map_err(string_context("Failed to read IBL cache metadata length"))?;
         let meta_len = u32::from_le_bytes(meta_len_bytes) as usize;
         let mut meta_buf = vec![0u8; meta_len];
-        reader
-            .read_exact(&mut meta_buf)
-            .map_err(|e| format!("Failed to read IBL cache metadata: {e}"))?;
+        reader.read_exact(&mut meta_buf)
+            .map_err(string_context("Failed to read IBL cache metadata"))?;
         let metadata: IblCacheMetadata = serde_json::from_slice(&meta_buf)
-            .map_err(|e| format!("Failed to parse IBL cache metadata: {e}"))?;
+            .map_err(string_context("Failed to parse IBL cache metadata"))?;
 
-        if metadata.hdr_width == 0
-            || metadata.hdr_height == 0
-            || metadata.irradiance_size != self.quality.irradiance_size()
-            || metadata.specular_size != self.quality.specular_size()
-            || metadata.specular_mips != self.quality.specular_mip_levels()
-            || metadata.brdf_size != self.quality.brdf_size()
-        {
-            return Ok(false);
+        return_if! {
+            metadata.hdr_width == 0
+                || metadata.hdr_height == 0
+                || metadata.irradiance_size != self.quality.irradiance_size()
+                || metadata.specular_size != self.quality.specular_size()
+                || metadata.specular_mips != self.quality.specular_mip_levels()
+                || metadata.brdf_size != self.quality.brdf_size() => Ok(false),
         }
 
         // Validate sha256 hash (spec requirement: graceful invalidate on mismatch)
@@ -174,15 +156,8 @@ impl IBLRenderer {
         Ok(true)
     }
 
-    pub(super) fn write_cache(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> Result<(), String> {
-        let path = match self.cache_path() {
-            Some(path) => path,
-            None => return Ok(()),
-        };
+    pub(super) fn write_cache(&mut self, device: &Device, queue: &Queue) -> Result<(), String> {
+        let path = value_or!(self.cache_path(), path => return Ok(()));
         let irradiance_tex = self
             .irradiance_map
             .as_ref()
@@ -222,20 +197,14 @@ impl IBLRenderer {
                 .unwrap_or_default(),
         };
 
-        let irradiance_bytes = self.download_cubemap(
-            device,
-            queue,
-            irradiance_tex,
-            self.quality.irradiance_size(),
-            1,
-        )?;
-        let specular_bytes = self.download_cubemap(
-            device,
-            queue,
-            specular_tex,
-            self.quality.specular_size(),
-            self.quality.specular_mip_levels(),
-        )?;
+        repeat_calls! { bind [method self => download_cubemap; before (device, queue) then (?)];
+            irradiance_bytes => (irradiance_tex, self.quality.irradiance_size(), 1),
+            specular_bytes => (
+                specular_tex,
+                self.quality.specular_size(),
+                self.quality.specular_mip_levels(),
+            ),
+        };
         let brdf_bytes = self.download_2d(
             device,
             queue,
@@ -249,28 +218,20 @@ impl IBLRenderer {
                 .map_err(|e| format!("Failed to create IBL cache '{}': {e}", path.display()))?,
         );
 
-        writer
-            .write_all(CACHE_MAGIC)
-            .map_err(|e| format!("Failed to write IBL cache magic: {e}"))?;
-        writer
-            .write_all(&CACHE_VERSION.to_le_bytes())
-            .map_err(|e| format!("Failed to write IBL cache version: {e}"))?;
+        writer.write_all(CACHE_MAGIC).map_err(string_context("Failed to write IBL cache magic"))?;
+        writer.write_all(&CACHE_VERSION.to_le_bytes())
+            .map_err(string_context("Failed to write IBL cache version"))?;
 
         let meta_json = serde_json::to_vec(&metadata)
-            .map_err(|e| format!("Failed to serialise metadata: {e}"))?;
-        writer
-            .write_all(&(meta_json.len() as u32).to_le_bytes())
-            .map_err(|e| format!("Failed to write metadata length: {e}"))?;
-        writer
-            .write_all(&meta_json)
-            .map_err(|e| format!("Failed to write metadata: {e}"))?;
+            .map_err(string_context("Failed to serialise metadata"))?;
+        writer.write_all(&(meta_json.len() as u32).to_le_bytes())
+            .map_err(string_context("Failed to write metadata length"))?;
+        writer.write_all(&meta_json).map_err(string_context("Failed to write metadata"))?;
 
         write_blob(&mut writer, &irradiance_bytes)?;
         write_blob(&mut writer, &specular_bytes)?;
         write_blob(&mut writer, &brdf_bytes)?;
-        writer
-            .flush()
-            .map_err(|e| format!("Failed to flush cache: {e}"))?;
+        writer.flush().map_err(string_context("Failed to flush cache"))?;
 
         info!(
             "Wrote IBL cache '{}' ({:.2} MiB)",

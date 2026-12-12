@@ -28,9 +28,7 @@ pub fn mean_luma_region(buf: &[u8], w: u32, h: u32, x0: u32, y0: u32, rw: u32, r
 
 /// Sobel-like gradient energy (used for blur effectiveness metric)
 pub fn gradient_energy(buf: &[u8], w: u32, h: u32) -> f32 {
-    if w < 2 || h < 2 {
-        return 0.0;
-    }
+    return_if!(w < 2 || h < 2 => 0.0);
     let (w_usize, h_usize) = (w as usize, h as usize);
     let mut energy = 0.0f64;
     let mut samples = 0usize;

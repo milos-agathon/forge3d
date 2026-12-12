@@ -18,7 +18,7 @@ pub use bake::{
     AtmosphereLutMetadata, AtmosphereLuts, LutData, LutDimensions, ReferenceEnvironment,
     ACCUMULATED_SCATTERING_LUT_SEMANTICS, AERIAL_TRANSMITTANCE_LUT_SEMANTICS,
 };
-pub(crate) use runtime::tracked_lut_upload_bytes;
+pub(crate) use runtime::{tracked_lut_upload_bytes, LutUpload};
 pub use runtime::AtmosphereLutHandle;
 pub use spectral::{
     mie_phase_cornette_shanks, rayleigh_phase, rayleigh_scattering_coefficient,

@@ -1,3 +1,4 @@
+use crate::core::{error::runtime_error, gpu_types::DeviceSetup as _};
 impl Scene {
     pub(super) fn new_impl(
         width: u32,
@@ -13,16 +14,10 @@ impl Scene {
         let sample_count = 1;
         let (color, color_view) = create_color_texture(&g.device, width, height)?;
         let (normal, normal_view) = create_normal_texture(&g.device, width, height)?;
-        let (msaa_color, msaa_view) = create_msaa_targets(&g.device, width, height, sample_count)?;
-        let (msaa_normal, msaa_normal_view) =
-            create_msaa_normal_targets(&g.device, width, height, sample_count)?;
-        let (depth, depth_view) = create_depth_target(&g.device, width, height, sample_count)?;
+        let [(msaa_color, msaa_view), (msaa_normal, msaa_normal_view), (depth, depth_view)] =
+            create_msaa_targets(&g.device, width, height, sample_count)?;
 
-        let depth_format = if sample_count > 1 {
-            Some(wgpu::TextureFormat::Depth32Float)
-        } else {
-            None
-        };
+        let depth_format = option_if!(sample_count > 1 => wgpu::TextureFormat::Depth32Float);
 
         let height_filterable = g
             .device
@@ -37,14 +32,13 @@ impl Scene {
             height_filterable,
         );
 
-        let ssao = match SsaoResources::new(&g.device, &g.queue, width, height, &color, &normal) {
-            Ok(ssao) => ssao,
-            Err(_) => {
+        let ssao = value_or!(
+            SsaoResources::new(&g.device, &g.queue, width, height, &color, &normal), ssao, _ => {
                 return Err(pyo3::exceptions::PyRuntimeError::new_err(
                     "SSAO system temporarily disabled due to pipeline validation issues",
                 ));
-            }
-        };
+            },
+        );
 
         let (vbuf, ibuf, nidx) = create_grid_buffers(&g.device, grid)?;
 
@@ -56,28 +50,19 @@ impl Scene {
             100.0,
         );
         let uniforms = scene.globals.to_uniforms(scene.view, scene.proj);
-        let ubo = tracked_create_buffer_init(
-            &g.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("scene-ubo"),
-                contents: bytemuck::cast_slice(&[uniforms]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let ubo = g.device.tracked_updatable_uniform("scene-ubo", &[uniforms])?;
 
         let cmap_name = colormap.as_deref().unwrap_or("viridis");
-        if !crate::colormap::SUPPORTED.contains(&cmap_name) {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+        reject_if!(!crate::colormap::SUPPORTED.contains(&cmap_name) =>
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
                 "Unknown colormap '{}'. Supported: {}",
                 cmap_name,
                 crate::colormap::SUPPORTED.join(", ")
             )));
-        }
-        let which = crate::colormap::map_name_to_type(cmap_name)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        let which = crate::colormap::map_name_to_type(cmap_name).map_err(runtime_error)?;
         let (lut, lut_format) =
             crate::terrain::ColormapLUT::new(&g.device, &g.queue, &g.adapter, which)
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+                .map_err(runtime_error)?;
 
         let (hview, hsamp) = create_dummy_height_texture(&g.device, &g.queue)?;
 
@@ -86,31 +71,11 @@ impl Scene {
         let bg2_lut = tp.make_bg_lut(&g.device, &lut.view, &lut.sampler);
 
         let tile_world_remap: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
-        let tile_ubo = tracked_create_buffer_init(
-            &g.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("scene.tile_ubo"),
-                contents: bytemuck::cast_slice(&tile_world_remap),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let tile_ubo = g.device.tracked_updatable_uniform("scene.tile_ubo", &tile_world_remap)?;
         let zero16 = [0u8; 16];
-        let tile_slot_ubo = tracked_create_buffer_init(
-            &g.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("scene.tile_slot_ubo"),
-                contents: &zero16,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
-        let mosaic_params_ubo = tracked_create_buffer_init(
-            &g.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("scene.mosaic_params_ubo"),
-                contents: &zero16,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let tile_slot_ubo = g.device.tracked_updatable_uniform("scene.tile_slot_ubo", &zero16)?;
+        let mosaic_params_ubo =
+            g.device.tracked_updatable_uniform("scene.mosaic_params_ubo", &zero16)?;
         let bg3_tile = tp.make_bg_tile(
             &g.device,
             &tile_ubo,
@@ -193,7 +158,6 @@ impl Scene {
             ssgi_settings: crate::lighting::screen_space::SSGISettings::default(),
             ssr_enabled: false,
             ssr_settings: crate::lighting::screen_space::SSRSettings::default(),
-            #[cfg(feature = "extension-module")]
             atmosphere_state: None,
             bloom_enabled: false,
             bloom_config: crate::core::bloom::BloomConfig::default(),
@@ -241,8 +205,7 @@ impl Scene {
                     &g.device,
                     TEXTURE_FORMAT,
                     depth_format,
-                )
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?,
+                ).map_err(runtime_error)?,
             ),
             #[cfg(feature = "enable-gpu-instancing")]
             instanced_batches: Vec::new(),

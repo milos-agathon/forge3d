@@ -1,233 +1,54 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcHeightAoConfig {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub directions: Option<u32>,
-    #[serde(default)]
-    pub steps: Option<u32>,
-    #[serde(default)]
-    pub max_distance: Option<f32>,
-    #[serde(default)]
-    pub strength: Option<f32>,
-    #[serde(default)]
-    pub resolution_scale: Option<f32>,
+use crate::viewer::scene_review::{
+    ViewerRasterOverlayConfig, ViewerSceneVariantConfig, ViewerVectorOverlayLayerConfig,
+};
+use crate::viewer::viewer_enums::{
+    ViewerDenoiseConfig, ViewerDensityVolumeConfig, ViewerDofConfig, ViewerHeightAoConfig,
+    ViewerLensEffectsConfig, ViewerMaterialLayerConfig, ViewerMotionBlurConfig, ViewerSkyConfig,
+    ViewerSunVisConfig, ViewerTerrainScatterBlendConfig, ViewerTerrainScatterContactConfig,
+    ViewerTonemapConfig, ViewerVectorOverlayConfig, ViewerVectorVertex, ViewerVolumetricsConfig,
+};
+
+// Each omitted wire field has a viewer-specific fallback. Keep the optional wire
+// record and its conversion together so the field order and types stay aligned.
+macro_rules! viewer_effect_payload {
+    ($(#[$doc:meta])* $wire:ident => $viewer:ident $([$parser:ident])? $(as $renderer:ident)? {
+        $($field:ident: $ty:tt = $default:expr),+ $(,)?
+    } $(with $list:ident: Vec<$item:ident> from $wire_item:ident [$read_item:ident])?) => {
+        #[derive(Debug, Clone, Deserialize, Default)]
+        #[serde(default)]
+        pub struct $wire {
+            $(pub $field: Option<$ty>,)+
+            $(pub $list: Vec<$wire_item>,)?
+        }
+
+        impl $wire {
+            pub(super) fn to_viewer(&self) -> $viewer {
+                $viewer {
+                    $($field: viewer_effect_payload!(@value self.$field, $ty, $default),)+
+                    $($list: self.$list.iter().map($wire_item::to_viewer).collect(),)?
+                }
+            }
+        }
+    };
+    (@value $field:expr, String, $default:expr) => {
+        $field.clone().unwrap_or_else(|| $default.to_string())
+    };
+    (@value $field:expr, $ty:tt, $default:expr) => {
+        $field.unwrap_or($default)
+    };
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcSunVisConfig {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub mode: Option<String>,
-    #[serde(default)]
-    pub samples: Option<u32>,
-    #[serde(default)]
-    pub steps: Option<u32>,
-    #[serde(default)]
-    pub max_distance: Option<f32>,
-    #[serde(default)]
-    pub softness: Option<f32>,
-    #[serde(default)]
-    pub bias: Option<f32>,
-    #[serde(default)]
-    pub resolution_scale: Option<f32>,
-}
+crate::viewer::viewer_enums::for_each_viewer_effect!(viewer_effect_payload, viewer_effect_payload);
 
 #[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcMaterialLayerConfig {
-    #[serde(default)]
-    pub snow_enabled: Option<bool>,
-    #[serde(default)]
-    pub snow_altitude_min: Option<f32>,
-    #[serde(default)]
-    pub snow_altitude_blend: Option<f32>,
-    #[serde(default)]
-    pub snow_slope_max: Option<f32>,
-    #[serde(default)]
-    pub rock_enabled: Option<bool>,
-    #[serde(default)]
-    pub rock_slope_min: Option<f32>,
-    #[serde(default)]
-    pub wetness_enabled: Option<bool>,
-    #[serde(default)]
-    pub wetness_strength: Option<f32>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcVectorOverlayConfig {
-    #[serde(default)]
-    pub depth_test: Option<bool>,
-    #[serde(default)]
-    pub depth_bias: Option<f32>,
-    #[serde(default)]
-    pub halo_enabled: Option<bool>,
-    #[serde(default)]
-    pub halo_width: Option<f32>,
-    #[serde(default)]
-    pub halo_color: Option<[f32; 4]>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcTonemapConfig {
-    #[serde(default)]
-    pub operator: Option<String>,
-    #[serde(default)]
-    pub white_point: Option<f32>,
-    #[serde(default)]
-    pub white_balance_enabled: Option<bool>,
-    #[serde(default)]
-    pub temperature: Option<f32>,
-    #[serde(default)]
-    pub tint: Option<f32>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcDofConfig {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub f_stop: Option<f32>,
-    #[serde(default)]
-    pub focus_distance: Option<f32>,
-    #[serde(default)]
-    pub focal_length: Option<f32>,
-    #[serde(default)]
-    pub tilt_pitch: Option<f32>,
-    #[serde(default)]
-    pub tilt_yaw: Option<f32>,
-    #[serde(default)]
-    pub quality: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcMotionBlurConfig {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub samples: Option<u32>,
-    #[serde(default)]
-    pub shutter_open: Option<f32>,
-    #[serde(default)]
-    pub shutter_close: Option<f32>,
-    #[serde(default)]
-    pub cam_phi_delta: Option<f32>,
-    #[serde(default)]
-    pub cam_theta_delta: Option<f32>,
-    #[serde(default)]
-    pub cam_radius_delta: Option<f32>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcLensEffectsConfig {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub distortion: Option<f32>,
-    #[serde(default)]
-    pub chromatic_aberration: Option<f32>,
-    #[serde(default)]
-    pub vignette_strength: Option<f32>,
-    #[serde(default)]
-    pub vignette_radius: Option<f32>,
-    #[serde(default)]
-    pub vignette_softness: Option<f32>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcDenoiseConfig {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub method: Option<String>,
-    #[serde(default)]
-    pub iterations: Option<u32>,
-    #[serde(default)]
-    pub sigma_color: Option<f32>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcDensityVolumeConfig {
-    #[serde(default)]
-    pub preset: Option<String>,
-    #[serde(default)]
-    pub center: Option<[f32; 3]>,
-    #[serde(default)]
-    pub size: Option<[f32; 3]>,
-    #[serde(default)]
-    pub resolution: Option<[u32; 3]>,
-    #[serde(default)]
-    pub density_scale: Option<f32>,
-    #[serde(default)]
-    pub edge_softness: Option<f32>,
-    #[serde(default)]
-    pub noise_strength: Option<f32>,
-    #[serde(default)]
-    pub floor_offset: Option<f32>,
-    #[serde(default)]
-    pub ceiling: Option<f32>,
-    #[serde(default)]
-    pub plume_spread: Option<f32>,
-    #[serde(default)]
-    pub wind: Option<[f32; 3]>,
-    #[serde(default)]
-    pub seed: Option<u32>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcVolumetricsConfig {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub mode: Option<String>,
-    #[serde(default)]
-    pub density: Option<f32>,
-    #[serde(default)]
-    pub height_falloff: Option<f32>,
-    #[serde(default)]
-    pub scattering: Option<f32>,
-    #[serde(default)]
-    pub absorption: Option<f32>,
-    #[serde(default)]
-    pub light_shafts: Option<bool>,
-    #[serde(default)]
-    pub shaft_intensity: Option<f32>,
-    #[serde(default)]
-    pub steps: Option<u32>,
-    #[serde(default)]
-    pub half_res: Option<bool>,
-    #[serde(default)]
-    pub density_volumes: Vec<IpcDensityVolumeConfig>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcSkyConfig {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub turbidity: Option<f32>,
-    #[serde(default)]
-    pub ground_albedo: Option<f32>,
-    #[serde(default)]
-    pub sun_intensity: Option<f32>,
-    #[serde(default)]
-    pub aerial_perspective: Option<bool>,
-    #[serde(default)]
-    pub sky_exposure: Option<f32>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
 pub struct IpcTerrainScatterLevel {
-    #[serde(default)]
     pub positions: Vec<[f32; 3]>,
-    #[serde(default)]
     pub normals: Vec<[f32; 3]>,
-    #[serde(default)]
     pub indices: Vec<u32>,
-    #[serde(default)]
     pub max_distance: Option<f32>,
 }
 
@@ -236,28 +57,6 @@ pub struct IpcHlodConfig {
     pub hlod_distance: f32,
     pub cluster_radius: f32,
     pub simplify_ratio: f32,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcTerrainScatterBlend {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub bury_depth: Option<f32>,
-    #[serde(default)]
-    pub fade_distance: Option<f32>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcTerrainScatterContact {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub distance: Option<f32>,
-    #[serde(default)]
-    pub strength: Option<f32>,
-    #[serde(default)]
-    pub vertical_weight: Option<f32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -320,54 +119,32 @@ pub struct IpcScatterWind {
     pub fade_end: f32,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcRasterOverlaySpec {
-    pub name: String,
-    pub path: String,
-    #[serde(default)]
-    pub extent: Option<[f32; 4]>,
-    #[serde(default)]
-    pub opacity: Option<f32>,
-    #[serde(default)]
-    pub z_order: Option<i32>,
+macro_rules! scene_review_payload {
+    ($(#[$wire_attr:meta])* $wire:ident => $config:ident {
+        $($(#[$attr:meta])* $field:ident: $ty:ty),+ $(,)?
+    }) => {
+        $(#[$wire_attr])*
+        pub struct $wire {
+            $($(#[$attr])* pub $field: $ty,)+
+        }
+
+        impl $wire {
+            pub(super) fn to_viewer(&self) -> $config {
+                $config { $($field: Clone::clone(&self.$field)),+ }
+            }
+        }
+    };
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct IpcSceneVectorOverlay {
-    pub name: String,
-    #[serde(default)]
-    pub vertices: Vec<crate::viewer::viewer_enums::ViewerVectorVertex>,
-    #[serde(default)]
-    pub indices: Vec<u32>,
-    #[serde(default = "super::defaults::default_primitive")]
-    pub primitive: String,
-    #[serde(default)]
-    pub drape: bool,
-    #[serde(default = "super::defaults::default_drape_offset")]
-    pub drape_offset: f32,
-    #[serde(default = "super::defaults::default_opacity")]
-    pub opacity: f32,
-    #[serde(default = "super::defaults::default_depth_bias")]
-    pub depth_bias: f32,
-    #[serde(default = "super::defaults::default_line_width")]
-    pub line_width: f32,
-    #[serde(default = "super::defaults::default_point_size")]
-    pub point_size: f32,
-    #[serde(default)]
-    pub z_order: i32,
-}
+crate::viewer::scene_review::scene_review_records!(scene_review_payload);
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
 pub struct IpcSceneBaseState {
-    #[serde(default)]
     pub preset: Option<Map<String, Value>>,
-    #[serde(default)]
     pub raster_overlays: Vec<IpcRasterOverlaySpec>,
-    #[serde(default)]
     pub vector_overlays: Vec<IpcSceneVectorOverlay>,
-    #[serde(default)]
     pub labels: Vec<Map<String, Value>>,
-    #[serde(default)]
     pub scatter_batches: Vec<IpcTerrainScatterBatch>,
 }
 
@@ -389,27 +166,11 @@ pub struct IpcReviewLayer {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-pub struct IpcSceneVariant {
-    pub id: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub active_layer_ids: Vec<String>,
-    #[serde(default)]
-    pub preset: Option<Map<String, Value>>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
 pub struct IpcSceneReviewState {
-    #[serde(default)]
     pub base_state: IpcSceneBaseState,
-    #[serde(default)]
     pub review_layers: Vec<IpcReviewLayer>,
-    #[serde(default)]
     pub variants: Vec<IpcSceneVariant>,
-    #[serde(default)]
     pub active_variant_id: Option<String>,
 }
 
@@ -486,54 +247,36 @@ pub struct TerrainVolumetricsVolumeReport {
     pub voxel_count: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct TerrainVolumetricsReport {
-    pub active_volume_count: u32,
-    pub atlas_dimensions: [u32; 3],
-    pub total_voxels: u64,
-    pub texture_bytes: u64,
-    /// Process-local ledger identity of the live atlas texture (zero if absent).
-    pub atlas_allocation_id: u64,
-    pub memory_budget_bytes: u64,
-    pub raymarch_steps: u32,
-    pub half_res: bool,
-    pub volumes: Vec<TerrainVolumetricsVolumeReport>,
-}
-
-impl Default for TerrainVolumetricsReport {
-    fn default() -> Self {
-        Self {
-            active_volume_count: 0,
-            atlas_dimensions: [0, 0, 0],
-            total_voxels: 0,
-            texture_bytes: 0,
-            atlas_allocation_id: 0,
-            memory_budget_bytes: 16 * 1024 * 1024,
-            raymarch_steps: 0,
-            half_res: false,
-            volumes: Vec::new(),
-        }
+settings_with_defaults! {
+    #[derive(Debug, Clone, Serialize)]
+    pub struct TerrainVolumetricsReport {
+        pub active_volume_count: u32 = 0,
+        pub atlas_dimensions: [u32; 3] = [0, 0, 0],
+        pub total_voxels: u64 = 0,
+        pub texture_bytes: u64 = 0,
+        /// Process-local ledger identity of the live atlas texture (zero if absent).
+        pub atlas_allocation_id: u64 = 0,
+        pub memory_budget_bytes: u64 = 16 * 1024 * 1024,
+        pub raymarch_steps: u32 = 0,
+        pub half_res: bool = false,
+        pub volumes: Vec<TerrainVolumetricsVolumeReport> = Vec::new(),
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct BundleRequest {
-    pub pending: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+crate::core::record_with_constructor! {
+    #[derive(Debug, Clone, Serialize)]
+    pub struct BundleRequest {
+        pub pending: bool = false,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub path: Option<String> = None,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub name: Option<String> = None,
+    }
+
+    pub fn none();
 }
 
 impl BundleRequest {
-    pub fn none() -> Self {
-        Self {
-            pending: false,
-            path: None,
-            name: None,
-        }
-    }
-
     pub fn save(path: String, name: Option<String>) -> Self {
         Self {
             pending: true,

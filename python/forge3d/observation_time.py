@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence, cast
 
 __all__ = ["ObservationRecord", "ObservationSelection", "ObservationTrack"]
 
@@ -53,13 +53,13 @@ class ObservationRecord:
     @property
     def observation_year(self) -> str:
         """Calendar year in the observation's declared timezone."""
-        return str(self.observed_at.year)
+        return str(cast(datetime, self.observed_at).year)
 
     def to_dict(self) -> dict[str, Any]:
         return {"record_id": self.record_id, "observed_at": _stamp(_utc(self.observed_at)),
                 "valid_from": _stamp(_utc(self.valid_from)), "valid_until": _stamp(_utc(self.valid_until)),
-                "declared_observed_at": _stamp(self.observed_at),
-                "declared_valid_from": _stamp(self.valid_from), "declared_valid_until": _stamp(self.valid_until),
+                "declared_observed_at": _stamp(cast(datetime, self.observed_at)),
+                "declared_valid_from": _stamp(cast(datetime, self.valid_from)), "declared_valid_until": _stamp(cast(datetime, self.valid_until)),
                 "payload": json.loads(self._payload_json)}
 
 
@@ -80,8 +80,8 @@ class ObservationSelection:
             return f"{prefix} | No observation"
         state = "Held observation" if self.state == "held" else "Observation"
         # Preserve sub-day ages without displaying a false zero after rounding.
-        age = format(self.age_seconds / 86400, ".12g")
-        return f"{prefix} | {state} {_stamp(self.record.observed_at)} | Age {age} days"
+        age = format(cast(float, self.age_seconds) / 86400, ".12g")
+        return f"{prefix} | {state} {_stamp(cast(datetime, self.record.observed_at))} | Age {age} days"
 
     def to_dict(self) -> dict[str, Any]:
         return {"presentation_time": _stamp(_utc(self.presentation_time)),

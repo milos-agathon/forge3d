@@ -39,18 +39,16 @@ class NorthArrow:
         """Render arrow geometry and the N label through native shaping."""
         from ._cache_policy import report_cache_bypass
         report_cache_bypass(cache, "north_arrow.render")
-        from ._map_scene_render import _draw_text
+        from ._map_scene_render import _draw_plain_text
 
         image, label, anchor = self.render_geometry()
         cfg = self.config
         if label is not None and anchor is not None:
-            _draw_text(
+            _draw_plain_text(
                 image,
                 label,
                 anchor,
                 color=cfg.color,
-                halo=(0, 0, 0, 0),
-                halo_width_px=0.0,
                 font_size=float(cfg.font_size),
             )
         return image

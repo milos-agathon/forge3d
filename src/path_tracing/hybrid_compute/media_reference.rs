@@ -1,10 +1,12 @@
-use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use crate::core::{error::OrError as _, gpu::read_mapped, gpu_types::labeled_encoder};
+use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _, EncoderCopies as _};
+use std::{cell::{Cell, RefCell}, sync::Arc};
 
-use crate::core::error::RenderResult;
-use crate::core::gpu::{try_ctx_generation, GpuGeneration};
+use crate::core::{error::RenderResult, gpu::{try_ctx_generation, GpuGeneration}};
 use crate::core::gpu_timing::OneShotTiming;
-use crate::core::resource_tracker::TrackedBuffer;
+use crate::core::resource_tracker::{
+    tracked_uniform_buffer, StorageBufferUsage, TrackedBuffer,
+};
 use crate::media::{
     ratio_track, trace_reference_rgb_sample, Bounds3, DensityField, DirectionalSun,
     EnvironmentDistribution, MediaError, Ray, ReferenceMediumInterval, ReferenceScene,
@@ -13,7 +15,7 @@ use crate::media::{
 
 use super::terrain_heightfield::{EarthCurvatureUniforms, TerrainPtScene};
 use super::{
-    tracked_create_buffer, tracked_create_buffer_init, HybridPathTracer, TerrainReferenceDesc,
+    HybridPathTracer, TerrainReferenceDesc,
 };
 
 const QUERY_SHADER: &str = include_str!("../../shaders/nephele_terrain_trace_adapter.wgsl");
@@ -66,11 +68,10 @@ impl MediumDomain {
     fn new(context: &TrackingContext, homogeneous_reach: f32) -> Result<Self, MediaError> {
         match context.medium().density() {
             DensityField::Homogeneous(_) => {
-                if !homogeneous_reach.is_finite() || homogeneous_reach <= 0.0 {
-                    return Err(MediaError::InvalidTransport(
-                        "homogeneous reference medium reach must be finite and positive".into(),
+                reject_if!(!homogeneous_reach.is_finite() || homogeneous_reach <= 0.0 =>
+                    MediaError::transport(
+                        "homogeneous reference medium reach must be finite and positive",
                     ));
-                }
                 Ok(Self::Homogeneous {
                     maximum_distance: homogeneous_reach,
                 })
@@ -123,11 +124,10 @@ impl TerrainTraceReferenceScene {
         context: &TrackingContext,
         homogeneous_reach: f32,
     ) -> Result<Self, MediaError> {
-        if desc.mesh.is_some() {
-            return Err(MediaError::InvalidTransport(
-                "the terrain_trace media adapter accepts terrain-only reference scenes".into(),
-            ));
-        }
+        use crate::core::gpu_types::binding;
+        reject_if!(desc.mesh.is_some() => MediaError::transport(
+            "the terrain_trace media adapter accepts terrain-only reference scenes",
+        ));
         let device = gpu.device.clone();
         let queue = gpu.queue.clone();
         let metal_backend = gpu.adapter.get_info().backend == wgpu::Backend::Metal;
@@ -156,138 +156,65 @@ impl TerrainTraceReferenceScene {
             f64::from(desc.sun_azimuth_deg),
         )
         .map_err(render_error)?;
-        let terrain_buffer = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("nephele-terrain-trace-uniform"),
-                contents: bytemuck::bytes_of(&terrain_uniform),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )
+        repeat_calls! {
+            bind [function tracked_uniform_buffer; before (&device) then (.map_err(render_error)?)];
+            terrain_buffer => (
+                "nephele-terrain-trace-uniform",
+                bytemuck::bytes_of(&terrain_uniform),
+            ),
+            curvature_buffer => (
+                "nephele-terrain-trace-curvature",
+                bytemuck::bytes_of(&curvature_uniform),
+            ),
+        };
+        let ray_buffer = StorageBufferUsage::COPY_DST
+            .allocate(&device, "nephele-terrain-trace-ray", std::mem::size_of::<GpuRay>() as u64)
         .map_err(render_error)?;
-        let curvature_buffer = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("nephele-terrain-trace-curvature"),
-                contents: bytemuck::bytes_of(&curvature_uniform),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )
+        let hit_buffer = StorageBufferUsage::COPY_SRC
+            .allocate(&device, "nephele-terrain-trace-hit", std::mem::size_of::<GpuHit>() as u64)
         .map_err(render_error)?;
-        let ray_buffer = tracked_create_buffer(
-            &device,
-            &wgpu::BufferDescriptor {
-                label: Some("nephele-terrain-trace-ray"),
-                size: std::mem::size_of::<GpuRay>() as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )
-        .map_err(render_error)?;
-        let hit_buffer = tracked_create_buffer(
-            &device,
-            &wgpu::BufferDescriptor {
-                label: Some("nephele-terrain-trace-hit"),
-                size: std::mem::size_of::<GpuHit>() as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )
-        .map_err(render_error)?;
-        let readback = tracked_create_buffer(
-            &device,
-            &wgpu::BufferDescriptor {
-                label: Some("nephele-terrain-trace-readback"),
-                size: std::mem::size_of::<GpuHit>() as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
+        let readback = device.tracked_readback(
+            "nephele-terrain-trace-readback", std::mem::size_of::<GpuHit>() as u64,
         )
         .map_err(render_error)?;
 
         let source = format!("{}\n{QUERY_SHADER}", crate::shader_sources::hybrid_kernel());
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
+        let shader = device.registered_shader(TERRAIN_TRACE_SHADER_LABEL, &source);
+        let pipeline = crate::core::shader_registry::try_create_compute_pipeline_for_entry(
             &device,
-            TERRAIN_TRACE_SHADER_LABEL,
-            &source,
-        );
-        let pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
-            &device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("nephele-terrain-trace-adapter"),
-                layout: None,
-                module: &shader,
-                entry_point: "main_nephele_terrain_trace_adapter",
-            },
+            "nephele-terrain-trace-adapter",
+            None,
+            &shader,
+            "main_nephele_terrain_trace_adapter",
         )
-        .map_err(|error| {
-            MediaError::InvalidTransport(format!(
-                "terrain_trace adapter pipeline validation failed: {error}"
-            ))
-        })?;
-        let empty0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nephele-terrain-trace-empty0"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[],
-        });
-        let empty1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nephele-terrain-trace-empty1"),
-            layout: &pipeline.get_bind_group_layout(1),
-            entries: &[],
-        });
-        let height_view = terrain_scene
-            .pyramid
-            .height_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let minmax_view = terrain_scene
-            .pyramid
-            .minmax_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        .map_err(format_error!(block error => MediaError::InvalidTransport;
+            "terrain_trace adapter pipeline validation failed: {error}"
+        ))?;
+        let empty0 = device.bind_group(
+            "nephele-terrain-trace-empty0", &pipeline.get_bind_group_layout(0), &[],
+        );
+        let empty1 = device.bind_group(
+            "nephele-terrain-trace-empty1", &pipeline.get_bind_group_layout(1), &[],
+        );
+        let height_view = terrain_scene.pyramid.height_texture.default_view();
+        let minmax_view = terrain_scene.pyramid.minmax_texture.default_view();
         // wgpu 0.19's Metal auto-layout assigns these adjacent sampled-texture
         // slots in reverse for the assembled adapter entry. Keep the canonical
         // WGSL bindings on other backends and compensate only for that measured
         // backend behavior here.
-        let (height_binding, minmax_binding) = if metal_backend {
-            (&minmax_view, &height_view)
-        } else {
-            (&height_view, &minmax_view)
-        };
-        let terrain_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nephele-terrain-trace-terrain"),
-            layout: &pipeline.get_bind_group_layout(2),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(height_binding),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(minmax_binding),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: terrain_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: curvature_buffer.as_entire_binding(),
-                },
-            ],
-        });
-        let query_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nephele-terrain-trace-query"),
-            layout: &pipeline.get_bind_group_layout(3),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: ray_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: hit_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let (height_binding, minmax_binding) = select_value!(metal_backend =>
+            (&minmax_view, &height_view); otherwise (&height_view, &minmax_view));
+        let terrain_group = binding::group!(
+            device, "nephele-terrain-trace-terrain", &pipeline.get_bind_group_layout(2);
+            texture 1 => height_binding,
+            texture 2 => minmax_binding,
+            buffer 3 => terrain_buffer,
+            buffer 10 => curvature_buffer,
+        );
+        let query_group = device.bind_buffers(
+            "nephele-terrain-trace-query", &pipeline.get_bind_group_layout(3),
+            [(8, &ray_buffer), (9, &hit_buffer)],
+        );
 
         let timing = OneShotTiming::for_device(device.clone(), queue.clone());
         Ok(Self {
@@ -312,41 +239,24 @@ impl TerrainTraceReferenceScene {
     }
 
     fn query(&self, ray: Ray, maximum_distance: f32) -> Result<Option<GpuHit>, MediaError> {
-        if !maximum_distance.is_finite() || maximum_distance < 0.0 {
-            return Err(MediaError::InvalidTransport(
-                "terrain query reach must be finite and non-negative".into(),
-            ));
-        }
+        use crate::core::gpu_types::descriptor;
+        reject_if!(!maximum_distance.is_finite() || maximum_distance < 0.0 =>
+            MediaError::transport("terrain query reach must be finite and non-negative"));
         let input = GpuRay {
             origin_tmin: [ray.origin[0], ray.origin[1], ray.origin[2], 1.0e-3],
-            direction_tmax: [
-                ray.direction[0],
-                ray.direction[1],
-                ray.direction[2],
-                maximum_distance,
-            ],
+            direction_tmax: crate::util::with_w(ray.direction, maximum_distance),
         };
-        self.queue
-            .write_buffer(&self.ray_buffer, 0, bytemuck::bytes_of(&input));
+        self.queue.write_value(&self.ray_buffer, &input);
         crate::core::shader_registry::record_shader_use(TERRAIN_TRACE_SHADER_LABEL);
-        let mut timing = if self.timing_recorded.get() {
-            None
-        } else {
-            self.timing.borrow_mut().take()
-        };
+        let mut timing = select_value!(self.timing_recorded.get() =>
+            None; otherwise self.timing.borrow_mut().take());
         let timing_live = timing.as_ref().is_some_and(OneShotTiming::is_live);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("nephele-terrain-trace-query"),
-            });
+        let mut encoder = labeled_encoder(&self.device, "nephele-terrain-trace-query");
         let timing_scope = timing
             .as_mut()
             .and_then(|timing| timing.begin(&mut encoder, TERRAIN_TRACE_SHADER_LABEL));
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("nephele-terrain-trace-query"),
-            timestamp_writes: None,
-        });
+        let mut pass =
+            encoder.begin_compute_pass(&descriptor::compute_pass("nephele-terrain-trace-query"));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.empty0, &[]);
         pass.set_bind_group(1, &self.empty1, &[]);
@@ -361,43 +271,29 @@ impl TerrainTraceReferenceScene {
         self.queue.submit([encoder.finish()]);
         self.device.poll(wgpu::Maintain::Wait);
         let mut copy_encoder =
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("nephele-terrain-trace-readback-copy"),
-                });
-        copy_encoder.copy_buffer_to_buffer(
-            &self.hit_buffer,
-            0,
-            &self.readback,
-            0,
+            labeled_encoder(&self.device, "nephele-terrain-trace-readback-copy");
+        copy_encoder.copy_buffer_prefix(
+            &self.hit_buffer, &self.readback,
             std::mem::size_of::<GpuHit>() as u64,
         );
         self.queue.submit([copy_encoder.finish()]);
         let slice = self.readback.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
+        let receiver = crate::core::gpu::map_read_channel(&slice);
         self.device.poll(wgpu::Maintain::Wait);
         receiver
             .recv()
             .map_err(|error| MediaError::InvalidTransport(error.to_string()))?
             .map_err(|error| MediaError::InvalidTransport(error.to_string()))?;
-        let mapped = slice.get_mapped_range();
-        let hit = *bytemuck::from_bytes::<GpuHit>(&mapped);
-        drop(mapped);
-        self.readback.unmap();
+        let hit = read_mapped(&self.readback, &slice, |data| *bytemuck::from_bytes::<GpuHit>(data));
         if let Some(timing) = timing {
             self.timing_recorded.set(true);
             let recorded = timing_live && timing.record_into_certificate();
             if !recorded {
-                if !timing_live {
-                    crate::core::degradation::record_degradation(
-                        "timing_unavailable",
-                        TERRAIN_TRACE_SHADER_LABEL,
-                        "timestamp query unavailable or failed for the media terrain-trace pass; certificate passes[].gpu_ms reported as 0",
-                    );
-                }
+                apply_if!(!timing_live => crate::core::degradation::record_degradation(
+                    "timing_unavailable",
+                    TERRAIN_TRACE_SHADER_LABEL,
+                    "timestamp query unavailable or failed for the media terrain-trace pass; certificate passes[].gpu_ms reported as 0",
+                ));
                 crate::core::certificate::record_pass(TERRAIN_TRACE_SHADER_LABEL, 0.0, 1);
             }
         }
@@ -507,9 +403,7 @@ impl HybridPathTracer {
                 camera_basis,
             ))
         })?;
-        if output.is_ok() {
-            crate::core::certificate::observe_gpu_generation(gpu, false);
-        }
+        apply_if!(output.is_ok() => crate::core::certificate::observe_gpu_generation(gpu, false));
         Ok(output)
     }
 
@@ -527,36 +421,26 @@ impl HybridPathTracer {
         crop_origin: [u32; 2],
         camera_basis: [[f32; 3]; 3],
     ) -> Result<TerrainMediaReferenceOutput, MediaError> {
-        if terrain.width == 0 || terrain.height == 0 || samples_per_pixel == 0 {
-            return Err(MediaError::InvalidTransport(
-                "reference width, height, and samples_per_pixel must be positive".into(),
-            ));
-        }
+        reject_if!(terrain.width == 0 || terrain.height == 0 || samples_per_pixel == 0 =>
+            MediaError::transport("reference width, height, and samples_per_pixel must be positive"));
         validate_reference_crop([terrain.width, terrain.height], full_viewport, crop_origin)?;
         let pixel_count = usize::try_from(
-            u64::from(terrain.width)
-                .checked_mul(u64::from(terrain.height))
-                .ok_or_else(|| {
-                    MediaError::InvalidTransport("reference pixel count overflowed".into())
-                })?,
+            u64::from(terrain.width).checked_mul(u64::from(terrain.height))
+                .or_message(MediaError::InvalidTransport, "reference pixel count overflowed")?,
         )
-        .map_err(|_| MediaError::InvalidTransport("reference pixel count overflowed".into()))?;
+        .map_err(|_| MediaError::transport("reference pixel count overflowed"))?;
         let scene =
             TerrainTraceReferenceScene::new(gpu, terrain, context, homogeneous_medium_reach)?;
         let [forward, right, up] = camera_basis.map(glam::Vec3::from);
-        if [forward, right, up]
-            .iter()
-            .any(|axis| !axis.is_finite() || *axis == glam::Vec3::ZERO)
-        {
-            return Err(MediaError::InvalidTransport(
-                "reference camera basis is degenerate".into(),
-            ));
+        reject_if! {
+            [forward, right, up]
+                .iter()
+                .any(|axis| !axis.is_finite() || *axis == glam::Vec3::ZERO) =>
+                MediaError::transport("reference camera basis is degenerate"),
         }
         let tan_half_fov = (terrain.fov_y_deg.to_radians() * 0.5).tan();
         if !tan_half_fov.is_finite() || tan_half_fov <= 0.0 {
-            return Err(MediaError::InvalidTransport(
-                "reference fov_y_deg must be finite and in (0, 180)".into(),
-            ));
+            return Err(MediaError::transport("reference fov_y_deg must be finite and in (0, 180)"));
         }
         let aspect = full_viewport[0] as f32 / full_viewport[1] as f32;
         let mut beauty = vec![0.0; pixel_count * 3];
@@ -665,10 +549,9 @@ impl HybridPathTracer {
                 *value *= scale;
             }
         }
-        let optical_depth = transmittance
-            .iter()
-            .map(|value| -value.max(f32::MIN_POSITIVE).ln())
-            .collect();
+        let optical_depth = crate::util::map_collect(transmittance.iter(), |value| {
+            -value.max(f32::MIN_POSITIVE).ln()
+        });
         let info = gpu.adapter.get_info();
         Ok(TerrainMediaReferenceOutput {
             beauty,
@@ -701,27 +584,15 @@ fn classify_media_lighting<S: ReferenceScene>(
     maximum_distance: f32,
     direction_to_sun: [f32; 3],
 ) -> Result<u8, MediaError> {
-    let Some(interval) = scene.medium_interval(camera_ray, maximum_distance)? else {
-        return Ok(0);
-    };
-    if interval.end <= interval.start {
-        return Ok(0);
-    }
+    let_or!(Some(interval) = scene.medium_interval(camera_ray, maximum_distance)? => return Ok(0));
+    return_if!(interval.end <= interval.start => Ok(0));
     let midpoint = interval.start + 0.5 * (interval.end - interval.start);
     let sun_ray = Ray {
-        origin: [
-            camera_ray.origin[0] + camera_ray.direction[0] * midpoint,
-            camera_ray.origin[1] + camera_ray.direction[1] * midpoint,
-            camera_ray.origin[2] + camera_ray.direction[2] * midpoint,
-        ],
+        origin: [0, 1, 2].map(|i| camera_ray.origin[i] + camera_ray.direction[i] * midpoint),
         direction: direction_to_sun,
     };
     Ok(
-        if scene.occluded(sun_ray, scene.geometry_reach(sun_ray)?)? {
-            1
-        } else {
-            2
-        },
+        select_value!(scene.occluded(sun_ray, scene.geometry_reach(sun_ray)?)? => 1; otherwise 2),
     )
 }
 
@@ -730,21 +601,13 @@ fn validate_reference_crop(
     full_viewport: [u32; 2],
     crop_origin: [u32; 2],
 ) -> Result<(), MediaError> {
-    if full_viewport.contains(&0) {
-        return Err(MediaError::InvalidTransport(
-            "reference full viewport dimensions must be positive".into(),
-        ));
-    }
-    let crop_end = [
-        crop_origin[0].checked_add(output_size[0]),
-        crop_origin[1].checked_add(output_size[1]),
-    ];
-    if crop_end[0].is_none_or(|end| end > full_viewport[0])
-        || crop_end[1].is_none_or(|end| end > full_viewport[1])
-    {
-        return Err(MediaError::InvalidTransport(
-            "reference crop must lie within the full viewport".into(),
-        ));
+    reject_if!(full_viewport.contains(&0) =>
+        MediaError::transport("reference full viewport dimensions must be positive"));
+    let crop_end = [0, 1].map(|i| crop_origin[i].checked_add(output_size[i]));
+    reject_if! {
+        crop_end[0].is_none_or(|end| end > full_viewport[0])
+            || crop_end[1].is_none_or(|end| end > full_viewport[1]) =>
+            MediaError::transport("reference crop must lie within the full viewport"),
     }
     Ok(())
 }
@@ -765,16 +628,15 @@ fn reference_pixel_ndc(
 }
 
 fn froxel_slice_coordinate(distance: f32, near: f32, far: f32) -> Result<f32, MediaError> {
-    if !distance.is_finite()
-        || distance < 0.0
-        || !near.is_finite()
-        || !far.is_finite()
-        || near <= 0.0
-        || far <= near
-    {
-        return Err(MediaError::InvalidTransport(
-            "froxel slice mapping requires finite distance >= 0 and 0 < near < far".into(),
-        ));
+    reject_if! {
+        !distance.is_finite()
+            || distance < 0.0
+            || !near.is_finite()
+            || !far.is_finite()
+            || near <= 0.0
+            || far <= near => MediaError::transport(
+                "froxel slice mapping requires finite distance >= 0 and 0 < near < far",
+            ),
     }
     let unit = ((distance.max(near) / near).ln() / (far / near).ln()).clamp(0.0, 1.0);
     Ok((unit * REALTIME_FROXEL_DEPTH_SLICES).min(REALTIME_FROXEL_DEPTH_SLICES - 1.0))
@@ -894,11 +756,7 @@ fn tracked_transmittance<S: ReferenceScene>(
     ratio_track(
         context,
         Ray {
-            origin: [
-                ray.origin[0] + ray.direction[0] * interval.start,
-                ray.origin[1] + ray.direction[1] * interval.start,
-                ray.origin[2] + ray.direction[2] * interval.start,
-            ],
+            origin: [0, 1, 2].map(|i| ray.origin[i] + ray.direction[i] * interval.start),
             direction: ray.direction,
         },
         interval.end - interval.start,
@@ -915,9 +773,8 @@ fn ray_box_interval(
     let mut end = maximum_distance;
     for axis in 0..3 {
         if ray.direction[axis] == 0.0 {
-            if ray.origin[axis] < bounds.min[axis] || ray.origin[axis] > bounds.max[axis] {
-                return None;
-            }
+            return_if!(ray.origin[axis] < bounds.min[axis] || ray.origin[axis] > bounds.max[axis] =>
+                None);
             continue;
         }
         let inverse = ray.direction[axis].recip();
@@ -925,9 +782,7 @@ fn ray_box_interval(
         let b = (bounds.max[axis] - ray.origin[axis]) * inverse;
         start = start.max(a.min(b));
         end = end.min(a.max(b));
-        if end < start {
-            return None;
-        }
+        return_if!(end < start => None);
     }
     (end > start).then_some(ReferenceMediumInterval { start, end })
 }

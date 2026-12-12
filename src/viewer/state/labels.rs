@@ -1,7 +1,6 @@
 //! Label management methods for the Viewer.
 
-use crate::labels::{LabelId, LabelStyle};
-use crate::viewer::Viewer;
+use crate::{labels::{LabelId, LabelStyle}, viewer::Viewer};
 
 impl Viewer {
     /// Add a label at a world position.
@@ -45,14 +44,12 @@ impl Viewer {
         self.label_manager.set_enabled(enabled);
     }
 
-    /// Check if labels are enabled.
-    pub fn labels_enabled(&self) -> bool {
-        self.label_manager.is_enabled()
-    }
+    delegate_methods! {
+        /// Check if labels are enabled.
+        pub fn labels_enabled(&self) -> bool => label_manager.is_enabled;
 
-    /// Get the number of labels.
-    pub fn label_count(&self) -> usize {
-        self.label_manager.label_count()
+        /// Get the number of labels.
+        pub fn label_count(&self) -> usize => label_manager.label_count;
     }
 
     /// Load an MSDF font atlas from files.

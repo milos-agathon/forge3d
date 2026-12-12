@@ -69,22 +69,16 @@ mod platform {
             info.assume_init()
         };
         let mapped = |offset: usize, len: usize| -> Option<&[u8]> {
-            if offset.checked_add(len)? > info.image_size as usize {
-                return None;
-            }
+            return_if!(offset.checked_add(len)? > info.image_size as usize => None);
             // Only used for the loaded PE headers and the linker's read-only
             // debug data, which are mapped at these relative virtual addresses.
             Some(unsafe { std::slice::from_raw_parts(info.base.add(offset), len) })
         };
         let dos = mapped(0, 64)?;
-        if !dos.starts_with(b"MZ") {
-            return None;
-        }
+        return_if!(!dos.starts_with(b"MZ") => None);
         let pe_offset = word(dos, 60)? as usize;
         let pe = mapped(pe_offset, 24)?;
-        if !pe.starts_with(b"PE\0\0") {
-            return None;
-        }
+        return_if!(!pe.starts_with(b"PE\0\0") => None);
         let optional_size = usize::from(u16::from_le_bytes(pe[20..22].try_into().ok()?));
         let optional = mapped(pe_offset.checked_add(pe.len())?, optional_size)?;
         let directories = match optional.get(..2)? {
@@ -92,15 +86,11 @@ mod platform {
             [0x0b, 0x02] => 112, // PE32+
             _ => return None,
         };
-        if word(optional, directories - 4)? <= DEBUG_DIRECTORY_INDEX as u32 {
-            return None;
-        }
+        return_if!(word(optional, directories - 4)? <= DEBUG_DIRECTORY_INDEX as u32 => None);
         let debug = directories + DEBUG_DIRECTORY_INDEX * 8;
         let entries = mapped(word(optional, debug)? as usize, word(optional, debug + 4)? as usize)?;
         for entry in entries.chunks_exact(DEBUG_ENTRY_SIZE) {
-            if word(entry, 12)? != CODEVIEW || word(entry, 16)? < 24 {
-                continue;
-            }
+            continue_if!(word(entry, 12)? != CODEVIEW || word(entry, 16)? < 24);
             let rsds = mapped(word(entry, 20)? as usize, 24)?;
             if rsds.starts_with(b"RSDS") {
                 // The CodeView identifier is the 16-byte GUID and 4-byte age.
@@ -163,23 +153,17 @@ mod platform {
             let desc_start = name_size.checked_next_multiple_of(4)?;
             let desc_end = desc_start.checked_add(desc_size)?;
             let desc = bytes.get(desc_start..desc_end)?;
-            if kind == NT_GNU_BUILD_ID && name == b"GNU\0" {
-                return desc.try_into().ok();
-            }
+            return_if!(kind == NT_GNU_BUILD_ID && name == b"GNU\0" => desc.try_into().ok());
             bytes = bytes.get(desc_end.checked_next_multiple_of(4)?..)?;
         }
         None
     }
 
     unsafe extern "C" fn visit(info: *mut ImageInfo, size: usize, data: *mut c_void) -> c_int {
-        if size < std::mem::size_of::<ImageInfo>() {
-            return 0;
-        }
+        return_if!(size < std::mem::size_of::<ImageInfo>() => 0);
         // The loader owns the program headers during this callback.
         let info = unsafe { &*info };
-        if info.header_count == 0 {
-            return 0;
-        }
+        return_if!(info.header_count == 0 => 0);
         let headers =
             unsafe { std::slice::from_raw_parts(info.headers, usize::from(info.header_count)) };
         let contains = |header: &ProgramHeader, address: usize, len: usize| {
@@ -191,19 +175,13 @@ mod platform {
                     .is_some_and(|end| end <= header.memory_size)
         };
         let address = super::checkpoint_build_id as *const () as usize;
-        let Some(relative_address) = address.checked_sub(info.base) else {
-            return 0;
-        };
-        if !headers.iter().any(|h| contains(h, relative_address, 1)) {
-            return 0;
-        }
+        let_or!(Some(relative_address) = address.checked_sub(info.base) => return 0);
+        return_if!(!headers.iter().any(|h| contains(h, relative_address, 1)) => 0);
         for note in headers.iter().filter(|h| h.kind == PT_NOTE) {
-            if !headers.iter().any(|h| contains(h, note.address, note.file_size)) {
-                continue;
-            }
-            let Some(address) = info.base.checked_add(note.address) else {
-                continue;
-            };
+            continue_if!(!headers
+                .iter()
+                .any(|h| contains(h, note.address, note.file_size)));
+            let_or!(Some(address) = info.base.checked_add(note.address) => continue);
             // This note is contained in a readable segment of the loaded image.
             let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, note.file_size) };
             if let Some(build_id) = read_note(bytes) {

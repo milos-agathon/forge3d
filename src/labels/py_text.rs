@@ -1,3 +1,4 @@
+use crate::core::error::value_error;
 use crate::labels::font::{FontCollection, FontRequest, TextError as FontError};
 use crate::labels::msdf::{bake_msdf_atlas, bake_msdf_atlas_from_shaped, BakedMsdfAtlas};
 use crate::labels::positioned::{positioned_glyphs, positioned_outlines, svg_path_data};
@@ -7,11 +8,7 @@ use numpy::{PyArray2, PyArray3};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use std::collections::BTreeSet;
-use std::collections::HashMap;
-use std::fs;
-use std::ops::Range;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::{collections::{BTreeSet, HashMap}, fs, ops::Range, sync::{Arc, LazyLock, Mutex}};
 use std::time::UNIX_EPOCH;
 use ttf_parser::Tag;
 
@@ -117,64 +114,45 @@ impl PyShapedText {
         let output = PyDict::new_bound(py);
         output.set_item("text", &self.inner.text)?;
         output.set_item("size", self.inner.size)?;
-        output.set_item("levels", &self.inner.levels)?;
-        output.set_item("legal_breaks", &self.inner.legal_breaks)?;
-        output.set_item("font_sources", self.inner.fonts.sources())?;
-        output.set_item(
-            "font_sha256",
-            self.inner
+        set_dict_fields!(output, ref self.inner; levels, legal_breaks);
+        set_dict_fields!(output; items
+            "font_sources" => self.inner.fonts.sources(),
+            "font_sha256" => self.inner
                 .face_descriptors
                 .iter()
-                .map(|descriptor| {
-                    descriptor
-                        .sha256
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>()
-                })
+                .map(|descriptor| crate::core::provenance::to_hex(&descriptor.sha256))
                 .collect::<Vec<_>>(),
-        )?;
+        );
         // Vertical font metrics in font units, indexed like `font_sha256`, so
         // consumers can reserve real glyph line boxes.
         let font_metrics = PyList::empty_bound(py);
         for font_index in 0..self.inner.face_descriptors.len() {
-            let metrics = self
-                .inner
-                .fonts
-                .metrics(font_index)
-                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            let metrics = self.inner.fonts.metrics(font_index).map_err(value_error)?;
             let value = PyDict::new_bound(py);
-            value.set_item("units_per_em", metrics.units_per_em)?;
-            value.set_item("ascender", metrics.ascender)?;
-            value.set_item("descender", metrics.descender)?;
+            set_dict_fields!(value, metrics; units_per_em, ascender, descender);
             font_metrics.append(value)?;
         }
         output.set_item("font_metrics", font_metrics)?;
         let runs = PyList::empty_bound(py);
         for run in &self.inner.runs {
             let item = PyDict::new_bound(py);
-            item.set_item("text_range", [run.text_range.start, run.text_range.end])?;
-            item.set_item(
-                "direction",
-                match run.direction {
-                    Direction::LeftToRight => "ltr",
-                    Direction::RightToLeft => "rtl",
-                },
-            )?;
+            set_dict_fields!(item; items
+                "text_range" => [run.text_range.start, run.text_range.end],
+                "direction" => match run.direction {
+                        Direction::LeftToRight => "ltr",
+                        Direction::RightToLeft => "rtl",
+                    },
+            );
             item.set_item("script", tag_string(run.script))?;
             item.set_item("language", run.language.map(tag_string))?;
             item.set_item("bidi_levels", &run.bidi_levels)?;
             let glyphs = PyList::empty_bound(py);
             for glyph in &run.glyphs {
                 let value = PyDict::new_bound(py);
-                value.set_item("glyph_id", glyph.glyph_id)?;
-                value.set_item("font_index", glyph.font_index)?;
-                value.set_item("cluster", glyph.cluster)?;
-                value.set_item("x_advance", glyph.x_advance)?;
-                value.set_item("y_advance", glyph.y_advance)?;
-                value.set_item("x_offset", glyph.x_offset)?;
-                value.set_item("y_offset", glyph.y_offset)?;
-                value.set_item("attached_to", glyph.attached_to)?;
+                set_dict_fields!(value, glyph;
+                    glyph_id, font_index, cluster, x_advance, y_advance, x_offset, y_offset,
+                    attached_to
+                );
                 glyphs.append(value)?;
             }
             item.set_item("glyphs", glyphs)?;
@@ -183,21 +161,15 @@ impl PyShapedText {
         output.set_item("runs", runs)?;
         let ranges = concrete_line_ranges(&self.inner, line_ranges)?;
         let line_ranges = PyList::empty_bound(py);
-        for range in &ranges {
-            line_ranges.append([range.start, range.end])?;
-        }
+        try_each!(range in &ranges => line_ranges.append([range.start, range.end]));
         output.set_item("line_ranges", line_ranges)?;
-        let positioned = positioned_glyphs(&self.inner, &ranges)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let positioned = positioned_glyphs(&self.inner, &ranges).map_err(value_error)?;
         let positioned_output = PyList::empty_bound(py);
         for glyph in positioned {
             let value = PyDict::new_bound(py);
-            value.set_item("glyph_id", glyph.glyph_id)?;
-            value.set_item("font_index", glyph.font_index)?;
-            value.set_item("cluster", glyph.cluster)?;
-            value.set_item("line_index", glyph.line_index)?;
-            value.set_item("origin", glyph.origin)?;
-            value.set_item("advance", glyph.advance)?;
+            set_dict_fields!(value, glyph;
+                glyph_id, font_index, cluster, line_index, origin, advance
+            );
             value.set_item("has_outline", glyph.path.is_some())?;
             positioned_output.append(value)?;
         }
@@ -224,8 +196,7 @@ impl PyShapedText {
         line_ranges: Option<Vec<(usize, usize)>>,
     ) -> PyResult<Option<(f32, f32, f32, f32)>> {
         let ranges = concrete_line_ranges(&self.inner, line_ranges)?;
-        let outlines = positioned_outlines(&self.inner, &ranges)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let outlines = positioned_outlines(&self.inner, &ranges).map_err(value_error)?;
         Ok(crate::labels::positioned::outline_bounds(&outlines)
             .map(|bounds| (bounds[0], bounds[1], bounds[2], bounds[3])))
     }
@@ -249,16 +220,11 @@ fn render_outlines(
     geometry: Option<Vec<Py<PyDict>>>,
 ) -> PyResult<Vec<crate::labels::positioned::PositionedOutline>> {
     let Some(geometry) = geometry else {
-        return positioned_outlines(shaped, ranges)
-            .map_err(|error| PyValueError::new_err(error.to_string()));
+        return positioned_outlines(shaped, ranges).map_err(value_error);
     };
-    let glyphs = positioned_glyphs(shaped, ranges)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    if glyphs.len() != geometry.len() {
-        return Err(PyValueError::new_err(
-            "compiled geometry must preserve the shaped glyph count",
-        ));
-    }
+    let glyphs = positioned_glyphs(shaped, ranges).map_err(value_error)?;
+    reject_if!(glyphs.len() != geometry.len() =>
+        PyValueError::new_err("compiled geometry must preserve the shaped glyph count"));
     let mut outlines = Vec::new();
     for (glyph, record) in glyphs.into_iter().zip(geometry) {
         let record = record.bind(py);
@@ -267,30 +233,23 @@ fn render_outlines(
                 .get_item(key)?
                 .ok_or_else(|| PyValueError::new_err(format!("compiled glyph requires {key}")))
         };
-        if required("glyph_id")?.extract::<u16>()? != glyph.glyph_id
-            || required("font_index")?.extract::<usize>()? != glyph.font_index
-        {
-            return Err(PyValueError::new_err(
-                "compiled geometry must preserve shaped glyph identities",
-            ));
+        reject_if! {
+            required("glyph_id")?.extract::<u16>()? != glyph.glyph_id
+                || required("font_index")?.extract::<usize>()? != glyph.font_index =>
+                PyValueError::new_err("compiled geometry must preserve shaped glyph identities"),
         }
         let values = required("origin")?.extract::<Vec<f32>>()?;
-        if values.len() != 2 {
-            return Err(PyValueError::new_err(
-                "compiled glyph origin must be a 2-sequence",
-            ));
-        }
+        reject_if!(
+            values.len() != 2 => PyValueError::new_err("compiled glyph origin must be a 2-sequence")
+        );
         let origin = (values[0], values[1]);
         let rotation = record
             .get_item("rotation")?
             .map(|value| value.extract::<f32>())
             .transpose()?
             .unwrap_or(0.0);
-        if !origin.0.is_finite() || !origin.1.is_finite() || !rotation.is_finite() {
-            return Err(PyValueError::new_err(
-                "compiled glyph origin and rotation must be finite",
-            ));
-        }
+        reject_if!(!origin.0.is_finite() || !origin.1.is_finite() || !rotation.is_finite() =>
+            PyValueError::new_err("compiled glyph origin and rotation must be finite"));
         if let Some(path) = glyph.path {
             let (sin, cos) = rotation.sin_cos();
             let transform = lyon_path::math::Transform::new(
@@ -301,12 +260,11 @@ fn render_outlines(
                 origin.0 * shaped.size - cos * glyph.origin[0] + sin * glyph.origin[1],
                 origin.1 * shaped.size - sin * glyph.origin[0] - cos * glyph.origin[1],
             );
-            outlines.push(crate::labels::positioned::PositionedOutline {
-                glyph_id: glyph.glyph_id,
-                font_index: glyph.font_index,
-                cluster: glyph.cluster,
-                line_index: glyph.line_index,
-                path: path.transformed(&transform),
+            outlines.push(record_fields! { crate::labels::positioned::PositionedOutline;
+                (from glyph; glyph_id, font_index, cluster, line_index)
+                (fields
+                    path: path.transformed(&transform),
+                )
             });
         }
     }
@@ -319,17 +277,14 @@ fn concrete_line_ranges(
 ) -> PyResult<Vec<Range<usize>>> {
     let ranges = line_ranges
         .unwrap_or_else(|| {
-            default_line_ranges(&shaped.text)
-                .into_iter()
-                .map(|range| (range.start, range.end))
-                .collect()
+            crate::util::map_collect(default_line_ranges(&shaped.text).into_iter(), |range| {
+                (range.start, range.end)
+            })
         })
         .into_iter()
         .map(|(start, end)| start..end)
         .collect::<Vec<_>>();
-    if ranges.is_empty() {
-        return Err(PyValueError::new_err("line_ranges must not be empty"));
-    }
+    reject_if!(ranges.is_empty() => PyValueError::new_err("line_ranges must not be empty"));
     Ok(ranges)
 }
 
@@ -346,16 +301,10 @@ fn default_line_ranges(text: &str) -> Vec<Range<usize>> {
     let mut start = 0usize;
     let mut index = 0usize;
     while index < characters.len() {
-        if !is_mandatory_break(characters[index]) {
-            index += 1;
-            continue;
-        }
+        exit_if!(!is_mandatory_break(characters[index]) => index += 1; continue);
         ranges.push(start..index);
-        if characters[index] == '\r' && characters.get(index + 1) == Some(&'\n') {
-            index += 2;
-        } else {
-            index += 1;
-        }
+        apply_if!(characters[index] == '\r' && characters.get(index + 1) == Some(&'\n') =>
+            index += 2; otherwise index += 1);
         start = index;
     }
     ranges.push(start..characters.len());
@@ -368,32 +317,28 @@ fn feature_settings(
 ) -> PyResult<Vec<FeatureSetting>> {
     let mut values: Vec<_> = features.unwrap_or_default().into_iter().collect();
     values.sort_by(|left, right| left.0.cmp(&right.0));
-    values
-        .into_iter()
-        .map(|(tag, enabled)| {
-            let bytes: [u8; 4] = tag.as_bytes().try_into().map_err(|_| {
-                let value = diagnostic(py, "malformed_tag");
-                let _ = value.set_item("kind", "feature");
-                let _ = value.set_item("tag", &tag);
-                exception_with_diagnostic::<PyValueError>(
-                    py,
-                    format!("feature tag must be 4 bytes: {tag:?}"),
-                    value,
-                )
-            })?;
-            Ok(FeatureSetting::new(Tag::from_bytes(&bytes), enabled))
-        })
-        .collect()
+    crate::util::map_collect(values.into_iter(), |(tag, enabled)| {
+        let bytes: [u8; 4] = tag.as_bytes().try_into().map_err(|_| {
+            let value = diagnostic(py, "malformed_tag");
+            let _ = value.set_item("kind", "feature");
+            let _ = value.set_item("tag", &tag);
+            exception_with_diagnostic::<PyValueError>(
+                py,
+                format!("feature tag must be 4 bytes: {tag:?}"),
+                value,
+            )
+        })?;
+        Ok(FeatureSetting::new(Tag::from_bytes(&bytes), enabled))
+    })
 }
 
 fn load_fonts(py: Python<'_>, font_chain: Vec<String>) -> PyResult<Arc<FontCollection>> {
-    if font_chain.is_empty() {
-        return Err(exception_with_diagnostic::<PyValueError>(
+    reject_if!(font_chain.is_empty() =>
+        exception_with_diagnostic::<PyValueError>(
             py,
             "font_chain must not be empty".to_owned(),
             diagnostic(py, "font_chain_required"),
         ));
-    }
     type FontCacheKey = Vec<(String, u64, u128)>;
     static FONT_CACHE: LazyLock<Mutex<HashMap<FontCacheKey, Arc<FontCollection>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -401,11 +346,8 @@ fn load_fonts(py: Python<'_>, font_chain: Vec<String>) -> PyResult<Arc<FontColle
     let mut key = Vec::with_capacity(font_chain.len());
     for path in &font_chain {
         let metadata = fs::metadata(path).map_err(|error| {
-            let reason = if error.kind() == std::io::ErrorKind::NotFound {
-                "font_not_found"
-            } else {
-                "font_io_error"
-            };
+            let reason = select_value!(error.kind() == std::io::ErrorKind::NotFound =>
+                "font_not_found"; otherwise "font_io_error");
             let value = diagnostic(py, reason);
             let _ = value.set_item("font", path);
             exception_with_diagnostic::<PyValueError>(
@@ -429,20 +371,15 @@ fn load_fonts(py: Python<'_>, font_chain: Vec<String>) -> PyResult<Arc<FontColle
             diagnostic(py, "font_cache_poisoned"),
         )
     })?;
-    if let Some(fonts) = cache.get(&key).cloned() {
-        return Ok(fonts);
-    }
+    apply_if!(let Some(fonts) = cache.get(&key).cloned() => return Ok(fonts));
     drop(cache);
 
     let requests = font_chain
         .into_iter()
         .map(|path| {
             let bytes = fs::read(&path).map_err(|error| {
-                let reason = if error.kind() == std::io::ErrorKind::NotFound {
-                    "font_not_found"
-                } else {
-                    "font_io_error"
-                };
+                let reason = select_value!(error.kind() == std::io::ErrorKind::NotFound =>
+                    "font_not_found"; otherwise "font_io_error");
                 let value = diagnostic(py, reason);
                 let _ = value.set_item("font", &path);
                 exception_with_diagnostic::<PyValueError>(
@@ -543,19 +480,18 @@ pub(crate) fn compiled_label_svg_path_py(
     geometry: Vec<Py<PyDict>>,
     precision: u8,
 ) -> PyResult<String> {
-    if !size.is_finite() || size <= 0.0 || !origin.0.is_finite() || !origin.1.is_finite() {
-        return Err(PyValueError::new_err("invalid label size or origin"));
-    }
+    reject_if!(!size.is_finite() || size <= 0.0 || !origin.0.is_finite() || !origin.1.is_finite() =>
+        PyValueError::new_err("invalid label size or origin"));
     let fonts = load_fonts(py, font_chain)?;
-    let hashes = fonts.descriptors().into_iter().map(|face| {
-        face.sha256.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
-    }).collect::<Vec<_>>();
-    if hashes != expected_sha256 {
-        return Err(exception_with_diagnostic::<PyValueError>(
+    let hashes = crate::util::map_vec(
+        fonts.descriptors().into_iter(),
+        |face| crate::core::provenance::to_hex(&face.sha256),
+    );
+    reject_if!(hashes != expected_sha256 =>
+        exception_with_diagnostic::<PyValueError>(
             py, "font contents do not match the compiled label".to_owned(),
             diagnostic(py, "font_hash_mismatch"),
         ));
-    }
     let mut outlines = Vec::new();
     for record in &geometry {
         let record = record.bind(py);
@@ -569,17 +505,13 @@ pub(crate) fn compiled_label_svg_path_py(
         let [x, y] = required("origin")?.extract::<[f32; 2]>()?;
         let rotation = record.get_item("rotation")?
             .map(|value| value.extract::<f32>()).transpose()?.unwrap_or(0.0);
-        if !x.is_finite() || !y.is_finite() || !rotation.is_finite() {
-            return Err(PyValueError::new_err("compiled glyph origin and rotation must be finite"));
-        }
+        reject_if!(!x.is_finite() || !y.is_finite() || !rotation.is_finite() =>
+            PyValueError::new_err("compiled glyph origin and rotation must be finite"));
         let has_outline = record.get_item("has_outline")?
             .map(|value| value.extract::<bool>()).transpose()?.unwrap_or(true);
-        if !has_outline {
-            continue;
-        }
-        let em = fonts.metrics(font_index).map_err(|error| PyValueError::new_err(error.to_string()))?.units_per_em;
-        let path = fonts.outline(font_index, ttf_parser::GlyphId(glyph_id))
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        continue_if!(!has_outline);
+        let em = fonts.metrics(font_index).map_err(value_error)?.units_per_em;
+        let path = fonts.outline(font_index, ttf_parser::GlyphId(glyph_id)).map_err(value_error)?;
         let scale = size / f32::from(em);
         let (sin, cos) = rotation.sin_cos();
         let transform = lyon_path::math::Transform::new(
@@ -606,12 +538,11 @@ pub(crate) fn rasterize_svg_path_py<'py>(
     halo_width: f32,
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let path = crate::labels::svg_outline::parse(path_data).map_err(PyValueError::new_err)?;
-    let outlines = [crate::labels::positioned::PositionedOutline {
-        glyph_id: 0,
-        font_index: 0,
-        cluster: 0,
-        line_index: 0,
-        path,
+    let outlines = [record_fields! { crate::labels::positioned::PositionedOutline;
+        (value 0; glyph_id, font_index, cluster, line_index)
+        (fields
+            path,
+        )
     }];
     Ok(PyArray2::from_owned_array_bound(
         py,
@@ -631,19 +562,16 @@ pub(crate) fn bake_msdf_atlas_py(
     px_range: f32,
     padding: u32,
 ) -> PyResult<PyObject> {
-    if !font_size.is_finite() || font_size <= 0.0 || !px_range.is_finite() || px_range <= 0.0 {
-        return Err(PyValueError::new_err(
-            "font_size and px_range must be finite and positive",
-        ));
+    reject_if! {
+        !font_size.is_finite() || font_size <= 0.0 || !px_range.is_finite() || px_range <= 0.0 =>
+            PyValueError::new_err("font_size and px_range must be finite and positive"),
     }
     let characters: Vec<_> = charset
         .chars()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    if characters.is_empty() {
-        return Err(PyValueError::new_err("charset must not be empty"));
-    }
+    reject_if!(characters.is_empty() => PyValueError::new_err("charset must not be empty"));
     let fonts = load_fonts(py, font_chain)?;
     let baked =
         bake_msdf_atlas(&fonts, &characters, font_size, px_range, padding).map_err(|error| {
@@ -667,10 +595,9 @@ pub(crate) fn bake_msdf_atlas_shaped_py(
     padding: u32,
 ) -> PyResult<PyObject> {
     let font_size = font_size.unwrap_or(shaped.inner.size);
-    if !font_size.is_finite() || font_size <= 0.0 || !px_range.is_finite() || px_range <= 0.0 {
-        return Err(PyValueError::new_err(
-            "font_size and px_range must be finite and positive",
-        ));
+    reject_if! {
+        !font_size.is_finite() || font_size <= 0.0 || !px_range.is_finite() || px_range <= 0.0 =>
+            PyValueError::new_err("font_size and px_range must be finite and positive"),
     }
     let baked = bake_msdf_atlas_from_shaped(&shaped.inner, font_size, px_range, padding).map_err(
         |error| {
@@ -688,24 +615,16 @@ fn baked_msdf_to_py(py: Python<'_>, baked: &BakedMsdfAtlas) -> PyResult<PyObject
     let image = ndarray::Array3::from_shape_vec(
         (baked.height as usize, baked.width as usize, 3),
         baked.image.clone(),
-    )
-    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    ).map_err(value_error)?;
     let sdf_image = ndarray::Array2::from_shape_vec(
         (baked.height as usize, baked.width as usize),
         baked.sdf_image.clone(),
-    )
-    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    ).map_err(value_error)?;
     let metrics = PyDict::new_bound(py);
     metrics.set_item("kind", "msdf_font_atlas")?;
-    metrics.set_item("font_size", baked.font_size)?;
-    metrics.set_item("line_height", baked.line_height)?;
-    metrics.set_item("baseline", baked.baseline)?;
-    metrics.set_item("px_range", baked.px_range)?;
-    metrics.set_item("padding", baked.padding)?;
+    set_dict_fields!(metrics, baked; font_size, line_height, baseline, px_range, padding);
     metrics.set_item("channels", 3)?;
-    metrics.set_item("width", baked.width)?;
-    metrics.set_item("height", baked.height)?;
-    metrics.set_item("bake_ms", baked.bake_ms)?;
+    set_dict_fields!(metrics, baked; width, height, bake_ms);
     metrics.set_item("byte_count", baked.byte_count())?;
     metrics.set_item("sdf_byte_count", baked.sdf_image.len())?;
     let glyphs = PyDict::new_bound(py);
@@ -713,15 +632,13 @@ fn baked_msdf_to_py(py: Python<'_>, baked: &BakedMsdfAtlas) -> PyResult<PyObject
     let unicode_map = PyDict::new_bound(py);
     for glyph in &baked.glyphs {
         let value = PyDict::new_bound(py);
-        value.set_item("x", glyph.x)?;
-        value.set_item("y", glyph.y)?;
+        set_dict_fields!(value, glyph; x, y);
         value.set_item("w", glyph.width)?;
         value.set_item("h", glyph.height)?;
         value.set_item("ox", glyph.offset_x)?;
         value.set_item("oy", glyph.offset_y)?;
         value.set_item("adv", glyph.advance)?;
-        value.set_item("font_index", glyph.font_index)?;
-        value.set_item("glyph_id", glyph.glyph_id)?;
+        set_dict_fields!(value, glyph; font_index, glyph_id);
         let identity = format!("{}:{}", glyph.font_index, glyph.glyph_id);
         glyphs_by_id.set_item(&identity, &value)?;
         if glyph.codepoint != 0 {
@@ -729,9 +646,7 @@ fn baked_msdf_to_py(py: Python<'_>, baked: &BakedMsdfAtlas) -> PyResult<PyObject
             unicode_map.set_item(glyph.codepoint.to_string(), identity)?;
         }
     }
-    metrics.set_item("glyphs", glyphs)?;
-    metrics.set_item("glyphs_by_id", glyphs_by_id)?;
-    metrics.set_item("unicode_map", unicode_map)?;
+    set_dict_fields!(metrics; glyphs, glyphs_by_id, unicode_map);
     let output = PyDict::new_bound(py);
     output.set_item("image", PyArray3::from_owned_array_bound(py, image))?;
     output.set_item("sdf_image", PyArray2::from_owned_array_bound(py, sdf_image))?;

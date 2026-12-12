@@ -9,14 +9,9 @@ pub(crate) fn is_descendant_of(child: TileId, ancestor: TileId) -> bool {
     (child.x >> shift) == ancestor.x && (child.y >> shift) == ancestor.y
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum CoalescePolicy {
+    #[default]
     PreferCoarse,
     PreferFine,
-}
-
-impl Default for CoalescePolicy {
-    fn default() -> Self {
-        Self::PreferCoarse
-    }
 }

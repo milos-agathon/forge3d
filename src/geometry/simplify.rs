@@ -5,6 +5,7 @@
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+use super::mesh_math::edge_key;
 use super::{GeometryError, GeometryResult, MeshBuffers};
 
 /// A symmetric 4x4 quadric matrix stored as 10 unique coefficients (f64 for precision).
@@ -29,18 +30,7 @@ struct Quadric {
 
 impl Quadric {
     fn zero() -> Self {
-        Self {
-            a: 0.0,
-            b: 0.0,
-            c: 0.0,
-            d: 0.0,
-            e: 0.0,
-            f: 0.0,
-            g: 0.0,
-            h: 0.0,
-            i: 0.0,
-            j: 0.0,
-        }
+        record_fields!(Self; (value 0.0; a, b, c, d, e, f, g, h, i, j))
     }
 
     /// Build quadric from a plane equation ax + by + cz + d = 0.
@@ -90,16 +80,6 @@ impl Quadric {
     }
 }
 
-/// Canonical edge key with smaller vertex first.
-#[inline]
-fn edge_key(a: u32, b: u32) -> (u32, u32) {
-    if a < b {
-        (a, b)
-    } else {
-        (b, a)
-    }
-}
-
 /// Entry in the collapse priority queue. Ordered by cost (min-heap via Reverse ordering).
 #[derive(Debug, Clone)]
 struct CollapseCandidate {
@@ -142,64 +122,42 @@ impl Ord for CollapseCandidate {
 /// - UVs and tangents are carried through best-effort (copied from surviving vertex).
 pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<MeshBuffers> {
     // --- Validation ---
-    if target_ratio <= 0.0 || target_ratio > 1.0 {
-        return Err(GeometryError::new(format!(
-            "target_ratio must be in (0.0, 1.0], got {}",
-            target_ratio
-        )));
-    }
-    if mesh.positions.is_empty() || mesh.indices.is_empty() {
-        return Err(GeometryError::new("Cannot simplify an empty mesh"));
+    reject_if! {
+        via GeometryError::new;
+        target_ratio <= 0.0 || target_ratio > 1.0 =>
+            format!("target_ratio must be in (0.0, 1.0], got {}", target_ratio),
+        mesh.positions.is_empty() || mesh.indices.is_empty() => "Cannot simplify an empty mesh",
     }
     let original_tri_count = mesh.indices.len() / 3;
-    if original_tri_count == 0 {
-        return Err(GeometryError::new("Mesh has no triangles to simplify"));
-    }
+    reject_if!(original_tri_count == 0 => GeometryError::new("Mesh has no triangles to simplify"));
 
     // Validate indices are in bounds — must run before any early return
     // so that callers can never receive an invalid mesh back unchecked.
     let vertex_count = mesh.positions.len();
     for (i, &idx) in mesh.indices.iter().enumerate() {
-        if idx as usize >= vertex_count {
-            return Err(GeometryError::new(format!(
-                "index {} at position {} is out of bounds for {} vertices",
-                idx, i, vertex_count
+        reject_if!(idx as usize >= vertex_count =>
+            GeometryError::new(format!(
+                "index {idx} at position {i} is out of bounds for {vertex_count} vertices"
             )));
-        }
     }
 
     // Ratio 1.0 → just clone (indices already validated above)
-    if (target_ratio - 1.0).abs() < 1e-7 {
-        return Ok(mesh.clone());
-    }
+    return_if!((target_ratio - 1.0).abs() < 1e-7 => Ok(mesh.clone()));
 
     let target_tris = ((original_tri_count as f64 * target_ratio as f64).ceil() as usize).max(1);
     let has_uvs = mesh.uvs.len() == vertex_count;
     let has_tangents = mesh.tangents.len() == vertex_count;
 
     // --- Working copies ---
-    let mut positions: Vec<[f64; 3]> = mesh
-        .positions
-        .iter()
-        .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
-        .collect();
-    let mut uvs: Vec<[f32; 2]> = if has_uvs {
-        mesh.uvs.clone()
-    } else {
-        Vec::new()
-    };
-    let tangents: Vec<[f32; 4]> = if has_tangents {
-        mesh.tangents.clone()
-    } else {
-        Vec::new()
-    };
+    let mut positions: Vec<[f64; 3]> =
+        crate::util::map_collect(mesh.positions.iter(), |p| [p[0] as f64, p[1] as f64, p[2] as f64]);
+    let mut uvs: Vec<[f32; 2]> = select_value!(has_uvs => mesh.uvs.clone(); otherwise Vec::new());
+    let tangents: Vec<[f32; 4]> = select_value!(has_tangents =>
+        mesh.tangents.clone(); otherwise Vec::new());
 
     // Triangle storage: each triangle is [v0, v1, v2], u32::MAX marks deleted
-    let mut triangles: Vec<[u32; 3]> = mesh
-        .indices
-        .chunks_exact(3)
-        .map(|c| [c[0], c[1], c[2]])
-        .collect();
+    let mut triangles: Vec<[u32; 3]> =
+        crate::util::map_collect(mesh.indices.chunks_exact(3), |c| [c[0], c[1], c[2]]);
 
     // Union-find for vertex merging
     let mut parent: Vec<u32> = (0..vertex_count as u32).collect();
@@ -215,9 +173,7 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
     // --- Build vertex-to-triangle adjacency ---
     let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); vertex_count];
     for (ti, tri) in triangles.iter().enumerate() {
-        for &v in tri {
-            vert_tris[v as usize].push(ti);
-        }
+        push_each! { vert_tris[v as usize], for &v in tri => ti }
     }
 
     // --- Build per-vertex quadrics from incident face planes ---
@@ -226,19 +182,13 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
         let p0 = positions[tri[0] as usize];
         let p1 = positions[tri[1] as usize];
         let p2 = positions[tri[2] as usize];
-        let ux = p1[0] - p0[0];
-        let uy = p1[1] - p0[1];
-        let uz = p1[2] - p0[2];
-        let vx = p2[0] - p0[0];
-        let vy = p2[1] - p0[1];
-        let vz = p2[2] - p0[2];
+        let [ux, uy, uz] = [0, 1, 2].map(|i| p1[i] - p0[i]);
+        let [vx, vy, vz] = [0, 1, 2].map(|i| p2[i] - p0[i]);
         let nx = uy * vz - uz * vy;
         let ny = uz * vx - ux * vz;
         let nz = ux * vy - uy * vx;
         let len = (nx * nx + ny * ny + nz * nz).sqrt();
-        if len < 1e-14 {
-            continue;
-        }
+        continue_if!(len < 1e-14);
         let nx = nx / len;
         let ny = ny / len;
         let nz = nz / len;
@@ -294,18 +244,13 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
     let mut live_tri_count = original_tri_count;
 
     while live_tri_count > target_tris {
-        let candidate = match heap.pop() {
-            Some(c) => c,
-            None => break,
-        };
+        let candidate = value_or!(heap.pop(), c => break);
 
         let rv0 = find(&mut parent, candidate.v0);
         let rv1 = find(&mut parent, candidate.v1);
 
         // Skip stale or self-referencing
-        if rv0 == rv1 {
-            continue;
-        }
+        continue_if!(rv0 == rv1);
         if candidate.generation != generation[rv0 as usize]
             && candidate.generation != generation[rv1 as usize]
         {
@@ -317,11 +262,7 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
         // Collapse rv1 into rv0: merge at midpoint
         let p0 = positions[rv0 as usize];
         let p1 = positions[rv1 as usize];
-        let mid = [
-            (p0[0] + p1[0]) * 0.5,
-            (p0[1] + p1[1]) * 0.5,
-            (p0[2] + p1[2]) * 0.5,
-        ];
+        let mid = [0, 1, 2].map(|i| (p0[i] + p1[i]) * 0.5);
         positions[rv0 as usize] = mid;
 
         // Merge UVs (average)
@@ -373,9 +314,7 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
             }
             surviving_tris.push(ti);
             for &v in tri.iter() {
-                if v != rv0 {
-                    neighbor_verts.insert(v);
-                }
+                apply_if!(v != rv0 => neighbor_verts.insert(v))
             }
         }
 
@@ -408,17 +347,13 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
     let mut used_verts: HashSet<u32> = HashSet::new();
     let mut live_indices: Vec<[u32; 3]> = Vec::new();
     for tri in &triangles {
-        if tri[0] == u32::MAX {
-            continue;
-        }
+        continue_if!(tri[0] == u32::MAX);
         let t = [
             find(&mut parent, tri[0]),
             find(&mut parent, tri[1]),
             find(&mut parent, tri[2]),
         ];
-        if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
-            continue;
-        }
+        continue_if!(t[0] == t[1] || t[1] == t[2] || t[0] == t[2]);
         used_verts.insert(t[0]);
         used_verts.insert(t[1]);
         used_verts.insert(t[2]);
@@ -440,12 +375,8 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
         result
             .positions
             .push([p[0] as f32, p[1] as f32, p[2] as f32]);
-        if has_uvs {
-            result.uvs.push(uvs[old_idx as usize]);
-        }
-        if has_tangents {
-            result.tangents.push(tangents[old_idx as usize]);
-        }
+        apply_if!(has_uvs => result.uvs.push(uvs[old_idx as usize]));
+        apply_if!(has_tangents => result.tangents.push(tangents[old_idx as usize]))
     }
 
     for tri in &live_indices {
@@ -455,7 +386,7 @@ pub fn simplify_mesh(mesh: &MeshBuffers, target_ratio: f32) -> GeometryResult<Me
     }
 
     // --- Recompute area-weighted normals ---
-    recompute_area_weighted_normals(&mut result);
+    result.recompute_area_weighted_normals();
 
     Ok(result)
 }
@@ -469,57 +400,11 @@ fn compute_collapse_cost(
 ) -> f64 {
     let p0 = positions[v0 as usize];
     let p1 = positions[v1 as usize];
-    let mid = [
-        (p0[0] + p1[0]) * 0.5,
-        (p0[1] + p1[1]) * 0.5,
-        (p0[2] + p1[2]) * 0.5,
-    ];
+    let mid = [0, 1, 2].map(|i| (p0[i] + p1[i]) * 0.5);
     let q = quadrics[v0 as usize].add(&quadrics[v1 as usize]);
     let mut cost = q.evaluate(mid[0], mid[1], mid[2]);
-    if is_boundary {
-        cost *= 10.0;
-    }
+    apply_if!(is_boundary => cost *= 10.0);
     cost
-}
-
-fn recompute_area_weighted_normals(mesh: &mut MeshBuffers) {
-    let n = mesh.positions.len();
-    mesh.normals.clear();
-    mesh.normals.resize(n, [0.0, 0.0, 0.0]);
-
-    for tri in mesh.indices.chunks_exact(3) {
-        let a = mesh.positions[tri[0] as usize];
-        let b = mesh.positions[tri[1] as usize];
-        let c = mesh.positions[tri[2] as usize];
-        // Cross product (unnormalized = area-weighted normal)
-        let ux = b[0] - a[0];
-        let uy = b[1] - a[1];
-        let uz = b[2] - a[2];
-        let vx = c[0] - a[0];
-        let vy = c[1] - a[1];
-        let vz = c[2] - a[2];
-        let nx = uy * vz - uz * vy;
-        let ny = uz * vx - ux * vz;
-        let nz = ux * vy - uy * vx;
-        for &vid in tri {
-            let e = &mut mesh.normals[vid as usize];
-            e[0] += nx;
-            e[1] += ny;
-            e[2] += nz;
-        }
-    }
-
-    // Normalize
-    for n in mesh.normals.iter_mut() {
-        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-        if len > 1e-10 {
-            n[0] /= len;
-            n[1] /= len;
-            n[2] /= len;
-        } else {
-            *n = [0.0, 0.0, 1.0];
-        }
-    }
 }
 
 #[cfg(test)]

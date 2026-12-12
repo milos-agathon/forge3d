@@ -1,9 +1,9 @@
+use crate::core::error::{OrError as _, value_error};
 use super::super::*;
 
 /// Internal scoped host-visible reservation for compile-time label depth
 /// arrays. The returned object holds the authoritative tracker entry until
 /// `close()` or garbage collection.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(name = "_reserve_label_depth_host_allocation")]
 pub(crate) fn reserve_label_depth_host_allocation_py(
@@ -23,7 +23,6 @@ pub(crate) fn reserve_label_depth_host_allocation_py(
 /// is the certified gap versus the objective upper bound (honest — larger —
 /// when the node budget was exhausted), and `rationale` is a
 /// `LabelRationale` of typed decision records.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(name = "declutter_optimal")]
 #[pyo3(signature = (candidates, gap_tolerance = 0.02, node_budget = None, margin = 0.0))]
@@ -37,13 +36,10 @@ pub(crate) fn declutter_optimal_py(
     f64,
     crate::labels::py_bindings::PyLabelRationale,
 )> {
-    if !(0.0..=1.0).contains(&gap_tolerance) {
-        return Err(PyValueError::new_err(
-            "gap_tolerance must be within [0.0, 1.0]",
-        ));
-    }
-    if !margin.is_finite() || margin < 0.0 {
-        return Err(PyValueError::new_err("margin must be finite and >= 0"));
+    reject_if! {
+        via PyValueError::new_err;
+        !(0.0..=1.0).contains(&gap_tolerance) => "gap_tolerance must be within [0.0, 1.0]",
+        !margin.is_finite() || margin < 0.0 => "margin must be finite and >= 0",
     }
     let solver_candidates: Vec<crate::labels::SolverCandidate> = candidates
         .iter()
@@ -56,8 +52,7 @@ pub(crate) fn declutter_optimal_py(
                 *visible,
             )
         })
-        .collect::<Result<_, _>>()
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        .collect::<Result<_, _>>().map_err(value_error)?;
     let config = crate::labels::DeclutterConfig {
         gap_tolerance,
         node_budget,
@@ -65,7 +60,7 @@ pub(crate) fn declutter_optimal_py(
         ..crate::labels::DeclutterConfig::default()
     };
     let outcome = crate::labels::declutter_optimal(&solver_candidates, &config)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        .map_err(value_error)?;
     Ok((
         outcome.placements,
         outcome.gap,
@@ -78,7 +73,6 @@ pub(crate) fn declutter_optimal_py(
 /// Generic native declutter entry point. The optimal algorithm is the typed,
 /// certified surface; the dedicated `declutter_optimal` name remains as a
 /// compatibility alias with the same inputs and outputs.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(name = "declutter")]
 #[pyo3(signature = (candidates, algorithm = "optimal", gap_tolerance = 0.02, node_budget = None, margin = 0.0))]
@@ -93,11 +87,10 @@ pub(crate) fn declutter_py(
     f64,
     crate::labels::py_bindings::PyLabelRationale,
 )> {
-    if algorithm != "optimal" {
-        return Err(PyValueError::new_err(format!(
+    reject_if!(algorithm != "optimal" =>
+        PyValueError::new_err(format!(
             "unsupported typed declutter algorithm {algorithm:?}; expected 'optimal'"
         )));
-    }
     declutter_optimal_py(candidates, gap_tolerance, node_budget, margin)
 }
 
@@ -140,7 +133,6 @@ fn screen_path_length(path: &[(f32, f32, f32)]) -> f64 {
 /// positions along the path (defaults to center, quarter, three-quarter).
 /// Returns `None` when the text cannot fit the path; raises `ValueError`
 /// on malformed input. Pure function: no clock, no RNG, no global state.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(name = "layout_label_candidates")]
 #[pyo3(signature = (kind, label_id, text, screen_path, positioned_glyphs, font_size, arc_fractions = None, tracking = 0.0, ascent = None, descent = None))]
@@ -157,16 +149,12 @@ pub(crate) fn layout_label_candidates_py(
     ascent: Option<f32>,
     descent: Option<f32>,
 ) -> PyResult<Option<Py<PyDict>>> {
-    if kind != "line" && kind != "curved" {
-        return Err(PyValueError::new_err(format!(
-            "layout_label_candidates kind must be 'line' or 'curved', got {kind:?}"
-        )));
-    }
-    if !font_size.is_finite() || font_size <= 0.0 {
-        return Err(PyValueError::new_err("font_size must be finite and > 0"));
-    }
-    if !tracking.is_finite() {
-        return Err(PyValueError::new_err("tracking must be finite"));
+    reject_if! {
+        via PyValueError::new_err;
+        kind != "line" && kind != "curved" =>
+            format!("layout_label_candidates kind must be 'line' or 'curved', got {kind:?}"),
+        !font_size.is_finite() || font_size <= 0.0 => "font_size must be finite and > 0",
+        !tracking.is_finite() => "tracking must be finite",
     }
     // Font line box in em units (ascent above, descent below the baseline).
     let line_box = match (ascent, descent) {
@@ -182,16 +170,9 @@ pub(crate) fn layout_label_candidates_py(
             ))
         }
     };
-    for (x, y, z) in &screen_path {
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-            return Err(PyValueError::new_err(
-                "screen_path coordinates must be finite",
-            ));
-        }
-    }
-    if screen_path.len() < 2 || text.is_empty() || positioned_glyphs.is_empty() {
-        return Ok(None);
-    }
+    reject_if!(for (x, y, z) in &screen_path; !x.is_finite() || !y.is_finite() || !z.is_finite() =>
+            PyValueError::new_err("screen_path coordinates must be finite"));
+    return_if!(screen_path.len() < 2 || text.is_empty() || positioned_glyphs.is_empty() => Ok(None));
 
     // Extract the required identity fields from the shaped glyph stream.
     struct GlyphIn {
@@ -230,33 +211,27 @@ pub(crate) fn layout_label_candidates_py(
         let font_index = required_int("font_index")?;
         let cluster = optional_int("cluster")?;
         let line_index = optional_int("line_index")?;
-        if glyph_id < 0
-            || font_index < 0
-            || cluster.is_some_and(|v| v < 0)
-            || line_index.is_some_and(|v| v < 0)
-        {
-            return Err(PyValueError::new_err(
+        reject_if! {
+            glyph_id < 0
+                || font_index < 0
+                || cluster.is_some_and(|v| v < 0)
+                || line_index.is_some_and(|v| v < 0) => PyValueError::new_err(
                 "positioned_glyphs ids must be non-negative",
-            ));
+            ),
         }
         let advance = match item.bind(py).get_item("advance")? {
             Some(value) => {
-                let pair = value.extract::<Vec<f64>>().map_err(|_| {
-                    PyValueError::new_err("positioned_glyphs advance must be a 2-sequence")
-                })?;
-                if pair.len() < 2 || !pair[0].is_finite() || !pair[1].is_finite() {
-                    return Err(PyValueError::new_err(
-                        "positioned_glyphs advance must be a finite 2-sequence",
-                    ));
-                }
+                let pair = value.extract::<Vec<f64>>()
+                    .or_value_error("positioned_glyphs advance must be a 2-sequence")?;
+                reject_if!(pair.len() < 2 || !pair[0].is_finite() || !pair[1].is_finite() =>
+                    PyValueError::new_err("positioned_glyphs advance must be a finite 2-sequence"));
                 Some((pair[0], pair[1]))
             }
             None => None,
         };
         let has_outline = match item.bind(py).get_item("has_outline")? {
-            Some(value) => Some(value.extract::<bool>().map_err(|_| {
-                PyValueError::new_err("positioned_glyphs has_outline must be a bool")
-            })?),
+            Some(value) => Some(value.extract::<bool>()
+                .or_value_error("positioned_glyphs has_outline must be a bool")?),
             None => None,
         };
         // The shaped stream is produced at size 1.0, so `advance` is the
@@ -265,25 +240,16 @@ pub(crate) fn layout_label_candidates_py(
             Some((ax, _)) => ax as f32,
             None => 0.6,
         };
-        if !unit_advance.is_finite() || unit_advance < 0.0 {
-            return Err(PyValueError::new_err(
-                "positioned_glyphs advance must be non-negative",
-            ));
-        }
+        reject_if!(!unit_advance.is_finite() || unit_advance < 0.0 =>
+            PyValueError::new_err("positioned_glyphs advance must be non-negative"));
         let origin = match item.bind(py).get_item("origin")? {
             Some(value) => {
                 let values = value.extract::<Vec<f32>>()?;
-                if values.len() != 2 {
-                    return Err(PyValueError::new_err(
-                        "positioned_glyphs origin must be a 2-sequence",
-                    ));
-                }
+                reject_if!(values.len() != 2 =>
+                    PyValueError::new_err("positioned_glyphs origin must be a 2-sequence"));
                 let pair = (values[0], values[1]);
-                if !pair.0.is_finite() || !pair.1.is_finite() {
-                    return Err(PyValueError::new_err(
-                        "positioned_glyphs origin must be finite",
-                    ));
-                }
+                reject_if!(!pair.0.is_finite() || !pair.1.is_finite() =>
+                    PyValueError::new_err("positioned_glyphs origin must be finite"));
                 pair
             }
             None => (
@@ -318,42 +284,30 @@ pub(crate) fn layout_label_candidates_py(
                 .filter(|glyph| glyph.unit_advance > 0.0)
                 .count()
                 .saturating_sub(1) as f64;
-    if !text_width.is_finite() || text_width <= 0.0 || path_length < text_width {
-        return Ok(None);
-    }
+    return_if!(!text_width.is_finite() || text_width <= 0.0 || path_length < text_width => Ok(None));
 
     let fractions = arc_fractions.unwrap_or_else(|| vec![0.5, 0.25, 0.75]);
-    for fraction in &fractions {
-        if !fraction.is_finite() || !(0.0..=1.0).contains(fraction) {
-            return Err(PyValueError::new_err(
-                "arc_fractions must be finite values within [0.0, 1.0]",
-            ));
-        }
-    }
+    reject_if!(for fraction in &fractions;
+        !fraction.is_finite() || !(0.0..=1.0).contains(fraction) =>
+            PyValueError::new_err("arc_fractions must be finite values within [0.0, 1.0]"));
 
     // The visual glyph stream already owns bidi reordering. Canonicalize the
     // baseline traversal to an upright screen direction; never reverse glyphs.
     let (curved_path, reversed) = if kind == "curved" {
-        let mut vertices: Vec<glam::Vec3> = screen_path
-            .iter()
-            .map(|(x, y, _z)| glam::Vec3::new(*x, 0.0, *y))
-            .collect();
+        let mut vertices: Vec<glam::Vec3> =
+            crate::util::map_collect(screen_path.iter(), |(x, y, _z)| glam::Vec3::new(*x, 0.0, *y));
         let path = crate::labels::curved::SampledPath::from_polyline(&vertices);
         let reversed = path
             .sample_at_distance(path.total_length * 0.5)
             .is_some_and(|point| point.tangent.x < 0.0);
-        if reversed {
-            vertices.reverse();
-        }
+        apply_if!(reversed => vertices.reverse());
         (Some(crate::labels::curved::SampledPath::from_polyline(&vertices)), reversed)
     } else {
         (None, false)
     };
     let points2d: Vec<[f32; 2]> = screen_path.iter().map(|(x, y, _z)| [*x, *y]).collect();
-    let pixel_advances: Vec<f32> = glyphs_in
-        .iter()
-        .map(|glyph| glyph.unit_advance * font_size)
-        .collect();
+    let pixel_advances: Vec<f32> =
+        crate::util::map_collect(glyphs_in.iter(), |glyph| glyph.unit_advance * font_size);
     let tracking_px = tracking * font_size;
 
     let mut seen_offsets = std::collections::HashSet::new();
@@ -363,9 +317,7 @@ pub(crate) fn layout_label_candidates_py(
         let traversal_fraction = if reversed { 1.0 - fraction } else { *fraction };
         let start_offset = (traversal_fraction * path_length as f32 - text_width as f32 * 0.5)
             .clamp(0.0, max_start);
-        if !seen_offsets.insert(start_offset.to_bits()) {
-            continue;
-        }
+        continue_if!(!seen_offsets.insert(start_offset.to_bits()));
         // Per-glyph `(x, y, rotation)` laid out by the authority math.
         let placed: Vec<(f32, f32, f32)> = if kind == "line" {
             // The line authority has no tracking parameter; fold it into the
@@ -390,28 +342,20 @@ pub(crate) fn layout_label_candidates_py(
             })
             .collect()
         } else {
-            let path = curved_path.as_ref().ok_or_else(|| {
-                PyValueError::new_err("curved label candidate has no geometry path")
-            })?;
+            let path = curved_path.as_ref()
+                .or_value_error("curved label candidate has no geometry path")?;
             crate::labels::curved::layout_positioned_curved_glyphs(
                 path,
-                &glyphs_in
-                    .iter()
-                    .map(|glyph| (glyph.origin, glyph.unit_advance))
-                    .collect::<Vec<_>>(),
+                &crate::util::map_vec(glyphs_in.iter(), |glyph| (glyph.origin, glyph.unit_advance)),
                 font_size,
                 tracking,
                 start_offset,
             )
         };
-        if placed.len() != glyph_count {
-            continue;
-        }
+        continue_if!(placed.len() != glyph_count);
         candidates_out.push((*fraction, placed));
     }
-    if candidates_out.is_empty() {
-        return Ok(None);
-    }
+    return_if!(candidates_out.is_empty() => Ok(None));
 
     // Glyph origins follow the compositor contract shared with caller-supplied
     // authorities: em units relative to the candidate anchor (the compositor
@@ -420,14 +364,9 @@ pub(crate) fn layout_label_candidates_py(
     // Curved placements already carry pen origins and shaping offsets. The
     // line authority returns advance centres, with tracking folded into spacing.
     let pen_origin = |(x, y, rotation): (f32, f32, f32), advance_px: f32, glyph_index: usize| {
-        if kind == "curved" {
-            return (x, y);
-        }
-        let sampled_advance = if glyph_index < glyph_count.saturating_sub(1) {
-            advance_px + tracking_px
-        } else {
-            advance_px
-        };
+        return_if!(kind == "curved" => (x, y));
+        let sampled_advance = select_value!(glyph_index < glyph_count.saturating_sub(1) =>
+            advance_px + tracking_px; otherwise advance_px);
         let half = sampled_advance * 0.5;
         (x - half * rotation.cos(), y - half * rotation.sin())
     };
@@ -444,13 +383,10 @@ pub(crate) fn layout_label_candidates_py(
         {
             let (pen_x, pen_y) = pen_origin((*x, *y, *rotation), *advance_px, glyph_index);
             let item = PyDict::new_bound(py);
-            item.set_item("glyph_id", glyph.glyph_id)?;
-            item.set_item("font_index", glyph.font_index)?;
-            if let Some(cluster) = glyph.cluster {
-                item.set_item("cluster", cluster)?;
-            }
-            if let Some(line_index) = glyph.line_index {
-                item.set_item("line_index", line_index)?;
+            set_dict_fields!(item, glyph; glyph_id, font_index);
+            apply_if! {
+                let Some(cluster) = glyph.cluster => item.set_item("cluster", cluster)?,
+                let Some(line_index) = glyph.line_index => item.set_item("line_index", line_index)?,
             }
             item.set_item(
                 "origin",
@@ -459,14 +395,11 @@ pub(crate) fn layout_label_candidates_py(
                     (pen_y - anchor_y) / font_size,
                 ),
             )?;
-            if let Some((ax, ay)) = glyph.advance {
-                item.set_item("advance", (ax, ay))?;
-            }
+            apply_if!(let Some((ax, ay)) = glyph.advance => item.set_item("advance", (ax, ay))?);
             item.set_item("rotation", rotation)?;
             item.set_item("scale", font_size)?;
-            if let Some(has_outline) = glyph.has_outline {
-                item.set_item("has_outline", has_outline)?;
-            }
+            apply_if!(let Some(has_outline) = glyph.has_outline =>
+                item.set_item("has_outline", has_outline)?);
             list.append(item)?;
         }
         Ok(list.unbind())
@@ -478,11 +411,9 @@ pub(crate) fn layout_label_candidates_py(
     for (index, (fraction, placed)) in candidates_out.iter().enumerate() {
         let anchor_distance = fraction * path_length as f32;
         let (anchor_x, anchor_y, anchor_z) = screen_path_sample(&screen_path, anchor_distance)
-            .ok_or_else(|| PyValueError::new_err("screen_path produced no anchor sample"))?;
+            .or_value_error("screen_path produced no anchor sample")?;
         let glyphs = emit_glyphs(placed, anchor_x, anchor_y)?;
-        if shared_glyphs.is_none() {
-            shared_glyphs = Some(glyphs.clone_ref(py));
-        }
+        apply_if!(shared_glyphs.is_none() => shared_glyphs = Some(glyphs.clone_ref(py)));
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (
             f32::INFINITY,
             f32::INFINITY,
@@ -526,18 +457,17 @@ pub(crate) fn layout_label_candidates_py(
             }
         }
         let candidate = PyDict::new_bound(py);
-        candidate.set_item("candidate_id", format!("{label_id}:authority-{index}"))?;
-        candidate.set_item("candidate_type", "geometry_authority")?;
-        candidate.set_item("anchor", (anchor_x, anchor_y, anchor_z))?;
-        candidate.set_item(
-            "bounds",
-            (
-                min_x - candidate_pad,
-                min_y - candidate_pad,
-                max_x + candidate_pad,
-                max_y + candidate_pad,
-            ),
-        )?;
+        set_dict_fields!(candidate; items
+            "candidate_id" => format!("{label_id}:authority-{index}"),
+            "candidate_type" => "geometry_authority",
+            "anchor" => (anchor_x, anchor_y, anchor_z),
+            "bounds" => (
+                    min_x - candidate_pad,
+                    min_y - candidate_pad,
+                    max_x + candidate_pad,
+                    max_y + candidate_pad,
+                ),
+        );
         let details = PyDict::new_bound(py);
         details.set_item("arc_fraction", fraction)?;
         candidate.set_item("details", details)?;
@@ -546,20 +476,16 @@ pub(crate) fn layout_label_candidates_py(
     }
 
     let payload = PyDict::new_bound(py);
-    payload.set_item(
-        "source",
-        if kind == "curved" {
-            "layout_curved_text"
-        } else {
-            "compute_line_label_placement"
-        },
-    )?;
-    payload.set_item("projection_authority", "deterministic")?;
-    payload.set_item(
-        "positioned_glyphs",
-        shared_glyphs
+    set_dict_fields!(payload; items
+        "source" => if kind == "curved" {
+                "layout_curved_text"
+            } else {
+                "compute_line_label_placement"
+            },
+        "projection_authority" => "deterministic",
+        "positioned_glyphs" => shared_glyphs
             .ok_or_else(|| PyValueError::new_err("label candidates have no positioned glyphs"))?,
-    )?;
+    );
     payload.set_item("candidates", candidates)?;
     Ok(Some(payload.unbind()))
 }

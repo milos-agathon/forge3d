@@ -21,11 +21,9 @@ impl CsmRenderer {
         let supported = Self::detect_unclipped_depth_support(device);
 
         self.config.enable_unclipped_depth = enabled && supported;
-        self.uniforms.enable_unclipped_depth = if self.config.enable_unclipped_depth {
-            1
-        } else {
-            0
-        };
+        self.uniforms.enable_unclipped_depth = flag_value!(
+            integer self.config.enable_unclipped_depth
+        );
 
         // Adjust depth clip factor for better cascade coverage when unclipped depth is enabled
         if self.config.enable_unclipped_depth {
@@ -78,9 +76,8 @@ impl CsmRenderer {
 
     /// Calculate optimal cascade splits for unclipped depth
     pub fn calculate_unclipped_cascade_splits(&self, near_plane: f32, far_plane: f32) -> Vec<f32> {
-        if !self.config.enable_unclipped_depth {
-            return self.calculate_cascade_splits(near_plane, far_plane);
-        }
+        return_if!(!self.config.enable_unclipped_depth =>
+            self.calculate_cascade_splits(near_plane, far_plane));
 
         calculate_unclipped_cascade_splits(
             self.config.cascade_count,

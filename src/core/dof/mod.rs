@@ -2,21 +2,19 @@
 //!
 //! Provides GPU-based DOF rendering with configurable quality and methods.
 
+use crate::core::gpu_types::DeviceSetup as _;
 mod pipeline;
 mod types;
 
 pub use types::{utils, CameraDofParams, DofMethod, DofQuality, DofUniforms};
 
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
-};
+use crate::core::{error::RenderResult, gpu_types::binding};
+use crate::core::resource_tracker::{tracked_empty_uniform_buffer, TrackedBuffer, TrackedTexture};
 use wgpu::{
-    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindingResource, BufferDescriptor,
-    BufferUsages, CommandEncoder, ComputePipeline, Device, Extent3d, FilterMode, Queue, Sampler,
-    SamplerDescriptor, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-    TextureView, TextureViewDescriptor,
-};
+    BindGroup, CommandEncoder,
+    ComputePipeline, Device, Queue, Sampler, Texture,
+    TextureFormat, TextureView,
+    };
 
 /// Depth of Field renderer.
 pub struct DofRenderer {
@@ -44,48 +42,16 @@ impl DofRenderer {
         height: u32,
         quality: DofQuality,
     ) -> RenderResult<Self> {
-        let uniform_buffer = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("dof_uniforms"),
-                size: std::mem::size_of::<DofUniforms>() as u64,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+        let uniform_buffer = tracked_empty_uniform_buffer::<DofUniforms>(device, "dof_uniforms")?;
+
+        let dof_texture = device.tracked_sampled_storage(
+            "dof_output_texture", [width, height], TextureFormat::Rgba16Float,
         )?;
 
-        let dof_texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("dof_output_texture"),
-                size: Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba16Float,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        )?;
+        let dof_view = dof_texture.default_view();
+        let dof_storage_view = dof_texture.default_view();
 
-        let dof_view = dof_texture.create_view(&TextureViewDescriptor::default());
-        let dof_storage_view = dof_texture.create_view(&TextureViewDescriptor::default());
-
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("dof_sampler"),
-            address_mode_u: AddressMode::ClampToEdge,
-            address_mode_v: AddressMode::ClampToEdge,
-            address_mode_w: AddressMode::ClampToEdge,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Linear,
-            compare: None,
-            ..Default::default()
-        });
+        let sampler = device.linear_sampler("dof_sampler", wgpu::FilterMode::Linear);
 
         let (gather_pipeline, separable_h_pipeline, separable_v_pipeline) =
             pipeline::create_pipelines(device);
@@ -117,9 +83,7 @@ impl DofRenderer {
 
     /// Set camera DOF parameters.
     pub fn set_camera_params(&mut self, params: CameraDofParams) {
-        self.uniforms.aperture = params.aperture;
-        self.uniforms.focus_distance = params.focus_distance;
-        self.uniforms.focal_length = params.focal_length;
+        assign_fields!(self.uniforms; from params => aperture, focus_distance, focal_length);
     }
 
     /// Set aperture (f-stop reciprocal).
@@ -148,14 +112,12 @@ impl DofRenderer {
         self.uniforms.far_transition_range = far_range.max(0.1);
     }
 
-    /// Set CoC bias for fine-tuning.
-    pub fn set_coc_bias(&mut self, bias: f32) {
-        self.uniforms.coc_bias = bias;
-    }
+    field_setters! {
+        /// Set CoC bias for fine-tuning.
+        pub fn set_coc_bias(&mut self, bias: f32) => uniforms.coc_bias;
 
-    /// Set debug mode.
-    pub fn set_debug_mode(&mut self, mode: u32) {
-        self.uniforms.debug_mode = mode;
+        /// Set debug mode.
+        pub fn set_debug_mode(&mut self, mode: u32) => uniforms.debug_mode;
     }
 
     /// Enable/disable CoC visualization.
@@ -176,23 +138,17 @@ impl DofRenderer {
         self.uniforms.tilt_yaw = yaw;
     }
 
-    /// M3: Set tilt pitch (radians).
-    pub fn set_tilt_pitch(&mut self, pitch: f32) {
-        self.uniforms.tilt_pitch = pitch;
-    }
+    field_setters! {
+        /// M3: Set tilt pitch (radians).
+        pub fn set_tilt_pitch(&mut self, pitch: f32) => uniforms.tilt_pitch;
 
-    /// M3: Set tilt yaw (radians).
-    pub fn set_tilt_yaw(&mut self, yaw: f32) {
-        self.uniforms.tilt_yaw = yaw;
+        /// M3: Set tilt yaw (radians).
+        pub fn set_tilt_yaw(&mut self, yaw: f32) => uniforms.tilt_yaw;
     }
 
     /// Upload uniform data to GPU.
     pub fn upload_uniforms(&self, queue: &Queue) {
-        queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[self.uniforms]),
-        );
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
     }
 
     /// Create bind group for DOF resources.
@@ -205,70 +161,45 @@ impl DofRenderer {
     ) {
         let output_view = output_override.unwrap_or(&self.dof_storage_view);
 
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("dof_bind_group"),
-            layout: &self.gather_pipeline.get_bind_group_layout(0),
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(color_texture),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::TextureView(depth_texture),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::Sampler(&self.sampler),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: BindingResource::TextureView(output_view),
-                },
-            ],
-        });
+        let bind_group = binding::group!(
+            device, "dof_bind_group", &self.gather_pipeline.get_bind_group_layout(0);
+            buffer 0 => self.uniform_buffer,
+            texture 1 => color_texture,
+            texture 2 => depth_texture,
+            sampler 3 => &self.sampler,
+            texture 4 => output_view,
+        );
 
         self.bind_group = Some(bind_group);
     }
 
     /// Dispatch DOF computation.
     pub fn dispatch(&self, encoder: &mut CommandEncoder) {
-        let Some(ref bind_group) = self.bind_group else {
-            return;
-        };
+        use crate::core::gpu_types::descriptor;
+        let_or!(Some(ref bind_group) = self.bind_group => return);
 
         let workgroup_count_x = (self.uniforms.screen_size[0] as u32 + 7) / 8;
         let workgroup_count_y = (self.uniforms.screen_size[1] as u32 + 7) / 8;
 
         match self.method {
             DofMethod::Gather => {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("dof_gather_pass"),
-                    timestamp_writes: None,
-                });
+                let mut pass =
+                    encoder.begin_compute_pass(&descriptor::compute_pass("dof_gather_pass"));
                 pass.set_pipeline(&self.gather_pipeline);
                 pass.set_bind_group(0, bind_group, &[]);
                 pass.dispatch_workgroups(workgroup_count_x, workgroup_count_y, 1);
             }
             DofMethod::Separable => {
                 {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("dof_separable_h_pass"),
-                        timestamp_writes: None,
-                    });
+                    let mut pass = encoder
+                        .begin_compute_pass(&descriptor::compute_pass("dof_separable_h_pass"));
                     pass.set_pipeline(&self.separable_h_pipeline);
                     pass.set_bind_group(0, bind_group, &[]);
                     pass.dispatch_workgroups(workgroup_count_x, workgroup_count_y, 1);
                 }
                 {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("dof_separable_v_pass"),
-                        timestamp_writes: None,
-                    });
+                    let mut pass = encoder
+                        .begin_compute_pass(&descriptor::compute_pass("dof_separable_v_pass"));
                     pass.set_pipeline(&self.separable_v_pipeline);
                     pass.set_bind_group(0, bind_group, &[]);
                     pass.dispatch_workgroups(workgroup_count_x, workgroup_count_y, 1);
@@ -277,14 +208,12 @@ impl DofRenderer {
         }
     }
 
-    /// Get DOF output texture.
-    pub fn output_texture(&self) -> &Texture {
-        &self.dof_texture
-    }
+    field_getters! {
+        /// Get DOF output texture.
+        pub fn output_texture(&self) -> &Texture = &dof_texture;
 
-    /// Get DOF output texture view.
-    pub fn output_view(&self) -> &TextureView {
-        &self.dof_view
+        /// Get DOF output texture view.
+        pub fn output_view(&self) -> &TextureView = &dof_view;
     }
 
     /// Resize DOF textures.
@@ -292,30 +221,12 @@ impl DofRenderer {
         self.uniforms.screen_size = [width as f32, height as f32];
         self.uniforms.inv_screen_size = [1.0 / width as f32, 1.0 / height as f32];
 
-        self.dof_texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("dof_output_texture"),
-                size: Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba16Float,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
+        self.dof_texture = device.tracked_sampled_storage(
+            "dof_output_texture", [width, height], TextureFormat::Rgba16Float,
         )?;
 
-        self.dof_view = self
-            .dof_texture
-            .create_view(&TextureViewDescriptor::default());
-        self.dof_storage_view = self
-            .dof_texture
-            .create_view(&TextureViewDescriptor::default());
+        self.dof_view = self.dof_texture.default_view();
+        self.dof_storage_view = self.dof_texture.default_view();
         self.bind_group = None;
         Ok(())
     }
@@ -325,9 +236,7 @@ impl DofRenderer {
         let distance_diff = (depth - self.uniforms.focus_distance).abs();
         let denominator = depth * (self.uniforms.focus_distance + self.uniforms.focal_length);
 
-        if denominator < 0.001 {
-            return 0.0;
-        }
+        return_if!(denominator < 0.001 => 0.0);
 
         let coc =
             (self.uniforms.aperture * self.uniforms.focal_length * distance_diff) / denominator;

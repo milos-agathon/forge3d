@@ -32,7 +32,6 @@ pub struct DecodedTerrainSettings {
 }
 
 /// Terrain render parameter wrapper used by the native renderer.
-#[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "TerrainRenderParams")]
 #[derive(Clone)]
 pub struct TerrainRenderParams {

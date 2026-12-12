@@ -87,24 +87,16 @@ fn grow_expansion(expansion: &[f64], value: f64) -> Vec<f64> {
     let mut q = value;
     for &component in expansion {
         let (sum, error) = two_sum(q, component);
-        if error != 0.0 {
-            out.push(error);
-        }
+        apply_if!(error != 0.0 => out.push(error));
         q = sum;
     }
-    if q != 0.0 || out.is_empty() {
-        out.push(q);
-    }
+    apply_if!(q != 0.0 || out.is_empty() => out.push(q));
     out
 }
 
 /// Sum two non-overlapping expansions, eliminating zero components.
 pub fn expansion_sum(left: &[f64], right: &[f64]) -> Vec<f64> {
-    let mut out = if left.is_empty() {
-        vec![0.0]
-    } else {
-        left.to_vec()
-    };
+    let mut out = select_value!(left.is_empty() => vec![0.0]; otherwise left.to_vec());
     for &component in right {
         out = grow_expansion(&out, component);
     }
@@ -113,30 +105,20 @@ pub fn expansion_sum(left: &[f64], right: &[f64]) -> Vec<f64> {
 
 /// Multiply an expansion by one scalar exactly.
 pub fn scale_expansion(expansion: &[f64], scalar: f64) -> Vec<f64> {
-    if expansion.is_empty() || scalar == 0.0 {
-        return vec![0.0];
-    }
+    return_if!(expansion.is_empty() || scalar == 0.0 => vec![0.0]);
     let mut out = Vec::with_capacity(expansion.len() * 2);
     let (product, error) = two_product(expansion[0], scalar);
-    if error != 0.0 {
-        out.push(error);
-    }
+    apply_if!(error != 0.0 => out.push(error));
     let mut q = product;
     for &component in &expansion[1..] {
         let (product, product_error) = two_product(component, scalar);
         let (sum, sum_error) = two_sum(q, product_error);
-        if sum_error != 0.0 {
-            out.push(sum_error);
-        }
+        apply_if!(sum_error != 0.0 => out.push(sum_error));
         let (next_q, carry) = fast_two_sum(product, sum);
-        if carry != 0.0 {
-            out.push(carry);
-        }
+        apply_if!(carry != 0.0 => out.push(carry));
         q = next_q;
     }
-    if q != 0.0 || out.is_empty() {
-        out.push(q);
-    }
+    apply_if!(q != 0.0 || out.is_empty() => out.push(q));
     out
 }
 
@@ -169,11 +151,7 @@ pub(crate) fn expansion_value_with_exact_sign(expansion: &[f64]) -> f64 {
 
 pub(crate) fn difference_expansion(a: f64, b: f64) -> Vec<f64> {
     let (head, tail) = two_diff(a, b);
-    if tail == 0.0 {
-        vec![head]
-    } else {
-        vec![tail, head]
-    }
+    select_value!(tail == 0.0 => vec![head]; otherwise vec![tail, head])
 }
 
 fn cross_expansion(ax: &[f64], ay: &[f64], bx: &[f64], by: &[f64]) -> Vec<f64> {
@@ -198,9 +176,7 @@ pub fn orient2d_fast(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
 
 /// Exact-sign `orient2d` with the stage used to prove the answer.
 pub fn orient2d_with_stage(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> (f64, PredicateStage) {
-    if !finite_points(&[a, b, c]) {
-        return (f64::NAN, PredicateStage::Filter);
-    }
+    return_if!(!finite_points(&[a, b, c]) => (f64::NAN, PredicateStage::Filter));
     let acx = a[0] - c[0];
     let bcx = b[0] - c[0];
     let acy = a[1] - c[1];
@@ -209,21 +185,15 @@ pub fn orient2d_with_stage(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> (f64, Predi
     let detright = acy * bcx;
     let det = detleft - detright;
     let detsum = if detleft > 0.0 {
-        if detright <= 0.0 {
-            return (det, PredicateStage::Filter);
-        }
+        return_if!(detright <= 0.0 => (det, PredicateStage::Filter));
         detleft + detright
     } else if detleft < 0.0 {
-        if detright >= 0.0 {
-            return (det, PredicateStage::Filter);
-        }
+        return_if!(detright >= 0.0 => (det, PredicateStage::Filter));
         -detleft - detright
     } else {
         return (det, PredicateStage::Filter);
     };
-    if det.abs() >= CCW_ERRBOUND_A * detsum {
-        return (det, PredicateStage::Filter);
-    }
+    return_if!(det.abs() >= CCW_ERRBOUND_A * detsum => (det, PredicateStage::Filter));
 
     let (_, acxtail) = two_diff(a[0], c[0]);
     let (_, bcxtail) = two_diff(b[0], c[0]);
@@ -302,9 +272,7 @@ pub fn incircle_with_stage(
     c: [f64; 2],
     d: [f64; 2],
 ) -> (f64, PredicateStage) {
-    if !finite_points(&[a, b, c, d]) {
-        return (f64::NAN, PredicateStage::Filter);
-    }
+    return_if!(!finite_points(&[a, b, c, d]) => (f64::NAN, PredicateStage::Filter));
     let adx = a[0] - d[0];
     let ady = a[1] - d[1];
     let bdx = b[0] - d[0];
@@ -324,9 +292,7 @@ pub fn incircle_with_stage(
     let permanent = (bdxcdy.abs() + cdxbdy.abs()) * alift
         + (cdxady.abs() + adxcdy.abs()) * blift
         + (adxbdy.abs() + bdxady.abs()) * clift;
-    if det.abs() > INCIRCLE_ERRBOUND_A * permanent {
-        return (det, PredicateStage::Filter);
-    }
+    return_if!(det.abs() > INCIRCLE_ERRBOUND_A * permanent => (det, PredicateStage::Filter));
 
     let head_exact = {
         let abdet = cross_expansion(&[adx], &[ady], &[bdx], &[bdy]);
@@ -347,22 +313,15 @@ pub fn incircle_with_stage(
     ]
     .iter()
     .all(|tail| *tail == 0.0);
-    if all_tails_zero {
-        return (
-            expansion_value_with_exact_sign(&head_exact),
-            PredicateStage::Adaptive,
-        );
-    }
+    return_if!(
+        all_tails_zero => (expansion_value_with_exact_sign(&head_exact), PredicateStage::Adaptive,)
+    );
 
     let exact = incircle_full(a, b, c, d);
     let estimate = expansion_estimate(&exact);
     let signed = expansion_value_with_exact_sign(&exact);
     (
-        if estimate.signum() == signed.signum() {
-            estimate
-        } else {
-            signed
-        },
+        select_value!(estimate.signum() == signed.signum() => estimate; otherwise signed),
         PredicateStage::Full,
     )
 }
@@ -375,29 +334,18 @@ pub fn incircle(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
 
 /// Exact-sign doubled signed area of a closed or open polygon ring.
 pub fn signed_area2(points: &[[f64; 2]]) -> f64 {
-    if points.len() < 3 || !finite_points(points) {
-        return if finite_points(points) { 0.0 } else { f64::NAN };
-    }
-    let edge_count = if points.first() == points.last() {
-        points.len() - 1
-    } else {
-        points.len()
-    };
+    return_if!(points.len() < 3 || !finite_points(points) =>
+        if finite_points(points) { 0.0 } else { f64::NAN });
+    let edge_count = select_value!(points.first() == points.last() =>
+        points.len() - 1; otherwise points.len());
     let mut area = vec![0.0];
     for index in 0..edge_count {
         let next = (index + 1) % edge_count;
         let (left, left_tail) = two_product(points[index][0], points[next][1]);
         let (right, right_tail) = two_product(points[index][1], points[next][0]);
-        let left = if left_tail == 0.0 {
-            vec![left]
-        } else {
-            vec![left_tail, left]
-        };
-        let right = if right_tail == 0.0 {
-            vec![right]
-        } else {
-            vec![right_tail, right]
-        };
+        let left = select_value!(left_tail == 0.0 => vec![left]; otherwise vec![left_tail, left]);
+        let right = select_value!(right_tail == 0.0 =>
+            vec![right]; otherwise vec![right_tail, right]);
         area = expansion_sum(&area, &expansion_diff(&left, &right));
     }
     expansion_value_with_exact_sign(&area)
@@ -406,12 +354,10 @@ pub fn signed_area2(points: &[[f64; 2]]) -> f64 {
 /// Convert a predicate value to a total sign ordering.
 #[inline]
 pub fn sign_ordering(value: f64) -> Ordering {
-    if value > 0.0 {
-        Ordering::Greater
-    } else if value < 0.0 {
-        Ordering::Less
-    } else {
-        Ordering::Equal
+    select_value! {
+        value > 0.0 => Ordering::Greater,
+        value < 0.0 => Ordering::Less;
+        otherwise Ordering::Equal,
     }
 }
 

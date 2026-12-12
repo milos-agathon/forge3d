@@ -48,12 +48,10 @@ pub fn reproject_coords(
     // Transform each coordinate
     let mut result = Vec::with_capacity(coords.len());
     for coord in coords {
-        let (x, y) = transformer.convert((coord[0], coord[1])).map_err(|e| {
-            GeoError::Projection(format!(
-                "Transform failed at ({}, {}): {}",
-                coord[0], coord[1], e
-            ))
-        })?;
+        let (x, y) = transformer.convert((coord[0], coord[1])).map_err(format_error!(block e => GeoError::Projection;
+            "Transform failed at ({}, {}): {}",
+            coord[0], coord[1], e
+        ))?;
         result.push([x, y]);
     }
 
@@ -94,27 +92,20 @@ pub fn validate_crs(crs: &str) -> Result<(), GeoError> {
 /// Get the EPSG code from a CRS string if it's in EPSG format.
 pub fn parse_epsg_code(crs: &str) -> Option<u32> {
     let crs_upper = crs.to_uppercase();
-    if crs_upper.starts_with("EPSG:") {
-        crs_upper[5..].parse::<u32>().ok()
-    } else {
-        None
-    }
+    select_value!(crs_upper.starts_with("EPSG:") =>
+        crs_upper[5..].parse::<u32>().ok(); otherwise None)
 }
 
 /// Check if two CRS strings refer to the same coordinate system.
 #[cfg(feature = "proj")]
 pub fn crs_equal(crs1: &str, crs2: &str) -> bool {
     // Quick check for identical strings
-    if crs1 == crs2 {
-        return true;
-    }
+    return_if!(crs1 == crs2 => true);
 
     // Check EPSG codes
     let code1 = parse_epsg_code(crs1);
     let code2 = parse_epsg_code(crs2);
-    if let (Some(c1), Some(c2)) = (code1, code2) {
-        return c1 == c2;
-    }
+    apply_if!(let (Some(c1), Some(c2)) = (code1, code2) => return c1 == c2);
 
     // More complex comparison would require PROJ authority lookup
     // For now, fall back to string comparison
@@ -187,8 +178,7 @@ pub fn reproject_coords_py(
     from_crs: &str,
     to_crs: &str,
 ) -> pyo3::PyResult<Vec<[f64; 2]>> {
-    reproject_coords(&coords, from_crs, to_crs)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    reproject_coords(&coords, from_crs, to_crs).map_err(crate::core::error::runtime_error)
 }
 
 #[cfg(test)]

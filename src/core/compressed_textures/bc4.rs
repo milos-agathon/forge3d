@@ -9,71 +9,24 @@ pub(crate) fn encode_channel(
     stride: usize,
     channel: usize,
 ) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 {
-        return Err("BC4 dimensions must be non-zero".to_string());
-    }
+    reject_if!(width == 0 || height == 0 => "BC4 dimensions must be non-zero".to_string());
     let expected = width as usize * height as usize * stride;
-    if data.len() != expected || channel >= stride {
-        return Err(format!(
-            "BC4 input mismatch: got {} bytes, expected {expected} (stride={stride}, channel={channel})",
-            data.len()
-        ));
-    }
-    let blocks_x = width.div_ceil(4);
-    let blocks_y = height.div_ceil(4);
-    let mut encoded = Vec::with_capacity((blocks_x * blocks_y) as usize * BLOCK_BYTES);
-    for block_y in 0..blocks_y {
-        for block_x in 0..blocks_x {
-            let mut values = [0u8; 16];
-            for local_y in 0..4 {
-                for local_x in 0..4 {
-                    let x = (block_x * 4 + local_x).min(width - 1);
-                    let y = (block_y * 4 + local_y).min(height - 1);
-                    values[(local_y * 4 + local_x) as usize] =
-                        data[(y as usize * width as usize + x as usize) * stride + channel];
-                }
-            }
-            encoded.extend_from_slice(&encode_block(&values));
-        }
-    }
-    Ok(encoded)
+    reject_if!(data.len() != expected || channel >= stride => format!(
+        "BC4 input mismatch: got {} bytes, expected {expected} (stride={stride}, channel={channel})",
+        data.len()
+    ));
+    Ok(super::encode_blocks(
+        width,
+        height,
+        |x, y| data[(y as usize * width as usize + x as usize) * stride + channel],
+        encode_block,
+    ))
 }
 
 pub(crate) fn decode_channel(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 {
-        return Err("BC4 dimensions must be non-zero".to_string());
-    }
-    let blocks_x = width.div_ceil(4);
-    let blocks_y = height.div_ceil(4);
-    let expected = (blocks_x * blocks_y) as usize * BLOCK_BYTES;
-    if data.len() != expected {
-        return Err(format!(
-            "BC4 block payload mismatch: got {} bytes, expected {expected}",
-            data.len()
-        ));
-    }
-    let mut decoded = vec![0u8; width as usize * height as usize];
-    for block_y in 0..blocks_y {
-        for block_x in 0..blocks_x {
-            let offset = ((block_y * blocks_x + block_x) as usize) * BLOCK_BYTES;
-            let values = decode_block(
-                data[offset..offset + BLOCK_BYTES]
-                    .try_into()
-                    .expect("BC4 block slice"),
-            );
-            for local_y in 0..4 {
-                for local_x in 0..4 {
-                    let x = block_x * 4 + local_x;
-                    let y = block_y * 4 + local_y;
-                    if x < width && y < height {
-                        decoded[(y * width + x) as usize] =
-                            values[(local_y * 4 + local_x) as usize];
-                    }
-                }
-            }
-        }
-    }
-    Ok(decoded)
+    super::decode_blocks(data, width, height, "BC4", |block| {
+        Ok(decode_block(block).map(|value| [value]))
+    })
 }
 
 fn encode_block(values: &[u8; 16]) -> [u8; BLOCK_BYTES] {

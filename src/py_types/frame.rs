@@ -1,6 +1,6 @@
+use crate::core::error::{detailed_context, runtime_context, OrError as _};
 use super::super::*;
 
-#[cfg(feature = "extension-module")]
 #[pyclass(module = "forge3d._forge3d", name = "Frame")]
 pub struct Frame {
     readback_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -36,20 +36,7 @@ impl Frame {
         }
     }
 
-    pub(crate) fn with_gpu_generation(
-        mut self,
-        generation: Option<Arc<crate::core::gpu::GpuGeneration>>,
-    ) -> Self {
-        self.gpu_generation = generation;
-        self
-    }
-
-    pub(crate) fn check_gpu_generation(&self) -> crate::core::error::RenderResult<()> {
-        if let Some(generation) = &self.gpu_generation {
-            generation.check_handle()?;
-        }
-        Ok(())
-    }
+    frame_access!();
 
     pub(crate) fn with_readback_counter(
         mut self,
@@ -64,9 +51,8 @@ impl Frame {
         hdr: Option<crate::HdrFrame>,
         visibility: Option<crate::AovFrame>,
     ) -> Self {
-        if hdr.is_some() || visibility.is_some() {
-            self.interactive_exports = Some(Box::new((hdr, visibility)));
-        }
+        apply_if!(hdr.is_some() || visibility.is_some() =>
+            self.interactive_exports = Some(Box::new((hdr, visibility))));
         self
     }
 
@@ -79,9 +65,8 @@ impl Frame {
             (self.width, self.height),
             self.format,
         )?;
-        if let Some(counter) = &self.readback_counter {
-            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        apply_if!(let Some(counter) = &self.readback_counter =>
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         Ok(result)
     }
 
@@ -135,29 +120,17 @@ impl Frame {
                 }
                 Ok(rgba)
             }
-            wgpu::TextureFormat::Rgba16Float => crate::core::hdr::read_hdr_texture(
-                &self.device,
-                &self.queue,
-                &self.texture,
-                self.width,
-                self.height,
-                self.format,
-            )
-            .map_err(anyhow::Error::msg),
+            wgpu::TextureFormat::Rgba16Float => self
+                .read_hdr(&self.texture, self.format)
+                .map_err(anyhow::Error::msg),
             other => Err(anyhow::anyhow!(
                 "unsupported texture format for float readback: {:?}",
                 other
             )),
         }
     }
-
-    #[cfg(feature = "images")]
-    pub(crate) fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
 }
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl Frame {
     #[new]
@@ -173,7 +146,7 @@ impl Frame {
 
     #[getter]
     fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
+        self.dimensions()
     }
 
     fn format(&self) -> String {
@@ -186,22 +159,17 @@ impl Frame {
         match self.format {
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
                 if let Some(ext) = path_obj.extension().and_then(|ext| ext.to_str()) {
-                    if !ext.eq_ignore_ascii_case("png") {
-                        return Err(PyValueError::new_err(format!(
-                            "expected .png extension for RGBA8 frame save, got .{}",
-                            ext
+                    reject_if!(!ext.eq_ignore_ascii_case("png") =>
+                        PyValueError::new_err(format!(
+                            "expected .png extension for RGBA8 frame save, got .{ext}"
                         )));
-                    }
                 }
-                let mut data = self
-                    .read_tight_bytes()
-                    .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?;
+                let mut data = self.read_tight_bytes().map_err(detailed_context("readback failed"))?;
                 for px in data.chunks_exact_mut(4) {
                     px[3] = 255;
                 }
-                image_write::write_png_rgba8(path_obj, &data, self.width, self.height).map_err(
-                    |err| PyRuntimeError::new_err(format!("failed to write PNG: {err:#}")),
-                )?;
+                image_write::write_png_rgba8(path_obj, &data, self.width, self.height)
+                    .map_err(detailed_context("failed to write PNG"))?;
                 Ok(())
             }
             wgpu::TextureFormat::Rgba16Float => {
@@ -212,34 +180,21 @@ impl Frame {
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
                 if !save_png {
                     if let Some(ext) = path_obj.extension().and_then(|ext| ext.to_str()) {
-                        if !ext.eq_ignore_ascii_case("exr") {
-                            return Err(PyValueError::new_err(format!(
-                                "expected .exr extension for RGBA16F frame save, got .{}",
-                                ext
+                        reject_if!(!ext.eq_ignore_ascii_case("exr") =>
+                            PyValueError::new_err(format!(
+                                "expected .exr extension for RGBA16F frame save, got .{ext}"
                             )));
-                        }
                     }
                 }
                 #[cfg(feature = "images")]
                 {
-                    let data = crate::core::hdr::read_hdr_texture(
-                        &self.device,
-                        &self.queue,
-                        &self.texture,
-                        self.width,
-                        self.height,
-                        self.format,
-                    )
-                    .map_err(|err| {
-                        PyRuntimeError::new_err(format!("HDR readback failed: {err}"))
-                    })?;
+                    let data = self.read_hdr(&self.texture, self.format)
+                        .map_err(runtime_context("HDR readback failed"))?;
 
                     if save_png {
                         let rgba8 = deterministic_rgba8(&data);
                         image_write::write_png_rgba8(path_obj, &rgba8, self.width, self.height)
-                            .map_err(|err| {
-                                PyRuntimeError::new_err(format!("failed to write PNG: {err:#}"))
-                            })?;
+                            .map_err(detailed_context("failed to write PNG"))?;
                     } else {
                         exr_write::write_exr_rgba_f32(
                             path_obj,
@@ -247,10 +202,7 @@ impl Frame {
                             self.height,
                             &data,
                             "beauty",
-                        )
-                        .map_err(|err| {
-                            PyRuntimeError::new_err(format!("failed to write EXR: {err:#}"))
-                        })?;
+                        ).map_err(detailed_context("failed to write EXR"))?;
                     }
                     Ok(())
                 }
@@ -262,8 +214,7 @@ impl Frame {
                 }
             }
             other => Err(PyValueError::new_err(format!(
-                "unsupported texture format for save: {:?}",
-                other
+                "unsupported texture format for save: {other:?}"
             ))),
         }
     }
@@ -272,18 +223,10 @@ impl Frame {
         self.check_gpu_generation()?;
         let data = match self.format {
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => self
-                .read_tight_bytes()
-                .map_err(|err| PyRuntimeError::new_err(format!("readback failed: {err:#}")))?,
+                .read_tight_bytes().map_err(detailed_context("readback failed"))?,
             wgpu::TextureFormat::Rgba16Float if crate::core::gpu::deterministic_mode() => {
-                let hdr = crate::core::hdr::read_hdr_texture(
-                    &self.device,
-                    &self.queue,
-                    &self.texture,
-                    self.width,
-                    self.height,
-                    self.format,
-                )
-                .map_err(|err| PyRuntimeError::new_err(format!("HDR readback failed: {err}")))?;
+                let hdr = self.read_hdr(&self.texture, self.format)
+                    .map_err(runtime_context("HDR readback failed"))?;
                 deterministic_rgba8(&hdr)
             }
             wgpu::TextureFormat::Rgba16Float => {
@@ -293,16 +236,13 @@ impl Frame {
             }
             other => {
                 return Err(PyValueError::new_err(format!(
-                    "unsupported texture format for numpy conversion: {:?}",
-                    other
+                    "unsupported texture format for numpy conversion: {other:?}"
                 )))
             }
         };
         let arr =
             ndarray::Array3::from_shape_vec((self.height as usize, self.width as usize, 4), data)
-                .map_err(|_| {
-                PyRuntimeError::new_err("failed to reshape RGBA buffer into numpy array")
-            })?;
+                .or_runtime_error("failed to reshape RGBA buffer into numpy array")?;
         Ok(arr.into_pyarray_bound(py).into_gil_ref())
     }
 

@@ -5,21 +5,16 @@ impl Scene {
     /// have observable output impact in offscreen renders.
     pub(super) fn apply_runtime_postfx_cpu(&self, pixels: &mut [u8]) {
         let expected = self.width as usize * self.height as usize * 4;
-        if pixels.len() != expected || expected == 0 {
-            return;
-        }
+        return_if!(pixels.len() != expected || expected == 0);
 
         let width = self.width as usize;
         let height = self.height as usize;
 
-        if self.ssgi_enabled {
-            Self::apply_ssgi_cpu(pixels, &self.ssgi_settings);
-        }
-        if self.ssr_enabled {
-            Self::apply_ssr_cpu(pixels, width, height, &self.ssr_settings);
-        }
-        if self.bloom_enabled && self.bloom_config.enabled {
-            Self::apply_bloom_cpu(pixels, width, height, &self.bloom_config);
+        apply_if! {
+            self.ssgi_enabled => Self::apply_ssgi_cpu(pixels, &self.ssgi_settings),
+            self.ssr_enabled => Self::apply_ssr_cpu(pixels, width, height, &self.ssr_settings),
+            self.bloom_enabled && self.bloom_config.enabled =>
+                Self::apply_bloom_cpu(pixels, width, height, &self.bloom_config),
         }
     }
 
@@ -53,9 +48,7 @@ impl Scene {
         height: usize,
         settings: &crate::lighting::screen_space::SSRSettings,
     ) {
-        if width == 0 || height == 0 {
-            return;
-        }
+        return_if!(width == 0 || height == 0);
         let source = pixels.to_vec();
         let base_mix = (settings.intensity / 8.0).clamp(0.0, 1.0) * 0.45;
         let roughness_fade = settings.roughness_fade.clamp(0.0, 1.0);
@@ -66,9 +59,7 @@ impl Scene {
             let y_norm = y as f32 / h1;
             let edge_weight = y_norm.powf(1.0 + edge_fade * 2.0);
             let mix = base_mix * edge_weight * (1.0 - roughness_fade * 0.5);
-            if mix <= 0.0 {
-                continue;
-            }
+            continue_if!(mix <= 0.0);
             let mirror_y = height - 1 - y;
             for x in 0..width {
                 let idx = (y * width + x) * 4;
@@ -100,9 +91,7 @@ impl Scene {
         height: usize,
         config: &crate::core::bloom::BloomConfig,
     ) {
-        if width == 0 || height == 0 {
-            return;
-        }
+        return_if!(width == 0 || height == 0);
 
         let count = width * height;
         let source = pixels.to_vec();
@@ -137,44 +126,40 @@ impl Scene {
 
         let radius = config.radius.round().clamp(1.0, 6.0) as i32;
 
-        for y in 0..height {
-            for x in 0..width {
-                let mut sum = [0.0_f32; 3];
-                let mut wsum = 0.0_f32;
-                for dx in -radius..=radius {
-                    let sx = (x as i32 + dx).clamp(0, (width - 1) as i32) as usize;
-                    let w = 1.0 / (1.0 + dx.unsigned_abs() as f32);
-                    let sidx = (y * width + sx) * 3;
-                    sum[0] += bright[sidx] * w;
-                    sum[1] += bright[sidx + 1] * w;
-                    sum[2] += bright[sidx + 2] * w;
-                    wsum += w;
-                }
-                let didx = (y * width + x) * 3;
-                tmp[didx] = sum[0] / wsum;
-                tmp[didx + 1] = sum[1] / wsum;
-                tmp[didx + 2] = sum[2] / wsum;
+        for (y, x) in crate::util::grid_indices(0..height, 0..width) {
+            let mut sum = [0.0_f32; 3];
+            let mut wsum = 0.0_f32;
+            for dx in -radius..=radius {
+                let sx = (x as i32 + dx).clamp(0, (width - 1) as i32) as usize;
+                let w = 1.0 / (1.0 + dx.unsigned_abs() as f32);
+                let sidx = (y * width + sx) * 3;
+                sum[0] += bright[sidx] * w;
+                sum[1] += bright[sidx + 1] * w;
+                sum[2] += bright[sidx + 2] * w;
+                wsum += w;
             }
+            let didx = (y * width + x) * 3;
+            tmp[didx] = sum[0] / wsum;
+            tmp[didx + 1] = sum[1] / wsum;
+            tmp[didx + 2] = sum[2] / wsum;
         }
 
-        for y in 0..height {
-            for x in 0..width {
-                let mut sum = [0.0_f32; 3];
-                let mut wsum = 0.0_f32;
-                for dy in -radius..=radius {
-                    let sy = (y as i32 + dy).clamp(0, (height - 1) as i32) as usize;
-                    let w = 1.0 / (1.0 + dy.unsigned_abs() as f32);
-                    let sidx = (sy * width + x) * 3;
-                    sum[0] += tmp[sidx] * w;
-                    sum[1] += tmp[sidx + 1] * w;
-                    sum[2] += tmp[sidx + 2] * w;
-                    wsum += w;
-                }
-                let didx = (y * width + x) * 3;
-                blurred[didx] = sum[0] / wsum;
-                blurred[didx + 1] = sum[1] / wsum;
-                blurred[didx + 2] = sum[2] / wsum;
+        for (y, x) in crate::util::grid_indices(0..height, 0..width) {
+            let mut sum = [0.0_f32; 3];
+            let mut wsum = 0.0_f32;
+            for dy in -radius..=radius {
+                let sy = (y as i32 + dy).clamp(0, (height - 1) as i32) as usize;
+                let w = 1.0 / (1.0 + dy.unsigned_abs() as f32);
+                let sidx = (sy * width + x) * 3;
+                sum[0] += tmp[sidx] * w;
+                sum[1] += tmp[sidx + 1] * w;
+                sum[2] += tmp[sidx + 2] * w;
+                wsum += w;
             }
+            let didx = (y * width + x) * 3;
+            blurred[didx] = sum[0] / wsum;
+            blurred[didx + 1] = sum[1] / wsum;
+            blurred[didx + 2] = sum[2] / wsum;
         }
 
         let strength = config.strength.clamp(0.0, 4.0) * (0.2 + 0.8 * softness);

@@ -1,5 +1,4 @@
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
+use std::{sync::{mpsc, Arc, Mutex}, thread};
 
 pub(crate) type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -21,9 +20,7 @@ impl ThreadPool {
 
         let mut workers = Vec::with_capacity(size);
 
-        for _ in 0..size {
-            workers.push(Worker::new(Arc::clone(&receiver)));
-        }
+        push_each! { workers, for _ in 0..size => Worker::new(Arc::clone(&receiver)) }
 
         ThreadPool {
             workers,
@@ -50,11 +47,8 @@ impl Drop for ThreadPool {
 
         // Wait for all workers to finish
         for worker in &mut self.workers {
-            if let Some(handle) = worker.handle.take() {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| eprintln!("Worker thread panicked"));
-            }
+            apply_if!(let Some(handle) = worker.handle.take() =>
+                handle.join().unwrap_or_else(|_| eprintln!("Worker thread panicked")));
         }
     }
 }

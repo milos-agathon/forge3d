@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
 from ._canonical_json import canonical_json_bytes
 from .alignment import _affine_from_metadata, _affine_to_metadata, _require_rasterio
 from .map_scene import (
@@ -97,8 +98,7 @@ class CompiledObservationMap:
         from .chronos import render_flythrough
 
         indices = tuple(range(len(self._recipes))) if frames is None else tuple(frames)
-        if len(set(indices)) != len(indices):
-            raise ValueError("Observation map frame indices must be distinct")
+        _reject_if(len(set(indices)) != len(indices), "Observation map frame indices must be distinct")
         return render_flythrough({i: self.frame(i) for i in indices}, base_seed=base_seed,
                                  samples=samples, out_dir=directory, cache=cache)
 
@@ -127,8 +127,7 @@ def _freeze_raster(source: PublicationSource, grid, style, directory: Path) -> d
         if not all(math.isfinite(n) for n in (*scales, *offsets)):
             raise ValueError("Observation scale and offset must be finite")
         values = data[:, valid].astype(np.float64) * np.asarray(scales)[:, None] + np.asarray(offsets)[:, None]
-        if not np.isfinite(values).all():
-            raise ValueError("Valid observation pixels must be finite")
+        _reject_if(not np.isfinite(values).all(), "Valid observation pixels must be finite")
         lo, hi = style.domain
         # Colour bytes under the internal invalid mask carry no observations.
         rgb = np.zeros(data.shape, np.uint8)
@@ -221,8 +220,7 @@ def compile_observation_map(
     times = tuple(presentation_times)
     if not times or recipe.output is None or recipe.terrain.path is None:
         raise ValueError("Observation maps require presentation times, output and a file-backed terrain grid")
-    if recipe.pass_inputs:
-        raise ValueError("Observation maps require a self-contained MapScene recipe")
+    _reject_if(recipe.pass_inputs, "Observation maps require a self-contained MapScene recipe")
     from .map_scene import _mapscene_native_effects
     if "taa" in _mapscene_native_effects(recipe):
         raise ValueError("Observation maps require independent frames without temporal antialiasing")
@@ -234,8 +232,7 @@ def compile_observation_map(
     base = MapScene(recipe).recipe
     crs = base.target_crs or base.terrain.crs
     grid = _terrain_alignment_grid(base.terrain, target_crs=crs)
-    if grid is None:
-        raise ValueError("Observation maps require a georeferenced terrain grid")
+    _reject_if(grid is None, "Observation maps require a georeferenced terrain grid")
     crs = rasterio.crs.CRS.from_user_input(grid["crs"])
     if events is not None and crs != rasterio.crs.CRS.from_user_input(events.crs):
         raise ValueError("Prepared vector observations must use the terrain CRS")

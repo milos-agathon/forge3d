@@ -38,9 +38,7 @@ impl Equirectangular {
                 / (1.0 - self.ellipsoid.e2() * sin_lat * sin_lat).powf(1.5);
             let delta = (self.meridional_arc(lat) - arc) / derivative;
             lat -= delta;
-            if delta.abs() < 1e-15 {
-                return Ok(lat);
-            }
+            return_if!(delta.abs() < 1e-15 => Ok(lat));
         }
         Err(ProjError::Convergence(
             "equirectangular inverse latitude did not converge".to_string(),
@@ -50,20 +48,16 @@ impl Equirectangular {
     fn x_scale(&self) -> ProjResult<f64> {
         let lat_ts = self.lat_ts_deg.to_radians();
         let scale = self.ellipsoid.prime_vertical(lat_ts) * lat_ts.cos();
-        if scale.abs() <= f64::EPSILON {
-            return Err(ProjError::Domain(
-                "equirectangular latitude of true scale must not be a pole".to_string(),
-            ));
-        }
+        reject_if!(scale.abs() <= f64::EPSILON =>
+            ProjError::Domain("equirectangular latitude of true scale must not be a pole".to_string()));
         Ok(scale)
     }
 
     pub fn forward(&self, lon_deg: f64, lat_deg: f64) -> ProjResult<(f64, f64)> {
-        if !lon_deg.is_finite() || !(-90.0..=90.0).contains(&lat_deg) {
-            return Err(ProjError::Domain(format!(
+        reject_if!(!lon_deg.is_finite() || !(-90.0..=90.0).contains(&lat_deg) =>
+            ProjError::Domain(format!(
                 "equirectangular input out of range: lon={lon_deg}, lat={lat_deg}"
             )));
-        }
         let delta_lon = (lon_deg - self.lon0_deg + 180.0).rem_euclid(360.0) - 180.0;
         Ok((
             self.false_easting + self.x_scale()? * delta_lon.to_radians(),
@@ -73,11 +67,8 @@ impl Equirectangular {
     }
 
     pub fn inverse(&self, easting: f64, northing: f64) -> ProjResult<(f64, f64)> {
-        if !easting.is_finite() || !northing.is_finite() {
-            return Err(ProjError::Domain(
-                "equirectangular inverse input must be finite".to_string(),
-            ));
-        }
+        reject_if!(!easting.is_finite() || !northing.is_finite() =>
+            ProjError::Domain("equirectangular inverse input must be finite".to_string()));
         let lon = self.lon0_deg + ((easting - self.false_easting) / self.x_scale()?).to_degrees();
         let arc = northing - self.false_northing + self.meridional_arc(self.lat0_deg.to_radians());
         let lat = self.latitude_from_arc(arc)?.to_degrees();

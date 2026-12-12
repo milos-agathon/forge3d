@@ -1,3 +1,4 @@
+use crate::core::gpu_types::{DeviceSetup as _, labeled_encoder};
 use super::*;
 
 impl GpuBvhBuilder {
@@ -7,92 +8,49 @@ impl GpuBvhBuilder {
         prim_count: u32,
         size_bytes: u64,
     ) -> Result<()> {
+        use crate::core::gpu_types::descriptor;
         let uniforms = SortUniforms {
             prim_count,
             pass_shift: 0,
             _pad0: 0,
             _pad1: 0,
         };
-        let uniforms_buffer = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("bitonic-sort-uniforms"),
-                contents: cast_slice(&[uniforms]),
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            },
-        )?;
+        let uniforms_buffer = self.device
+            .tracked_updatable_uniform("bitonic-sort-uniforms", &[uniforms])?;
 
         let bgl0 = self.sort_bitonic_pipeline.get_bind_group_layout(0);
         let bgl1 = self.sort_bitonic_pipeline.get_bind_group_layout(1);
         let bgl2 = self.sort_bitonic_pipeline.get_bind_group_layout(2);
 
-        let bg0 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bitonic-bg0"),
-            layout: &bgl0,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniforms_buffer.as_entire_binding(),
-            }],
-        });
-        let bg1 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bitonic-bg1"),
-            layout: &bgl1,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffers.morton_codes_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buffers.sorted_indices_buffer.as_entire_binding(),
-                },
+        let bg0 = self.bind_buffers("bitonic-bg0", &bgl0, [(0, &uniforms_buffer)]);
+        let bg1 = self.bind_buffers(
+            "bitonic-bg1",
+            &bgl1,
+            [
+                (0, &buffers.morton_codes_buffer),
+                (1, &buffers.sorted_indices_buffer),
             ],
-        });
-        let bg2 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bitonic-bg2"),
-            layout: &bgl2,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffers.sort_temp_keys.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buffers.sort_temp_values.as_entire_binding(),
-                },
+        );
+        let bg2 = self.bind_buffers(
+            "bitonic-bg2",
+            &bgl2,
+            [
+                (0, &buffers.sort_temp_keys),
+                (1, &buffers.sort_temp_values),
             ],
-        });
+        );
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("bitonic-enc"),
-            });
+        let mut encoder = labeled_encoder(&self.device, "bitonic-enc");
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("bitonic-pass"),
-                timestamp_writes: None,
-            });
+            let mut pass = encoder.begin_compute_pass(&descriptor::compute_pass("bitonic-pass"));
             pass.set_pipeline(&self.sort_bitonic_pipeline);
-            pass.set_bind_group(0, &bg0, &[]);
-            pass.set_bind_group(1, &bg1, &[]);
-            pass.set_bind_group(2, &bg2, &[]);
+            bind_groups!(pass; 0 => &bg0, 1 => &bg1, 2 => &bg2);
             pass.dispatch_workgroups(1, 1, 1);
         }
-        encoder.copy_buffer_to_buffer(
-            &buffers.sort_temp_keys,
-            0,
-            &buffers.morton_codes_buffer,
-            0,
-            size_bytes,
-        );
-        encoder.copy_buffer_to_buffer(
-            &buffers.sort_temp_values,
-            0,
-            &buffers.sorted_indices_buffer,
-            0,
-            size_bytes,
-        );
+        repeat_calls! { run [method encoder => copy_buffer_to_buffer; after (0, size_bytes)];
+            (&buffers.sort_temp_keys, 0, &buffers.morton_codes_buffer),
+            (&buffers.sort_temp_values, 0, &buffers.sorted_indices_buffer),
+        };
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }

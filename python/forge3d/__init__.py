@@ -63,9 +63,9 @@ _NATIVE_MODULE = _get_native_module()
 # -----------------------------------------------------------------------------
 # Native exports (when available)
 # -----------------------------------------------------------------------------
-_NATIVE_ONLY_EXPORTS = (
-        "cinema_solve",
-        "cinema_validate",
+# Native bindings exported by both the availability guard and the public API.
+_NATIVE_EXPORT_GROUPS = {
+    "scene_types": (
         "Scene",
         "Session",
         "Colormap1D",
@@ -79,25 +79,18 @@ _NATIVE_ONLY_EXPORTS = (
         "Frame",
         "AovFrame",
         "HdrFrame",
-        "OfflineBatchResult",
-        "OfflineMetrics",
-        "Light",
-        "Atmosphere",
-        "open_viewer",
-        "open_terrain_viewer",
-        "PickResult",  # Feature B: Picking system (Plan 1)
-        "TerrainQueryResult",  # Feature B: Plan 2
-        "SelectionStyle",  # Feature B: Plan 2
-        "RichPickResult",  # Feature B: Plan 3
-        "HighlightStyle",  # Feature B: Plan 3
-        "LassoState",  # Feature B: Plan 3
-        "HeightfieldHit",  # Feature B: Plan 3
+    ),
+    "camera_animation": (
         "CameraKeyframe",  # Feature C: Camera animation keyframe editing
         "CameraAnimation",  # Feature C: Camera animation (Plan 1 MVP)
         "CameraState",  # Feature C: Camera animation (Plan 1 MVP)
+    ),
+    "sun_position": (
         "SunPosition",  # P0.3/M2: Sun ephemeris
         "sun_position",  # P0.3/M2: Sun ephemeris function
         "sun_position_utc",  # P0.3/M2: Sun ephemeris function (components)
+    ),
+    "vector_rendering": (
         "set_point_shape_mode",
         "set_point_lod_threshold",
         "is_weighted_oit_available",
@@ -109,33 +102,28 @@ _NATIVE_ONLY_EXPORTS = (
         "vector_render_polygons_fill_py",
         "vector_render_analytic_py",
         "vector_coverage_primitives_py",
-        "ClipmapConfig",  # P2.1/M5: Clipmap terrain
-        "ClipmapMesh",  # P2.1/M5: Clipmap terrain
-        "clipmap_generate_py",  # P2.1/M5: Clipmap generation function
-        "calculate_triangle_reduction_py",  # P2.1/M5: Triangle reduction calculation
+    ),
+    "point_cloud_io": (
         "PointBuffer",  # P2.1: point cloud GPU buffer
         "copc_laz_enabled",  # P2.2: COPC/LAZ feature gate
         "read_laz_points_info",  # P2.2: LAZ fixture decode info
         "read_laz_point_attributes",  # P2.3: LAZ classification/intensity samples
         "copc_read_node_points",  # P2.3: native COPC node decode
-        "render_adjudication_pair",  # AEQUITAS: PT-vs-raster adjudication pair
-        "hybrid_render_terrain_reference",  # PROMETHEUS: terrain PT reference
-        "hybrid_render_aether_spectral_reference",  # AETHER: stochastic PT acceptance reference
+    ),
+    "atmosphere": (
         "AtmosphereLutHandle",  # AETHER: exact typed LUT payload handoff
         "atmosphere_bake_luts",  # AETHER: shipped LUT resolver / offline bake
         "atmosphere_spectral_to_linear_rgb",  # AETHER: spectral conversion
         "atmosphere_generate_environment",  # AETHER: validation environment
         "atmosphere_reference_aerial",  # AETHER: CPU transport diagnostic
-        "inverse_solve",  # DIFFERENTIA: reverse-mode scene recovery
-        "inverse_render_primal",  # DIFFERENTIA: differentiable primal
-        "render_brdf_tile",  # CENSOR: certified BRDF pixel render
-        "render_brdf_tile_overrides",  # CENSOR: certified BRDF pixel render
-        "seal_provenance",  # VERITAS: Merkle+Ed25519 seal over VT provenance
-        "verify_provenance",  # VERITAS: native manifest verification
+    ),
+    "label_layout": (
         "declutter",  # CARTOGRAPHER-PRIME: generic typed label solve
         "declutter_optimal",  # CARTOGRAPHER-PRIME: compatibility alias
         "layout_label_candidates",  # CARTOGRAPHER-PRIME: native geometry-authority producer
         "LabelRationale",  # CARTOGRAPHER-PRIME: grounded solver rationale
+    ),
+    "render_diagnostics": (
         "native_degradations",  # CENSOR: global degradation sink snapshot
         "clear_native_degradations",  # CENSOR: global degradation sink reset
         "terrain_culling_stats",  # TESSELLA: two-phase HZB counters
@@ -150,14 +138,8 @@ _NATIVE_ONLY_EXPORTS = (
         "sign_render_certificate_digest",  # CENSOR: native Ed25519 signer
         "request_host_visible_allocation_for_test",  # CENSOR: budget-enforce test helper
         "shader_report",  # PROBATUM: WGSL proof report
-        "anamnesis_leaf_key",  # ANAMNESIS: native content key primitive
-        "anamnesis_pass_key",  # ANAMNESIS: native hermetic pass key
-        "anamnesis_engine_fingerprint",  # ANAMNESIS: pinned engine identity
-        "anamnesis_store_verify",  # ANAMNESIS: native unified-store verifier
-        "anamnesis_store_gc",  # ANAMNESIS: native unified-store LRU
-        "anamnesis_store_put_leaf",  # ANAMNESIS: native store interoperability
-        "anamnesis_store_get",  # ANAMNESIS: native store interoperability
-        "anamnesis_restore_rgba8",  # ANAMNESIS: portable GPU resource restore
+    ),
+    "codecs": (
         "compress_dem",  # COMPENDIUM: deterministic F3DZ encoder
         "decompress_dem",  # COMPENDIUM: fail-closed F3DZ decoder
         "verify_dem",  # COMPENDIUM: CRC/error-bound verifier
@@ -165,13 +147,68 @@ _NATIVE_ONLY_EXPORTS = (
         "decode_bc7_rgba8",  # TESSELLA: deterministic BC7 mode-6 decoder
         "encode_bc5_rg8",  # TESSELLA: deterministic BC5 encoder
         "decode_bc5_rg8",  # TESSELLA: deterministic BC5 decoder
+    ),
+    "precision": (
         "dd_selftest",  # DUPLA: GPU DD exactness canary
         "dd_harness",  # DUPLA: GPU DD bounds proof
         "dd_jitter_demo",  # DUPLA: Everest absolute-coordinate demo
+    ),
+    "compiled_frames": (
         "CompiledFrame",
         "frame_seed",
         "compile_frame",
         "render_compiled_frame",
+    ),
+}
+
+_NATIVE_ONLY_EXPORTS = (
+    "cinema_solve",
+    "cinema_validate",
+    *_NATIVE_EXPORT_GROUPS["scene_types"],
+    "OfflineBatchResult",
+    "OfflineMetrics",
+    "Light",
+    "Atmosphere",
+    "open_viewer",
+    "open_terrain_viewer",
+    "PickResult",  # Feature B: Picking system (Plan 1)
+    "TerrainQueryResult",  # Feature B: Plan 2
+    "SelectionStyle",  # Feature B: Plan 2
+    "RichPickResult",  # Feature B: Plan 3
+    "HighlightStyle",  # Feature B: Plan 3
+    "LassoState",  # Feature B: Plan 3
+    "HeightfieldHit",  # Feature B: Plan 3
+    *_NATIVE_EXPORT_GROUPS["camera_animation"],
+    *_NATIVE_EXPORT_GROUPS["sun_position"],
+    *_NATIVE_EXPORT_GROUPS["vector_rendering"],
+    "ClipmapConfig",  # P2.1/M5: Clipmap terrain
+    "ClipmapMesh",  # P2.1/M5: Clipmap terrain
+    "clipmap_generate_py",  # P2.1/M5: Clipmap generation function
+    "calculate_triangle_reduction_py",  # P2.1/M5: Triangle reduction calculation
+    *_NATIVE_EXPORT_GROUPS["point_cloud_io"],
+    "render_adjudication_pair",  # AEQUITAS: PT-vs-raster adjudication pair
+    "hybrid_render_terrain_reference",  # PROMETHEUS: terrain PT reference
+    "hybrid_render_aether_spectral_reference",  # AETHER: stochastic PT acceptance reference
+    *_NATIVE_EXPORT_GROUPS["atmosphere"],
+    "inverse_solve",  # DIFFERENTIA: reverse-mode scene recovery
+    "inverse_render_primal",  # DIFFERENTIA: differentiable primal
+    "render_brdf_tile",  # CENSOR: certified BRDF pixel render
+    "render_brdf_tile_overrides",  # CENSOR: certified BRDF pixel render
+    "seal_provenance",  # VERITAS: Merkle+Ed25519 seal over VT provenance
+    "verify_provenance",  # VERITAS: native manifest verification
+    *_NATIVE_EXPORT_GROUPS["label_layout"],
+    *_NATIVE_EXPORT_GROUPS["render_diagnostics"],
+    "anamnesis_leaf_key",  # ANAMNESIS: native content key primitive
+    "anamnesis_pass_key",  # ANAMNESIS: native hermetic pass key
+    "anamnesis_engine_fingerprint",  # ANAMNESIS: pinned engine identity
+    "anamnesis_store_verify",  # ANAMNESIS: native unified-store verifier
+    "anamnesis_store_gc",  # ANAMNESIS: native unified-store LRU
+    "anamnesis_store_put_leaf",  # ANAMNESIS: native store interoperability
+    "anamnesis_store_get",  # ANAMNESIS: native store interoperability
+    "anamnesis_restore_rgba8",  # ANAMNESIS: portable GPU resource restore
+    *_NATIVE_EXPORT_GROUPS["codecs"],
+    *_NATIVE_EXPORT_GROUPS["precision"],
+    *_NATIVE_EXPORT_GROUPS["compiled_frames"],
 )
 
 if _NATIVE_MODULE is not None:
@@ -782,9 +819,7 @@ __all__ = [
     "atmosphere",
     "AtmosphereSettings",
     "SUN_ELEVATION_SWEEP_DEG",
-    "dd_selftest",
-    "dd_harness",
-    "dd_jitter_demo",
+    *_NATIVE_EXPORT_GROUPS["precision"],
     # Core rendering
     "Renderer",
     "PathTracer",
@@ -794,26 +829,10 @@ __all__ = [
     "TerrainRenderCancelled",
     "TerrainRenderProgress",
     # Native types (when available)
-    "Scene",
-    "Session",
-    "Colormap1D",
-    "MaterialSet",
-    "IBL",
-    "OverlayLayer",
-    "TerrainRenderParams",
-    "TerrainRenderer",
-    "GlobeScene",
-    "GlobeMetrics",
-    "Frame",
-    "AovFrame",
-    "HdrFrame",
-    "CameraKeyframe",
-    "CameraAnimation",
-    "CameraState",
+    *_NATIVE_EXPORT_GROUPS["scene_types"],
+    *_NATIVE_EXPORT_GROUPS["camera_animation"],
     # P0.3/M2: Sun ephemeris
-    "SunPosition",
-    "sun_position",
-    "sun_position_utc",
+    *_NATIVE_EXPORT_GROUPS["sun_position"],
     "geo",
     "terrain",
     # AEQUITAS: PT-vs-raster adjudication
@@ -822,11 +841,7 @@ __all__ = [
     "hybrid_render_terrain_reference",
     "hybrid_render_aether_spectral_reference",
     # AETHER: spectral atmosphere bake/validation surface
-    "AtmosphereLutHandle",
-    "atmosphere_bake_luts",
-    "atmosphere_spectral_to_linear_rgb",
-    "atmosphere_generate_environment",
-    "atmosphere_reference_aerial",
+    *_NATIVE_EXPORT_GROUPS["atmosphere"],
     # DIFFERENTIA: differentiable inverse solver
     "inverse_solve",
     "inverse_render_primal",
@@ -852,36 +867,10 @@ __all__ = [
     "seal_provenance",
     "verify_provenance",
     # CARTOGRAPHER-PRIME: bounded-optimal label solve + rationale
-    "declutter",
-    "declutter_optimal",
-    "layout_label_candidates",
-    "LabelRationale",
+    *_NATIVE_EXPORT_GROUPS["label_layout"],
     # CENSOR: global degradation sink
-    "native_degradations",
-    "clear_native_degradations",
-    "terrain_culling_stats",
-    "terrain_visibility_stats",
-    "terrain_vt_stats",
-    "terrain_seam_stats",
-    # CENSOR: negotiated GPU capability report
-    "capabilities",
-    # CENSOR: last-render execution certificate JSON
-    "render_execution_report",
-    "begin_render_execution_capture",
-    "finish_render_execution_capture",
-    "abort_render_execution_capture",
-    # CENSOR: native Ed25519 certificate signer
-    "sign_render_certificate_digest",
-    # CENSOR: budget-enforce test helper
-    "request_host_visible_allocation_for_test",
-    "shader_report",
-    "compress_dem",
-    "decompress_dem",
-    "verify_dem",
-    "encode_bc7_rgba8",
-    "decode_bc7_rgba8",
-    "encode_bc5_rg8",
-    "decode_bc5_rg8",
+    *_NATIVE_EXPORT_GROUPS["render_diagnostics"],
+    *_NATIVE_EXPORT_GROUPS["codecs"],
     # CENSOR: typed GPU-error exceptions
     "MemoryBudgetExceeded",
     "DegradedCapability",
@@ -931,23 +920,9 @@ __all__ = [
     "enumerate_adapters",
     "device_probe",
     "native_import_error",
-    "set_point_shape_mode",
-    "set_point_lod_threshold",
-    "is_weighted_oit_available",
-    "vector_oit_and_pick_demo",
-    "vector_render_oit_py",
-    "vector_render_oit_edl_py",
-    "vector_render_pick_map_py",
-    "vector_render_oit_and_pick_py",
-    "vector_render_polygons_fill_py",
-    "vector_render_analytic_py",
-    "vector_coverage_primitives_py",
+    *_NATIVE_EXPORT_GROUPS["vector_rendering"],
     "memory_metrics",
-    "PointBuffer",
-    "copc_laz_enabled",
-    "read_laz_points_info",
-    "read_laz_point_attributes",
-    "copc_read_node_points",
+    *_NATIVE_EXPORT_GROUPS["point_cloud_io"],
     "set_budget_policy",
     "get_budget_policy",
     "budget_remaining",
@@ -1122,10 +1097,7 @@ __all__ = [
     "LightingPreset",
     "OutputSpec",
     "ReproducibilityProfile",
-    "CompiledFrame",
-    "frame_seed",
-    "compile_frame",
-    "render_compiled_frame",
+    *_NATIVE_EXPORT_GROUPS["compiled_frames"],
     "FlythroughManifest",
     "render_flythrough",
     "CompiledSubjectShot",
@@ -1186,5 +1158,6 @@ __all__ = [
     "material_from_tags",
     "material_from_name",
 ]
+del _NATIVE_EXPORT_GROUPS
 __all__.extend(_AVAILABLE_BUNDLE_EXPORTS)
 __all__.extend(name for name in ("cinema_solve", "cinema_validate") if name in globals())

@@ -48,15 +48,12 @@ pub(crate) fn validate_shadow_dimensions(
     resolution: u32,
     cascades: u32,
 ) -> crate::core::error::RenderResult<()> {
-    if resolution < MIN_SHADOW_MAP_SIZE || !resolution.is_power_of_two() {
-        return Err(crate::core::error::RenderError::render(format!(
-            "shadow resolution must be a positive power of two, got {resolution}"
-        )));
-    }
-    if !(1..=MAX_SHADOW_CASCADES).contains(&cascades) {
-        return Err(crate::core::error::RenderError::render(format!(
-            "shadow cascade count must be within 1..={MAX_SHADOW_CASCADES}, got {cascades}"
-        )));
+    reject_if! {
+        via crate::core::error::RenderError::render;
+        resolution < MIN_SHADOW_MAP_SIZE || !resolution.is_power_of_two() =>
+            format!("shadow resolution must be a positive power of two, got {resolution}"),
+        !(1..=MAX_SHADOW_CASCADES).contains(&cascades) =>
+            format!("shadow cascade count must be within 1..={MAX_SHADOW_CASCADES}, got {cascades}"),
     }
     Ok(())
 }
@@ -81,12 +78,11 @@ pub(crate) fn validate_shadow_allocation_budget(
 ) -> crate::core::error::RenderResult<()> {
     validate_shadow_dimensions(resolution, cascades)?;
     let allocation_bytes = shadow_allocation_bytes(resolution, cascades, requires_moments)?;
-    if allocation_bytes > MAX_SHADOW_ALLOCATION_BYTES {
-        return Err(crate::core::error::RenderError::budget(format!(
+    reject_if!(allocation_bytes > MAX_SHADOW_ALLOCATION_BYTES =>
+        crate::core::error::RenderError::budget(format!(
             "shadow resources require {:.1} MiB, exceeding the 512 MiB shadow budget",
             allocation_bytes as f64 / (1024.0 * 1024.0)
         )));
-    }
     Ok(())
 }
 
@@ -97,17 +93,16 @@ pub(crate) fn validate_shadow_device_limits(
 ) -> crate::core::error::RenderResult<()> {
     validate_shadow_dimensions(resolution, cascades)?;
     let limits = device.limits();
-    if resolution > limits.max_texture_dimension_2d {
-        return Err(crate::core::error::RenderError::device(format!(
+    reject_if! {
+        via crate::core::error::RenderError::device;
+        resolution > limits.max_texture_dimension_2d => format!(
             "shadow resolution {resolution} exceeds device max_texture_dimension_2d {}",
             limits.max_texture_dimension_2d
-        )));
-    }
-    if cascades > limits.max_texture_array_layers {
-        return Err(crate::core::error::RenderError::device(format!(
+        ),
+        cascades > limits.max_texture_array_layers => format!(
             "shadow cascade count {cascades} exceeds device max_texture_array_layers {}",
             limits.max_texture_array_layers
-        )));
+        ),
     }
     Ok(())
 }
@@ -117,11 +112,8 @@ pub(crate) fn validate_shadow_device_limits(
 /// Must be applied identically to the moment-generation pass and to the shader
 /// uniforms that sample it: producer and consumer have to warp by the same constant.
 pub fn clamp_evsm_exponent(exponent: f32) -> f32 {
-    if exponent.is_finite() {
-        exponent.clamp(0.0, EVSM_MAX_EXPONENT_RGBA16F)
-    } else {
-        0.0
-    }
+    select_value!(exponent.is_finite() =>
+        exponent.clamp(0.0, EVSM_MAX_EXPONENT_RGBA16F); otherwise 0.0)
 }
 
 pub(crate) fn requires_moment_blur(technique: crate::lighting::types::ShadowTechnique) -> bool {
@@ -174,6 +166,110 @@ mod tests {
         assert!(validate_shadow_allocation_budget(2048, 4, true).is_ok());
     }
 
+    struct ShadowProbe<'a> {
+        label: &'a str,
+        entry: &'a str,
+        dispatch_label: &'a str,
+        output_label: &'a str,
+        readback_label: &'a str,
+        skip_label: &'a str,
+        byte_size: u64,
+        groups: u32,
+    }
+
+    fn run_shadow_probe<T>(
+        source: &str,
+        probe: ShadowProbe<'_>,
+        inputs: impl FnOnce() -> Option<Vec<[f32; 4]>>,
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Option<T> {
+        use crate::core::gpu_types::{
+            binding, descriptor, labeled_encoder, unmapped_buffer_descriptor, DeviceSetup as _,
+        };
+        use crate::core::resource_tracker::{
+            tracked_create_buffer, tracked_create_buffer_from_bytes,
+        };
+        use wgpu::BufferUsages;
+
+        crate::shader_sources::assert_valid_wgsl(source);
+        let Some((device, queue)) = crate::core::gpu::create_device_and_queue_for_test() else {
+            eprintln!(
+                "{}: live GPU unavailable; validated the WGSL contract statically",
+                probe.skip_label
+            );
+            return None;
+        };
+        let module = crate::core::shader_registry::create_labeled_shader_module(
+            &device,
+            probe.label,
+            source,
+        );
+        let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
+            &device,
+            &descriptor::compute_pipeline(probe.label, None, &module, probe.entry),
+        );
+        let input = inputs().map(|values| {
+            tracked_create_buffer_from_bytes(
+                &device,
+                "evsm-half-uniform-input",
+                bytemuck::cast_slice(&values),
+                BufferUsages::STORAGE,
+            )
+            .expect("input buffer")
+        });
+        let output = tracked_create_buffer(
+            &device,
+            &unmapped_buffer_descriptor(
+                probe.output_label,
+                probe.byte_size,
+                BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            ),
+        )
+        .expect("output buffer");
+        let readback = tracked_create_buffer(
+            &device,
+            &unmapped_buffer_descriptor(
+                probe.readback_label,
+                probe.byte_size,
+                BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            ),
+        )
+        .expect("readback buffer");
+        let mut entries = Vec::new();
+        if let Some(input) = &input {
+            entries.push(binding::resource(30, input.as_entire_binding()));
+        }
+        entries.push(binding::resource(31, output.as_entire_binding()));
+        let bind_group = device.bind_group(
+            probe.dispatch_label,
+            &pipeline.get_bind_group_layout(0),
+            &entries,
+        );
+        let mut encoder = labeled_encoder(&device, probe.dispatch_label);
+        {
+            let mut pass =
+                encoder.begin_compute_pass(&descriptor::compute_pass(probe.dispatch_label));
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(probe.groups, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, probe.byte_size);
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            sender.send(result).expect("map callback receiver");
+        });
+        crate::core::gpu::wait_for_device_idle(&device);
+        receiver.recv().expect("map callback").expect("map result");
+        let mapped = slice.get_mapped_range();
+        let result = read(&mapped);
+        drop(mapped);
+        readback.unmap();
+        Some(result)
+    }
+
     fn execute_shader_probe(source: &str, label: &str, probe_body: &str) -> Option<[f32; 5]> {
         // The determinism prelude is required for det_* calls inside
         // shadow_moments.wgsl, but sources that already carry it (the full
@@ -192,79 +288,21 @@ fn test_visibility_entry() {{
     {probe_body}
 }}"
         );
-        crate::shader_sources::assert_valid_wgsl(&source);
-        let Some((device, queue)) = crate::core::gpu::create_device_and_queue_for_test() else {
-            eprintln!("{label}: live GPU unavailable; validated the WGSL contract statically");
-            return None;
-        };
-        let device = &device;
-        let queue = &queue;
-        let module =
-            crate::core::shader_registry::create_labeled_shader_module(device, label, &source);
-        let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: None,
-                module: &module,
-                entry_point: "test_visibility_entry",
+        run_shadow_probe(
+            &source,
+            ShadowProbe {
+                label,
+                entry: "test_visibility_entry",
+                dispatch_label: "evsm-visibility-contract",
+                output_label: "evsm-visibility-output",
+                readback_label: "evsm-visibility-readback",
+                skip_label: label,
+                byte_size: 20,
+                groups: 1,
             },
-        );
-        let output = crate::core::resource_tracker::tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("evsm-visibility-output"),
-                size: 20,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
+            || None,
+            |mapped| *bytemuck::from_bytes::<[f32; 5]>(mapped),
         )
-        .expect("output buffer");
-        let readback = crate::core::resource_tracker::tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("evsm-visibility-readback"),
-                size: 20,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
-        )
-        .expect("readback buffer");
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("evsm-visibility-contract"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 31,
-                resource: output.as_entire_binding(),
-            }],
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("evsm-visibility-contract"),
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("evsm-visibility-contract"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-        }
-        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 20);
-        queue.submit(Some(encoder.finish()));
-
-        let slice = readback.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).expect("map callback receiver");
-        });
-        crate::core::gpu::wait_for_device_idle(&device);
-        receiver.recv().expect("map callback").expect("map result");
-        let mapped = slice.get_mapped_range();
-        let result = *bytemuck::from_bytes::<[f32; 5]>(&mapped);
-        drop(mapped);
-        readback.unmap();
-        Some(result)
     }
 
     fn execute_evsm_half_uniform_probe(depths: &[f32]) -> Option<Vec<f32>> {
@@ -286,111 +324,34 @@ fn test_evsm_half_uniform(@builtin(global_invocation_id) id: vec3<u32>) {{
             include_str!("../shaders/includes/shadow_moments.wgsl"),
             depths.len()
         );
-        crate::shader_sources::assert_valid_wgsl(&source);
-        let Some((device, queue)) = crate::core::gpu::create_device_and_queue_for_test() else {
-            eprintln!(
-                "EVSM half-uniform probe: live GPU unavailable; validated the WGSL contract statically"
-            );
-            return None;
-        };
-        let device = &device;
-        let queue = &queue;
-        let module = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "evsm-half-uniform-contract",
+        run_shadow_probe(
             &source,
-        );
-        let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("evsm-half-uniform-contract"),
-                layout: None,
-                module: &module,
-                entry_point: "test_evsm_half_uniform",
+            ShadowProbe {
+                label: "evsm-half-uniform-contract",
+                entry: "test_evsm_half_uniform",
+                dispatch_label: "evsm-half-uniform-contract",
+                output_label: "evsm-half-uniform-output",
+                readback_label: "evsm-half-uniform-readback",
+                skip_label: "EVSM half-uniform probe",
+                byte_size: (depths.len() * std::mem::size_of::<f32>()) as u64,
+                groups: (depths.len() as u32).div_ceil(64),
             },
-        );
-
-        let inputs = depths
-            .iter()
-            .map(|&depth| {
-                let receiver = (EVSM_MAX_EXPONENT_RGBA16F * (depth - 1.0)).exp();
-                let stored_mean = half::f16::from_f32(receiver).to_f32();
-                let stored_mean_squared = half::f16::from_f32(receiver * receiver).to_f32();
-                let minimum_variance = (0.000375 * EVSM_MAX_EXPONENT_RGBA16F * receiver).powi(2);
-                [stored_mean, stored_mean_squared, receiver, minimum_variance]
-            })
-            .collect::<Vec<_>>();
-        let input = crate::core::resource_tracker::tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("evsm-half-uniform-input"),
-                contents: bytemuck::cast_slice(&inputs),
-                usage: wgpu::BufferUsages::STORAGE,
+            || {
+                let inputs = depths
+                    .iter()
+                    .map(|&depth| {
+                        let receiver = (EVSM_MAX_EXPONENT_RGBA16F * (depth - 1.0)).exp();
+                        let stored_mean = half::f16::from_f32(receiver).to_f32();
+                        let stored_mean_squared = half::f16::from_f32(receiver * receiver).to_f32();
+                        let minimum_variance =
+                            (0.000375 * EVSM_MAX_EXPONENT_RGBA16F * receiver).powi(2);
+                        [stored_mean, stored_mean_squared, receiver, minimum_variance]
+                    })
+                    .collect::<Vec<_>>();
+                Some(inputs)
             },
+            |mapped| bytemuck::cast_slice::<u8, f32>(mapped).to_vec(),
         )
-        .expect("input buffer");
-        let byte_size = (depths.len() * std::mem::size_of::<f32>()) as u64;
-        let output = crate::core::resource_tracker::tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("evsm-half-uniform-output"),
-                size: byte_size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )
-        .expect("output buffer");
-        let readback = crate::core::resource_tracker::tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("evsm-half-uniform-readback"),
-                size: byte_size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
-        )
-        .expect("readback buffer");
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("evsm-half-uniform-contract"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 30,
-                    resource: input.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 31,
-                    resource: output.as_entire_binding(),
-                },
-            ],
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("evsm-half-uniform-contract"),
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("evsm-half-uniform-contract"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups((depths.len() as u32).div_ceil(64), 1, 1);
-        }
-        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, byte_size);
-        queue.submit(Some(encoder.finish()));
-
-        let slice = readback.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).expect("map callback receiver");
-        });
-        crate::core::gpu::wait_for_device_idle(&device);
-        receiver.recv().expect("map callback").expect("map result");
-        let mapped = slice.get_mapped_range();
-        let result = bytemuck::cast_slice::<u8, f32>(&mapped).to_vec();
-        drop(mapped);
-        readback.unmap();
-        Some(result)
     }
 
     #[test]

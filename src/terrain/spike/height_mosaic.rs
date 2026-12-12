@@ -79,8 +79,7 @@ impl TerrainSpike {
         self.queue
             .write_buffer(&self.mosaic_params_ubo, 0, bytemuck::bytes_of(&mp));
         // We no longer mirror handles in height_view/sampler (bind group is authoritative)
-        self.height_view = None;
-        self.height_sampler = None;
+        assign_fields!(self; value None => height_view, height_sampler);
         self.height_mosaic = Some(mosaic);
         Ok(())
     }
@@ -100,51 +99,18 @@ impl TerrainSpike {
         far: Option<f32>,
         max_uploads: Option<usize>,
     ) -> PyResult<Vec<(u32, u32, u32)>> {
-        use glam::Vec3;
+        let tiling = require_tiling(self.tiling_system.as_mut())?;
+        let mosaic = require_height_mosaic(self.height_mosaic.as_mut())?;
 
-        let tiling = self.tiling_system.as_mut().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "Tiling system not enabled. Call enable_tiling() first.",
-            )
-        })?;
-        let mosaic = self.height_mosaic.as_mut().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "Height mosaic not enabled. Call enable_height_mosaic() first.",
-            )
-        })?;
+        let frustum = camera_frustum(camera_pos, camera_dir, fov_deg, aspect, near, far);
 
-        // Build frustum
-        let frustum = Frustum::new(
-            Vec3::new(camera_pos.0, camera_pos.1, camera_pos.2),
-            Vec3::new(camera_dir.0, camera_dir.1, camera_dir.2).normalize(),
-            fov_deg.unwrap_or(45.0).to_radians(),
-            aspect.unwrap_or(1.0),
-            near.unwrap_or(0.1),
-            far.unwrap_or(1000.0),
-        );
-
-        // Enumerate visible tiles at requested LOD
-        let mut visible_ids = tiling.get_visible_tiles_at_lod(&frustum, lod);
-        // Priority: near-to-far (distance to tile center)
-        visible_ids.sort_by(|a, b| {
-            let ba = QuadTreeNode::calculate_bounds(&tiling.root_bounds, *a, tiling.tile_size);
-            let bb = QuadTreeNode::calculate_bounds(&tiling.root_bounds, *b, tiling.tile_size);
-            let da = glam::Vec2::new(frustum.position.x, frustum.position.z).distance(ba.center());
-            let db = glam::Vec2::new(frustum.position.x, frustum.position.z).distance(bb.center());
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        // E1e: cancellation of height requests that left visibility
-        if let Some(loader) = self.async_loader.as_ref() {
-            let to_cancel: Vec<TileId> = self
-                .prev_visible_height
-                .difference(&visible_ids.iter().copied().collect())
-                .copied()
-                .collect();
-            if !to_cancel.is_empty() {
-                let _ = loader.cancel(&to_cancel);
-            }
-        }
-        let max_uploads = max_uploads.unwrap_or(8).max(0) as usize;
+        let visible_ids = ordered_visible_tiles(tiling, &frustum, lod);
+        // E1e: Cancel height requests that left visibility.
+        apply_if!(let Some(loader) = self.async_loader.as_ref() =>
+            cancel_stale_tiles(&self.prev_visible_height, &visible_ids, |stale| {
+                loader.cancel(stale)
+            }));
+        let max_uploads = max_uploads.unwrap_or(8);
         let mut uploaded = 0usize;
 
         // Request loads for missing tiles (non-blocking) and upload any cached tiles immediately
@@ -166,11 +132,10 @@ impl TerrainSpike {
                 // If now in cache and budget allows, upload
                 if uploaded < max_uploads {
                     if let Some(td) = tiling.get_tile_data(id) {
-                        if (td.width * td.height) as usize != td.height_data.len() {
-                            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                        reject_if!((td.width * td.height) as usize != td.height_data.len() =>
+                            pyo3::exceptions::PyRuntimeError::new_err(
                                 "Tile height buffer size mismatch",
                             ));
-                        }
                         mosaic
                             .upload_tile(&self.queue, *id, &td.height_data)
                             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e))?;
@@ -178,9 +143,7 @@ impl TerrainSpike {
                     }
                 }
             }
-            if mosaic.slot_of(id).is_some() {
-                mosaic.mark_used(*id);
-            }
+            apply_if!(mosaic.slot_of(id).is_some() => mosaic.mark_used(*id))
         }
 
         // Drain async completions and upload under remaining budget
@@ -193,9 +156,7 @@ impl TerrainSpike {
                     // Insert into cache (ignore errors, continue)
                     let _ = tiling.insert_tile_data(td);
                     // Upload if visible and not yet present
-                    if uploaded >= max_uploads {
-                        break;
-                    }
+                    break_if!(uploaded >= max_uploads);
                     if visible_ids.iter().any(|t| *t == id) && mosaic.slot_of(&id).is_none() {
                         if let Some(td2) = tiling.get_tile_data(&id) {
                             if (td2.width * td2.height) as usize == td2.height_data.len() {
@@ -210,70 +171,31 @@ impl TerrainSpike {
                 }
             }
 
-            // E1g: Prefetch heuristics — request 4-neighborhood tiles around visible set (same LOD)
-            use std::collections::HashSet;
-            let vis_set: HashSet<(u32, u32, u32)> =
-                visible_ids.iter().map(|t| (t.lod, t.x, t.y)).collect();
-            let n = 1u32 << lod;
+            // E1g: Prefetch four-neighbor tiles under the in-flight budget.
+            let candidates = prefetch_candidates(&visible_ids, lod);
             let (pending, max_in_flight, _pool) = loader.stats();
-            let mut in_flight_budget = max_in_flight.saturating_sub(pending);
-            if in_flight_budget > 0 {
-                for id in &visible_ids {
-                    if in_flight_budget == 0 {
-                        break;
-                    }
-                    let l = id.lod;
-                    let x = id.x;
-                    let y = id.y;
-                    let neighbors = [
-                        (l, x.saturating_sub(1), y),
-                        (l, x + 1, y),
-                        (l, x, y.saturating_sub(1)),
-                        (l, x, y + 1),
-                    ];
-                    for (nl, nx, ny) in neighbors {
-                        if in_flight_budget == 0 {
-                            break;
-                        }
-                        if nx >= n || ny >= n {
-                            continue;
-                        }
-                        if vis_set.contains(&(nl, nx, ny)) {
-                            continue;
-                        }
-                        let nid = TileId::new(nl, nx, ny);
-                        if mosaic.slot_of(&nid).is_some() {
-                            continue;
-                        }
-                        if tiling.get_tile_data(&nid).is_some() {
-                            continue;
-                        }
-                        if loader.request(nid) {
-                            in_flight_budget = in_flight_budget.saturating_sub(1);
-                        }
-                    }
-                }
-            }
+            prefetch_tiles(candidates, max_in_flight.saturating_sub(pending), |id| {
+                mosaic.slot_of(&id).is_none()
+                    && tiling.get_tile_data(&id).is_none()
+                    && loader.request(id)
+            });
         }
 
         // E1: If page table is enabled, sync it from the current mosaic state
         if let Some(ref mut pt) = self.page_table {
-            if let Some(ref mosaic) = self.height_mosaic {
-                pt.sync_from_mosaic(&self.queue, mosaic);
-            }
+            apply_if!(let Some(ref mosaic) = self.height_mosaic =>
+                pt.sync_from_mosaic(&self.queue, mosaic));
         }
 
         // Update previous visible set for cancellation
         let metrics = global_tracker().get_metrics();
-        if !metrics.within_budget {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+        reject_if!(!metrics.within_budget =>
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
                 "Host-visible memory budget exceeded: {} / {} bytes",
                 metrics.host_visible_bytes, metrics.limit_bytes
             )));
-        }
 
         self.prev_visible_height = visible_ids.iter().copied().collect();
-        let result: Vec<(u32, u32, u32)> = visible_ids.iter().map(|t| (t.lod, t.x, t.y)).collect();
-        Ok(result)
+        Ok(visible_ids.iter().map(tile_key).collect())
     }
 }

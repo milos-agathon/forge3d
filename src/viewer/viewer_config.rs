@@ -24,52 +24,34 @@ pub fn set_initial_terrain_config(cfg: crate::render::params::RendererConfig) {
     let _ = INITIAL_TERRAIN_CONFIG.set(cfg);
 }
 
-/// Viewer window and rendering configuration
-#[derive(Clone)]
-pub struct ViewerConfig {
-    pub width: u32,
-    pub height: u32,
-    pub title: String,
-    pub vsync: bool,
-    pub fov_deg: f32,
-    pub znear: f32,
-    pub zfar: f32,
-    pub snapshot_width: Option<u32>,
-    pub snapshot_height: Option<u32>,
-}
-
-impl Default for ViewerConfig {
-    fn default() -> Self {
-        Self {
-            width: 1024,
-            height: 768,
-            title: "forge3d Interactive Viewer".to_string(),
-            vsync: true,
-            fov_deg: 45.0,
-            znear: 0.1,
-            zfar: 1000.0,
-            snapshot_width: None,
-            snapshot_height: None,
-        }
+settings_with_defaults! {
+    /// Viewer window and rendering configuration
+    #[derive(Clone)]
+    pub struct ViewerConfig {
+        pub width: u32 = 1024,
+        pub height: u32 = 768,
+        pub title: String = "forge3d Interactive Viewer".to_string(),
+        pub vsync: bool = true,
+        pub fov_deg: f32 = 45.0,
+        pub znear: f32 = 0.1,
+        pub zfar: f32 = 1000.0,
+        pub snapshot_width: Option<u32> = None,
+        pub snapshot_height: Option<u32> = None,
     }
 }
 
-/// FPS counter for performance monitoring
-pub struct FpsCounter {
-    frames: u32,
-    last_report: Instant,
-    current_fps: f32,
+crate::core::record_with_constructor! {
+    /// FPS counter for performance monitoring
+    pub struct FpsCounter {
+        frames: u32 = 0,
+        last_report: Instant = Instant::now(),
+        current_fps: f32 = 0.0,
+    }
+
+    pub fn new();
 }
 
 impl FpsCounter {
-    pub fn new() -> Self {
-        Self {
-            frames: 0,
-            last_report: Instant::now(),
-            current_fps: 0.0,
-        }
-    }
-
     pub fn tick(&mut self) -> Option<f32> {
         self.frames += 1;
         let elapsed = self.last_report.elapsed();
@@ -88,8 +70,4 @@ impl FpsCounter {
     }
 }
 
-impl Default for FpsCounter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(FpsCounter => new());

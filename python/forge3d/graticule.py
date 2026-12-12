@@ -6,6 +6,8 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from ._checks import reject_if as _reject_if
+
 
 Bounds = tuple[float, float, float, float]
 
@@ -33,13 +35,10 @@ class GraticuleSpec:
 
 
 def _bounds_tuple(bounds: Sequence[float]) -> Bounds:
-    if len(bounds) != 4:
-        raise ValueError("bounds must be (west, south, east, north)")
+    _reject_if(len(bounds) != 4, "bounds must be (west, south, east, north)")
     west, south, east, north = (float(value) for value in bounds)
-    if not west < east:
-        raise ValueError("bounds west must be less than east")
-    if not south < north:
-        raise ValueError("bounds south must be less than north")
+    _reject_if(not west < east, "bounds west must be less than east")
+    _reject_if(not south < north, "bounds south must be less than north")
     if south < -90.0 or north > 90.0:
         raise ValueError("graticule latitude bounds must be within [-90, 90]")
     return west, south, east, north
@@ -120,13 +119,11 @@ def generate_graticule(
     """
     if isinstance(bounds, GraticuleSpec):
         spec = bounds
-        if spec.bounds is None:
-            raise ValueError("GraticuleSpec.bounds is required")
+        _reject_if(spec.bounds is None, "GraticuleSpec.bounds is required")
     else:
         spec = GraticuleSpec(bounds=bounds)
     interval = float(interval_deg if interval_deg is not None else spec.interval_deg)
-    if interval <= 0.0:
-        raise ValueError("interval_deg must be positive")
+    _reject_if(interval <= 0.0, "interval_deg must be positive")
     target = str(target_crs if target_crs is not None else spec.target_crs)
     labels_enabled = bool(include_labels if include_labels is not None else spec.include_labels)
     label_precision = int(precision if precision is not None else spec.precision)

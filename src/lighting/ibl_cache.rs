@@ -2,8 +2,8 @@
 // IBL resource cache for BRDF LUT, irradiance, and prefiltered specular maps
 // P0: Simple cache with fixed-size textures (<=64 MiB budget)
 
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::{gpu_types::DeviceSetup as _, error::RenderResult};
+use crate::core::resource_tracker::{tracked_texture_2d, tracked_create_texture, TrackedTexture};
 use std::sync::Arc;
 use wgpu::*;
 
@@ -36,16 +36,7 @@ impl IblResourceCache {
     /// Create new IBL resource cache
     pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Self {
         // Create sampler for IBL lookups
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("IBL Sampler"),
-            address_mode_u: AddressMode::ClampToEdge,
-            address_mode_v: AddressMode::ClampToEdge,
-            address_mode_w: AddressMode::ClampToEdge,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Linear,
-            ..Default::default()
-        });
+        let sampler = device.linear_sampler("IBL Sampler", wgpu::FilterMode::Linear);
 
         Self {
             device,
@@ -63,27 +54,18 @@ impl IblResourceCache {
     /// Initialize BRDF LUT texture (512x512 RG16F)
     pub fn init_brdf_lut(&mut self) -> RenderResult<()> {
         let size = 512;
-        let texture = tracked_create_texture(
+        let texture = tracked_texture_2d(
             &self.device,
-            &TextureDescriptor {
-                label: Some("BRDF LUT"),
-                size: Extent3d {
-                    width: size,
-                    height: size,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rg16Float,
-                usage: TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::COPY_DST
-                    | TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            },
+            "BRDF LUT",
+            size,
+            size,
+            TextureFormat::Rg16Float,
+            TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST
+                | TextureUsages::RENDER_ATTACHMENT,
         )?;
 
-        let view = texture.create_view(&TextureViewDescriptor::default());
+        let view = texture.default_view();
 
         // BRDF LUT compute path is not wired here; caller fills with precomputed data.
 
@@ -97,22 +79,19 @@ impl IblResourceCache {
         let size = 32;
         let texture = tracked_create_texture(
             &self.device,
-            &TextureDescriptor {
-                label: Some("Irradiance Cubemap"),
-                size: Extent3d {
+            &crate::core::gpu_types::single_level_texture_descriptor(
+                "Irradiance Cubemap",
+                Extent3d {
                     width: size,
                     height: size,
                     depth_or_array_layers: 6, // Cubemap
                 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba16Float,
-                usage: TextureUsages::TEXTURE_BINDING
+                TextureDimension::D2,
+                TextureFormat::Rgba16Float,
+                TextureUsages::TEXTURE_BINDING
                     | TextureUsages::COPY_DST
                     | TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            },
+            ),
         )?;
 
         let view = texture.create_view(&TextureViewDescriptor {
@@ -177,14 +156,10 @@ impl IblResourceCache {
         let mut total = 0u64;
 
         // BRDF LUT: 512x512 RG16F = 512*512*2*2 = ~2 MiB
-        if self.brdf_lut.is_some() {
-            total += 512 * 512 * 2 * 2;
-        }
+        apply_if!(self.brdf_lut.is_some() => total += 512 * 512 * 2 * 2);
 
         // Irradiance: 32x32x6 RGBA16F = 32*32*6*4*2 = ~98 KiB
-        if self.irradiance_map.is_some() {
-            total += 32 * 32 * 6 * 4 * 2;
-        }
+        apply_if!(self.irradiance_map.is_some() => total += 32 * 32 * 6 * 4 * 2);
 
         // Specular: 128x128x6 RGBA16F with 6 mip levels
         // Mip 0: 128*128*6*4*2 = 786 KiB

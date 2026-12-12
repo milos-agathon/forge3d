@@ -48,12 +48,10 @@ pub(super) struct InterpolatedPayload {
 }
 
 fn selected_anchor(lower: usize, upper: usize, factor: f32) -> Option<usize> {
-    if lower == upper || factor <= 0.0 {
-        Some(lower)
-    } else if factor >= 1.0 {
-        Some(upper)
-    } else {
-        None
+    select_value! {
+        lower == upper || factor <= 0.0 => Some(lower),
+        factor >= 1.0 => Some(upper);
+        otherwise None,
     }
 }
 
@@ -64,12 +62,11 @@ fn interpolate_f16(
     upper: usize,
     factor: f32,
 ) -> Vec<f16> {
-    if let Some(anchor) = selected_anchor(lower, upper, factor) {
+    apply_if!(let Some(anchor) = selected_anchor(lower, upper, factor) =>
         return ANCHORS[anchor][offset..offset + byte_len]
-            .chunks_exact(F16_BYTES)
-            .map(|b| f16::from_bits(u16::from_le_bytes([b[0], b[1]])))
-            .collect();
-    }
+        .chunks_exact(F16_BYTES)
+        .map(|b| f16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+        .collect());
     ANCHORS[lower][offset..offset + byte_len]
         .chunks_exact(F16_BYTES)
         .zip(ANCHORS[upper][offset..offset + byte_len].chunks_exact(F16_BYTES))

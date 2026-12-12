@@ -59,30 +59,25 @@ pub fn slope_aspect_compute(
     dx: f32,
     dy: f32,
 ) -> Result<Vec<SlopeAspect>, String> {
-    if heights.len() != width * height {
-        return Err(format!(
+    reject_if! {
+        heights.len() != width * height => format!(
             "Height array length {} does not match dimensions {}x{}",
             heights.len(),
             width,
             height
-        ));
-    }
+        ),
 
-    if width < 3 || height < 3 {
-        return Err("Width and height must be at least 3 for finite differences".to_string());
-    }
+        width < 3 || height < 3 =>
+            "Width and height must be at least 3 for finite differences".to_string(),
 
-    if dx <= 0.0 || dy <= 0.0 {
-        return Err("dx and dy must be positive".to_string());
+        dx <= 0.0 || dy <= 0.0 => "dx and dy must be positive".to_string(),
     }
 
     let mut result = Vec::with_capacity(width * height);
 
-    for y in 0..height {
-        for x in 0..width {
-            let slope_aspect = compute_slope_aspect_at_point(heights, width, height, x, y, dx, dy);
-            result.push(slope_aspect);
-        }
+    for (y, x) in crate::util::grid_indices(0..height, 0..width) {
+        let slope_aspect = compute_slope_aspect_at_point(heights, width, height, x, y, dx, dy);
+        result.push(slope_aspect);
     }
 
     Ok(result)
@@ -90,9 +85,7 @@ pub fn slope_aspect_compute(
 
 /// Derivative in sample units; absent taps (including the grid edge) have no weight.
 pub(crate) fn axis_difference(center: f64, before: f64, after: f64) -> f64 {
-    if !center.is_finite() {
-        return f64::NAN;
-    }
+    return_if!(!center.is_finite() => f64::NAN);
     match (before.is_finite(), after.is_finite()) {
         (true, true) => (after - before) * 0.5,
         (false, true) => after - center,
@@ -154,12 +147,10 @@ fn compute_slope_aspect_at_point(
         // atan2 returns [-π, π], convert to [0, 2π] then to degrees
         let raw_aspect = (-dz_dy).atan2(-dz_dx);
         let aspect_geographic = raw_aspect + PI / 2.0; // Rotate so 0 = North
-        if aspect_geographic < 0.0 {
-            aspect_geographic + 2.0 * PI
-        } else if aspect_geographic >= 2.0 * PI {
-            aspect_geographic - 2.0 * PI
-        } else {
-            aspect_geographic
+        select_value! {
+            aspect_geographic < 0.0 => aspect_geographic + 2.0 * PI,
+            aspect_geographic >= 2.0 * PI => aspect_geographic - 2.0 * PI;
+            otherwise aspect_geographic,
         }
     };
 
@@ -195,21 +186,17 @@ pub fn contour_extract(
     dy: f32,
     levels: &[f32],
 ) -> Result<ContourResult, String> {
-    if heights.len() != width * height {
-        return Err(format!(
+    reject_if! {
+        heights.len() != width * height => format!(
             "Height array length {} does not match dimensions {}x{}",
             heights.len(),
             width,
             height
-        ));
-    }
+        ),
 
-    if width < 2 || height < 2 {
-        return Err("Width and height must be at least 2 for contouring".to_string());
-    }
+        width < 2 || height < 2 => "Width and height must be at least 2 for contouring".to_string(),
 
-    if dx <= 0.0 || dy <= 0.0 {
-        return Err("dx and dy must be positive".to_string());
+        dx <= 0.0 || dy <= 0.0 => "dx and dy must be positive".to_string(),
     }
 
     let mut all_polylines = Vec::new();
@@ -250,9 +237,7 @@ fn extract_contours_for_level(
             let h01 = heights[(y + 1) * width + x]; // Top-left
             let h11 = heights[(y + 1) * width + (x + 1)]; // Top-right
 
-            if ![h00, h10, h01, h11].iter().all(|v| v.is_finite()) {
-                continue;
-            }
+            continue_if!(![h00, h10, h01, h11].iter().all(|v| v.is_finite()));
             // Determine marching squares case
             let case = compute_marching_squares_case(h00, h10, h01, h11, level);
 
@@ -275,12 +260,10 @@ fn extract_contours_for_level(
             );
 
             // Convert segments to polylines (simplified - each segment becomes a polyline)
-            for segment in segments {
-                polylines.push(ContourPolyline {
-                    level,
-                    points: vec![segment.0, segment.1],
-                });
-            }
+            push_each!(polylines, for segment in segments => ContourPolyline {
+                level,
+                points: vec![segment.0, segment.1],
+            });
         }
     }
 
@@ -291,18 +274,10 @@ fn extract_contours_for_level(
 fn compute_marching_squares_case(h00: f32, h10: f32, h01: f32, h11: f32, level: f32) -> u8 {
     let mut case = 0;
 
-    if h00 >= level {
-        case |= 1;
-    } // Bottom-left
-    if h10 >= level {
-        case |= 2;
-    } // Bottom-right
-    if h01 >= level {
-        case |= 4;
-    } // Top-left
-    if h11 >= level {
-        case |= 8;
-    } // Top-right
+    apply_if!(h00 >= level => case |= 1); // Bottom-left
+    apply_if!(h10 >= level => case |= 2); // Bottom-right
+    apply_if!(h01 >= level => case |= 4); // Top-left
+    apply_if!(h11 >= level => case |= 8); // Top-right
 
     case
 }

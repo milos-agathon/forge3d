@@ -1,4 +1,4 @@
-"""Shared socket transport for the two viewer command APIs.
+"""Shared process lifecycle and socket transport for the two viewer command APIs.
 
 Each call sends one NDJSON command and consumes one reply. Unread bytes belong
 to the socket, so callers can switch APIs without losing buffered reply lines.
@@ -8,7 +8,11 @@ Only one request may be outstanding on a socket; this is not a batching API.
 from __future__ import annotations
 
 import json
+import re
 import socket
+import subprocess
+import threading
+import time
 from typing import Any, Dict, Optional, Type
 from weakref import WeakKeyDictionary
 
@@ -97,3 +101,58 @@ def send_command(
 def forget_connection(sock: socket.socket) -> None:
     """Release unread data when an API explicitly closes its connection."""
     _receive_buffers.pop(sock, None)
+
+
+def start_viewer(
+    cmd: list[str], timeout: float, ready_pattern: re.Pattern[str], *,
+    error_type: type[Exception] | None = None, print_output: bool = False,
+) -> tuple[subprocess.Popen[str], int, threading.Thread | None]:
+    """Launch, wait for the caller's READY marker, and keep draining stdout."""
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    start = time.time()
+    while time.time() - start < timeout:
+        if process.poll() is not None:
+            if error_type is None:
+                raise RuntimeError("Viewer exited unexpectedly")
+            output = process.stdout.read() if process.stdout else ""
+            raise error_type(f"Viewer process exited unexpectedly: {output}")
+        line = process.stdout.readline() if error_type is None or process.stdout else ""
+        if not line:
+            if error_type is not None:
+                time.sleep(0.01)
+            continue
+        if print_output:
+            print(f"  {line.rstrip()}")
+        match = ready_pattern.search(line)
+        if match:
+            port = int(match.group(1))
+            if error_type is not None and process.stdout is None:
+                return process, port, None
+
+            def drain_stdout() -> None:
+                try:
+                    for line in process.stdout:
+                        if print_output:
+                            print(f"  {line.rstrip()}")
+                except Exception:
+                    pass
+
+            thread = threading.Thread(target=drain_stdout, daemon=True)
+            thread.start()
+            return process, port, thread
+
+    process.terminate()
+    if error_type is None:
+        raise RuntimeError(f"Timeout waiting for viewer after {timeout}s")
+    raise error_type(f"Timed out waiting for viewer READY line after {timeout}s")
+
+
+def terminate_viewer(process: subprocess.Popen, timeout: float) -> None:
+    try:
+        process.terminate()
+        process.wait(timeout=timeout)
+    except Exception:
+        try:
+            process.kill()
+        except Exception:
+            pass

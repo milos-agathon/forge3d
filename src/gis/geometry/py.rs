@@ -1,10 +1,22 @@
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyList, PyTuple};
+use pyo3::types::PyAny;
 
-use crate::gis::error::GisError;
-use crate::gis::py_json::{json_to_py, py_to_json_strict};
+use serde_json::Value;
 
-use super::model::INVALID_ARGUMENT;
+use crate::gis::{error::GisResult, py_json::{json_to_py, py_to_json_strict, string_or_sequence}};
+use crate::gis::raster_write::CrsSpec;
+
+
+fn geometry_with_crs(
+    py: Python<'_>,
+    geometry: &Bound<'_, PyAny>,
+    crs: Option<&Bound<'_, PyAny>>,
+    operation: impl FnOnce(&Value, Option<CrsSpec>) -> GisResult<Value>,
+) -> PyResult<PyObject> {
+    let source = py_to_json_strict(geometry)?;
+    let spec = crate::gis::extract_crs(crs)?;
+    json_to_py(py, &operation(&source, spec)?)
+}
 
 #[pyfunction(name = "validate_geometry")]
 pub fn validate_geometry_py(py: Python<'_>, geometry: &Bound<'_, PyAny>) -> PyResult<PyObject> {
@@ -59,57 +71,42 @@ pub fn measure_geometries_py(
     geometry_measure_py(py, geometry, crs, metrics)
 }
 
-#[pyfunction(name = "geometry_centroid", signature = (geometry, *, crs = None))]
-pub fn geometry_centroid_py(
-    py: Python<'_>,
-    geometry: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-) -> PyResult<PyObject> {
-    let source = py_to_json_strict(geometry)?;
-    let spec = crate::gis::extract_crs(crs)?;
-    let result = super::geometry_centroid(&source, spec)?;
-    json_to_py(py, &result)
+// Keep Python argument names and defaults next to their native operation.
+macro_rules! geometry_crs_bindings {
+    ($(
+        $binding:ident => $name:literal($input:ident $(, $arg:ident: $kind:tt)? $(; $option:ident: $option_kind:tt = $default:tt)?)
+            => $operation:path;
+    )+) => {
+        $(
+            #[pyfunction(name = $name, signature = ($input $(, $arg)?, *, $($option = $default,)? crs = None))]
+            pub fn $binding(
+                py: Python<'_>,
+                $input: &Bound<'_, PyAny>,
+                $($arg: $kind,)?
+                $($option: $option_kind,)?
+                crs: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<PyObject> {
+                geometry_with_crs(
+                    py, $input, crs,
+                    geometry_crs_bindings!(@operation $operation $(, $arg)? $(, $option)?),
+                )
+            }
+        )+
+    };
+    (@operation $operation:path) => { $operation };
+    (@operation $operation:path, $($arg:ident),+) => {
+        |source, spec| {
+            $operation(source, $($arg,)+ spec)
+        }
+    };
 }
 
-#[pyfunction(name = "representative_point", signature = (geometry, *, crs = None))]
-pub fn representative_point_py(
-    py: Python<'_>,
-    geometry: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-) -> PyResult<PyObject> {
-    let source = py_to_json_strict(geometry)?;
-    let spec = crate::gis::extract_crs(crs)?;
-    let result = super::representative_point(&source, spec)?;
-    json_to_py(py, &result)
-}
-
-#[pyfunction(
-    name = "interpolate_line",
-    signature = (geometry, distance, *, normalized = false, crs = None)
-)]
-pub fn interpolate_line_py(
-    py: Python<'_>,
-    geometry: &Bound<'_, PyAny>,
-    distance: f64,
-    normalized: bool,
-    crs: Option<&Bound<'_, PyAny>>,
-) -> PyResult<PyObject> {
-    let source = py_to_json_strict(geometry)?;
-    let spec = crate::gis::extract_crs(crs)?;
-    let result = super::interpolate_line(&source, distance, normalized, spec)?;
-    json_to_py(py, &result)
-}
-
-#[pyfunction(name = "union_geometries", signature = (geometries, *, crs = None))]
-pub fn union_geometries_py(
-    py: Python<'_>,
-    geometries: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-) -> PyResult<PyObject> {
-    let source = py_to_json_strict(geometries)?;
-    let spec = crate::gis::extract_crs(crs)?;
-    let result = super::union_geometries(&source, spec)?;
-    json_to_py(py, &result)
+geometry_crs_bindings! {
+    geometry_centroid_py => "geometry_centroid"(geometry) => super::geometry_centroid;
+    representative_point_py => "representative_point"(geometry) => super::representative_point;
+    interpolate_line_py => "interpolate_line"(geometry, distance: f64; normalized: bool = false)
+        => super::interpolate_line;
+    union_geometries_py => "union_geometries"(geometries) => super::union_geometries;
 }
 
 #[pyfunction(name = "union", signature = (geometries, *, crs = None))]
@@ -121,103 +118,20 @@ pub fn union_py(
     union_geometries_py(py, geometries, crs)
 }
 
-#[pyfunction(name = "intersection", signature = (geometries, *, crs = None))]
-pub fn intersection_geometries_py(
-    py: Python<'_>,
-    geometries: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-) -> PyResult<PyObject> {
-    let source = py_to_json_strict(geometries)?;
-    let spec = crate::gis::extract_crs(crs)?;
-    let result = super::intersection_geometries(&source, spec)?;
-    json_to_py(py, &result)
-}
-
-#[pyfunction(name = "difference", signature = (geometries, *, crs = None))]
-pub fn difference_geometries_py(
-    py: Python<'_>,
-    geometries: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-) -> PyResult<PyObject> {
-    let source = py_to_json_strict(geometries)?;
-    let spec = crate::gis::extract_crs(crs)?;
-    let result = super::difference_geometries(&source, spec)?;
-    json_to_py(py, &result)
-}
-
-#[pyfunction(
-    name = "symmetric_difference",
-    signature = (geometries, *, crs = None)
-)]
-pub fn symmetric_difference_geometries_py(
-    py: Python<'_>,
-    geometries: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-) -> PyResult<PyObject> {
-    let source = py_to_json_strict(geometries)?;
-    let spec = crate::gis::extract_crs(crs)?;
-    let result = super::symmetric_difference_geometries(&source, spec)?;
-    json_to_py(py, &result)
-}
-
-#[pyfunction(
-    name = "buffer_geometry",
-    signature = (geometry, distance, *, quad_segs = 8, crs = None)
-)]
-pub fn buffer_geometry_py(
-    py: Python<'_>,
-    geometry: &Bound<'_, PyAny>,
-    distance: f64,
-    quad_segs: i64,
-    crs: Option<&Bound<'_, PyAny>>,
-) -> PyResult<PyObject> {
-    let source = py_to_json_strict(geometry)?;
-    let spec = crate::gis::extract_crs(crs)?;
-    let result = super::buffer_geometry(&source, distance, quad_segs, spec)?;
-    json_to_py(py, &result)
-}
-
-#[pyfunction(
-    name = "simplify_geometry",
-    signature = (geometry, tolerance, *, preserve_topology = true, crs = None)
-)]
-pub fn simplify_geometry_py(
-    py: Python<'_>,
-    geometry: &Bound<'_, PyAny>,
-    tolerance: f64,
-    preserve_topology: bool,
-    crs: Option<&Bound<'_, PyAny>>,
-) -> PyResult<PyObject> {
-    let source = py_to_json_strict(geometry)?;
-    let spec = crate::gis::extract_crs(crs)?;
-    let result = super::simplify_geometry(&source, tolerance, preserve_topology, spec)?;
-    json_to_py(py, &result)
+geometry_crs_bindings! {
+    intersection_geometries_py => "intersection"(geometries) => super::intersection_geometries;
+    difference_geometries_py => "difference"(geometries) => super::difference_geometries;
+    symmetric_difference_geometries_py => "symmetric_difference"(geometries)
+        => super::symmetric_difference_geometries;
+    buffer_geometry_py => "buffer_geometry"(geometry, distance: f64; quad_segs: i64 = 8)
+        => super::buffer_geometry;
+    simplify_geometry_py => "simplify_geometry"(geometry, tolerance: f64; preserve_topology: bool = true)
+        => super::simplify_geometry;
 }
 
 fn metrics_from_py(metrics: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
-    let Some(metrics) = metrics else {
-        return Ok(vec!["area".to_string(), "length".to_string()]);
-    };
-    if metrics.is_none() {
-        return Ok(vec!["area".to_string(), "length".to_string()]);
+    match metrics {
+        Some(value) if !value.is_none() => string_or_sequence(value, "metrics"),
+        _ => Ok(vec!["area".to_string(), "length".to_string()]),
     }
-    if let Ok(metric) = metrics.extract::<String>() {
-        return Ok(vec![metric]);
-    }
-    if let Ok(list) = metrics.downcast::<PyList>() {
-        return list
-            .iter()
-            .map(|item| item.extract::<String>())
-            .collect::<PyResult<Vec<_>>>();
-    }
-    if let Ok(tuple) = metrics.downcast::<PyTuple>() {
-        return tuple
-            .iter()
-            .map(|item| item.extract::<String>())
-            .collect::<PyResult<Vec<_>>>();
-    }
-    Err(GisError::InvalidArgument(format!(
-        "{INVALID_ARGUMENT}: metrics must be a string or sequence of strings"
-    ))
-    .into())
 }

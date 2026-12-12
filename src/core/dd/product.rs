@@ -9,9 +9,7 @@ struct ScaledOperand {
 fn normalize_subnormal(value: f32) -> ScaledOperand {
     let bits = value.to_bits();
     let mantissa = bits & 0x007f_ffff;
-    if mantissa == 0 || bits & 0x7f80_0000 != 0 {
-        return ScaledOperand { value, shifts: 0 };
-    }
+    return_if!(mantissa == 0 || bits & 0x7f80_0000 != 0 => ScaledOperand { value, shifts: 0 });
     let leading = 31 - mantissa.leading_zeros();
     let shift = 23 - leading;
     let normalized =
@@ -59,16 +57,12 @@ pub fn two_prod_split(a: f32, b: f32) -> DD {
     let sb = normalize_subnormal(b);
     let mut aa = sa.value;
     let mut bb = sb.value;
-    if sa.shifts > 0 {
-        bb = dd_barrier(bb * 5.960_464_5e-8);
-    }
-    if sb.shifts > 0 {
-        aa = dd_barrier(aa * 5.960_464_5e-8);
+    apply_if! {
+        sa.shifts > 0 => bb = dd_barrier(bb * 5.960_464_5e-8),
+        sb.shifts > 0 => aa = dd_barrier(aa * 5.960_464_5e-8),
     }
     let result = two_prod_split_raw(aa, bb);
-    if result.hi == 0.0 && result.lo == 0.0 {
-        return DD::ZERO;
-    }
+    return_if!(result.hi == 0.0 && result.lo == 0.0 => DD::ZERO);
     result
 }
 
@@ -84,16 +78,12 @@ pub fn two_prod_fma(a: f32, b: f32) -> DD {
     let sb = normalize_subnormal(b);
     let mut aa = sa.value;
     let mut bb = sb.value;
-    if sa.shifts > 0 {
-        bb = dd_barrier(bb * 5.960_464_5e-8);
-    }
-    if sb.shifts > 0 {
-        aa = dd_barrier(aa * 5.960_464_5e-8);
+    apply_if! {
+        sa.shifts > 0 => bb = dd_barrier(bb * 5.960_464_5e-8),
+        sb.shifts > 0 => aa = dd_barrier(aa * 5.960_464_5e-8),
     }
     let result = two_prod_fma_raw(aa, bb);
-    if result.hi == 0.0 && result.lo == 0.0 {
-        return DD::ZERO;
-    }
+    return_if!(result.hi == 0.0 && result.lo == 0.0 => DD::ZERO);
     result
 }
 

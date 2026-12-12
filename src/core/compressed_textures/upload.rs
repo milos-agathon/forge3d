@@ -1,6 +1,5 @@
 use wgpu::{
-    Device, Extent3d, ImageCopyTexture, Origin3d, Queue, Texture, TextureAspect, TextureDescriptor,
-    TextureDimension, TextureUsages,
+    Device, Queue, Texture, TextureAspect, TextureDimension, TextureUsages,
 };
 
 use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
@@ -19,25 +18,17 @@ impl CompressedImage {
         queue: &Queue,
         label: Option<&str>,
     ) -> Result<TrackedTexture, String> {
+        use crate::core::gpu_types::extent_2d;
         // The tracked wrapper performs registry + ledger accounting itself, so
         // the previous manual budget check and `track_texture_allocation` call
         // are gone (they would double-count).
         let texture = tracked_create_texture(
             device,
-            &TextureDescriptor {
-                label,
-                size: Extent3d {
-                    width: self.width,
-                    height: self.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: self.mip_levels,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: self.format,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+            &crate::core::gpu_types::descriptor::mip_chain(
+                label, extent_2d(self.width, self.height),
+                self.mip_levels, self.format,
+                TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            ),
         )
         .map_err(|e| e.to_string())?;
 
@@ -47,52 +38,35 @@ impl CompressedImage {
 
     /// Upload compressed data to existing texture
     pub fn upload_to_texture(&self, texture: &Texture, queue: &Queue) -> Result<(), String> {
+        use crate::core::gpu_types::extent_2d;
         global_format_registry()
             .get_format_info(self.format)
             .ok_or_else(|| format!("Unknown format: {:?}", self.format))?;
         let layout = TransferLayout::queue_write(
             self.format,
             TextureAspect::All,
-            Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
+            extent_2d(self.width, self.height),
         )
         .map_err(str::to_string)?;
 
         queue.write_texture(
-            ImageCopyTexture {
-                texture,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-                aspect: TextureAspect::All,
-            },
+            texture.as_image_copy(),
             &self.data,
             layout.image_data_layout(),
-            Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
+            extent_2d(self.width, self.height),
         );
 
-        if self.mip_levels > 1 {
-            self.upload_mip_levels(texture, queue)?;
-        }
+        apply_if!(self.mip_levels > 1 => self.upload_mip_levels(texture, queue)?);
 
         Ok(())
     }
 
     /// Calculate GPU memory size
     pub fn calculate_gpu_size(&self) -> u64 {
+        use crate::core::gpu_types::extent_2d;
         resident_size(
             self.format,
-            Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
+            extent_2d(self.width, self.height),
             TextureDimension::D2,
             self.mip_levels,
             1,

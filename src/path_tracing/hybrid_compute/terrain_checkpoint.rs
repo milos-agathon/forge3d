@@ -1,14 +1,14 @@
 //! On-disk state at the boundary after terrain_publish and ReSTIR spatial reuse.
+use crate::core::gpu_types::DeviceSetup as _;
 use super::render_terrain::{TerrainReferenceDesc, TerrainStatistics, WELFORD_WINDOW};
 use super::*;
-use crate::core::gpu::vulkan_device_identity;
-use crate::core::resource_tracker::tracked_host_allocation;
+use crate::core::{gpu::vulkan_device_identity, resource_tracker::tracked_host_allocation};
 use crate::path_tracing::restir::Reservoir;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::{io::{BufRead, BufReader, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}};
 use std::sync::atomic::{AtomicU64, Ordering};
+use crate::core::error::RenderResult;
 
 const MAGIC: &[u8; 8] = b"F3DCTN\x01\0";
 const DIGEST_BYTES: u64 = 32;
@@ -65,12 +65,9 @@ impl FrameProgress {
         let variance = f32::from_bits(words.next().unwrap());
         let converged_word = words.next().unwrap();
         let converged = converged_word == 1;
-        let last_check = if frames == desc.max_frames && frames >= 2 {
-            frames
-        } else {
-            frames / WELFORD_WINDOW * WELFORD_WINDOW
-        };
-        if frames == 0
+        let last_check = select_value!(frames == desc.max_frames && frames >= 2 =>
+            frames; otherwise frames / WELFORD_WINDOW * WELFORD_WINDOW);
+        reject_if!(frames == 0
             || frames > desc.max_frames
             || variance_at != last_check
             || converged_word > 1
@@ -80,10 +77,7 @@ impl FrameProgress {
                 != (variance_at >= desc.min_frames
                     && variance_at >= 2
                     && variance < desc.variance_threshold)
-            || (converged && frames != variance_at)
-        {
-            return Err(invalid("invalid frame/convergence state"));
-        }
+            || (converged && frames != variance_at) => invalid("invalid frame/convergence state"));
         Ok(Self {
             frames,
             variance_at,
@@ -103,9 +97,7 @@ fn hash(mut reader: impl BufRead) -> std::io::Result<[u8; 32]> {
     let mut digest = Sha256::new();
     loop {
         let bytes = reader.fill_buf()?;
-        if bytes.is_empty() {
-            return Ok(digest.finalize().into());
-        }
+        return_if!(bytes.is_empty() => Ok(digest.finalize().into()));
         digest.update(bytes);
         let len = bytes.len();
         reader.consume(len);
@@ -117,17 +109,14 @@ pub(crate) fn checkpoint_runtime() -> Result<CheckpointIdentity, RenderError> {
     checkpoint_runtime_on(&context)
 }
 
-pub(crate) fn checkpoint_runtime_on(
-    ctx: &GpuGeneration,
-) -> Result<CheckpointIdentity, RenderError> {
+pub(crate) fn checkpoint_runtime_on(ctx: &GpuGeneration) -> RenderResult<CheckpointIdentity> {
     let build = super::native_build_id::checkpoint_build_id()
         .ok_or_else(|| invalid("loaded native image has no linker build identifier"))?;
     let info = ctx.adapter.get_info();
-    if ctx.software_fallback || info.device_type == wgpu::DeviceType::Cpu {
-        return Err(invalid("adapter is a software renderer"));
-    }
-    if info.driver_info.is_empty() {
-        return Err(invalid("driver version is unavailable on this backend"));
+    reject_if! {
+        ctx.software_fallback || info.device_type == wgpu::DeviceType::Cpu =>
+            invalid("adapter is a software renderer"),
+        info.driver_info.is_empty() => invalid("driver version is unavailable on this backend"),
     }
     let (device_uuid, driver_uuid) = vulkan_device_identity(&ctx.adapter).ok_or_else(|| {
         invalid("physical adapter and driver UUIDs are unavailable; use a qualified Vulkan adapter")
@@ -337,11 +326,8 @@ impl TerrainCheckpoint {
             resume,
             mut runtime,
         } = options;
-        if every == Some(0) || (!resume && every.is_none()) {
-            return Err(invalid(
-                "a positive checkpoint_every is required when starting a terrain checkpoint",
-            ));
-        }
+        reject_if!(every == Some(0) || (!resume && every.is_none()) =>
+            invalid("a positive checkpoint_every is required when starting a terrain checkpoint"));
         let lock_path = path.with_extension(match path.extension().and_then(|v| v.to_str()) {
             Some(ext) => format!("{ext}.lock"),
             None => "lock".into(),
@@ -390,29 +376,22 @@ impl TerrainCheckpoint {
         let mut file = File::open(&self.path)?;
         let mut magic = [0; MAGIC.len()];
         file.read_exact(&mut magic)?;
-        if &magic != MAGIC {
-            return Err(invalid("unsupported version or invalid magic"));
-        }
+        reject_if!(&magic != MAGIC => invalid("unsupported version or invalid magic"));
         for (field, expected) in &self.identity {
             let mut recorded = [0; DIGEST_BYTES as usize];
             file.read_exact(&mut recorded)?;
-            if &recorded != expected {
-                return Err(invalid(format!("{field} mismatch")));
-            }
+            reject_if!(&recorded != expected => invalid(format!("{field} mismatch")));
         }
         let body = self.body_size()?;
-        if file.metadata()?.len() != body + DIGEST_BYTES {
-            return Err(invalid("length does not match the declared dimensions"));
-        }
+        reject_if!(file.metadata()?.len() != body + DIGEST_BYTES =>
+            invalid("length does not match the declared dimensions"));
         let mut progress = [0; PROGRESS_BYTES as usize];
         file.read_exact(&mut progress)?;
         let payload = file.stream_position()?;
         file.seek(SeekFrom::Start(body))?;
         let mut expected = [0; DIGEST_BYTES as usize];
         file.read_exact(&mut expected)?;
-        if hash_body(&mut file, body)? != expected {
-            return Err(invalid("checksum mismatch"));
-        }
+        reject_if!(hash_body(&mut file, body)? != expected => invalid("checksum mismatch"));
         self.progress = FrameProgress::decode(progress, desc)?;
         file.seek(SeekFrom::Start(payload))?;
         self.restore = Some(file);
@@ -430,9 +409,8 @@ impl TerrainCheckpoint {
         resources: &[StateResource<'_>],
     ) -> Result<(), RenderError> {
         if let Some(mut file) = self.restore.take() {
-            for resource in resources {
-                resource.upload(device, queue, &mut file, self.width, self.height)?;
-            }
+            try_each!(resource in resources =>
+                resource.upload(device, queue, &mut file, self.width, self.height));
         }
         Ok(())
     }
@@ -447,18 +425,12 @@ impl TerrainCheckpoint {
         let body = self.body_size()?;
         atomic_write(&self.path, |file| {
             file.write_all(MAGIC)?;
-            for (_, digest) in &self.identity {
-                file.write_all(digest)?;
-            }
+            try_each!((_, digest) in &self.identity => file.write_all(digest));
             file.write_all(&progress.encode())?;
-            for resource in resources {
-                resource.download(device, queue, file, self.width, self.height)?;
-            }
-            if file.stream_position()? != body {
-                return Err(invalid(
-                    "renderer state did not match the declared dimensions",
-                ));
-            }
+            try_each!(resource in resources =>
+                resource.download(device, queue, file, self.width, self.height));
+            reject_if!(file.stream_position()? != body =>
+                invalid("renderer state did not match the declared dimensions"));
             let digest = hash_body(file, body)?;
             file.seek(SeekFrom::Start(body))?;
             file.write_all(&digest)?;
@@ -534,35 +506,24 @@ impl StateResource<'_> {
         height: u32,
         upload: bool,
     ) {
+        use crate::core::gpu_types::extent_2d;
         match self {
             Self::Buffer(buffer) => {
-                let (src, dst) = if upload {
-                    (staging, buffer)
-                } else {
-                    (buffer, staging)
-                };
+                let (src, dst) = select_value!(upload =>
+                    (staging, buffer); otherwise (buffer, staging));
                 encoder.copy_buffer_to_buffer(src, 0, dst, 0, buffer.size());
             }
             Self::Texture(texture, bytes_per_pixel) => {
-                let linear = wgpu::ImageCopyBuffer {
-                    buffer: staging,
-                    layout: wgpu::ImageDataLayout {
-                        offset: 0,
-                        bytes_per_row: Some(align_copy_bpr(width * bytes_per_pixel)),
-                        rows_per_image: Some(height),
-                    },
-                };
-                let image = texture.as_image_copy();
-                let extent = wgpu::Extent3d {
-                    width,
+                let linear = crate::core::gpu_types::descriptor::image_copy_buffer(
+                    staging,
+                    align_copy_bpr(width * bytes_per_pixel),
                     height,
-                    depth_or_array_layers: 1,
-                };
-                if upload {
+                );
+                let image = texture.as_image_copy();
+                let extent = extent_2d(width, height);
+                apply_if!(upload =>
                     encoder.copy_buffer_to_texture(linear, image, extent);
-                } else {
-                    encoder.copy_texture_to_buffer(image, linear, extent);
-                }
+                    otherwise encoder.copy_texture_to_buffer(image, linear, extent));
             }
         }
     }
@@ -587,9 +548,7 @@ impl StateResource<'_> {
         )?;
         {
             let mut bytes = staging.slice(..).get_mapped_range_mut();
-            for data in bytes.chunks_exact_mut(stride) {
-                file.read_exact(&mut data[..row])?;
-            }
+            try_each!(data in bytes.chunks_exact_mut(stride) => file.read_exact(&mut data[..row]));
         }
         staging.unmap();
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -608,24 +567,15 @@ impl StateResource<'_> {
         height: u32,
     ) -> Result<(), RenderError> {
         let (row, stride, rows) = self.rows(width, height);
-        let staging = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("continua-checkpoint-readback"),
-                size: (stride * rows) as u64,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let staging =
+            device.tracked_readback("continua-checkpoint-readback", (stride * rows) as u64)?;
         let mut encoder = device.create_command_encoder(&Default::default());
         self.copy(&mut encoder, &staging, width, height, false);
         let submission = queue.submit([encoder.finish()]);
         let slice = super::render_terrain::map_terrain_readback(device, &staging, submission)?;
         {
             let bytes = slice.get_mapped_range();
-            for data in bytes.chunks_exact(stride) {
-                file.write_all(&data[..row])?;
-            }
+            try_each!(data in bytes.chunks_exact(stride) => file.write_all(&data[..row]));
         }
         staging.unmap();
         Ok(())

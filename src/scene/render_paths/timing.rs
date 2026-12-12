@@ -3,18 +3,15 @@
 // Mirrors the terrain renderer's timing plumbing (take/store/record around a
 // `Mutex<Option<GpuTimingManager>>`) so a `Scene.render_rgba` / `render_png`
 // produces its own RenderCertificate capture with live per-pass GPU timings.
-// One render = one capture: `render_*_impl` calls `begin_render_capture`,
+// One render = one capture: `render_scene` calls `begin_certificate_capture`,
 // records every timed pass, and `finish_render_capture`, replacing the last
 // completed capture regardless of which native path (terrain or scene)
 // produced it.
 
 impl Scene {
     pub(super) fn record_terrain_shader_use(device: &wgpu::Device) {
-        let label = if device.limits().max_bind_groups >= 6 {
-            "vf.Terrain.shader.full"
-        } else {
-            "vf.Terrain.shader.minimal"
-        };
+        let label = select_value!(device.limits().max_bind_groups >= 6 =>
+            "vf.Terrain.shader.full"; otherwise "vf.Terrain.shader.minimal");
         crate::core::shader_registry::record_shader_use(label);
     }
 
@@ -51,12 +48,11 @@ impl Scene {
         let mut guard = self.render_timing.lock().ok()?;
         if guard.is_none() {
             let g = self.gpu_generation.checked_lease().ok()?;
-            if !g
-                .device
-                .features()
-                .contains(wgpu::Features::TIMESTAMP_QUERY)
-            {
-                return None;
+            return_if! {
+                !g
+                    .device
+                    .features()
+                    .contains(wgpu::Features::TIMESTAMP_QUERY) => None,
             }
             // Timestamps only: this path never issues pipeline-statistics
             // queries, so enabling that query set would make `resolve_queries`
@@ -90,9 +86,7 @@ impl Scene {
         manager: Option<crate::core::gpu_timing::GpuTimingManager>,
     ) {
         if let Some(manager) = manager {
-            if let Ok(mut guard) = self.render_timing.lock() {
-                *guard = Some(manager);
-            }
+            apply_if!(let Ok(mut guard) = self.render_timing.lock() => *guard = Some(manager))
         }
     }
 
@@ -139,7 +133,6 @@ pub(super) fn scene_ts_end(
     scope: Option<crate::core::gpu_timing::TimingScopeId>,
     draw_calls: u32,
 ) {
-    if let (Some(t), Some(id)) = (timing.as_mut(), scope) {
-        t.end_scope_with_draws(encoder, id, draw_calls);
-    }
+    apply_if!(let (Some(t), Some(id)) = (timing.as_mut(), scope) =>
+        t.end_scope_with_draws(encoder, id, draw_calls));
 }

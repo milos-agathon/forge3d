@@ -1,7 +1,6 @@
 use serde_json::{json, Map, Value};
 
-use crate::gis::error::{GisError, GisResult};
-use crate::gis::types::RasterWarning;
+use crate::gis::{error::{GisError, GisResult}, types::RasterWarning};
 
 mod antimeridian;
 mod centroid;
@@ -31,11 +30,12 @@ use crate::gis::raster_write::CrsSpec;
 pub use measure::MeasureMode;
 use measure::{measure_geometries, validate_metric_names};
 use model::{
-    finite_value, operation_value, point_value, Coord, Geometry, NormalizedInput, EMPTY_INPUT,
-    EMPTY_OUTPUT, EPSILON, GEOMETRY_TYPE_CHANGED, INVALID_ARGUMENT, UNSUPPORTED_GEOMETRY_TYPE,
+    finite_value, point_value, Coord, Geometry, NormalizedInput, EMPTY_INPUT, EMPTY_OUTPUT,
+    EPSILON, GEOMETRY_TYPE_CHANGED, UNSUPPORTED_GEOMETRY_TYPE,
     UNSUPPORTED_OPTION,
 };
 use parse::normalize_input;
+pub(super) use parse::{geometry_object, position_items, read_position};
 
 use topology::{
     buffer_topology, difference_polygonal, intersection_polygonal, polygonal_validity,
@@ -52,19 +52,13 @@ pub(crate) struct PolygonalClipMask {
 /// from same-sheet inputs (e.g. 175..185) that never needed unwrapping.
 /// Planar outputs pass through untouched.
 fn canonical_output(geometry: Geometry, geographic: bool) -> Geometry {
-    if geographic {
-        antimeridian::split_at_antimeridian(&geometry)
-    } else {
-        geometry
-    }
+    select_value!(geographic => antimeridian::split_at_antimeridian(&geometry); otherwise geometry)
 }
 
 /// Point-output companion of `canonical_output`: geographic longitudes are
 /// wrapped into (-180, 180].
 fn canonical_point(mut point: Coord, geographic: bool) -> Coord {
-    if geographic {
-        point.x = math::wrap_lon(point.x);
-    }
+    apply_if!(geographic => point.x = math::wrap_lon(point.x));
     point
 }
 
@@ -87,10 +81,7 @@ pub fn is_valid(source: &Value) -> GisResult<Value> {
         }));
     }
     let input = normalize_input(source, false)?;
-    let geometry = input
-        .geometries
-        .first()
-        .ok_or_else(model::empty_geometry_error)?;
+    let geometry = input.first_geometry()?;
     let report = polygonal_validity(geometry)?;
     Ok(json!({
         "valid": report.valid,
@@ -100,17 +91,13 @@ pub fn is_valid(source: &Value) -> GisResult<Value> {
 }
 
 pub fn repair_geometry(source: &Value, method: &str) -> GisResult<Value> {
-    if method != "make_valid" {
-        return Err(GisError::InvalidArgument(format!(
-            "{UNSUPPORTED_OPTION}: unsupported repair method {method:?}"
-        )));
-    }
+    reject_if!(method != "make_valid" =>
+        GisError::InvalidArgument(format!("{UNSUPPORTED_OPTION}: unsupported repair method {method:?}")));
     let input = normalize_input(source, false)?;
-    if input.input_geometry_type == "FeatureCollection" {
-        return Err(GisError::InvalidGeometry(format!(
+    reject_if!(input.input_geometry_type == "FeatureCollection" =>
+        GisError::InvalidGeometry(format!(
             "{UNSUPPORTED_GEOMETRY_TYPE}: repair_geometry does not accept FeatureCollection"
         )));
-    }
     require_topology_backend("make_valid")?;
     unreachable!("topology backend is not wired in C4.0")
 }
@@ -121,32 +108,17 @@ pub fn geometry_measure(source: &Value, metrics: &[String], mode: MeasureMode) -
     validate_input_or_error(&input)?;
     let stats = measure_geometries(&input.geometries, mode)?;
 
-    let operation = operation_value(
-        "geometry_measure",
-        &input.input_geometry_type,
-        None,
-        input.input_count,
-        1,
-        false,
-        input.crs,
-        Vec::new(),
-    );
+    let operation = input.operation("geometry_measure", None, 1, false, Vec::new());
     let mut out = Map::new();
     out.insert(
         "area".to_string(),
-        if metric_flags.0 && stats.has_area {
-            finite_value(stats.area)?
-        } else {
-            Value::Null
-        },
+        select_value!(metric_flags.0 && stats.has_area =>
+            finite_value(stats.area)?; otherwise Value::Null),
     );
     out.insert(
         "length".to_string(),
-        if metric_flags.1 && stats.has_length {
-            finite_value(stats.length)?
-        } else {
-            Value::Null
-        },
+        select_value!(metric_flags.1 && stats.has_length =>
+            finite_value(stats.length)?; otherwise Value::Null),
     );
     out.insert(
         "units".to_string(),
@@ -167,16 +139,7 @@ pub fn geometry_centroid(source: &Value, crs: Option<CrsSpec>) -> GisResult<Valu
     validate_input_or_error(&input)?;
     let geographic = resolve_geographic(&input, crs.as_ref())?;
     let centroid = centroid_for_geometries(&input.geometries, geographic)?;
-    let operation = operation_value(
-        "geometry_centroid",
-        &input.input_geometry_type,
-        Some("Point"),
-        input.input_count,
-        1,
-        false,
-        input.crs,
-        Vec::new(),
-    );
+    let operation = input.operation("geometry_centroid", Some("Point"), 1, false, Vec::new());
     Ok(json!({
         "geometry": point_value(centroid)?,
         "operation": operation,
@@ -185,31 +148,18 @@ pub fn geometry_centroid(source: &Value, crs: Option<CrsSpec>) -> GisResult<Valu
 
 pub fn representative_point(source: &Value, crs: Option<CrsSpec>) -> GisResult<Value> {
     let input = normalize_input(source, false)?;
-    if input.input_geometry_type == "FeatureCollection" {
-        return Err(GisError::InvalidGeometry(format!(
+    reject_if!(input.input_geometry_type == "FeatureCollection" =>
+        GisError::InvalidGeometry(format!(
             "{UNSUPPORTED_GEOMETRY_TYPE}: representative_point does not accept FeatureCollection"
         )));
-    }
-    let geometry = input
-        .geometries
-        .first()
-        .ok_or_else(model::empty_geometry_error)?;
+    let geometry = input.first_geometry()?;
     let geographic = resolve_geographic(&input, crs.as_ref())?;
     let (geometries, _) = dateline_normalized(core::slice::from_ref(geometry), geographic);
     let point = canonical_point(
         representative_for_geometry(&geometries[0], geographic)?,
         geographic,
     );
-    let operation = operation_value(
-        "representative_point",
-        &input.input_geometry_type,
-        Some("Point"),
-        input.input_count,
-        1,
-        false,
-        input.crs,
-        Vec::new(),
-    );
+    let operation = input.operation("representative_point", Some("Point"), 1, false, Vec::new());
     Ok(json!({
         "geometry": point_value(point)?,
         "operation": operation,
@@ -224,15 +174,11 @@ pub fn interpolate_line(
 ) -> GisResult<Value> {
     validate_distance(distance)?;
     let input = normalize_input(source, false)?;
-    if input.input_geometry_type == "FeatureCollection" {
-        return Err(GisError::InvalidGeometry(format!(
+    reject_if!(input.input_geometry_type == "FeatureCollection" =>
+        GisError::InvalidGeometry(format!(
             "{UNSUPPORTED_GEOMETRY_TYPE}: interpolate_line does not accept FeatureCollection"
         )));
-    }
-    let geometry = input
-        .geometries
-        .first()
-        .ok_or_else(model::empty_geometry_error)?;
+    let geometry = input.first_geometry()?;
     validate::validate_geometry_or_error(geometry)?;
     let geographic = resolve_geographic(&input, crs.as_ref())?;
     let (geometries, _) = dateline_normalized(core::slice::from_ref(geometry), geographic);
@@ -240,25 +186,12 @@ pub fn interpolate_line(
     // MENSURA M-04: with a geographic CRS, `total` and `distance` are geodesic
     // metres; with a projected CRS they are planar CRS units. Degrees are
     // never a distance unit.
-    let total = total_line_length(&lines, geographic);
-    if total <= EPSILON {
-        return Err(GisError::InvalidGeometry(format!(
-            "{}: line length must be positive",
-            model::INVALID_GEOMETRY
-        )));
-    }
+    let total = total_line_length(lines, geographic);
+    reject_if!(total <= EPSILON =>
+        GisError::InvalidGeometry(format!("{}: line length must be positive", model::INVALID_GEOMETRY)));
     let target = normalized_target_distance(distance, normalized, total)?;
-    let point = canonical_point(interpolate_lines(&lines, target, geographic)?, geographic);
-    let operation = operation_value(
-        "interpolate_line",
-        &input.input_geometry_type,
-        Some("Point"),
-        input.input_count,
-        1,
-        false,
-        input.crs,
-        Vec::new(),
-    );
+    let point = canonical_point(interpolate_lines(lines, target, geographic)?, geographic);
+    let operation = input.operation("interpolate_line", Some("Point"), 1, false, Vec::new());
     Ok(json!({
         "geometry": point_value(point)?,
         "distance": distance,
@@ -268,134 +201,64 @@ pub fn interpolate_line(
 }
 
 pub fn union_geometries(source: &Value, crs: Option<CrsSpec>) -> GisResult<Value> {
-    let input = normalize_union_input(source)?;
-    if input.input_count == 0 {
-        let warnings = vec![RasterWarning::new(
-            EMPTY_INPUT,
-            "union_geometries received no geometries",
-            Some("geometries"),
-        )];
-        return Ok(json!({
-            "geometry": Value::Null,
-            "operation": operation_value(
-                "union_geometries",
-                &input.input_geometry_type,
-                None,
-                0,
-                0,
-                false,
-                input.crs,
-                warnings,
-            ),
-        }));
-    }
-    validate_input_or_error(&input)?;
-    let geographic = resolve_geographic(&input, crs.as_ref())?;
-    let (geometries, _) = dateline_normalized(&input.geometries, geographic);
-    let geometry = canonical_output(union_polygonal(&geometries)?, geographic);
-    let output_geometry_type = geometry.geometry_type();
-    let type_changed = output_geometry_type != input.input_geometry_type;
-    let warnings = if type_changed {
-        vec![RasterWarning::new(
-            GEOMETRY_TYPE_CHANGED,
-            format!(
-                "union_geometries output type changed from {} to {output_geometry_type}",
-                input.input_geometry_type
-            ),
-            Some("geometry"),
-        )]
-    } else {
-        Vec::new()
-    };
-    Ok(json!({
-        "geometry": geometry_value(&geometry)?,
-        "operation": operation_value(
-            "union_geometries",
-            &input.input_geometry_type,
-            Some(output_geometry_type),
-            input.input_count,
-            1,
-            input.input_count != 1 || type_changed,
-            input.crs,
-            warnings,
-        ),
-    }))
+    polygon_overlay(source, crs, "union_geometries", None)
 }
 
-fn boolean_geometries(
+type PairwiseOverlay = fn(&Geometry, &Geometry, &str) -> GisResult<Geometry>;
+
+fn polygon_overlay(
     source: &Value,
     crs: Option<CrsSpec>,
     name: &str,
-    combine: fn(&Geometry, &Geometry, &str) -> GisResult<Geometry>,
+    pairwise: Option<PairwiseOverlay>,
 ) -> GisResult<Value> {
     let input = normalize_union_input(source)?;
     if input.input_count == 0 {
+        let warning = RasterWarning::new(
+            EMPTY_INPUT,
+            format!("{name} received no geometries"),
+            Some("geometries"),
+        );
         return Ok(json!({
             "geometry": Value::Null,
-            "operation": operation_value(
-                name,
-                &input.input_geometry_type,
-                None,
-                0,
-                0,
-                false,
-                input.crs,
-                vec![RasterWarning::new(EMPTY_INPUT, format!("{name} received no geometries"), Some("geometries"))],
-            ),
+            "operation": input.operation(name, None, 0, false, vec![warning]),
         }));
     }
     validate_input_or_error(&input)?;
     let geographic = resolve_geographic(&input, crs.as_ref())?;
     let (geometries, _) = dateline_normalized(&input.geometries, geographic);
-    let mut output = union_polygonal(&geometries[..1])?;
-    for geometry in &geometries[1..] {
-        output = combine(&output, geometry, name)?;
-    }
-    let geometry = canonical_output(output, geographic);
-    let output_geometry_type = geometry.geometry_type();
-    let type_changed = output_geometry_type != input.input_geometry_type;
-    let warnings = if type_changed {
-        vec![RasterWarning::new(
-            GEOMETRY_TYPE_CHANGED,
-            format!(
-                "{name} output type changed from {} to {output_geometry_type}",
-                input.input_geometry_type
-            ),
-            Some("geometry"),
-        )]
+    let (geometry, output_count) = if let Some(combine) = pairwise {
+        let mut output = union_polygonal(&geometries[..1])?;
+        for geometry in &geometries[1..] {
+            output = combine(&output, geometry, name)?;
+        }
+        let geometry = canonical_output(output, geographic);
+        let count = usize::from(!geometry.is_empty());
+        (geometry, count)
     } else {
-        Vec::new()
+        (
+            canonical_output(union_polygonal(&geometries)?, geographic),
+            1,
+        )
     };
-    let output_count = usize::from(!geometry.is_empty());
-    Ok(json!({
-        "geometry": geometry_value(&geometry)?,
-        "operation": operation_value(
-            name,
-            &input.input_geometry_type,
-            Some(output_geometry_type),
-            input.input_count,
-            output_count,
-            input.input_count != 1 || type_changed,
-            input.crs,
-            warnings,
-        ),
-    }))
+    let changed = input.input_count != 1;
+    geometry_operation_result(name, input, geometry, output_count, changed)
 }
 
 pub fn intersection_geometries(source: &Value, crs: Option<CrsSpec>) -> GisResult<Value> {
-    boolean_geometries(source, crs, "intersection", intersection_polygonal)
+    polygon_overlay(source, crs, "intersection", Some(intersection_polygonal))
 }
 
 pub fn difference_geometries(source: &Value, crs: Option<CrsSpec>) -> GisResult<Value> {
-    boolean_geometries(source, crs, "difference", difference_polygonal)
+    polygon_overlay(source, crs, "difference", Some(difference_polygonal))
 }
 
 pub fn symmetric_difference_geometries(source: &Value, crs: Option<CrsSpec>) -> GisResult<Value> {
-    boolean_geometries(
+    polygon_overlay(
         source,
         crs,
         "symmetric_difference",
-        symmetric_difference_polygonal,
+        Some(symmetric_difference_polygonal),
     )
 }
 
@@ -405,23 +268,14 @@ pub fn buffer_geometry(
     quad_segs: i64,
     crs: Option<CrsSpec>,
 ) -> GisResult<Value> {
-    if !distance.is_finite() {
-        return Err(GisError::InvalidArgument(format!(
-            "{INVALID_ARGUMENT}: buffer distance must be finite"
-        )));
-    }
-    if quad_segs < 1 {
-        return Err(GisError::InvalidArgument(format!(
-            "{INVALID_ARGUMENT}: quad_segs must be at least 1"
-        )));
+    reject_if! {
+        !distance.is_finite() => GisError::invalid_argument("buffer distance must be finite"),
+        quad_segs < 1 => GisError::invalid_argument("quad_segs must be at least 1"),
     }
     let input = normalize_input(source, false)?;
     validate_input_or_error(&input)?;
     require_topology_backend("buffer_geometry")?;
-    let geometry = input
-        .geometries
-        .first()
-        .ok_or_else(model::empty_geometry_error)?;
+    let geometry = input.first_geometry()?;
 
     let geographic = resolve_geographic(&input, crs.as_ref())?;
 
@@ -433,7 +287,7 @@ pub fn buffer_geometry(
         let (mut geometries, _) = dateline_normalized(core::slice::from_ref(geometry), geographic);
         let output = canonical_output(geometries.remove(0), geographic);
         let changed = &output != geometry;
-        return buffer_geometry_output(&input, output, changed);
+        return geometry_edit_output("buffer_geometry", input, output, changed);
     }
 
     let (geometries, _) = dateline_normalized(core::slice::from_ref(geometry), geographic);
@@ -441,7 +295,7 @@ pub fn buffer_geometry(
         buffer_topology(&geometries[0], distance, quad_segs as usize)?,
         geographic,
     );
-    buffer_geometry_output(&input, output, true)
+    geometry_edit_output("buffer_geometry", input, output, true)
 }
 
 pub fn simplify_geometry(
@@ -450,25 +304,20 @@ pub fn simplify_geometry(
     preserve_topology: bool,
     crs: Option<CrsSpec>,
 ) -> GisResult<Value> {
-    if !tolerance.is_finite() || tolerance < 0.0 {
-        return Err(GisError::InvalidArgument(format!(
-            "{INVALID_ARGUMENT}: simplify tolerance must be finite and non-negative"
-        )));
-    }
+    reject_if!(!tolerance.is_finite() || tolerance < 0.0 =>
+        GisError::invalid_argument("simplify tolerance must be finite and non-negative"));
     let input = normalize_input(source, false)?;
     validate_input_or_error(&input)?;
     require_topology_backend("simplify_geometry")?;
-    let geometry = input
-        .geometries
-        .first()
-        .ok_or_else(model::empty_geometry_error)?;
+    let geometry = input.first_geometry()?;
     let geographic = resolve_geographic(&input, crs.as_ref())?;
     let (geometries, _) = dateline_normalized(core::slice::from_ref(geometry), geographic);
     let output = canonical_output(
         simplify_topology(&geometries[0], tolerance, preserve_topology)?,
         geographic,
     );
-    simplify_geometry_output(&input, output, &input.crs)
+    let changed = &output != geometry;
+    geometry_edit_output("simplify_geometry", input, output, changed)
 }
 
 pub(crate) fn prepare_polygonal_clip_mask(
@@ -477,9 +326,7 @@ pub(crate) fn prepare_polygonal_clip_mask(
 ) -> GisResult<PolygonalClipMask> {
     let input = normalize_input(source, true)?;
     validate_input_or_error(&input)?;
-    for geometry in &input.geometries {
-        require_polygonal_geometry(geometry, "clip_vector")?;
-    }
+    try_each!(geometry in &input.geometries => require_polygonal_geometry(geometry, "clip_vector"));
     // Build the clip mask WITHOUT antimeridian splitting here. The per-feature
     // intersection (`intersect_polygonal_geometry_values_for_operation`) unwraps
     // the (source, mask) PAIR onto one continuous longitude sheet and splits the
@@ -497,9 +344,7 @@ pub(crate) fn prepare_polygonal_clip_mask(
         // sees (and splits, exactly once) any antimeridian crossing.
         let (geometries, _) = dateline_normalized(&input.geometries, geographic);
         let mut unioned = union_polygonal(&geometries)?;
-        if geographic {
-            math::wrap_geometry_lons(&mut unioned);
-        }
+        apply_if!(geographic => math::wrap_geometry_lons(&mut unioned));
         unioned
     };
     Ok(PolygonalClipMask { geometry })
@@ -518,14 +363,20 @@ pub(crate) fn clip_polygonal_geometry_value(
     )
 }
 
-pub(crate) fn validate_polygonal_geometry_value(source: &Value, operation: &str) -> GisResult<()> {
+fn parse_polygonal_geometry(source: &Value, operation: &str) -> GisResult<Geometry> {
     let input = normalize_input(source, false)?;
     validate_input_or_error(&input)?;
     let geometry = input
         .geometries
-        .first()
+        .into_iter()
+        .next()
         .ok_or_else(model::empty_geometry_error)?;
-    require_polygonal_geometry(geometry, operation)
+    require_polygonal_geometry(&geometry, operation)?;
+    Ok(geometry)
+}
+
+pub(crate) fn validate_polygonal_geometry_value(source: &Value, operation: &str) -> GisResult<()> {
+    parse_polygonal_geometry(source, operation).map(|_| ())
 }
 
 pub(crate) fn union_polygonal_geometry_values(
@@ -533,24 +384,12 @@ pub(crate) fn union_polygonal_geometry_values(
     operation: &str,
     geographic: bool,
 ) -> GisResult<Option<Value>> {
-    let mut geometries = Vec::with_capacity(sources.len());
-    for source in sources {
-        let input = normalize_input(source, false)?;
-        validate_input_or_error(&input)?;
-        let geometry = input
-            .geometries
-            .first()
-            .ok_or_else(model::empty_geometry_error)?;
-        require_polygonal_geometry(geometry, operation)?;
-        geometries.push(geometry.clone());
-    }
+    let geometries = crate::util::map_collect::<_, _, GisResult<Vec<_>>>(sources.iter(), |source| {
+        parse_polygonal_geometry(source, operation)
+    })?;
     let (geometries, _) = dateline_normalized(&geometries, geographic);
     let output = canonical_output(union_polygonal(&geometries)?, geographic);
-    if output.is_empty() {
-        Ok(None)
-    } else {
-        geometry_value(&output).map(Some)
-    }
+    optional_geometry_value(&output)
 }
 
 pub(crate) fn intersect_polygonal_geometry_values(
@@ -567,28 +406,16 @@ fn intersect_polygonal_geometry_values_for_operation(
     operation: &str,
     geographic: bool,
 ) -> GisResult<Option<Value>> {
-    let left_input = normalize_input(left, false)?;
-    validate_input_or_error(&left_input)?;
-    let left_geometry = left_input
-        .geometries
-        .first()
-        .ok_or_else(model::empty_geometry_error)?;
-    require_polygonal_geometry(left_geometry, operation)?;
-
-    let right_input = normalize_input(right, false)?;
-    validate_input_or_error(&right_input)?;
-    let right_geometry = right_input
-        .geometries
-        .first()
-        .ok_or_else(model::empty_geometry_error)?;
-    require_polygonal_geometry(right_geometry, operation)?;
+    let both = [
+        parse_polygonal_geometry(left, operation)?,
+        parse_polygonal_geometry(right, operation)?,
+    ];
 
     // Unwrap the pair, then align every polygonal PART of both operands onto
     // the left operand's 360° sheet. Per-part alignment (not a whole-operand
     // shift) is required: a MultiPolygon that was previously split at the
     // antimeridian carries parts on opposite sheets, and operands authored on
     // different sheets (175..185 vs -185..-175) must still intersect.
-    let both = [left_geometry.clone(), right_geometry.clone()];
     let (mut both, _) = dateline_normalized(&both, geographic);
     if geographic {
         if let Some(reference) = math::first_part_mean_lon(&both[0]) {
@@ -603,102 +430,44 @@ fn intersect_polygonal_geometry_values_for_operation(
         intersection_polygonal(&both[0], &both[1], operation)?,
         geographic,
     );
-    if output.is_empty() {
-        Ok(None)
-    } else {
-        geometry_value(&output).map(Some)
-    }
+    optional_geometry_value(&output)
 }
 
-fn buffer_geometry_output(
-    input: &NormalizedInput,
+fn geometry_edit_output(
+    operation: &str,
+    input: NormalizedInput,
     geometry: Geometry,
     changed: bool,
 ) -> GisResult<Value> {
     if geometry.is_empty() {
         let warnings = vec![RasterWarning::new(
             EMPTY_OUTPUT,
-            "buffer_geometry produced an empty geometry",
+            format!("{operation} produced an empty geometry"),
             Some("geometry"),
         )];
         return Ok(json!({
             "geometry": Value::Null,
-            "operation": operation_value(
-                "buffer_geometry",
-                &input.input_geometry_type,
-                None,
-                input.input_count,
-                0,
-                true,
-                input.crs.clone(),
-                warnings,
-            ),
+            "operation": input.operation(operation, None, 0, true, warnings),
         }));
     }
 
-    let output_geometry_type = geometry.geometry_type();
-    let type_changed = output_geometry_type != input.input_geometry_type;
-    let warnings = if type_changed {
-        vec![RasterWarning::new(
-            GEOMETRY_TYPE_CHANGED,
-            format!(
-                "buffer_geometry output type changed from {} to {output_geometry_type}",
-                input.input_geometry_type
-            ),
-            Some("geometry"),
-        )]
-    } else {
-        Vec::new()
-    };
-
-    Ok(json!({
-        "geometry": geometry_value(&geometry)?,
-        "operation": operation_value(
-            "buffer_geometry",
-            &input.input_geometry_type,
-            Some(output_geometry_type),
-            input.input_count,
-            1,
-            changed || type_changed,
-            input.crs.clone(),
-            warnings,
-        ),
-    }))
+    geometry_operation_result(operation, input, geometry, 1, changed)
 }
 
-fn simplify_geometry_output(
-    input: &NormalizedInput,
+fn geometry_operation_result(
+    operation: &str,
+    input: NormalizedInput,
     geometry: Geometry,
-    crs: &Option<Value>,
+    output_count: usize,
+    changed: bool,
 ) -> GisResult<Value> {
-    if geometry.is_empty() {
-        let warnings = vec![RasterWarning::new(
-            EMPTY_OUTPUT,
-            "simplify_geometry produced an empty geometry",
-            Some("geometry"),
-        )];
-        return Ok(json!({
-            "geometry": Value::Null,
-            "operation": operation_value(
-                "simplify_geometry",
-                &input.input_geometry_type,
-                None,
-                input.input_count,
-                0,
-                true,
-                crs.clone(),
-                warnings,
-            ),
-        }));
-    }
-
     let output_geometry_type = geometry.geometry_type();
     let type_changed = output_geometry_type != input.input_geometry_type;
     let warnings = if type_changed {
         vec![RasterWarning::new(
             GEOMETRY_TYPE_CHANGED,
             format!(
-                "simplify_geometry output type changed from {} to {output_geometry_type}",
+                "{operation} output type changed from {} to {output_geometry_type}",
                 input.input_geometry_type
             ),
             Some("geometry"),
@@ -709,14 +478,11 @@ fn simplify_geometry_output(
 
     Ok(json!({
         "geometry": geometry_value(&geometry)?,
-        "operation": operation_value(
-            "simplify_geometry",
-            &input.input_geometry_type,
+        "operation": input.operation(
+            operation,
             Some(output_geometry_type),
-            input.input_count,
-            1,
-            geometry != input.geometries[0] || type_changed,
-            crs.clone(),
+            output_count,
+            changed || type_changed,
             warnings,
         ),
     }))
@@ -751,9 +517,7 @@ fn normalize_union_input(source: &Value) -> GisResult<NormalizedInput> {
                     spec,
                     "union_geometries",
                 )?;
-                if crs.is_none() {
-                    crs = Some(value.clone());
-                }
+                apply_if!(crs.is_none() => crs = Some(value.clone()))
             }
             geometries.extend(input.geometries);
         }
@@ -769,9 +533,7 @@ fn normalize_union_input(source: &Value) -> GisResult<NormalizedInput> {
             .get("features")
             .and_then(Value::as_array)
             .ok_or_else(|| {
-                GisError::InvalidArgument(format!(
-                    "{INVALID_ARGUMENT}: FeatureCollection requires a features array"
-                ))
+                GisError::invalid_argument("FeatureCollection requires a features array")
             })?;
         // `normalize_input` enforces the same mixed-CRS contract on the
         // FeatureCollection path: collection-level and per-feature CRS
@@ -781,15 +543,13 @@ fn normalize_union_input(source: &Value) -> GisResult<NormalizedInput> {
         input.input_count = features.len();
         return Ok(input);
     }
-    Err(GisError::InvalidArgument(format!(
-        "{INVALID_ARGUMENT}: union_geometries requires a sequence of geometries"
-    )))
+    Err(GisError::invalid_argument(
+        "union_geometries requires a sequence of geometries",
+    ))
 }
 
 fn common_geometry_type(geometries: &[Geometry]) -> String {
-    let Some(first) = geometries.first() else {
-        return "Empty".to_string();
-    };
+    let_or!(Some(first) = geometries.first() => return "Empty".to_string());
     let first_type = first.geometry_type();
     if geometries
         .iter()
@@ -801,53 +561,42 @@ fn common_geometry_type(geometries: &[Geometry]) -> String {
     }
 }
 
+fn optional_geometry_value(geometry: &Geometry) -> GisResult<Option<Value>> {
+    select_value!(geometry.is_empty() => Ok(None); otherwise geometry_value(geometry).map(Some))
+}
+
 fn geometry_value(geometry: &Geometry) -> GisResult<Value> {
-    match geometry {
-        Geometry::LineString(points) => Ok(json!({
-            "type": "LineString",
-            "coordinates": line_value(points)?,
-        })),
-        Geometry::Polygon(rings) => Ok(json!({
-            "type": "Polygon",
-            "coordinates": rings_value(rings)?,
-        })),
-        Geometry::MultiLineString(lines) => {
-            let mut out = Vec::with_capacity(lines.len());
-            for line in lines {
-                out.push(line_value(line)?);
-            }
-            Ok(json!({
-                "type": "MultiLineString",
-                "coordinates": out,
-            }))
+    let coordinates = match geometry {
+        Geometry::LineString(points) => line_value(points)?,
+        Geometry::Polygon(rings) | Geometry::MultiLineString(rings) => rings_value(rings)?,
+        Geometry::MultiPolygon(polygons) => coordinate_array(polygons, |rings| rings_value(rings))?,
+        Geometry::Empty => return Ok(Value::Null),
+        other => {
+            return Err(GisError::InvalidGeometry(format!(
+                "{UNSUPPORTED_GEOMETRY_TYPE}: cannot serialize {} as polygonal output",
+                other.geometry_type()
+            )))
         }
-        Geometry::MultiPolygon(polygons) => {
-            let mut out = Vec::with_capacity(polygons.len());
-            for rings in polygons {
-                out.push(rings_value(rings)?);
-            }
-            Ok(json!({
-                "type": "MultiPolygon",
-                "coordinates": out,
-            }))
-        }
-        Geometry::Empty => Ok(Value::Null),
-        other => Err(GisError::InvalidGeometry(format!(
-            "{UNSUPPORTED_GEOMETRY_TYPE}: cannot serialize {} as polygonal output",
-            other.geometry_type()
-        ))),
-    }
+    };
+    Ok(Value::Object(Map::from_iter([
+        ("type".into(), Value::from(geometry.geometry_type())),
+        ("coordinates".into(), coordinates),
+    ])))
 }
 
-fn line_value(points: &[Coord]) -> GisResult<Vec<Value>> {
-    points
-        .iter()
-        .map(|coord| Ok(json!([finite_value(coord.x)?, finite_value(coord.y)?])))
-        .collect()
+fn coordinate_array<T>(items: &[T], encode: impl Fn(&T) -> GisResult<Value>) -> GisResult<Value> {
+    crate::util::map_collect::<_, _, GisResult<_>>(items.iter(), encode)
+        .map(Value::Array)
 }
 
-fn rings_value(rings: &[Vec<Coord>]) -> GisResult<Vec<Vec<Value>>> {
-    rings.iter().map(|ring| line_value(ring)).collect()
+fn line_value(points: &[Coord]) -> GisResult<Value> {
+    coordinate_array(points, |coord| {
+        Ok(json!([finite_value(coord.x)?, finite_value(coord.y)?]))
+    })
+}
+
+fn rings_value(rings: &[Vec<Coord>]) -> GisResult<Value> {
+    coordinate_array(rings, |ring| line_value(ring))
 }
 
 #[cfg(feature = "extension-module")]

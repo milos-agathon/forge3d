@@ -2,51 +2,41 @@
 // Native overlay compositor for drape overlays and altitude color ramp.
 // Draws a fullscreen quad with alpha blending onto the scene color target.
 
+use crate::core::error::OrError as _;
+use crate::core::gpu_types::{DeviceSetup as _, layout as gpu_layout, binding};
 use glam::Mat4;
 use std::sync::Arc;
 use wgpu::{
-    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingType, Buffer, BufferBindingType, BufferDescriptor, BufferUsages,
-    ColorTargetState, ColorWrites, Device, FragmentState, PipelineLayoutDescriptor, PrimitiveState,
-    PrimitiveTopology, Queue, RenderPipeline, RenderPipelineDescriptor, Sampler,
-    SamplerBindingType, SamplerDescriptor, ShaderStages, TextureDescriptor, TextureDimension,
-    TextureFormat, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
-    TextureViewDimension, VertexState,
+    BindGroup, BindGroupLayout, BindingType, Buffer, BufferBindingType, Device, Queue,
+    RenderPipeline, Sampler, SamplerBindingType, ShaderStages, TextureFormat, TextureSampleType,
+    TextureView, TextureViewDimension,
 };
 
 use crate::core::error::RenderResult;
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
+    tracked_empty_uniform_buffer, StorageBufferUsage, TrackedBuffer, TrackedTexture,
 };
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct OverlayUniforms {
-    pub view_proj: [[f32; 4]; 4], // reserved for future (e.g., 3D text quads)
-    pub overlay_params: [f32; 4], // x: overlay_enabled, y: overlay_alpha, z: altitude_enabled, w: altitude_alpha
-    pub overlay_uv: [f32; 4],     // x: uv_offset_x, y: uv_offset_y, z: uv_scale_x, w: uv_scale_y
-    pub contour_params: [f32; 4], // x: contour_enabled, y: interval, z: thickness_mul, w: unused
-    pub contour_color: [f32; 4],  // rgba for contour lines
-    // M5: Vector overlay depth and halo parameters
-    pub depth_params: [f32; 4], // x: depth_test_enabled, y: depth_bias, z: depth_bias_slope, w: pad
-    pub halo_params: [f32; 4],  // x: halo_enabled, y: halo_width, z: halo_blur, w: pad
-    pub halo_color: [f32; 4],   // rgba for halo/outline
-}
-
-impl Default for OverlayUniforms {
-    fn default() -> Self {
-        Self {
-            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-            // x: overlay_enabled, y: overlay_alpha, z: altitude_enabled, w: altitude_alpha
-            overlay_params: [0.0, 1.0, 0.0, 0.35],
-            overlay_uv: [0.0, 0.0, 1.0, 1.0],
-            contour_params: [0.0, 0.1, 1.0, 0.0],
-            contour_color: [0.0, 0.0, 0.0, 0.75],
-            // M5: Depth and halo disabled by default
-            depth_params: [0.0, 0.001, 1.0, 0.0],
-            halo_params: [0.0, 2.0, 1.0, 0.0],
-            halo_color: [0.0, 0.0, 0.0, 0.5],
-        }
+settings_with_defaults! {
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct OverlayUniforms {
+        // reserved for future (e.g., 3D text quads)
+        pub view_proj: [[f32; 4]; 4] = Mat4::IDENTITY.to_cols_array_2d(),
+        // x: overlay_enabled, y: overlay_alpha, z: altitude_enabled, w: altitude_alpha
+        pub overlay_params: [f32; 4] = [0.0, 1.0, 0.0, 0.35],
+        // x: uv_offset_x, y: uv_offset_y, z: uv_scale_x, w: uv_scale_y
+        pub overlay_uv: [f32; 4] = [0.0, 0.0, 1.0, 1.0],
+        // x: contour_enabled, y: interval, z: thickness_mul, w: unused
+        pub contour_params: [f32; 4] = [0.0, 0.1, 1.0, 0.0],
+        pub contour_color: [f32; 4] = [0.0, 0.0, 0.0, 0.75],  // rgba for contour lines
+        // M5: Vector overlay depth and halo parameters
+        // M5: Depth and halo disabled by default
+        // x: depth_test_enabled, y: depth_bias, z: depth_bias_slope, w: pad
+        pub depth_params: [f32; 4] = [0.0, 0.001, 1.0, 0.0],
+        // x: halo_enabled, y: halo_width, z: halo_blur, w: pad
+        pub halo_params: [f32; 4] = [0.0, 2.0, 1.0, 0.0],
+        pub halo_color: [f32; 4] = [0.0, 0.0, 0.0, 0.5],   // rgba for halo/outline
     }
 }
 
@@ -103,78 +93,36 @@ impl OverlayRenderer {
         shared_depth: bool,
         linear_light: bool,
     ) -> RenderResult<Self> {
+        use crate::core::gpu_types::{descriptor, layout};
         let uniforms = OverlayUniforms::default();
-        let uniform_buffer = tracked_create_buffer(
+        let uniform_buffer = tracked_empty_uniform_buffer::<OverlayUniforms>(
             device,
-            &BufferDescriptor {
-                label: Some("overlay_uniforms"),
-                size: std::mem::size_of::<OverlayUniforms>() as u64,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "overlay_uniforms",
         )?;
 
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("overlay_bgl"),
-            entries: &[
+        let bind_group_layout = device.bind_group_layout(
+            "overlay_bgl",
+            &[
                 // uniforms
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                layout::uniform(0, ShaderStages::FRAGMENT),
                 // overlay texture (optional: will bind a 1x1 if none)
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: TextureViewDimension::D2,
-                        sample_type: TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
+                layout::filterable_texture_2d(1, ShaderStages::FRAGMENT),
                 // overlay sampler
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
+                layout::filtering_sampler(2, ShaderStages::FRAGMENT),
                 // height view (optional)
-                BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: TextureViewDimension::D2,
-                        sample_type: TextureSampleType::Float {
-                            filterable: height_filterable,
-                        },
-                    },
-                    count: None,
-                },
+                gpu_layout::float_texture_2d(3, ShaderStages::FRAGMENT, height_filterable),
                 // height sampler (non-filtering)
-                BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(if height_filterable {
-                        SamplerBindingType::Filtering
-                    } else {
-                        SamplerBindingType::NonFiltering
-                    }),
-                    count: None,
-                },
+                gpu_layout::sampler(
+                    4,
+                    ShaderStages::FRAGMENT,
+                    select_value!(height_filterable =>
+                        SamplerBindingType::Filtering; otherwise SamplerBindingType::NonFiltering),
+                ),
                 // E1: Page table storage buffer (read-only)
-                BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: if shared_depth {
+                gpu_layout::layout_entry(
+                    5,
+                    ShaderStages::FRAGMENT,
+                    if shared_depth {
                         BindingType::Texture {
                             multisampled: false,
                             view_dimension: TextureViewDimension::D2,
@@ -187,112 +135,31 @@ impl OverlayRenderer {
                             min_binding_size: None,
                         }
                     },
-                    count: None,
-                },
+                ),
                 // Shared GBuffer depth is R32Float, which is not filterable.
-                BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: TextureViewDimension::D2,
-                        sample_type: TextureSampleType::Float {
-                            filterable: !shared_depth,
-                        },
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: TextureViewDimension::D2,
-                        sample_type: TextureSampleType::Float {
-                            filterable: height_filterable,
-                        },
-                    },
-                    count: None,
-                },
+                gpu_layout::float_texture_2d(6, ShaderStages::FRAGMENT, !shared_depth),
+                gpu_layout::float_texture_2d(8, ShaderStages::FRAGMENT, height_filterable),
                 // M5: Depth sampler
-                BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
+                layout::filtering_sampler(7, ShaderStages::FRAGMENT),
             ],
-        });
+        );
 
         // Create default 1x1 white overlay and height views to bind initially
-        let overlay_sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("overlay_sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-        let height_sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("overlay_height_sampler"),
-            mag_filter: if height_filterable {
-                wgpu::FilterMode::Linear
-            } else {
-                wgpu::FilterMode::Nearest
-            },
-            min_filter: if height_filterable {
-                wgpu::FilterMode::Linear
-            } else {
-                wgpu::FilterMode::Nearest
-            },
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let overlay_sampler = device.linear_sampler("overlay_sampler", wgpu::FilterMode::Nearest);
+        let height_sampler = device.create_sampler(&descriptor::height_sampler(
+            "overlay_height_sampler", height_filterable,
+        ));
 
         // M5: Depth sampler for terrain occlusion testing
-        let depth_sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("overlay_depth_sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let depth_sampler = device.linear_sampler("overlay_depth_sampler", wgpu::FilterMode::Nearest);
 
         // Dummy 1x1 RGBA texture for overlay
-        let dummy_tex = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("overlay_dummy"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-        )?;
-        let dummy_view = dummy_tex.create_view(&TextureViewDescriptor::default());
+        let dummy_tex =
+            device.tracked_sampled_upload("overlay_dummy", [1, 1], TextureFormat::Rgba8Unorm)?;
+        let dummy_view = dummy_tex.default_view();
         let shared_surface_kind = if shared_depth {
-            let texture = tracked_create_texture(
-                device,
-                &TextureDescriptor {
-                    label: Some("overlay_surface_kind_dummy"),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format: TextureFormat::R8Uint,
-                    usage: TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
+            let texture = device.tracked_sampled_texture(
+                "overlay_surface_kind_dummy", [1, 1], TextureFormat::R8Uint,
             )?;
             Some(Arc::new(texture.create_view(&Default::default())))
         } else {
@@ -300,72 +167,38 @@ impl OverlayRenderer {
         };
 
         // Dummy 1x1 storage buffer for page table when not provided
-        let pt_dummy = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("overlay_page_table_dummy"),
-                size: std::mem::size_of::<[u32; 8]>() as u64,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let pt_dummy = StorageBufferUsage::COPY_DST
+            .allocate(device, "overlay_page_table_dummy", std::mem::size_of::<[u32; 8]>() as u64)?;
 
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("overlay_bg"),
-            layout: &bind_group_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&dummy_view),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&overlay_sampler),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&dummy_view),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&height_sampler),
-                },
-                BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&dummy_view),
-                },
-                BindGroupEntry {
-                    binding: 5,
-                    resource: shared_surface_kind
+        let bind_group = device.bind_group(
+            "overlay_bg",
+            &bind_group_layout,
+            &[
+                binding::resource(0, uniform_buffer.as_entire_binding()),
+                binding::texture(1, &dummy_view),
+                binding::sampler(2, &overlay_sampler),
+                binding::texture(3, &dummy_view),
+                binding::sampler(4, &height_sampler),
+                binding::texture(8, &dummy_view),
+                binding::resource(
+                    5,
+                    shared_surface_kind
                         .as_ref()
                         .map(|view| wgpu::BindingResource::TextureView(view))
                         .unwrap_or_else(|| pt_dummy.as_entire_binding()),
-                },
+                ),
                 // M5: Depth texture is bound at render time; use a dummy view here.
-                BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&dummy_view),
-                },
-                BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::Sampler(&depth_sampler),
-                },
+                binding::texture(6, &dummy_view),
+                binding::sampler(7, &depth_sampler),
             ],
-        });
+        );
 
         let source = overlay_shader_source(shared_depth, linear_light)?;
         let module = crate::core::shader_registry::create_labeled_shader_module(
             device,
             if linear_light {
-                if shared_depth {
-                    "concordia.overlays.linear.shader"
-                } else {
-                    "overlays_linear_shader"
-                }
+                select_value!(shared_depth =>
+                    "concordia.overlays.linear.shader"; otherwise "overlays_linear_shader")
             } else if shared_depth {
                 "concordia.overlays.shader"
             } else {
@@ -374,47 +207,20 @@ impl OverlayRenderer {
             &source,
         );
 
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("overlays_pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.pipeline_layout("overlays_pl", &[&bind_group_layout]);
 
-        let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-            device,
-            &RenderPipelineDescriptor {
-                label: Some("overlays_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: VertexState {
-                    module: &module,
-                    entry_point: "vs_fullscreen",
-                    buffers: &[],
+        let pipeline = descriptor::fullscreen_pipeline(
+            device, "overlays_pipeline",
+            Some(&pipeline_layout), &module,
+            "vs_fullscreen",
+            if linear_light { "fs_overlay_linear" } else { "fs_overlay" },
+            descriptor::blended_color_target(
+                color_format,
+                select_value! {
+                    linear_light => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+                    otherwise wgpu::BlendState::ALPHA_BLENDING,
                 },
-                primitive: PrimitiveState {
-                    topology: PrimitiveTopology::TriangleList,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(FragmentState {
-                    module: &module,
-                    entry_point: if linear_light {
-                        "fs_overlay_linear"
-                    } else {
-                        "fs_overlay"
-                    },
-                    targets: &[Some(ColorTargetState {
-                        format: color_format,
-                        blend: Some(if linear_light {
-                            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
-                        } else {
-                            wgpu::BlendState::ALPHA_BLENDING
-                        }),
-                        write_mask: ColorWrites::ALL,
-                    })],
-                }),
-                multiview: None,
-            },
+            ),
         );
 
         Ok(Self {
@@ -538,24 +344,10 @@ impl OverlayRenderer {
         let use_overlay_view = overlay_view.or(self.overlay_view.as_ref());
         let (dummy_tex, dummy_view) =
             if use_overlay_view.is_none() || height_view.is_none() || depth_view.is_none() {
-                let t = tracked_create_texture(
-                    device,
-                    &TextureDescriptor {
-                        label: Some("overlay_dummy_tmp"),
-                        size: wgpu::Extent3d {
-                            width: 1,
-                            height: 1,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: TextureDimension::D2,
-                        format: TextureFormat::Rgba8Unorm,
-                        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    },
+                let t = device.tracked_sampled_upload(
+                    "overlay_dummy_tmp", [1, 1], TextureFormat::Rgba8Unorm,
                 )?;
-                let v = t.create_view(&TextureViewDescriptor::default());
+                let v = t.default_view();
                 (Some(t), Some(v))
             } else {
                 (None, None)
@@ -566,68 +358,37 @@ impl OverlayRenderer {
         let depth_view = depth_view.unwrap_or_else(|| dummy_view.as_ref().unwrap());
 
         // Fallback dummy storage buffer if page table is not provided
-        let pt_dummy = tracked_create_buffer(
+        let pt_dummy = StorageBufferUsage::COPY_DST.allocate(
             device,
-            &BufferDescriptor {
-                label: Some("overlay_page_table_dummy_recreate"),
-                size: std::mem::size_of::<[u32; 8]>() as u64,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "overlay_page_table_dummy_recreate",
+            std::mem::size_of::<[u32; 8]>() as u64,
         )?;
         let pt_binding = page_table
             .map(|b| b.as_entire_binding())
             .unwrap_or_else(|| pt_dummy.as_entire_binding());
 
-        self.bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("overlay_bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(overlay_view),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.overlay_sampler),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(height_view),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.height_sampler),
-                },
-                BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(
-                        coverage_view.unwrap_or(height_view),
-                    ),
-                },
-                BindGroupEntry {
-                    binding: 5,
-                    resource: self
-                        .shared_surface_kind
+        self.bind_group = device.bind_group(
+            "overlay_bg",
+            &self.bind_group_layout,
+            &[
+                binding::resource(0, self.uniform_buffer.as_entire_binding()),
+                binding::texture(1, overlay_view),
+                binding::sampler(2, &self.overlay_sampler),
+                binding::texture(3, height_view),
+                binding::sampler(4, &self.height_sampler),
+                binding::texture(8, coverage_view.unwrap_or(height_view)),
+                binding::resource(
+                    5,
+                    self.shared_surface_kind
                         .as_ref()
                         .map(|view| wgpu::BindingResource::TextureView(view))
                         .unwrap_or(pt_binding),
-                },
+                ),
                 // M5: Depth texture for terrain occlusion
-                BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(depth_view),
-                },
-                BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::Sampler(&self.depth_sampler),
-                },
+                binding::texture(6, depth_view),
+                binding::sampler(7, &self.depth_sampler),
             ],
-        });
+        );
 
         // Keep dummy_tex alive so dummy_view stays valid.
         drop(dummy_tex);
@@ -644,9 +405,7 @@ impl OverlayRenderer {
         let overlay_en = self.uniforms.overlay_params[0] >= 0.5;
         let altitude_en = self.uniforms.overlay_params[2] >= 0.5;
         let contours_en = self.uniforms.contour_params[0] >= 0.5;
-        if !overlay_en && !altitude_en && !contours_en {
-            return;
-        }
+        return_if!(!overlay_en && !altitude_en && !contours_en);
         crate::core::shader_registry::record_shader_use("overlays_shader");
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
@@ -687,22 +446,18 @@ pub(crate) fn shared_depth_source() -> RenderResult<String> {
             "f32(textureLoad(PageTable, vec2<i32>(0), 0).r)",
         ),
     ] {
-        if source.matches(before).count() != 1 {
-            return Err(crate::core::error::RenderError::Render(format!(
+        reject_if!(source.matches(before).count() != 1 =>
+            crate::core::error::RenderError::Render(format!(
                 "overlay surface binding contract missing: {before}"
             )));
-        }
         source = source.replacen(before, after, 1);
     }
-    let begin = source.find("fn is_occluded_by_terrain(").ok_or_else(|| {
-        crate::core::error::RenderError::Render("overlay depth contract missing".into())
-    })?;
+    let begin = source.find("fn is_occluded_by_terrain(")
+        .or_render_error("overlay depth contract missing")?;
     let end = source[begin..]
         .find("// M5: Sample overlay")
         .map(|offset| begin + offset)
-        .ok_or_else(|| {
-            crate::core::error::RenderError::Render("overlay sampling contract missing".into())
-        })?;
+        .or_render_error("overlay sampling contract missing")?;
     source.replace_range(begin..end, r#"fn is_occluded_by_terrain(uv: vec2<f32>, unused_depth: f32) -> bool {
   let dims = textureDimensions(depth_tex);
   let pixel = min(vec2<u32>(uv * vec2<f32>(dims)), dims - 1u);

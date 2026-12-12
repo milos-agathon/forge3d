@@ -6,8 +6,7 @@
 // hard-coded literal: no RNG, no time, no environment lookups.
 // RELEVANT FILES: src/shaders/pt_shade.wgsl, src/shaders/adjudication_raster.wgsl
 
-use crate::accel::cpu_bvh::MeshCPU;
-use crate::path_tracing::lighting::{GpuAreaLight, GpuDirectionalLight};
+use crate::{accel::cpu_bvh::MeshCPU, path_tracing::lighting::{GpuAreaLight, GpuDirectionalLight}};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
@@ -130,22 +129,19 @@ impl ReferenceSceneDesc {
     /// Spheres in the wavefront kernels' GPU layout. All materials are
     /// non-metallic, non-emissive dielectric-off (ior 1.0) Lambert+GGX.
     pub fn wavefront_spheres(&self) -> Vec<WavefrontGpuSphere> {
-        self.spheres
-            .iter()
-            .map(|s| WavefrontGpuSphere {
-                center: s.center,
-                radius: s.radius,
-                albedo: s.albedo,
-                metallic: 0.0,
-                roughness: s.roughness,
-                ior: 1.0,
-                _pad0: [0.0; 2],
-                emissive: [0.0; 3],
-                ax: 0.0,
-                ay: 0.0,
-                _pad1: [0.0; 3],
-            })
-            .collect()
+        crate::util::map_collect(self.spheres.iter(), |s| WavefrontGpuSphere {
+            center: s.center,
+            radius: s.radius,
+            albedo: s.albedo,
+            metallic: 0.0,
+            roughness: s.roughness,
+            ior: 1.0,
+            _pad0: [0.0; 2],
+            emissive: [0.0; 3],
+            ax: 0.0,
+            ay: 0.0,
+            _pad1: [0.0; 3],
+        })
     }
 
     pub fn directional_lights(&self) -> Vec<GpuDirectionalLight> {

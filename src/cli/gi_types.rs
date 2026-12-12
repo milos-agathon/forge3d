@@ -4,48 +4,52 @@
 
 use std::fmt;
 
-/// Toggle state used by GI-related CLI flags.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Toggle {
-    On,
-    Off,
+/// Keep the accepted spellings and the canonical output beside each GI option.
+macro_rules! gi_option {
+    ($(#[$attr:meta])* pub enum $name:ident {
+        $($variant:ident => $word:literal $(| $alias:literal)*),+ $(,)?
+    } $parse_vis:vis fn from_str) => {
+        $(#[$attr])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name {
+            $($variant,)+
+        }
+
+        impl $name {
+            $parse_vis fn from_str(value: &str) -> Option<Self> {
+                $(if value.eq_ignore_ascii_case($word) $(|| value.eq_ignore_ascii_case($alias))* {
+                    return Some(Self::$variant);
+                })+
+                None
+            }
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $word,)+
+                }
+            }
+        }
+    };
 }
 
-impl Toggle {
-    pub fn from_str(value: &str) -> Option<Self> {
-        match value.to_ascii_lowercase().as_str() {
-            "on" | "1" | "true" => Some(Toggle::On),
-            "off" | "0" | "false" => Some(Toggle::Off),
-            _ => None,
-        }
+gi_option! {
+    /// Toggle state used by GI-related CLI flags.
+    pub enum Toggle {
+        On => "on" | "1" | "true",
+        Off => "off" | "0" | "false",
     }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Toggle::On => "on",
-            Toggle::Off => "off",
-        }
-    }
+    pub fn from_str
 }
 
-/// GI effects supported by CLI flags.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GiEffect {
-    Ssao,
-    Ssgi,
-    Ssr,
-    Gtao,
-}
-
-impl GiEffect {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            GiEffect::Ssao => "ssao",
-            GiEffect::Ssgi => "ssgi",
-            GiEffect::Ssr => "ssr",
-            GiEffect::Gtao => "gtao",
-        }
+gi_option! {
+    /// GI effects supported by CLI flags.
+    pub enum GiEffect {
+        Ssao => "ssao",
+        Ssgi => "ssgi",
+        Ssr => "ssr",
+        Gtao => "gtao",
     }
+    pub(super) fn from_str
 }
 
 /// Parsed `--gi` entry.
@@ -55,37 +59,16 @@ pub enum GiEntry {
     Effect(GiEffect, Toggle),
 }
 
-/// GI visualization mode for debug output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GiVizMode {
-    None,
-    Composite,
-    Ao,
-    Ssgi,
-    Ssr,
-}
-
-impl GiVizMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            GiVizMode::None => "none",
-            GiVizMode::Composite => "composite",
-            GiVizMode::Ao => "ao",
-            GiVizMode::Ssgi => "ssgi",
-            GiVizMode::Ssr => "ssr",
-        }
+gi_option! {
+    /// GI visualization mode for debug output.
+    pub enum GiVizMode {
+        None => "none",
+        Composite => "composite",
+        Ao => "ao",
+        Ssgi => "ssgi",
+        Ssr => "ssr",
     }
-
-    pub fn from_str(value: &str) -> Option<Self> {
-        match value.to_ascii_lowercase().as_str() {
-            "none" => Some(GiVizMode::None),
-            "composite" => Some(GiVizMode::Composite),
-            "ao" => Some(GiVizMode::Ao),
-            "ssgi" => Some(GiVizMode::Ssgi),
-            "ssr" => Some(GiVizMode::Ssr),
-            _ => None,
-        }
-    }
+    pub fn from_str
 }
 
 /// Error raised when parsing GI CLI flags.

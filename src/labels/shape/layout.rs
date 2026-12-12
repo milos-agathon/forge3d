@@ -2,16 +2,13 @@ use super::ot::Reader;
 use super::TextError;
 use ttf_parser::Tag;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FeatureSetting {
-    pub tag: Tag,
-    pub enabled: bool,
-}
-
-impl FeatureSetting {
-    pub fn new(tag: Tag, enabled: bool) -> Self {
-        Self { tag, enabled }
+crate::core::record_with_constructor! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct FeatureSetting {
+        pub tag: Tag,
+        pub enabled: bool,
     }
+    pub fn new(fields);
 }
 
 pub struct LayoutTable<'a> {
@@ -76,9 +73,8 @@ impl<'a> LayoutTable<'a> {
         let reader = Reader::new(self.data);
         for index in 0..count {
             let record = list + 2 + index * 6;
-            if self.tag_at(record)? == tag {
-                return Ok(Some(list + usize::from(reader.u16(record + 4)?)));
-            }
+            return_if!(self.tag_at(record)? == tag =>
+                Ok(Some(list + usize::from(reader.u16(record + 4)?))));
         }
         Ok(None)
     }
@@ -98,47 +94,37 @@ impl<'a> LayoutTable<'a> {
         if let Some(language) = language {
             for index in 0..count {
                 let record = script + 4 + index * 6;
-                if self.tag_at(record)? == language {
-                    return Ok(script + usize::from(reader.u16(record + 4)?));
-                }
+                return_if!(self.tag_at(record)? == language =>
+                    Ok(script + usize::from(reader.u16(record + 4)?)));
             }
         }
-        if default_offset == 0 {
-            return Err(TextError::MalformedOpenType("LangSys"));
-        }
+        reject_if!(default_offset == 0 => TextError::MalformedOpenType("LangSys"));
         Ok(script + default_offset)
     }
 
     fn feature_tag(&self, index: usize) -> Result<Tag, TextError> {
-        if index >= self.feature_count {
-            return Err(TextError::MalformedOpenType("FeatureList"));
-        }
+        reject_if!(index >= self.feature_count => TextError::MalformedOpenType("FeatureList"));
         self.tag_at(self.feature_list + 2 + index * 6)
     }
 
     fn feature_index(&self, tag: Tag) -> Result<Option<usize>, TextError> {
         for index in 0..self.feature_count {
-            if self.feature_tag(index)? == tag {
-                return Ok(Some(index));
-            }
+            return_if!(self.feature_tag(index)? == tag => Ok(Some(index)));
         }
         Ok(None)
     }
 
     fn feature_lookups(&self, index: usize) -> Result<Vec<u16>, TextError> {
         let reader = Reader::new(self.data);
-        if index >= self.feature_count {
-            return Err(TextError::MalformedOpenType("FeatureList"));
-        }
+        reject_if!(index >= self.feature_count => TextError::MalformedOpenType("FeatureList"));
         let record = self.feature_list + 2 + index * 6;
         let table = self.feature_list + usize::from(reader.u16(record + 4)?);
         let count = usize::from(reader.u16(table + 2)?);
         let mut lookups = Vec::with_capacity(count);
         for position in 0..count {
             let lookup = reader.u16(table + 4 + position * 2)?;
-            if usize::from(lookup) >= self.lookup_count {
-                return Err(TextError::MalformedOpenType("LookupList"));
-            }
+            reject_if!(usize::from(lookup) >= self.lookup_count =>
+                TextError::MalformedOpenType("LookupList"));
             lookups.push(lookup);
         }
         Ok(lookups)
@@ -152,9 +138,7 @@ impl<'a> LayoutTable<'a> {
     ) -> Result<Vec<u16>, TextError> {
         let mut lookups = Vec::new();
         for (lookup, _) in self.selected_feature_lookups(script, language, settings)? {
-            if !lookups.contains(&lookup) {
-                lookups.push(lookup);
-            }
+            apply_if!(!lookups.contains(&lookup) => lookups.push(lookup))
         }
         Ok(lookups)
     }
@@ -175,20 +159,15 @@ impl<'a> LayoutTable<'a> {
 
         let disabled = |tag| settings.iter().any(|item| item.tag == tag && !item.enabled);
         let mut features = Vec::new();
-        if required != u16::MAX {
-            features.push(usize::from(required));
-        }
+        apply_if!(required != u16::MAX => features.push(usize::from(required)));
         for position in 0..count {
             let index = usize::from(reader.u16(lang_sys + 6 + position * 2)?);
-            if !disabled(self.feature_tag(index)?) && !features.contains(&index) {
-                features.push(index);
-            }
+            apply_if!(!disabled(self.feature_tag(index)?) && !features.contains(&index) =>
+                features.push(index));
         }
         for setting in settings.iter().filter(|setting| setting.enabled) {
             if let Some(index) = self.feature_index(setting.tag)? {
-                if !features.contains(&index) {
-                    features.push(index);
-                }
+                apply_if!(!features.contains(&index) => features.push(index))
             }
         }
 
@@ -200,9 +179,7 @@ impl<'a> LayoutTable<'a> {
                     .iter_mut()
                     .find(|(existing, _): &&mut (u16, Vec<Tag>)| *existing == lookup)
                 {
-                    if !tags.contains(&tag) {
-                        tags.push(tag);
-                    }
+                    apply_if!(!tags.contains(&tag) => tags.push(tag))
                 } else {
                     lookups.push((lookup, vec![tag]));
                 }
@@ -211,12 +188,10 @@ impl<'a> LayoutTable<'a> {
         Ok(lookups)
     }
 
-    pub fn lookup_count(&self) -> usize {
-        self.lookup_count
-    }
+    field_getters! {
+        pub fn lookup_count(&self) -> usize = lookup_count;
 
-    pub fn lookup_list_offset(&self) -> usize {
-        self.lookup_list
+        pub fn lookup_list_offset(&self) -> usize = lookup_list;
     }
 }
 

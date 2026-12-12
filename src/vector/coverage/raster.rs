@@ -1,12 +1,12 @@
+use crate::core::{error::{OrError as _, RenderResult, RenderError}, gpu_types::DeviceSetup as _};
+use crate::core::gpu_types::layout::compute::{storage as storage_entry, uniform as uniform_entry};
 use super::binning::CoverageBins;
 use super::math::{primitive_active, primitive_x};
 use super::types::{CoverageGeometry, FillRule};
-use crate::core::error::RenderError;
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, TrackedBuffer,
+    StorageBufferUsage, TrackedBuffer,
 };
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::BufferInitDescriptor;
 
 const COVERAGE_MEMORY_BUDGET: u64 = 512 * 1024 * 1024;
 const MAX_ACTIVE_PRIMITIVES: u32 = 96;
@@ -56,13 +56,9 @@ pub(super) struct CoverageRasterPlan {
 impl CoverageRasterPlan {
     pub(super) fn compile(geometry: &CoverageGeometry) -> Result<Self, RenderError> {
         let baselines = build_pixel_baselines(geometry);
-        let rules = geometry
-            .layers
-            .iter()
-            .map(|layer| LayerRuleRecord {
-                values: [layer.fill_rule as u32, 0, 0, 0],
-            })
-            .collect();
+        let rules = crate::util::map_collect(geometry.layers.iter(), |layer| LayerRuleRecord {
+            values: [layer.fill_rule as u32, 0, 0, 0],
+        });
         let pixel_lists = build_pixel_dispatch_lists(geometry)?;
         Ok(Self {
             baselines,
@@ -101,47 +97,31 @@ pub struct CoverageRasterizer {
 impl CoverageRasterizer {
     pub fn new(device: &wgpu::Device) -> Self {
         let source = raster_shader_source();
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "vector_coverage_raster.wgsl",
-            &source,
+        let shader = device.registered_shader("vector_coverage_raster.wgsl", &source);
+        let bind_group_layout = device.bind_group_layout("vf.Vector.Coverage.Raster.BindGroupLayout", &[
+            storage_entry(0, true),
+            storage_entry(1, true),
+            storage_entry(2, true),
+            uniform_entry(3),
+            storage_entry(4, false),
+            storage_entry(5, false),
+            storage_entry(6, true),
+            storage_entry(7, true),
+            storage_entry(8, true),
+        ]);
+        let pipeline_layout =
+            device.layout_for("vf.Vector.Coverage.Raster.PipelineLayout", &bind_group_layout);
+        let generic_pipeline = device.compute_entry(
+            "vf.Vector.Coverage.Raster.Pipeline",
+            &pipeline_layout,
+            &shader,
+            "main",
         );
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("vf.Vector.Coverage.Raster.BindGroupLayout"),
-            entries: &[
-                storage_entry(0, true),
-                storage_entry(1, true),
-                storage_entry(2, true),
-                uniform_entry(3),
-                storage_entry(4, false),
-                storage_entry(5, false),
-                storage_entry(6, true),
-                storage_entry(7, true),
-                storage_entry(8, true),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("vf.Vector.Coverage.Raster.PipelineLayout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-        let generic_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("vf.Vector.Coverage.Raster.Pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: "main",
-            },
-        );
-        let simple_pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-            device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("vf.Vector.Coverage.Raster.SimpleCapsulePipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: "main_simple_capsule",
-            },
+        let simple_pipeline = device.compute_entry(
+            "vf.Vector.Coverage.Raster.SimpleCapsulePipeline",
+            &pipeline_layout,
+            &shader,
+            "main_simple_capsule",
         );
         Self {
             generic_pipeline,
@@ -167,53 +147,33 @@ impl CoverageRasterizer {
         bins: &CoverageBins,
         plan: &CoverageRasterPlan,
     ) -> Result<CoverageRasterResources, RenderError> {
-        if bins.layout.layer_count as usize != geometry.layers.len() {
-            return Err(RenderError::Upload(
-                "vector_coverage_raster_layout: bin and geometry layer counts differ".into(),
-            ));
-        }
+        reject_if!(bins.layout.layer_count as usize != geometry.layers.len() => RenderError::upload(
+            "vector_coverage_raster_layout: bin and geometry layer counts differ",
+        ));
         let baselines = &plan.baselines;
         let pixel_lists = &plan.pixel_lists;
         let rules = &plan.rules;
         let pixel_count = u64::from(geometry.width)
             .checked_mul(u64::from(geometry.height))
             .and_then(|count| count.checked_mul(u64::from(bins.layout.layer_count)))
-            .ok_or_else(|| {
-                RenderError::Budget("vector_coverage_raster_budget: pixel-count overflow".into())
-            })?;
-        let coverage_bytes = pixel_count.checked_mul(4).ok_or_else(|| {
-            RenderError::Budget("vector_coverage_raster_budget: coverage-byte overflow".into())
-        })?;
-        let baseline_bytes = (baselines.len() as u64).checked_mul(4).ok_or_else(|| {
-            RenderError::Budget("vector_coverage_raster_budget: baseline-byte overflow".into())
-        })?;
+            .or_budget_error("vector_coverage_raster_budget: pixel-count overflow")?;
+        let coverage_bytes = pixel_count.checked_mul(4)
+            .or_budget_error("vector_coverage_raster_budget: coverage-byte overflow")?;
+        let baseline_bytes = (baselines.len() as u64).checked_mul(4)
+            .or_budget_error("vector_coverage_raster_budget: baseline-byte overflow")?;
         let rule_bytes = (rules.len() as u64)
             .checked_mul(std::mem::size_of::<LayerRuleRecord>() as u64)
-            .ok_or_else(|| {
-                RenderError::Budget("vector_coverage_raster_budget: rule-byte overflow".into())
-            })?;
+            .or_budget_error("vector_coverage_raster_budget: rule-byte overflow")?;
         let dispatch_bytes = (pixel_lists.dispatch.len() as u64)
             .checked_mul(std::mem::size_of::<PixelDispatchRecord>() as u64)
-            .ok_or_else(|| {
-                RenderError::Budget("vector_coverage_raster_budget: dispatch-byte overflow".into())
-            })?;
-        let component_index_bytes = (pixel_lists.component_indices.len() as u64)
-            .checked_mul(4)
-            .ok_or_else(|| {
-                RenderError::Budget(
-                    "vector_coverage_raster_budget: component-index overflow".into(),
-                )
-            })?;
+            .or_budget_error("vector_coverage_raster_budget: dispatch-byte overflow")?;
+        let component_index_bytes = (pixel_lists.component_indices.len() as u64).checked_mul(4)
+            .or_budget_error("vector_coverage_raster_budget: component-index overflow")?;
         let component_bytes = (pixel_lists.components.len() as u64)
             .checked_mul(std::mem::size_of::<ComponentRecord>() as u64)
-            .ok_or_else(|| {
-                RenderError::Budget("vector_coverage_raster_budget: component-byte overflow".into())
-            })?;
-        let resolve_pixel_bytes = (pixel_lists.resolve_pixels.len() as u64)
-            .checked_mul(4)
-            .ok_or_else(|| {
-                RenderError::Budget("vector_coverage_raster_budget: resolve-pixel overflow".into())
-            })?;
+            .or_budget_error("vector_coverage_raster_budget: component-byte overflow")?;
+        let resolve_pixel_bytes = (pixel_lists.resolve_pixels.len() as u64).checked_mul(4)
+            .or_budget_error("vector_coverage_raster_budget: resolve-pixel overflow")?;
         let total_bytes = bins
             .layout
             .allocation_bytes
@@ -225,9 +185,7 @@ impl CoverageRasterizer {
             .and_then(|bytes| bytes.checked_add(component_bytes.max(16)))
             .and_then(|bytes| bytes.checked_add(resolve_pixel_bytes.max(4)))
             .and_then(|bytes| bytes.checked_add(2 * std::mem::size_of::<RasterParams>() as u64))
-            .ok_or_else(|| {
-                RenderError::Budget("vector_coverage_raster_budget: total-byte overflow".into())
-            })?;
+            .or_budget_error("vector_coverage_raster_budget: total-byte overflow")?;
         if total_bytes > COVERAGE_MEMORY_BUDGET {
             return Err(RenderError::Budget(format!(
                 "vector_coverage_raster_budget: required={total_bytes} \
@@ -235,175 +193,103 @@ impl CoverageRasterizer {
             )));
         }
 
-        let baseline_buffer = tracked_create_buffer_init(
+        let baseline_buffer = StorageBufferUsage::NO_COPY.initialize(
             device,
-            &BufferInitDescriptor {
-                label: Some("vf.Vector.Coverage.TileBaselines"),
-                contents: bytemuck::cast_slice(baselines),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
+            "vf.Vector.Coverage.TileBaselines",
+            bytemuck::cast_slice(baselines),
         )?;
-        let rule_buffer = tracked_create_buffer_init(
-            device,
-            &BufferInitDescriptor {
-                label: Some("vf.Vector.Coverage.LayerRules"),
-                contents: bytemuck::cast_slice(rules),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        )?;
+        let rule_buffer = StorageBufferUsage::NO_COPY
+            .initialize(device, "vf.Vector.Coverage.LayerRules", bytemuck::cast_slice(rules))?;
         let zero_dispatch = PixelDispatchRecord::zeroed();
-        let dispatch_buffer = tracked_create_buffer_init(
+        let dispatch_buffer = StorageBufferUsage::NO_COPY.initialize(
             device,
-            &BufferInitDescriptor {
-                label: Some("vf.Vector.Coverage.PixelDispatch"),
-                contents: if pixel_lists.dispatch.is_empty() {
-                    bytemuck::bytes_of(&zero_dispatch)
-                } else {
-                    bytemuck::cast_slice(&pixel_lists.dispatch)
-                },
-                usage: wgpu::BufferUsages::STORAGE,
+            "vf.Vector.Coverage.PixelDispatch",
+            select_value! {
+                pixel_lists.dispatch.is_empty() => bytemuck::bytes_of(&zero_dispatch);
+                otherwise bytemuck::cast_slice(&pixel_lists.dispatch),
             },
         )?;
         let zero_component_index = 0_u32;
-        let component_index_buffer = tracked_create_buffer_init(
+        let component_index_buffer = StorageBufferUsage::NO_COPY.initialize(
             device,
-            &BufferInitDescriptor {
-                label: Some("vf.Vector.Coverage.PixelComponentIndices"),
-                contents: if pixel_lists.component_indices.is_empty() {
+            "vf.Vector.Coverage.PixelComponentIndices",
+            if pixel_lists.component_indices.is_empty() {
                     bytemuck::bytes_of(&zero_component_index)
                 } else {
                     bytemuck::cast_slice(&pixel_lists.component_indices)
                 },
-                usage: wgpu::BufferUsages::STORAGE,
-            },
         )?;
         let zero_component = ComponentRecord::zeroed();
-        let component_buffer = tracked_create_buffer_init(
+        let component_buffer = StorageBufferUsage::NO_COPY.initialize(
             device,
-            &BufferInitDescriptor {
-                label: Some("vf.Vector.Coverage.Components"),
-                contents: if pixel_lists.components.is_empty() {
-                    bytemuck::bytes_of(&zero_component)
-                } else {
-                    bytemuck::cast_slice(&pixel_lists.components)
-                },
-                usage: wgpu::BufferUsages::STORAGE,
+            "vf.Vector.Coverage.Components",
+            select_value! {
+                pixel_lists.components.is_empty() => bytemuck::bytes_of(&zero_component);
+                otherwise bytemuck::cast_slice(&pixel_lists.components),
             },
         )?;
         let zero_resolve_pixel = 0_u32;
-        let resolve_pixel_buffer = tracked_create_buffer_init(
+        let resolve_pixel_buffer = StorageBufferUsage::NO_COPY.initialize(
             device,
-            &BufferInitDescriptor {
-                label: Some("vf.Vector.Coverage.ResolvePixels"),
-                contents: if pixel_lists.resolve_pixels.is_empty() {
-                    bytemuck::bytes_of(&zero_resolve_pixel)
-                } else {
-                    bytemuck::cast_slice(&pixel_lists.resolve_pixels)
-                },
-                usage: wgpu::BufferUsages::STORAGE,
+            "vf.Vector.Coverage.ResolvePixels",
+            select_value! {
+                pixel_lists.resolve_pixels.is_empty() => bytemuck::bytes_of(&zero_resolve_pixel);
+                otherwise bytemuck::cast_slice(&pixel_lists.resolve_pixels),
             },
         )?;
-        let active_pixel_count = u32::try_from(pixel_lists.dispatch.len()).map_err(|_| {
-            RenderError::Budget(
-                "vector_coverage_raster_budget: active-pixel count exceeds u32".into(),
-            )
-        })?;
+        let active_pixel_count = u32::try_from(pixel_lists.dispatch.len())
+            .or_budget_error("vector_coverage_raster_budget: active-pixel count exceeds u32")?;
         let simple_pixel_count = pixel_lists.simple_dispatch_count;
-        let generic_pixel_count = active_pixel_count
-            .checked_sub(simple_pixel_count)
-            .ok_or_else(|| {
-                RenderError::Render(
-                    "vector_coverage_raster_internal: simple dispatch count exceeds total".into(),
-                )
-            })?;
+        let generic_pixel_count = active_pixel_count.checked_sub(simple_pixel_count)
+            .or_render_error("vector_coverage_raster_internal: simple dispatch count exceeds total")?;
         let resolve_pixel_count =
-            u32::try_from(pixel_lists.resolve_pixels.len()).map_err(|_| {
-                RenderError::Budget(
-                    "vector_coverage_raster_budget: resolve-pixel count exceeds u32".into(),
-                )
-            })?;
+            u32::try_from(pixel_lists.resolve_pixels.len())
+                .or_budget_error("vector_coverage_raster_budget: resolve-pixel count exceeds u32")?;
         let pixels_per_layer = u32::try_from(
-            u64::from(geometry.width)
-                .checked_mul(u64::from(geometry.height))
-                .ok_or_else(|| {
-                    RenderError::Budget(
-                        "vector_coverage_raster_budget: pixel-count overflow".into(),
-                    )
-                })?,
+            u64::from(geometry.width).checked_mul(u64::from(geometry.height))
+                .or_budget_error("vector_coverage_raster_budget: pixel-count overflow")?,
         )
-        .map_err(|_| {
-            RenderError::Budget(
-                "vector_coverage_raster_budget: pixels per layer exceeds u32".into(),
-            )
-        })?;
+            .or_budget_error("vector_coverage_raster_budget: pixels per layer exceeds u32")?;
         let common_extent = [
             geometry.width,
             geometry.height,
             bins.layout.layer_count,
             pixels_per_layer,
         ];
-        let simple_params_value = RasterParams {
-            extent_layers: common_extent,
-            limits: [6, 40, 0, 0],
-            dispatch: [simple_pixel_count, 0, 0, 0],
+        repeat_calls! { bind
+            [record RasterParams; before (extent_layers: common_extent) fields (limits, dispatch)];
+            simple_params_value => ([6, 40, 0, 0], [simple_pixel_count, 0, 0, 0]),
+            generic_params_value => (
+                [MAX_ACTIVE_PRIMITIVES, 0, 0, 0],
+                [generic_pixel_count, simple_pixel_count, 0, 0],
+            ),
         };
-        let generic_params_value = RasterParams {
-            extent_layers: common_extent,
-            limits: [MAX_ACTIVE_PRIMITIVES, 0, 0, 0],
-            dispatch: [generic_pixel_count, simple_pixel_count, 0, 0],
-        };
-        let simple_params = tracked_create_buffer_init(
-            device,
-            &BufferInitDescriptor {
-                label: Some("vf.Vector.Coverage.SimpleRasterParams"),
-                contents: bytemuck::bytes_of(&simple_params_value),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
-        let generic_params = tracked_create_buffer_init(
-            device,
-            &BufferInitDescriptor {
-                label: Some("vf.Vector.Coverage.GenericRasterParams"),
-                contents: bytemuck::bytes_of(&generic_params_value),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
-        let coverage = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("vf.Vector.Coverage.Output"),
-                size: coverage_bytes.max(4),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let simple_params = device
+            .tracked_uniform("vf.Vector.Coverage.SimpleRasterParams", &simple_params_value)?;
+        let generic_params = device
+            .tracked_uniform("vf.Vector.Coverage.GenericRasterParams", &generic_params_value)?;
+        let coverage = StorageBufferUsage::COPY_SRC_DST
+            .allocate(device, "vf.Vector.Coverage.Output", coverage_bytes.max(4))?;
         let make_bind_group = |label, params: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    entry(0, &bins.primitive_buffer),
-                    entry(1, &baseline_buffer),
-                    entry(2, &rule_buffer),
-                    entry(3, params),
-                    entry(4, &coverage),
-                    entry(5, &bins.overflow),
-                    entry(6, &dispatch_buffer),
-                    entry(7, &component_index_buffer),
-                    entry(8, &component_buffer),
-                ],
-            })
+            device.bind_group(label, &self.bind_group_layout, &[
+                entry(0, &bins.primitive_buffer),
+                entry(1, &baseline_buffer),
+                entry(2, &rule_buffer),
+                entry(3, params),
+                entry(4, &coverage),
+                entry(5, &bins.overflow),
+                entry(6, &dispatch_buffer),
+                entry(7, &component_index_buffer),
+                entry(8, &component_buffer),
+            ])
         };
-        let simple_bind_group = make_bind_group(
-            "vf.Vector.Coverage.Raster.SimpleCapsuleBindGroup",
-            &simple_params,
-        );
-        let generic_bind_group = make_bind_group(
-            "vf.Vector.Coverage.Raster.GenericBindGroup",
-            &generic_params,
-        );
+        repeat_calls! { bind [function make_bind_group];
+            simple_bind_group => (
+                "vf.Vector.Coverage.Raster.SimpleCapsuleBindGroup",
+                &simple_params,
+            ),
+            generic_bind_group => ("vf.Vector.Coverage.Raster.GenericBindGroup", &generic_params),
+        };
         Ok(CoverageRasterResources {
             coverage,
             coverage_bytes,
@@ -431,15 +317,12 @@ impl CoverageRasterizer {
         resources: &CoverageRasterResources,
         _geometry: &CoverageGeometry,
     ) {
+        use crate::core::gpu_types::descriptor;
         encoder.clear_buffer(&resources.coverage, 0, None);
-        if resources.active_pixel_count == 0 {
-            return;
-        }
+        return_if!(resources.active_pixel_count == 0);
         crate::core::shader_registry::record_shader_use("vector_coverage_raster.wgsl");
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("vf.Vector.Coverage.Raster.Pass"),
-            timestamp_writes: None,
-        });
+        let mut pass =
+            encoder.begin_compute_pass(&descriptor::compute_pass("vf.Vector.Coverage.Raster.Pass"));
         if resources.simple_pixel_count != 0 {
             pass.set_pipeline(&self.simple_pipeline);
             pass.set_bind_group(0, &resources.simple_bind_group, &[]);
@@ -462,13 +345,12 @@ fn build_pixel_baselines(geometry: &CoverageGeometry) -> Vec<i32> {
         let max_row = primitive.bounds[3].ceil().max(0.0).min(height) as u32;
         for row in min_row..max_row {
             let y = f64::from(row) + 0.5;
-            if primitive_active(primitive, y) {
+            apply_if!(primitive_active(primitive, y) =>
                 rows[primitive.layer() as usize * geometry.height as usize + row as usize].push((
                     primitive_x(primitive, y),
                     primitive.winding(),
                     primitive.stable_id(),
-                ));
-            }
+                )));
         }
     }
 
@@ -501,16 +383,12 @@ fn build_pixel_baselines(geometry: &CoverageGeometry) -> Vec<i32> {
     result
 }
 
-fn build_pixel_dispatch_lists(
-    geometry: &CoverageGeometry,
-) -> Result<PixelDispatchLists, RenderError> {
+fn build_pixel_dispatch_lists(geometry: &CoverageGeometry) -> RenderResult<PixelDispatchLists> {
     let pixels_per_layer = u64::from(geometry.width) * u64::from(geometry.height);
-    let layer_count = u64::try_from(geometry.layers.len()).map_err(|_| {
-        RenderError::Budget("vector_coverage_raster_budget: layer count exceeds u64".into())
-    })?;
-    let total_pixels = pixels_per_layer.checked_mul(layer_count).ok_or_else(|| {
-        RenderError::Budget("vector_coverage_raster_budget: active-mask overflow".into())
-    })?;
+    let layer_count = u64::try_from(geometry.layers.len())
+        .or_budget_error("vector_coverage_raster_budget: layer count exceeds u64")?;
+    let total_pixels = pixels_per_layer.checked_mul(layer_count)
+        .or_budget_error("vector_coverage_raster_budget: active-mask overflow")?;
     let mut active = vec![
         false;
         usize::try_from(total_pixels).map_err(|_| {
@@ -519,9 +397,8 @@ fn build_pixel_dispatch_lists(
     ];
     let mut component_counts = vec![0_u32; active.len()];
     let mut primitive_counts = vec![0_u32; active.len()];
-    let screen_pixel_count = usize::try_from(pixels_per_layer).map_err(|_| {
-        RenderError::Budget("vector_coverage_raster_budget: screen mask exceeds usize".into())
-    })?;
+    let screen_pixel_count = usize::try_from(pixels_per_layer)
+        .or_budget_error("vector_coverage_raster_budget: screen mask exceeds usize")?;
     let mut resolve_active = vec![false; screen_pixel_count];
     let extent =
         glam::DVec3::new(f64::from(geometry.width), f64::from(geometry.height), 0.0).as_vec3();
@@ -534,19 +411,13 @@ fn build_pixel_dispatch_lists(
         let mut end = first + 1;
         while end < geometry.primitives.len() {
             let candidate = geometry.primitives[end];
-            if (candidate.layer(), candidate.bin_bounds.map(f32::to_bits)) != key {
-                break;
-            }
+            break_if!((candidate.layer(), candidate.bin_bounds.map(f32::to_bits)) != key);
             end += 1;
         }
-        let first_primitive = u32::try_from(first).map_err(|_| {
-            RenderError::Budget(
-                "vector_coverage_raster_budget: primitive offset exceeds u32".into(),
-            )
-        })?;
-        let primitive_count = u32::try_from(end - first).map_err(|_| {
-            RenderError::Budget("vector_coverage_raster_budget: component size exceeds u32".into())
-        })?;
+        let first_primitive = u32::try_from(first)
+            .or_budget_error("vector_coverage_raster_budget: primitive offset exceeds u32")?;
+        let primitive_count = u32::try_from(end - first)
+            .or_budget_error("vector_coverage_raster_budget: component size exceeds u32")?;
         let component_primitives = &geometry.primitives[first..end];
         let line_count = component_primitives
             .iter()
@@ -580,26 +451,16 @@ fn build_pixel_dispatch_lists(
                 let offset = u64::from(primitive.layer()) * pixels_per_layer
                     + u64::from(y) * u64::from(geometry.width)
                     + u64::from(x);
-                let offset = usize::try_from(offset).map_err(|_| {
-                    RenderError::Budget(
-                        "vector_coverage_raster_budget: active offset exceeds usize".into(),
-                    )
-                })?;
+                let offset = usize::try_from(offset)
+                    .or_budget_error("vector_coverage_raster_budget: active offset exceeds usize")?;
                 active[offset] = true;
                 resolve_active[y as usize * geometry.width as usize + x as usize] = true;
                 component_counts[offset] =
-                    component_counts[offset].checked_add(1).ok_or_else(|| {
-                        RenderError::Budget(
-                            "vector_coverage_raster_budget: component-list overflow".into(),
-                        )
-                    })?;
+                    component_counts[offset].checked_add(1)
+                        .or_budget_error("vector_coverage_raster_budget: component-list overflow")?;
                 primitive_counts[offset] = primitive_counts[offset]
                     .checked_add(component.values[1])
-                    .ok_or_else(|| {
-                        RenderError::Budget(
-                            "vector_coverage_raster_budget: active-list overflow".into(),
-                        )
-                    })?;
+                    .or_budget_error("vector_coverage_raster_budget: active-list overflow")?;
                 if primitive_counts[offset] > MAX_ACTIVE_PRIMITIVES {
                     return Err(RenderError::Budget(format!(
                         "{{\"status\":\"vector_coverage_active_list_overflow\",\
@@ -615,37 +476,24 @@ fn build_pixel_dispatch_lists(
     let mut dispatch_by_pixel = vec![u32::MAX; active.len()];
     let mut component_offset = 0_u64;
     for (pixel_offset, is_active) in active.into_iter().enumerate() {
-        if !is_active {
-            continue;
-        }
+        continue_if!(!is_active);
         let component_count = component_counts[pixel_offset];
-        let dispatch_index = u32::try_from(dispatch.len()).map_err(|_| {
-            RenderError::Budget("vector_coverage_raster_budget: dispatch index exceeds u32".into())
-        })?;
+        let dispatch_index = u32::try_from(dispatch.len())
+            .or_budget_error("vector_coverage_raster_budget: dispatch index exceeds u32")?;
         dispatch_by_pixel[pixel_offset] = dispatch_index;
         dispatch.push(PixelDispatchRecord {
             values: [
-                u32::try_from(pixel_offset).map_err(|_| {
-                    RenderError::Budget(
-                        "vector_coverage_raster_budget: active-pixel index exceeds u32".into(),
-                    )
-                })?,
-                u32::try_from(component_offset).map_err(|_| {
-                    RenderError::Budget(
-                        "vector_coverage_raster_budget: component offset exceeds u32".into(),
-                    )
-                })?,
+                u32::try_from(pixel_offset).or_budget_error(
+                    "vector_coverage_raster_budget: active-pixel index exceeds u32",
+                )?,
+                u32::try_from(component_offset)
+                    .or_budget_error("vector_coverage_raster_budget: component offset exceeds u32")?,
                 component_count,
                 0,
             ],
         });
-        component_offset = component_offset
-            .checked_add(u64::from(component_count))
-            .ok_or_else(|| {
-                RenderError::Budget(
-                    "vector_coverage_raster_budget: component-list size overflow".into(),
-                )
-            })?;
+        component_offset = component_offset.checked_add(u64::from(component_count))
+            .or_budget_error("vector_coverage_raster_budget: component-list size overflow")?;
     }
     let mut component_indices = vec![
         0_u32;
@@ -655,10 +503,7 @@ fn build_pixel_dispatch_lists(
             )
         })?
     ];
-    let mut cursors = dispatch
-        .iter()
-        .map(|record| record.values[1])
-        .collect::<Vec<_>>();
+    let mut cursors = crate::util::map_vec(dispatch.iter(), |record| record.values[1]);
     for (component_index, component) in components.iter().enumerate() {
         let primitive = geometry.primitives[component.values[0] as usize];
         let [min_x, min_y, max_x, max_y] = primitive.bin_bounds;
@@ -666,35 +511,21 @@ fn build_pixel_dispatch_lists(
         let y0 = min_y.floor().max(0.0).min(extent.y) as u32;
         let x1 = max_x.ceil().max(0.0).min(extent.x) as u32;
         let y1 = max_y.ceil().max(0.0).min(extent.y) as u32;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let pixel_offset = u64::from(primitive.layer()) * pixels_per_layer
-                    + u64::from(y) * u64::from(geometry.width)
-                    + u64::from(x);
-                let pixel_offset = usize::try_from(pixel_offset).map_err(|_| {
-                    RenderError::Budget(
-                        "vector_coverage_raster_budget: active offset exceeds usize".into(),
-                    )
-                })?;
-                let dispatch_index = dispatch_by_pixel[pixel_offset];
-                if dispatch_index == u32::MAX {
-                    return Err(RenderError::Render(
-                        "vector_coverage_raster_internal: missing active dispatch".into(),
-                    ));
-                }
-                let cursor = &mut cursors[dispatch_index as usize];
-                component_indices[*cursor as usize] =
-                    u32::try_from(component_index).map_err(|_| {
-                        RenderError::Budget(
-                            "vector_coverage_raster_budget: component index exceeds u32".into(),
-                        )
-                    })?;
-                *cursor = cursor.checked_add(1).ok_or_else(|| {
-                    RenderError::Budget(
-                        "vector_coverage_raster_budget: component cursor overflow".into(),
-                    )
-                })?;
-            }
+        for (y, x) in crate::util::grid_indices(y0..y1, x0..x1) {
+            let pixel_offset = u64::from(primitive.layer()) * pixels_per_layer
+                + u64::from(y) * u64::from(geometry.width)
+                + u64::from(x);
+            let pixel_offset = usize::try_from(pixel_offset)
+                .or_budget_error("vector_coverage_raster_budget: active offset exceeds usize")?;
+            let dispatch_index = dispatch_by_pixel[pixel_offset];
+            reject_if!(dispatch_index == u32::MAX =>
+                RenderError::render("vector_coverage_raster_internal: missing active dispatch"));
+            let cursor = &mut cursors[dispatch_index as usize];
+            component_indices[*cursor as usize] =
+                u32::try_from(component_index)
+                    .or_budget_error("vector_coverage_raster_budget: component index exceeds u32")?;
+            *cursor = cursor.checked_add(1)
+                .or_budget_error("vector_coverage_raster_budget: component cursor overflow")?;
         }
     }
     let mut simple_dispatch = Vec::new();
@@ -702,17 +533,11 @@ fn build_pixel_dispatch_lists(
     for record in dispatch {
         let is_simple = record.values[2] == 1
             && components[component_indices[record.values[1] as usize] as usize].values[3] != 0;
-        if is_simple {
-            simple_dispatch.push(record);
-        } else {
-            generic_dispatch.push(record);
-        }
+        apply_if!(is_simple =>
+            simple_dispatch.push(record); otherwise generic_dispatch.push(record));
     }
-    let simple_dispatch_count = u32::try_from(simple_dispatch.len()).map_err(|_| {
-        RenderError::Budget(
-            "vector_coverage_raster_budget: simple dispatch count exceeds u32".into(),
-        )
-    })?;
+    let simple_dispatch_count = u32::try_from(simple_dispatch.len())
+        .or_budget_error("vector_coverage_raster_budget: simple dispatch count exceeds u32")?;
     simple_dispatch.extend(generic_dispatch);
     let dispatch = simple_dispatch;
     let resolve_pixels = resolve_active
@@ -720,11 +545,8 @@ fn build_pixel_dispatch_lists(
         .enumerate()
         .filter_map(|(index, is_active)| is_active.then_some(index))
         .map(|index| {
-            u32::try_from(index).map_err(|_| {
-                RenderError::Budget(
-                    "vector_coverage_raster_budget: resolve-pixel index exceeds u32".into(),
-                )
-            })
+            u32::try_from(index)
+                .or_budget_error("vector_coverage_raster_budget: resolve-pixel index exceeds u32")
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(PixelDispatchLists {
@@ -737,36 +559,7 @@ fn build_pixel_dispatch_lists(
 }
 
 fn entry<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: buffer.as_entire_binding(),
-    }
-}
-
-fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
-fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
+    crate::core::gpu_types::binding::resource(binding, buffer.as_entire_binding())
 }
 
 pub(super) fn raster_shader_source() -> String {

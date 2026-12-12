@@ -53,13 +53,8 @@ impl InverseParams {
             + self.sun_dir[1] * self.sun_dir[1]
             + self.sun_dir[2] * self.sun_dir[2])
             .sqrt();
-        if len.is_finite() && len > 1e-6 {
-            self.sun_dir = [
-                self.sun_dir[0] / len,
-                self.sun_dir[1] / len,
-                self.sun_dir[2] / len,
-            ];
-        }
+        apply_if!(len.is_finite() && len > 1e-6 =>
+            self.sun_dir = [self.sun_dir[0] / len, self.sun_dir[1] / len, self.sun_dir[2] / len,]);
         self.sun_intensity = self
             .sun_intensity
             .clamp(SUN_INTENSITY_MIN, SUN_INTENSITY_MAX);
@@ -109,14 +104,10 @@ impl InverseParamsGpu {
         score_correction: bool,
     ) -> Self {
         let mut flags = 0u32;
-        if spatial_reuse {
-            flags |= 1;
-        }
-        if edge_term {
-            flags |= 2;
-        }
-        if score_correction {
-            flags |= 4;
+        apply_if! {
+            spatial_reuse => flags |= 1,
+            edge_term => flags |= 2,
+            score_correction => flags |= 4,
         }
         Self {
             dims: [
@@ -251,111 +242,85 @@ fn finite3(v: [f32; 3]) -> bool {
 /// Trust-boundary validation; mirrors render_terrain::validate_desc.
 pub fn validate_solve_desc(desc: &InverseSolveDesc) -> Result<(), RenderError> {
     let err = |msg: String| Err(RenderError::Render(msg));
-    if desc.width == 0 || desc.height == 0 {
-        return err("inverse solve requires non-zero image dims".into());
-    }
+    return_if!(desc.width == 0 || desc.height == 0 =>
+        err("inverse solve requires non-zero image dims".into()));
     let px = (desc.width as usize) * (desc.height as usize);
-    if desc.target_rgba.len() != px * 4 {
-        return err(format!(
+    return_if!(desc.target_rgba.len() != px * 4 =>
+        err(format!(
             "target_rgba length {} != 4*{}*{}",
             desc.target_rgba.len(),
             desc.width,
             desc.height
-        ));
-    }
+        )));
     let texels = (desc.dem_width as usize) * (desc.dem_height as usize);
-    if desc.dem_width < 2 || desc.dem_height < 2 {
-        return err("terrain heightfield must be at least 2x2 texels".into());
-    }
-    if desc.heights.len() != texels || desc.heights.iter().any(|v| !v.is_finite()) {
-        return err("heightfield length/dem dims mismatch or non-finite".into());
-    }
-    if desc.init_albedo.len() != texels * 3
-        || desc.init_albedo.iter().any(|v| !v.is_finite() || *v < 0.0)
-    {
-        return err(format!(
+    return_if! {
+        desc.dem_width < 2 || desc.dem_height < 2 =>
+            err("terrain heightfield must be at least 2x2 texels".into()),
+        desc.heights.len() != texels || desc.heights.iter().any(|v| !v.is_finite()) =>
+            err("heightfield length/dem dims mismatch or non-finite".into()),
+        desc.init_albedo.len() != texels * 3
+            || desc.init_albedo.iter().any(|v| !v.is_finite() || *v < 0.0) => err(format!(
             "init_albedo must be 3*{}*{} finite non-negative values, got {}",
             desc.dem_width,
             desc.dem_height,
             desc.init_albedo.len()
-        ));
-    }
-    if !(desc.spacing.0.is_finite()
-        && desc.spacing.0 > 0.0
-        && desc.spacing.1.is_finite()
-        && desc.spacing.1 > 0.0)
-    {
-        return err(format!(
+        )),
+        !(desc.spacing.0.is_finite()
+            && desc.spacing.0 > 0.0
+            && desc.spacing.1.is_finite()
+            && desc.spacing.1 > 0.0) => err(format!(
             "spacing must be finite and > 0, got {:?}",
             desc.spacing
-        ));
-    }
-    if !(desc.exaggeration.is_finite() && desc.exaggeration > 0.0) {
-        return err("exaggeration must be finite and > 0".into());
-    }
-    if !(finite3(desc.cam_origin) && finite3(desc.cam_look_at) && finite3(desc.cam_up)) {
-        return err("camera origin/look_at/up must be finite".into());
-    }
-    if !(desc.fov_y_deg.is_finite() && desc.fov_y_deg > 0.0 && desc.fov_y_deg < 180.0) {
-        return err(format!("fov_y must be in (0, 180), got {}", desc.fov_y_deg));
-    }
-    if !(desc.exposure.is_finite() && desc.exposure > 0.0) {
-        return err("exposure must be finite and > 0".into());
-    }
-    if !(finite3(desc.init.sun_dir)
-        && desc.init.sun_dir.iter().map(|v| v * v).sum::<f32>().sqrt() > 1e-6)
-    {
-        return err("init sun_dir must be finite and non-zero".into());
-    }
-    if !(desc.init.sun_intensity.is_finite() && desc.init.sun_intensity >= 0.0) {
-        return err("init sun_intensity must be finite and >= 0".into());
-    }
-    if !(desc.init.turbidity.is_finite()
-        && (TURBIDITY_MIN..=TURBIDITY_MAX).contains(&desc.init.turbidity))
-    {
-        return err(format!(
+        )),
+        !(desc.exaggeration.is_finite() && desc.exaggeration > 0.0) =>
+            err("exaggeration must be finite and > 0".into()),
+        !(finite3(desc.cam_origin) && finite3(desc.cam_look_at) && finite3(desc.cam_up)) =>
+            err("camera origin/look_at/up must be finite".into()),
+        !(desc.fov_y_deg.is_finite() && desc.fov_y_deg > 0.0 && desc.fov_y_deg < 180.0) =>
+            err(format!("fov_y must be in (0, 180), got {}", desc.fov_y_deg)),
+        !(desc.exposure.is_finite() && desc.exposure > 0.0) =>
+            err("exposure must be finite and > 0".into()),
+        !(finite3(desc.init.sun_dir)
+            && desc.init.sun_dir.iter().map(|v| v * v).sum::<f32>().sqrt() > 1e-6) =>
+            err("init sun_dir must be finite and non-zero".into()),
+        !(desc.init.sun_intensity.is_finite() && desc.init.sun_intensity >= 0.0) =>
+            err("init sun_intensity must be finite and >= 0".into()),
+        !(desc.init.turbidity.is_finite()
+            && (TURBIDITY_MIN..=TURBIDITY_MAX).contains(&desc.init.turbidity)) => err(format!(
             "init turbidity must be in [{TURBIDITY_MIN}, {TURBIDITY_MAX}], got {}",
             desc.init.turbidity
-        ));
-    }
-    if !finite3(desc.sun_color) || desc.sun_color.iter().any(|c| *c < 0.0) {
-        return err("sun_color must be three finite non-negative values".into());
-    }
-    if !(desc.env_intensity.is_finite() && desc.env_intensity >= 0.0) {
-        return err("env_intensity must be finite and >= 0".into());
+        )),
+        !finite3(desc.sun_color) || desc.sun_color.iter().any(|c| *c < 0.0) =>
+            err("sun_color must be three finite non-negative values".into()),
+        !(desc.env_intensity.is_finite() && desc.env_intensity >= 0.0) =>
+            err("env_intensity must be finite and >= 0".into()),
     }
     if let Some((data, w, h)) = &desc.env_map {
-        if *w == 0 || *h == 0 || data.len() != (*w as usize) * (*h as usize) * 3 {
-            return err("env_map dims do not match data length".into());
-        }
-        if data.iter().any(|v| !v.is_finite()) {
-            return err("env_map contains non-finite samples".into());
+        return_if! {
+            *w == 0 || *h == 0 || data.len() != (*w as usize) * (*h as usize) * 3 =>
+                err("env_map dims do not match data length".into()),
+            data.iter().any(|v| !v.is_finite()) => err("env_map contains non-finite samples".into()),
         }
     }
-    if desc.iters == 0 || desc.spp == 0 || desc.spp > 64 {
-        return err(format!(
+    return_if! {
+        desc.iters == 0 || desc.spp == 0 || desc.spp > 64 => err(format!(
             "iters must be >= 1 and spp in 1..=64, got iters={} spp={}",
             desc.iters, desc.spp
-        ));
-    }
-    if desc.frames == 0 || desc.frames > 64 {
-        return err(format!("frames must be in 1..=64, got {}", desc.frames));
-    }
-    if desc.tile_size < 8 {
-        return err(format!("tile_size must be >= 8, got {}", desc.tile_size));
+        )),
+        desc.frames == 0 || desc.frames > 64 =>
+            err(format!("frames must be in 1..=64, got {}", desc.frames)),
+        desc.tile_size < 8 => err(format!("tile_size must be >= 8, got {}", desc.tile_size)),
     }
     for (name, lr) in [
         ("lr_albedo", desc.lr_albedo),
         ("lr_sun", desc.lr_sun),
         ("lr_turbidity", desc.lr_turbidity),
     ] {
-        if !(lr.is_finite() && lr >= 0.0) {
-            return err(format!("{name} must be finite and >= 0, got {lr}"));
-        }
+        return_if!(!(lr.is_finite() && lr >= 0.0) =>
+            err(format!("{name} must be finite and >= 0, got {lr}")));
     }
-    if !(desc.early_stop_tol.is_finite() && desc.early_stop_tol >= 0.0) {
-        return err("early_stop_tol must be finite and >= 0".into());
-    }
+    return_if!(!(desc.early_stop_tol.is_finite() && desc.early_stop_tol >= 0.0) =>
+        err("early_stop_tol must be finite and >= 0".into()));
     Ok(())
 }
 

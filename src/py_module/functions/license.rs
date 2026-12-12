@@ -1,8 +1,7 @@
 use super::*;
 
 pub(super) fn register_license_py_functions(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(verify_license_signature, m)?)?;
-    m.add_function(wrap_pyfunction!(license_public_key_hex, m)?)?;
+    add_functions!(m; verify_license_signature, license_public_key_hex);
     Ok(())
 }
 

@@ -57,9 +57,7 @@ impl LabelRTree {
         let y1 = y1.min(self.height);
 
         // Check if completely off-screen
-        if x0 >= x1 || y0 >= y1 {
-            return false;
-        }
+        return_if!(x0 >= x1 || y0 >= y1 => false);
 
         let clamped_bounds = [x0, y0, x1, y1];
         let envelope = AABB::from_corners([x0, y0], [x1, y1]);
@@ -70,9 +68,7 @@ impl LabelRTree {
             .locate_in_envelope_intersecting(&envelope)
             .any(|existing| rects_overlap(clamped_bounds, existing.bounds));
 
-        if has_collision {
-            return false;
-        }
+        return_if!(has_collision => false);
 
         // No collision, insert
         self.tree.insert(LabelBounds {

@@ -1,6 +1,10 @@
 use super::*;
 
-#[cfg(feature = "extension-module")]
+impl OptionalSceneRenderer for crate::core::dual_source_oit::DualSourceOITRenderer {
+    const DISABLED_MESSAGE: &'static str =
+        "Dual-source OIT not enabled. Call enable_dual_source_oit() first.";
+}
+
 #[pymethods]
 impl Scene {
     // B16: Dual-source blending OIT Methods
@@ -48,12 +52,10 @@ impl Scene {
             self.height,
             wgpu::TextureFormat::Rgba8UnormSrgb,
         )
-        .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to create dual-source OIT renderer: {}",
-                e
-            ))
-        })?;
+        .map_err(format_error!(block py e => pyo3::exceptions::PyRuntimeError;
+            "Failed to create dual-source OIT renderer: {}",
+            e
+        ))?;
 
         renderer.set_mode(oit_mode);
         renderer.set_quality(oit_quality);
@@ -79,82 +81,62 @@ impl Scene {
 
     #[pyo3(text_signature = "($self, mode)")]
     pub fn set_dual_source_oit_mode(&mut self, mode: &str) -> PyResult<()> {
-        if let Some(ref mut renderer) = self.dual_source_oit_renderer {
-            let oit_mode = match mode {
-                "dual_source" => crate::core::dual_source_oit::DualSourceOITMode::DualSource,
-                "wboit_fallback" => crate::core::dual_source_oit::DualSourceOITMode::WBOITFallback,
-                "automatic" => crate::core::dual_source_oit::DualSourceOITMode::Automatic,
-                "disabled" => crate::core::dual_source_oit::DualSourceOITMode::Disabled,
-                _ => return Err(pyo3::exceptions::PyValueError::new_err(
-                    "Invalid mode. Use 'dual_source', 'wboit_fallback', 'automatic', or 'disabled'.",
-                )),
-            };
+        let renderer = require_renderer(self.dual_source_oit_renderer.as_mut())?;
+        let oit_mode = match mode {
+            "dual_source" => crate::core::dual_source_oit::DualSourceOITMode::DualSource,
+            "wboit_fallback" => crate::core::dual_source_oit::DualSourceOITMode::WBOITFallback,
+            "automatic" => crate::core::dual_source_oit::DualSourceOITMode::Automatic,
+            "disabled" => crate::core::dual_source_oit::DualSourceOITMode::Disabled,
+            _ => return Err(pyo3::exceptions::PyValueError::new_err(
+                "Invalid mode. Use 'dual_source', 'wboit_fallback', 'automatic', or 'disabled'.",
+            )),
+        };
 
-            renderer.set_mode(oit_mode);
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Dual-source OIT not enabled. Call enable_dual_source_oit() first.",
-            ))
-        }
+        renderer.set_mode(oit_mode);
+        Ok(())
     }
 
     #[pyo3(text_signature = "($self)")]
     pub fn get_dual_source_oit_mode(&self) -> PyResult<String> {
-        if let Some(ref renderer) = self.dual_source_oit_renderer {
-            let mode = match renderer.get_operating_mode() {
-                crate::core::dual_source_oit::DualSourceOITMode::DualSource => "dual_source",
-                crate::core::dual_source_oit::DualSourceOITMode::WBOITFallback => "wboit_fallback",
-                crate::core::dual_source_oit::DualSourceOITMode::Automatic => "automatic",
-                crate::core::dual_source_oit::DualSourceOITMode::Disabled => "disabled",
-            };
-            Ok(mode.to_string())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Dual-source OIT not enabled. Call enable_dual_source_oit() first.",
-            ))
-        }
+        let renderer = require_renderer(self.dual_source_oit_renderer.as_ref())?;
+        let mode = match renderer.get_operating_mode() {
+            crate::core::dual_source_oit::DualSourceOITMode::DualSource => "dual_source",
+            crate::core::dual_source_oit::DualSourceOITMode::WBOITFallback => "wboit_fallback",
+            crate::core::dual_source_oit::DualSourceOITMode::Automatic => "automatic",
+            crate::core::dual_source_oit::DualSourceOITMode::Disabled => "disabled",
+        };
+        Ok(mode.to_string())
     }
 
     #[pyo3(text_signature = "($self, quality)")]
     pub fn set_dual_source_oit_quality(&mut self, quality: &str) -> PyResult<()> {
-        if let Some(ref mut renderer) = self.dual_source_oit_renderer {
-            let oit_quality = match quality {
-                "low" => crate::core::dual_source_oit::DualSourceOITQuality::Low,
-                "medium" => crate::core::dual_source_oit::DualSourceOITQuality::Medium,
-                "high" => crate::core::dual_source_oit::DualSourceOITQuality::High,
-                "ultra" => crate::core::dual_source_oit::DualSourceOITQuality::Ultra,
-                _ => {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
-                        "Invalid quality. Use 'low', 'medium', 'high', or 'ultra'.",
-                    ))
-                }
-            };
+        let renderer = require_renderer(self.dual_source_oit_renderer.as_mut())?;
+        let oit_quality = match quality {
+            "low" => crate::core::dual_source_oit::DualSourceOITQuality::Low,
+            "medium" => crate::core::dual_source_oit::DualSourceOITQuality::Medium,
+            "high" => crate::core::dual_source_oit::DualSourceOITQuality::High,
+            "ultra" => crate::core::dual_source_oit::DualSourceOITQuality::Ultra,
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Invalid quality. Use 'low', 'medium', 'high', or 'ultra'.",
+                ))
+            }
+        };
 
-            renderer.set_quality(oit_quality);
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Dual-source OIT not enabled. Call enable_dual_source_oit() first.",
-            ))
-        }
+        renderer.set_quality(oit_quality);
+        Ok(())
     }
 
     #[pyo3(text_signature = "($self)")]
     pub fn get_dual_source_oit_quality(&self) -> PyResult<String> {
-        if let Some(ref renderer) = self.dual_source_oit_renderer {
-            let quality = match renderer.quality() {
-                crate::core::dual_source_oit::DualSourceOITQuality::Low => "low",
-                crate::core::dual_source_oit::DualSourceOITQuality::Medium => "medium",
-                crate::core::dual_source_oit::DualSourceOITQuality::High => "high",
-                crate::core::dual_source_oit::DualSourceOITQuality::Ultra => "ultra",
-            };
-            Ok(quality.to_string())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Dual-source OIT not enabled. Call enable_dual_source_oit() first.",
-            ))
-        }
+        let renderer = require_renderer(self.dual_source_oit_renderer.as_ref())?;
+        let quality = match renderer.quality() {
+            crate::core::dual_source_oit::DualSourceOITQuality::Low => "low",
+            crate::core::dual_source_oit::DualSourceOITQuality::Medium => "medium",
+            crate::core::dual_source_oit::DualSourceOITQuality::High => "high",
+            crate::core::dual_source_oit::DualSourceOITQuality::Ultra => "ultra",
+        };
+        Ok(quality.to_string())
     }
 
     #[pyo3(text_signature = "($self)")]
@@ -179,21 +161,12 @@ impl Scene {
 
     #[pyo3(text_signature = "($self)")]
     pub fn get_dual_source_oit_stats(&self) -> PyResult<(u64, u64, u64, f32, f32, f32)> {
-        if let Some(ref renderer) = self.dual_source_oit_renderer {
-            let stats = renderer.get_stats();
-            Ok((
-                stats.frames_rendered,
-                stats.dual_source_frames,
-                stats.wboit_fallback_frames,
-                stats.average_fragment_count,
-                stats.peak_fragment_count,
-                stats.quality_score,
-            ))
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Dual-source OIT not enabled. Call enable_dual_source_oit() first.",
-            ))
-        }
+        let renderer = require_renderer(self.dual_source_oit_renderer.as_ref())?;
+        let stats = renderer.get_stats();
+        Ok(field_values!(tuple stats;
+            frames_rendered, dual_source_frames, wboit_fallback_frames, average_fragment_count,
+            peak_fragment_count, quality_score,
+        ))
     }
 
     // P0.1/M1: Simple OIT API (alias for enable_dual_source_oit with sensible defaults)
@@ -223,8 +196,7 @@ impl Scene {
             Some("auto") | None => Some("automatic"),
             Some(other) => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "Invalid OIT mode '{}'. Use 'standard', 'wboit', 'dual_source', or 'auto'.",
-                    other
+                    "Invalid OIT mode '{other}'. Use 'standard', 'wboit', 'dual_source', or 'auto'."
                 )))
             }
         };
@@ -248,9 +220,7 @@ impl Scene {
     /// Get current OIT mode as a string ('auto', 'wboit', 'dual_source', or 'disabled').
     #[pyo3(text_signature = "($self)")]
     pub fn get_oit_mode(&self) -> String {
-        if !self.dual_source_oit_enabled {
-            return "disabled".to_string();
-        }
+        return_if!(!self.dual_source_oit_enabled => "disabled".to_string());
         if let Some(ref renderer) = self.dual_source_oit_renderer {
             match renderer.get_operating_mode() {
                 crate::core::dual_source_oit::DualSourceOITMode::DualSource => "dual_source",
@@ -274,13 +244,8 @@ impl Scene {
         _max_fragments: f32,
         _premultiply_factor: f32,
     ) -> PyResult<()> {
-        if let Some(ref mut _renderer) = self.dual_source_oit_renderer {
-            // Renderer uniforms are not exposed yet; keep this API as a no-op.
-            Ok(())
-        } else {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Dual-source OIT not enabled. Call enable_dual_source_oit() first.",
-            ))
-        }
+        let _renderer = require_renderer(self.dual_source_oit_renderer.as_mut())?;
+        // Renderer uniforms are not exposed yet; keep this API as a no-op.
+        Ok(())
     }
 }

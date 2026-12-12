@@ -2,7 +2,7 @@
 
 use super::faces::{locate_in_ring, Location};
 use super::sweep::segment_intersections;
-use super::{MultiPolygon, Point, Ring, Segment};
+use super::{ring_segments, MultiPolygon, Point, Ring, Segment};
 use crate::geometry::exact::predicates::signed_area2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,41 +11,24 @@ pub struct ValidityReport {
     pub reasons: Vec<String>,
 }
 
-fn ring_segments(ring: &Ring) -> Vec<Segment> {
-    ring.windows(2)
-        .map(|pair| Segment {
-            start: pair[0],
-            end: pair[1],
-        })
-        .collect()
-}
-
 fn check_ring(ring: &Ring, label: &str, reasons: &mut Vec<String>) {
-    if ring.len() < 4 {
-        reasons.push(format!("{label} has fewer than four coordinates"));
-        return;
+    exit_if!(ring.len() < 4 =>
+        reasons.push(format!("{label} has fewer than four coordinates")); return);
+    apply_if!(ring.first() != ring.last() => reasons.push(format!("{label} is not closed")));
+    exit_if!(ring.iter().any(|point| !point.is_finite()) =>
+        reasons.push(format!("{label} contains NaN or infinity")); return);
+    apply_if! {
+        ring.windows(2).any(|pair| pair[0] == pair[1]) =>
+            reasons.push(format!("{label} has a zero-length edge")),
+        signed_area2(
+            &ring
+                .iter()
+                .copied()
+                .map(Point::as_array)
+                .collect::<Vec<_>>(),
+        ) == 0.0 => reasons.push(format!("{label} has zero signed area")),
     }
-    if ring.first() != ring.last() {
-        reasons.push(format!("{label} is not closed"));
-    }
-    if ring.iter().any(|point| !point.is_finite()) {
-        reasons.push(format!("{label} contains NaN or infinity"));
-        return;
-    }
-    if ring.windows(2).any(|pair| pair[0] == pair[1]) {
-        reasons.push(format!("{label} has a zero-length edge"));
-    }
-    if signed_area2(
-        &ring
-            .iter()
-            .copied()
-            .map(Point::as_array)
-            .collect::<Vec<_>>(),
-    ) == 0.0
-    {
-        reasons.push(format!("{label} has zero signed area"));
-    }
-    let segments = ring_segments(ring);
+    let segments: Vec<_> = ring_segments(ring).collect();
     for left in 0..segments.len() {
         for right in (left + 1)..segments.len() {
             let adjacent = right == left + 1 || (left == 0 && right + 1 == segments.len());
@@ -57,29 +40,33 @@ fn check_ring(ring: &Ring, label: &str, reasons: &mut Vec<String>) {
     }
 }
 
-fn rings_intersect(left: &Ring, right: &Ring) -> bool {
-    ring_segments(left).into_iter().any(|left_segment| {
-        ring_segments(right)
-            .into_iter()
-            .any(|right_segment| !segment_intersections(left_segment, right_segment).is_empty())
+fn rings_have_intersection(
+    left: &Ring,
+    right: &Ring,
+    accepts: impl Fn(Segment, Segment, &[Point]) -> bool,
+) -> bool {
+    ring_segments(left).any(|left_segment| {
+        ring_segments(right).any(|right_segment| {
+            let intersections = segment_intersections(left_segment, right_segment);
+            accepts(left_segment, right_segment, &intersections)
+        })
     })
 }
 
+fn rings_intersect(left: &Ring, right: &Ring) -> bool {
+    rings_have_intersection(left, right, |_, _, points| !points.is_empty())
+}
+
 fn rings_cross_or_overlap(left: &Ring, right: &Ring) -> bool {
-    ring_segments(left).into_iter().any(|left_segment| {
-        ring_segments(right).into_iter().any(|right_segment| {
-            let intersections = segment_intersections(left_segment, right_segment);
-            // Collinear boundary sharing is not an interior overlap.  It is
-            // required for canonical antimeridian pieces, whose +/-180 seam
-            // becomes one shared segment when aligned onto a common sheet.
-            if intersections.len() > 1 {
-                return false;
-            }
-            intersections.first().is_some_and(|point| {
-                let left_endpoint = *point == left_segment.start || *point == left_segment.end;
-                let right_endpoint = *point == right_segment.start || *point == right_segment.end;
-                !(left_endpoint && right_endpoint)
-            })
+    rings_have_intersection(left, right, |left, right, intersections| {
+        // Collinear boundary sharing is not an interior overlap.  It is
+        // required for canonical antimeridian pieces, whose +/-180 seam
+        // becomes one shared segment when aligned onto a common sheet.
+        return_if!(intersections.len() > 1 => false);
+        intersections.first().is_some_and(|point| {
+            let left_endpoint = *point == left.start || *point == left.end;
+            let right_endpoint = *point == right.start || *point == right.end;
+            !(left_endpoint && right_endpoint)
         })
     })
 }
@@ -104,33 +91,31 @@ pub fn is_valid_polygonal(value: &MultiPolygon) -> ValidityReport {
                 &format!("polygon {polygon_index} hole {hole_index}"),
                 &mut reasons,
             );
-            if rings_intersect(&polygon.exterior, hole)
-                || sample(hole)
-                    .map(|point| locate_in_ring(point, &polygon.exterior) != Location::Inside)
-                    .unwrap_or(true)
-            {
-                reasons.push(format!(
+            apply_if! {
+                rings_intersect(&polygon.exterior, hole)
+                    || sample(hole)
+                        .map(|point| locate_in_ring(point, &polygon.exterior) != Location::Inside)
+                        .unwrap_or(true) => reasons.push(format!(
                     "polygon {polygon_index} hole {hole_index} is not strictly inside its shell"
-                ));
+                )),
             }
         }
         for left in 0..polygon.holes.len() {
             for right in (left + 1)..polygon.holes.len() {
-                if rings_intersect(&polygon.holes[left], &polygon.holes[right])
-                    || sample(&polygon.holes[left])
-                        .map(|point| {
-                            locate_in_ring(point, &polygon.holes[right]) != Location::Outside
-                        })
-                        .unwrap_or(false)
-                    || sample(&polygon.holes[right])
-                        .map(|point| {
-                            locate_in_ring(point, &polygon.holes[left]) != Location::Outside
-                        })
-                        .unwrap_or(false)
-                {
-                    reasons.push(format!(
+                apply_if! {
+                    rings_intersect(&polygon.holes[left], &polygon.holes[right])
+                        || sample(&polygon.holes[left])
+                            .map(|point| {
+                                locate_in_ring(point, &polygon.holes[right]) != Location::Outside
+                            })
+                            .unwrap_or(false)
+                        || sample(&polygon.holes[right])
+                            .map(|point| {
+                                locate_in_ring(point, &polygon.holes[left]) != Location::Outside
+                            })
+                            .unwrap_or(false) => reasons.push(format!(
                         "polygon {polygon_index} holes {left} and {right} overlap"
-                    ));
+                    )),
                 }
             }
         }
@@ -139,14 +124,12 @@ pub fn is_valid_polygonal(value: &MultiPolygon) -> ValidityReport {
         for right in (left + 1)..value.0.len() {
             let a = &value.0[left].exterior;
             let b = &value.0[right].exterior;
-            if rings_cross_or_overlap(a, b)
+            apply_if!(rings_cross_or_overlap(a, b)
                 || a.iter()
                     .any(|point| locate_in_ring(*point, b) == Location::Inside)
                 || b.iter()
-                    .any(|point| locate_in_ring(*point, a) == Location::Inside)
-            {
-                reasons.push(format!("polygon components {left} and {right} overlap"));
-            }
+                    .any(|point| locate_in_ring(*point, a) == Location::Inside) =>
+                reasons.push(format!("polygon components {left} and {right} overlap")));
         }
     }
     ValidityReport {

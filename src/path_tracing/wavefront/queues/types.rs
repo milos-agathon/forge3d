@@ -1,6 +1,8 @@
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
-use wgpu::{BufferUsages, CommandEncoder, Device, Queue};
+use crate::core::{gpu::read_mapped, gpu_types::labeled_encoder, error::RenderResult};
+use crate::core::resource_tracker::{
+    tracked_readback_buffer, StorageBufferUsage, TrackedBuffer,
+};
+use wgpu::{CommandEncoder, Device, Queue};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -172,38 +174,23 @@ impl QueueBuffers {
         let header_size = std::mem::size_of::<QueueHeader>() as u64;
         // `tracked_create_buffer` records this host-visible readback allocation
         // in the global ledger and releases it when `staging` drops below.
-        let staging = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("ray-queue-header-readback"),
-                size: header_size,
-                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
-        )?;
+        let staging = tracked_readback_buffer(device, "ray-queue-header-readback", header_size)?;
 
         encoder.copy_buffer_to_buffer(&self.ray_queue_header, 0, &staging, 0, header_size);
-        let next_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("wavefront-after-active-ray-count"),
-        });
+        let next_encoder = labeled_encoder(device, "wavefront-after-active-ray-count");
         let pending = std::mem::replace(encoder, next_encoder);
         queue.submit(Some(pending.finish()));
 
         let read_result = (|| -> Result<QueueHeader, Box<dyn std::error::Error>> {
             let slice = staging.slice(..);
-            let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
-            slice.map_async(wgpu::MapMode::Read, move |result| {
-                sender.send(result).ok();
-            });
+            let receiver = crate::core::gpu::map_read_oneshot(&slice);
             crate::core::gpu::wait_for_device_idle(&device);
             let map_result = pollster::block_on(receiver.receive())
                 .ok_or("ray queue header readback callback dropped")?;
             map_result.map_err(|e| format!("ray queue header readback failed: {e:?}"))?;
-            let data = slice.get_mapped_range();
-            let header = *bytemuck::from_bytes::<QueueHeader>(&data[..header_size as usize]);
-            drop(data);
-            staging.unmap();
-            Ok(header)
+            Ok(read_mapped(&staging, &slice, |data| {
+                *bytemuck::from_bytes::<QueueHeader>(&data[..header_size as usize])
+            }))
         })();
 
         read_result
@@ -245,36 +232,12 @@ impl QueueBuffers {
     }
 }
 
-fn create_header_buffer(
-    device: &Device,
-    label: &str,
-    size: u64,
-) -> Result<TrackedBuffer, RenderError> {
-    tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        },
-    )
+fn create_header_buffer(device: &Device, label: &str, size: u64) -> RenderResult<TrackedBuffer> {
+    StorageBufferUsage::COPY_SRC_DST.allocate(device, label, size)
 }
 
-fn create_data_buffer(
-    device: &Device,
-    label: &str,
-    size: u64,
-) -> Result<TrackedBuffer, RenderError> {
-    tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )
+fn create_data_buffer(device: &Device, label: &str, size: u64) -> RenderResult<TrackedBuffer> {
+    StorageBufferUsage::COPY_DST.allocate(device, label, size)
 }
 
 #[cfg(test)]
@@ -301,9 +264,7 @@ mod tests {
             _pad: 0,
         };
         queue.write_buffer(&queues.ray_queue_header, 0, bytemuck::bytes_of(&header));
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("active-ray-count-test"),
-        });
+        let mut encoder = crate::core::gpu_types::labeled_encoder(&device, "active-ray-count-test");
 
         let got = queues
             .get_active_ray_count(&device, &queue, &mut encoder)

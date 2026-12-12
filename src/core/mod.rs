@@ -2,6 +2,51 @@
 //!
 //! Contains foundational types and systems for the renderer.
 
+/// Declare a record and its constructor together.
+macro_rules! record_with_constructor {
+    (
+        $(#[$record_attr:meta])* $record_vis:vis struct $record:ident {
+            $($(#[$field_attr:meta])* $field_vis:vis $field:ident: $ty:ty = $value:expr),+ $(,)?
+        }
+        $(#[$method_attr:meta])* $method_vis:vis fn $method:ident();
+    ) => {
+        $(#[$record_attr])*
+        $record_vis struct $record {
+            $($(#[$field_attr])* $field_vis $field: $ty,)+
+        }
+
+        impl $record {
+            $(#[$method_attr])*
+            $method_vis fn $method() -> Self {
+                Self { $($field: $value,)+ }
+            }
+        }
+    };
+    (
+        $(#[$record_attr:meta])* $record_vis:vis struct $record:ident {
+            $($(#[$field_attr:meta])* $field_vis:vis $field:ident: $ty:ty),+ $(,)?
+        }
+        $(=> defaults {
+            $($(#[$default_attr:meta])* $default_vis:vis $default_field:ident: $default_ty:ty = $value:expr),+ $(,)?
+        })?
+        $(#[$method_attr:meta])* $method_vis:vis fn $method:ident(fields);
+    ) => {
+        $(#[$record_attr])*
+        $record_vis struct $record {
+            $($(#[$field_attr])* $field_vis $field: $ty,)+
+            $($($(#[$default_attr])* $default_vis $default_field: $default_ty,)+)?
+        }
+
+        impl $record {
+            $(#[$method_attr])*
+            $method_vis fn $method($($field: $ty),+) -> Self {
+                Self { $($field,)+ $($($default_field: $value,)+)? }
+            }
+        }
+    };
+}
+pub(crate) use record_with_constructor;
+
 // Foundational modules
 pub mod context;
 pub(crate) mod color_composite;

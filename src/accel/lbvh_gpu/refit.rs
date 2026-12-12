@@ -1,3 +1,5 @@
+use crate::core::gpu_types::{DeviceSetup as _, labeled_encoder};
+use crate::core::resource_tracker::StorageBufferUsage;
 use super::*;
 
 impl GpuBvhBuilder {
@@ -20,14 +22,8 @@ impl GpuBvhBuilder {
         let aabb_data = cast_slice(&triangle_aabbs);
 
         // Create temporary buffer for updated AABBs
-        let aabb_buffer = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("Updated Primitive AABBs"),
-                contents: aabb_data,
-                usage: BufferUsages::STORAGE,
-            },
-        )?;
+        let aabb_buffer = StorageBufferUsage::NO_COPY
+            .initialize(&self.device, "Updated Primitive AABBs", aabb_data)?;
 
         // Execute refit passes; GPU kernels are pending.
         self.execute_refit(
@@ -51,9 +47,8 @@ impl GpuBvhBuilder {
         indices_buffer: &Buffer,
         prim_count: u32,
     ) -> Result<()> {
-        if prim_count == 0 {
-            return Ok(());
-        }
+        use crate::core::gpu_types::descriptor;
+        return_if!(prim_count == 0 => Ok(()));
         let node_count = 2 * prim_count - 1;
         let uniforms = LinkUniforms {
             prim_count,
@@ -61,81 +56,32 @@ impl GpuBvhBuilder {
             _pad0: 0,
             _pad1: 0,
         };
-        let ubuf = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("bvh-refit-uniforms"),
-                contents: cast_slice(&[uniforms]),
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            },
-        )?;
+        let ubuf = self.device.tracked_updatable_uniform("bvh-refit-uniforms", &[uniforms])?;
 
         let bgl0 = self.refit_iterative_pipeline.get_bind_group_layout(0);
         let bgl1 = self.refit_iterative_pipeline.get_bind_group_layout(1);
         let bgl2 = self.refit_iterative_pipeline.get_bind_group_layout(2);
 
-        let node_flags = tracked_create_buffer(
-            &self.device,
-            &wgpu::BufferDescriptor {
-                label: Some("bvh-refit-node-flags"),
-                size: (node_count * 4) as u64,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )?;
+        let node_flags = StorageBufferUsage::COPY_SRC_DST
+            .allocate(&self.device, "bvh-refit-node-flags", (node_count * 4) as u64)?;
 
-        let bg0 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bvh-refit-bg0"),
-            layout: &bgl0,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ubuf.as_entire_binding(),
-            }],
-        });
+        let bg0 = self.bind_buffers("bvh-refit-bg0", &bgl0, [(0, &ubuf)]);
         // refit_iterative ignores sorted_indices; bind a small buffer to satisfy the layout.
-        let bg1 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bvh-refit-bg1"),
-            layout: &bgl1,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: aabb_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: indices_buffer.as_entire_binding(),
-                },
+        let bg1 = self.bind_buffers(
+            "bvh-refit-bg1",
+            &bgl1,
+            [
+                (0, aabb_buffer),
+                (1, indices_buffer),
             ],
-        });
-        let bg2 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bvh-refit-bg2"),
-            layout: &bgl2,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: nodes_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: node_flags.as_entire_binding(),
-                },
-            ],
-        });
+        );
+        let bg2 = self.bind_buffers("bvh-refit-bg2", &bgl2, [(0, nodes_buffer), (1, &node_flags)]);
 
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("bvh-refit-enc"),
-            });
+        let mut enc = labeled_encoder(&self.device, "bvh-refit-enc");
         {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("bvh-refit-iterative"),
-                timestamp_writes: None,
-            });
+            let mut pass = enc.begin_compute_pass(&descriptor::compute_pass("bvh-refit-iterative"));
             pass.set_pipeline(&self.refit_iterative_pipeline);
-            pass.set_bind_group(0, &bg0, &[]);
-            pass.set_bind_group(1, &bg1, &[]);
-            pass.set_bind_group(2, &bg2, &[]);
+            bind_groups!(pass; 0 => &bg0, 1 => &bg1, 2 => &bg2);
             pass.dispatch_workgroups(1, 1, 1);
         }
         self.queue.submit(Some(enc.finish()));

@@ -62,28 +62,19 @@ impl PointRenderer {
         device: &wgpu::Device,
         shared: &wgpu::BindGroupLayout,
     ) -> Result<wgpu::RenderPipeline, RenderError> {
+        use crate::core::gpu_types::{descriptor, DeviceSetup as _};
         let source = Self::shared_depth_source()?;
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "concordia.points.shader",
-            &source,
+        let shader = device.registered_shader("concordia.points.shader", &source);
+        let layout = device.pipeline_layout(
+            "concordia.points.layout", &[&self.bind_group_layout, shared],
         );
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("concordia.points.layout"),
-            bind_group_layouts: &[&self.bind_group_layout, shared],
-            push_constant_ranges: &[],
-        });
         let mut attributes = super::pipelines::INSTANCE_ATTRIBUTES.to_vec();
         attributes.push(wgpu::VertexAttribute {
             offset: 40,
             shader_location: 5,
             format: wgpu::VertexFormat::Float32,
         });
-        let vertex = [wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<PointInstance>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &attributes,
-        }];
+        let vertex = [descriptor::instance_layout::<PointInstance>(&attributes)];
         let pipeline =
             |entry: &str, targets: &[Option<wgpu::ColorTargetState>], write_depth: bool| {
                 crate::core::shader_registry::create_render_pipeline_scoped(
@@ -91,24 +82,15 @@ impl PointRenderer {
                     &wgpu::RenderPipelineDescriptor {
                         label: Some(entry),
                         layout: Some(&layout),
-                        vertex: wgpu::VertexState {
-                            module: &shader,
-                            entry_point: "vs_main",
-                            buffers: &vertex,
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &shader,
-                            entry_point: entry,
-                            targets,
-                        }),
-                        primitive: super::pipelines::point_primitive_state(),
+                        vertex: descriptor::vertex_stage(&shader, "vs_main", &vertex),
+                        fragment: Some(descriptor::fragment_stage(&shader, entry, targets)),
+                        primitive: crate::vector::line_pipeline::strip_primitive_state(),
                         depth_stencil: Some(wgpu::DepthStencilState {
                             format: wgpu::TextureFormat::Depth32Float,
                             depth_write_enabled: write_depth,
-                            depth_compare: if write_depth {
-                                wgpu::CompareFunction::LessEqual
-                            } else {
-                                wgpu::CompareFunction::Always
+                            depth_compare: select_value! {
+                                write_depth => wgpu::CompareFunction::LessEqual;
+                                otherwise wgpu::CompareFunction::Always,
                             },
                             stencil: Default::default(),
                             bias: Default::default(),

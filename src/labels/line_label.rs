@@ -30,22 +30,17 @@ pub fn compute_line_label_placement(
     placement: LineLabelPlacement,
     font_size: f32,
 ) -> Vec<GlyphPlacement> {
-    if polyline.len() < 2 || text.is_empty() {
-        return Vec::new();
-    }
+    return_if!(polyline.len() < 2 || text.is_empty() => Vec::new());
 
     // Project polyline to screen space
-    let screen_points: Vec<Option<[f32; 2]>> = polyline
-        .iter()
-        .map(|p| project_to_screen(*p, view_proj, screen_width, screen_height))
-        .collect();
+    let screen_points: Vec<Option<[f32; 2]>> = crate::util::map_collect(polyline.iter(), |p| {
+        project_to_screen(*p, view_proj, screen_width, screen_height)
+    });
 
     // Filter to visible segments
     let visible_points: Vec<[f32; 2]> = screen_points.iter().filter_map(|p| *p).collect();
 
-    if visible_points.len() < 2 {
-        return Vec::new();
-    }
+    return_if!(visible_points.len() < 2 => Vec::new());
 
     // Compute total screen-space path length
     let path_length = compute_path_length(&visible_points);
@@ -117,12 +112,10 @@ pub(crate) fn place_glyphs_along_path(
             let rotation = tangent;
 
             // Flip text if it would be upside down, keeping the angle normalized.
-            let rotation = if rotation > std::f32::consts::FRAC_PI_2 {
-                rotation - std::f32::consts::PI
-            } else if rotation < -std::f32::consts::FRAC_PI_2 {
-                rotation + std::f32::consts::PI
-            } else {
-                rotation
+            let rotation = select_value! {
+                rotation > std::f32::consts::FRAC_PI_2 => rotation - std::f32::consts::PI,
+                rotation < -std::f32::consts::FRAC_PI_2 => rotation + std::f32::consts::PI;
+                otherwise rotation,
             };
 
             placements.push(GlyphPlacement {
@@ -140,9 +133,7 @@ pub(crate) fn place_glyphs_along_path(
 
 /// Sample position and tangent direction at a given offset along the path.
 fn sample_path_at_offset(points: &[[f32; 2]], offset: f32) -> Option<([f32; 2], f32)> {
-    if points.len() < 2 || offset < 0.0 {
-        return None;
-    }
+    return_if!(points.len() < 2 || offset < 0.0 => None);
 
     let mut accumulated = 0.0;
 
@@ -195,9 +186,7 @@ fn project_to_screen(
 ) -> Option<[f32; 2]> {
     let clip = view_proj * Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
 
-    if clip.w <= 0.0001 {
-        return None;
-    }
+    return_if!(clip.w <= 0.0001 => None);
 
     let ndc_x = clip.x / clip.w;
     let ndc_y = clip.y / clip.w;
@@ -216,19 +205,14 @@ fn project_to_screen(
 
 /// Compute glyph advances from text using approximate widths.
 pub fn compute_glyph_advances(text: &str, font_size: f32) -> Vec<f32> {
-    text.chars()
-        .map(|c| {
-            if c.is_ascii_uppercase() || c == 'W' || c == 'M' {
-                font_size * 0.7
-            } else if c == 'i' || c == 'l' || c == '!' || c == '.' {
-                font_size * 0.3
-            } else if c == ' ' {
-                font_size * 0.3
-            } else {
-                font_size * 0.5
-            }
-        })
-        .collect()
+    crate::util::map_collect(text.chars(), |c| {
+        select_value! {
+            c.is_ascii_uppercase() || c == 'W' || c == 'M' => font_size * 0.7,
+            c == 'i' || c == 'l' || c == '!' || c == '.' => font_size * 0.3,
+            c == ' ' => font_size * 0.3;
+            otherwise font_size * 0.5,
+        }
+    })
 }
 
 #[cfg(test)]

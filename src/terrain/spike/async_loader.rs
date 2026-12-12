@@ -1,4 +1,27 @@
+use crate::core::error::OrError as _;
 use super::*;
+use crate::terrain::page_table::{AsyncOverlayLoader, AsyncTileLoader, CoalescePolicy};
+
+fn loader_options(
+    tile_resolution: Option<u32>,
+    max_in_flight: Option<usize>,
+    pool_size: Option<usize>,
+    coalesce_policy: Option<&str>,
+) -> PyResult<(u32, usize, usize, CoalescePolicy)> {
+    let res = tile_resolution.unwrap_or(64).max(1);
+    let inflight = max_in_flight.unwrap_or(32).max(1);
+    let pool = pool_size.unwrap_or(4).max(1);
+    let policy = match coalesce_policy {
+        None | Some("coarse") => CoalescePolicy::PreferCoarse,
+        Some("fine") => CoalescePolicy::PreferFine,
+        Some(other) => {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Invalid coalesce_policy '{other}'. Expected 'coarse' or 'fine'"
+            )));
+        }
+    };
+    Ok((res, inflight, pool, policy))
+}
 
 #[pymethods]
 impl TerrainSpike {
@@ -16,35 +39,21 @@ impl TerrainSpike {
         offset: Option<f32>,
         coalesce_policy: Option<String>,
     ) -> PyResult<()> {
-        let tiling_system = self.tiling_system.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "Tiling system not enabled. Call enable_tiling() first.",
-            )
-        })?;
-        let res = tile_resolution.unwrap_or(64).max(1);
-        let inflight = max_in_flight.unwrap_or(32).max(1);
-        let pool = pool_size.unwrap_or(4).max(1);
-        let policy = match coalesce_policy.as_deref() {
-            None | Some("coarse") => crate::terrain::page_table::CoalescePolicy::PreferCoarse,
-            Some("fine") => crate::terrain::page_table::CoalescePolicy::PreferFine,
-            Some(other) => {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Invalid coalesce_policy '{}'. Expected 'coarse' or 'fine'",
-                    other
-                )));
-            }
-        };
-        let tmpl = template.ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "template is required; synthetic height I/O is test-only",
-            )
-        })?;
+        let tiling_system = require_tiling(self.tiling_system.as_ref())?;
+        let (res, inflight, pool, policy) = loader_options(
+            tile_resolution,
+            max_in_flight,
+            pool_size,
+            coalesce_policy.as_deref(),
+        )?;
+        let tmpl = template
+            .or_runtime_error("template is required; synthetic height I/O is test-only")?;
         let s = scale.unwrap_or(1.0);
         let o = offset.unwrap_or(0.0);
         let rdr = std::sync::Arc::new(crate::terrain::page_table::FileHeightReader::new(
             tmpl, s, o,
         ));
-        let loader = crate::terrain::page_table::AsyncTileLoader::new_with_reader(
+        let loader = AsyncTileLoader::new_with_reader(
             tiling_system.root_bounds.clone(),
             tiling_system.tile_size,
             res,
@@ -59,46 +68,38 @@ impl TerrainSpike {
 
     #[pyo3(text_signature = "($self)")]
     pub fn debug_async_loader_stats(&self) -> PyResult<(usize, usize, usize)> {
-        if let Some(loader) = &self.async_loader {
-            let stats = loader.stats();
-            Ok(stats)
-        } else {
-            Ok((0, 0, 0))
-        }
+        Ok(self
+            .async_loader
+            .as_ref()
+            .map_or((0, 0, 0), AsyncTileLoader::stats))
     }
 
     #[pyo3(text_signature = "($self)")]
     pub fn debug_async_loader_counters(
         &self,
     ) -> PyResult<(usize, usize, usize, usize, usize, usize)> {
-        if let Some(loader) = &self.async_loader {
-            let c = loader.counters();
-            Ok(c)
-        } else {
-            Ok((0, 0, 0, 0, 0, 0))
-        }
+        Ok(self
+            .async_loader
+            .as_ref()
+            .map_or((0, 0, 0, 0, 0, 0), AsyncTileLoader::counters))
     }
 
     #[pyo3(text_signature = "($self)")]
     pub fn debug_async_overlay_loader_stats(&self) -> PyResult<(usize, usize, usize)> {
-        if let Some(loader) = &self.async_overlay_loader {
-            let stats = loader.stats();
-            Ok(stats)
-        } else {
-            Ok((0, 0, 0))
-        }
+        Ok(self
+            .async_overlay_loader
+            .as_ref()
+            .map_or((0, 0, 0), AsyncOverlayLoader::stats))
     }
 
     #[pyo3(text_signature = "($self)")]
     pub fn debug_async_overlay_loader_counters(
         &self,
     ) -> PyResult<(usize, usize, usize, usize, usize, usize)> {
-        if let Some(loader) = &self.async_overlay_loader {
-            let c = loader.counters();
-            Ok(c)
-        } else {
-            Ok((0, 0, 0, 0, 0, 0))
-        }
+        Ok(self
+            .async_overlay_loader
+            .as_ref()
+            .map_or((0, 0, 0, 0, 0, 0), AsyncOverlayLoader::counters))
     }
 
     // E3: Enable GPU overlay mosaic (RGBA8 atlas) and wire overlay compositor
@@ -164,31 +165,17 @@ impl TerrainSpike {
         template: Option<String>,
         coalesce_policy: Option<String>,
     ) -> PyResult<()> {
-        let tiling_system = self.tiling_system.as_ref().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "Tiling system not enabled. Call enable_tiling() first.",
-            )
-        })?;
-        let res = tile_resolution.unwrap_or(64).max(1);
-        let inflight = max_in_flight.unwrap_or(32).max(1);
-        let pool = pool_size.unwrap_or(4).max(1);
-        let policy = match coalesce_policy.as_deref() {
-            None | Some("coarse") => crate::terrain::page_table::CoalescePolicy::PreferCoarse,
-            Some("fine") => crate::terrain::page_table::CoalescePolicy::PreferFine,
-            Some(other) => {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Invalid coalesce_policy '{}'. Expected 'coarse' or 'fine'",
-                    other
-                )));
-            }
-        };
-        let tmpl = template.ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "template is required; synthetic overlay I/O is test-only",
-            )
-        })?;
+        let tiling_system = require_tiling(self.tiling_system.as_ref())?;
+        let (res, inflight, pool, policy) = loader_options(
+            tile_resolution,
+            max_in_flight,
+            pool_size,
+            coalesce_policy.as_deref(),
+        )?;
+        let tmpl = template
+            .or_runtime_error("template is required; synthetic overlay I/O is test-only")?;
         let rdr = std::sync::Arc::new(crate::terrain::page_table::FileOverlayReader::new(tmpl));
-        let loader = crate::terrain::page_table::AsyncOverlayLoader::new_with_reader(
+        let loader = AsyncOverlayLoader::new_with_reader(
             tiling_system.root_bounds.clone(),
             tiling_system.tile_size,
             res,

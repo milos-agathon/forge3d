@@ -1,5 +1,7 @@
 //! Integer-only, byte-aligned, two-lane rANS.
 
+use crate::core::error::OrError as _;
+use super::format::{get_u16, get_u32, put_len_u32, put_u16, put_u32, require_len};
 use super::{F3dzError, F3dzResult};
 
 pub const SCALE_BITS: u32 = 12;
@@ -21,11 +23,9 @@ pub struct RansEncoded {
 
 impl RansEncoded {
     pub fn encode(data: &[u8]) -> F3dzResult<Self> {
-        if data.is_empty() {
-            return Err(F3dzError::InvalidArgument(
-                "rANS layer cannot be empty".to_string(),
-            ));
-        }
+        reject_if!(
+            data.is_empty() => F3dzError::argument("rANS layer cannot be empty")
+        );
         let frequencies = normalize_frequencies(data)?;
         let cumulative = cumulative(&frequencies)?;
         let mut states = [RANS_L; 2];
@@ -37,9 +37,7 @@ impl RansEncoded {
             let start = cumulative[symbol];
             let threshold = ((RANS_L >> SCALE_BITS) << 8)
                 .checked_mul(frequency)
-                .ok_or_else(|| {
-                    F3dzError::InvalidArgument("rANS renormalization overflow".to_string())
-                })?;
+                .or_message(F3dzError::InvalidArgument, "rANS renormalization overflow")?;
             while states[lane] >= threshold {
                 reversed[lane].push(states[lane] as u8);
                 states[lane] >>= 8;
@@ -50,9 +48,8 @@ impl RansEncoded {
         reversed[0].reverse();
         reversed[1].reverse();
         Ok(Self {
-            decoded_len: u32::try_from(data.len()).map_err(|_| {
-                F3dzError::InvalidArgument("rANS layer exceeds u32 length".to_string())
-            })?,
+            decoded_len: u32::try_from(data.len())
+                .or_message(F3dzError::InvalidArgument, "rANS layer exceeds u32 length")?,
             states,
             frequencies,
             lanes: reversed,
@@ -61,11 +58,8 @@ impl RansEncoded {
 
     pub fn decode(&self) -> F3dzResult<Vec<u8>> {
         validate_frequencies(&self.frequencies)?;
-        if self.states.iter().any(|&state| state < RANS_L) {
-            return Err(F3dzError::InvalidArgument(
-                "rANS initial state is below normalization lower bound".to_string(),
-            ));
-        }
+        reject_if!(self.states.iter().any(|&state| state < RANS_L) =>
+            F3dzError::argument("rANS initial state is below normalization lower bound"));
         let cumulative = cumulative(&self.frequencies)?;
         let mut lookup = [0u8; SCALE as usize];
         for symbol in 0..256 {
@@ -83,19 +77,14 @@ impl RansEncoded {
             let slot = states[lane] & (SCALE - 1);
             let symbol = lookup[slot as usize] as usize;
             let frequency = u32::from(self.frequencies[symbol]);
-            if frequency == 0 {
-                return Err(F3dzError::InvalidArgument(
-                    "rANS state selected a zero-frequency symbol".to_string(),
-                ));
-            }
+            reject_if!(frequency == 0 =>
+                F3dzError::argument("rANS state selected a zero-frequency symbol"));
             states[lane] = frequency
                 .checked_mul(states[lane] >> SCALE_BITS)
                 .and_then(|value| value.checked_add(slot))
                 .and_then(|value| value.checked_sub(cumulative[symbol]))
                 .ok_or_else(|| {
-                    F3dzError::InvalidArgument(format!(
-                        "rANS state arithmetic overflow in lane {lane}"
-                    ))
+                    F3dzError::argument(format_args!("rANS state arithmetic overflow in lane {lane}"))
                 })?;
             while states[lane] < RANS_L {
                 let byte = *self.lanes[lane].get(positions[lane]).ok_or_else(|| {
@@ -108,15 +97,12 @@ impl RansEncoded {
             }
             out.push(symbol as u8);
         }
-        if positions[0] != self.lanes[0].len() || positions[1] != self.lanes[1].len() {
-            return Err(F3dzError::InvalidArgument(
+        reject_if! {
+            via F3dzError::InvalidArgument;
+            positions[0] != self.lanes[0].len() || positions[1] != self.lanes[1].len() =>
                 "rANS layer contains trailing renormalization bytes".to_string(),
-            ));
-        }
-        if states != [RANS_L; 2] {
-            return Err(F3dzError::InvalidArgument(
+            states != [RANS_L; 2] =>
                 "rANS terminal states do not match the canonical lower bound".to_string(),
-            ));
         }
         Ok(out)
     }
@@ -138,20 +124,10 @@ impl RansEncoded {
         put_u32(&mut out, 12, self.decoded_len);
         put_u32(&mut out, 16, self.states[0]);
         put_u32(&mut out, 20, self.states[1]);
-        put_u32(
-            &mut out,
-            24,
-            u32::try_from(self.lanes[0].len()).map_err(|_| {
-                F3dzError::InvalidArgument("rANS lane 0 exceeds u32 length".to_string())
-            })?,
-        );
-        put_u32(
-            &mut out,
-            28,
-            u32::try_from(self.lanes[1].len()).map_err(|_| {
-                F3dzError::InvalidArgument("rANS lane 1 exceeds u32 length".to_string())
-            })?,
-        );
+        repeat_calls! { run [function put_len_u32; before (&mut out) then (?)];
+            (24, self.lanes[0].len(), "rANS lane 0 exceeds u32 length"),
+            (28, self.lanes[1].len(), "rANS lane 1 exceeds u32 length"),
+        };
         if table_mode == TABLE_SPARSE {
             for (symbol, &frequency) in self.frequencies.iter().enumerate() {
                 if frequency != 0 {
@@ -163,78 +139,52 @@ impl RansEncoded {
             let mut bitmap = [0u8; 32];
             let mut packed_frequencies = Vec::with_capacity((nonzero * 12).div_ceil(8));
             for (symbol, &frequency) in self.frequencies.iter().enumerate() {
-                if frequency != 0 {
-                    bitmap[symbol / 8] |= 1 << (symbol % 8);
-                }
+                apply_if!(frequency != 0 => bitmap[symbol / 8] |= 1 << (symbol % 8))
             }
             pack_12bit_frequencies(&self.frequencies, &mut packed_frequencies);
-            out.extend_from_slice(&bitmap);
-            out.extend_from_slice(&packed_frequencies);
+            extend_slices!(out; &bitmap, &packed_frequencies);
         }
-        out.extend_from_slice(&self.lanes[0]);
-        out.extend_from_slice(&self.lanes[1]);
+        extend_slices!(out; &self.lanes[0], &self.lanes[1]);
         Ok(out)
     }
 
     pub fn from_bytes(data: &[u8]) -> F3dzResult<(Self, usize)> {
         require_len(data, LAYER_HEADER_LEN)?;
-        if data[0..4] != LAYER_MAGIC {
-            return Err(F3dzError::InvalidArgument(
-                "rANS layer magic must be RAN2".to_string(),
-            ));
-        }
+        reject_if!(data[0..4] != LAYER_MAGIC =>
+            F3dzError::argument("rANS layer magic must be RAN2"));
         let version = get_u16(data, 4);
-        if version != LAYER_VERSION {
-            return Err(F3dzError::InvalidArgument(format!(
-                "unsupported rANS layer version {version}"
-            )));
-        }
-        if data[6] != SCALE_BITS as u8
-            || !matches!(data[7], TABLE_SPARSE | TABLE_BITMAP_12)
-            || get_u16(data, 10) != 0
-        {
-            return Err(F3dzError::InvalidArgument(
+        reject_if! {
+            via F3dzError::InvalidArgument;
+            version != LAYER_VERSION => format!("unsupported rANS layer version {version}"),
+            data[6] != SCALE_BITS as u8
+                || !matches!(data[7], TABLE_SPARSE | TABLE_BITMAP_12)
+                || get_u16(data, 10) != 0 =>
                 "invalid rANS scale/reserved fields".to_string(),
-            ));
         }
         let nonzero = usize::from(get_u16(data, 8));
-        if !(1..=256).contains(&nonzero) {
-            return Err(F3dzError::InvalidArgument(
-                "rANS table must contain 1..=256 symbols".to_string(),
-            ));
-        }
-        if get_u32(data, 12) == 0 {
-            return Err(F3dzError::InvalidArgument(
-                "rANS decoded length must be non-zero".to_string(),
-            ));
+        reject_if! {
+            via F3dzError::InvalidArgument;
+            !(1..=256).contains(&nonzero) => "rANS table must contain 1..=256 symbols".to_string(),
+            get_u32(data, 12) == 0 => "rANS decoded length must be non-zero".to_string(),
         }
         let table_mode = data[7];
-        if table_mode != canonical_table_mode(nonzero) {
-            return Err(F3dzError::InvalidArgument(
-                "rANS frequency table is not in its canonical compact mode".to_string(),
-            ));
-        }
+        reject_if!(table_mode != canonical_table_mode(nonzero) =>
+            F3dzError::argument("rANS frequency table is not in its canonical compact mode"));
         let mut frequencies = [0u16; 256];
         let mut offset = LAYER_HEADER_LEN;
         if table_mode == TABLE_SPARSE {
             let table_end = LAYER_HEADER_LEN
                 .checked_add(nonzero * 3)
-                .ok_or_else(|| F3dzError::InvalidArgument("rANS table overflow".to_string()))?;
+                .ok_or_else(|| F3dzError::argument("rANS table overflow"))?;
             require_len(data, table_end)?;
             let mut previous = None;
             for _ in 0..nonzero {
                 let symbol = data[offset];
-                if previous.is_some_and(|previous| symbol <= previous) {
-                    return Err(F3dzError::InvalidArgument(
-                        "rANS sparse symbols must be strictly increasing".to_string(),
-                    ));
-                }
+                reject_if!(previous.is_some_and(|previous| symbol <= previous) =>
+                    F3dzError::argument("rANS sparse symbols must be strictly increasing"));
                 let frequency = get_u16(data, offset + 1);
-                if frequency == 0 {
-                    return Err(F3dzError::InvalidArgument(
-                        "rANS sparse table contains a zero frequency".to_string(),
-                    ));
-                }
+                reject_if!(frequency == 0 =>
+                    F3dzError::argument("rANS sparse table contains a zero frequency"));
                 frequencies[symbol as usize] = frequency;
                 previous = Some(symbol);
                 offset += 3;
@@ -242,20 +192,17 @@ impl RansEncoded {
         } else {
             let bitmap_end = offset + 32;
             let packed_len = (nonzero * 12).div_ceil(8);
-            let table_end = bitmap_end
-                .checked_add(packed_len)
-                .ok_or_else(|| F3dzError::InvalidArgument("rANS table overflow".to_string()))?;
+            let table_end = bitmap_end.checked_add(packed_len)
+                .or_message(F3dzError::InvalidArgument, "rANS table overflow")?;
             require_len(data, table_end)?;
             let bitmap = &data[offset..bitmap_end];
-            if bitmap
-                .iter()
-                .map(|byte| byte.count_ones() as usize)
-                .sum::<usize>()
-                != nonzero
-            {
-                return Err(F3dzError::InvalidArgument(
-                    "rANS bitmap symbol count disagrees with its header".to_string(),
-                ));
+            reject_if! {
+                bitmap
+                    .iter()
+                    .map(|byte| byte.count_ones() as usize)
+                    .sum::<usize>()
+                    != nonzero =>
+                        F3dzError::argument("rANS bitmap symbol count disagrees with its header"),
             }
             let decoded = unpack_12bit_frequencies(&data[bitmap_end..table_end], nonzero)?;
             let mut frequency_index = 0usize;
@@ -270,12 +217,10 @@ impl RansEncoded {
         validate_frequencies(&frequencies)?;
         let lane0_len = get_u32(data, 24) as usize;
         let lane1_len = get_u32(data, 28) as usize;
-        let lane0_end = offset
-            .checked_add(lane0_len)
-            .ok_or_else(|| F3dzError::InvalidArgument("rANS lane 0 overflow".to_string()))?;
-        let end = lane0_end
-            .checked_add(lane1_len)
-            .ok_or_else(|| F3dzError::InvalidArgument("rANS lane 1 overflow".to_string()))?;
+        let lane0_end = offset.checked_add(lane0_len)
+            .or_message(F3dzError::InvalidArgument, "rANS lane 0 overflow")?;
+        let end = lane0_end.checked_add(lane1_len)
+            .or_message(F3dzError::InvalidArgument, "rANS lane 1 overflow")?;
         require_len(data, end)?;
         Ok((
             Self {
@@ -295,11 +240,7 @@ impl RansEncoded {
 fn canonical_table_mode(nonzero: usize) -> u8 {
     let sparse_bytes = nonzero * 3;
     let bitmap_bytes = 32 + (nonzero * 12).div_ceil(8);
-    if bitmap_bytes < sparse_bytes {
-        TABLE_BITMAP_12
-    } else {
-        TABLE_SPARSE
-    }
+    select_value!(bitmap_bytes < sparse_bytes => TABLE_BITMAP_12; otherwise TABLE_SPARSE)
 }
 
 fn pack_12bit_frequencies(frequencies: &[u16; 256], out: &mut Vec<u8>) {
@@ -314,9 +255,7 @@ fn pack_12bit_frequencies(frequencies: &[u16; 256], out: &mut Vec<u8>) {
             bit_count -= 8;
         }
     }
-    if bit_count != 0 {
-        out.push(bits as u8);
-    }
+    apply_if!(bit_count != 0 => out.push(bits as u8))
 }
 
 fn unpack_12bit_frequencies(data: &[u8], count: usize) -> F3dzResult<Vec<u16>> {
@@ -334,11 +273,8 @@ fn unpack_12bit_frequencies(data: &[u8], count: usize) -> F3dzResult<Vec<u16>> {
         bits >>= 12;
         bit_count -= 12;
     }
-    if cursor != data.len() || bits != 0 {
-        return Err(F3dzError::InvalidArgument(
-            "rANS 12-bit frequency table has non-zero padding".to_string(),
-        ));
-    }
+    reject_if!(cursor != data.len() || bits != 0 =>
+        F3dzError::argument("rANS 12-bit frequency table has non-zero padding"));
     Ok(frequencies)
 }
 
@@ -352,14 +288,11 @@ fn normalize_frequencies(data: &[u8]) -> F3dzResult<[u16; 256]> {
     let mut remainders = [0u64; 256];
     let mut sum = 0u32;
     for symbol in 0..256 {
-        if counts[symbol] == 0 {
-            continue;
-        }
+        continue_if!(counts[symbol] == 0);
         let scaled = counts[symbol] * u64::from(SCALE);
         let frequency = (scaled / total).max(1);
-        frequencies[symbol] = u16::try_from(frequency).map_err(|_| {
-            F3dzError::InvalidArgument("normalized frequency exceeds u16".to_string())
-        })?;
+        frequencies[symbol] = u16::try_from(frequency)
+            .or_message(F3dzError::InvalidArgument, "normalized frequency exceeds u16")?;
         remainders[symbol] = scaled % total;
         sum += frequency as u32;
     }
@@ -376,11 +309,10 @@ fn normalize_frequencies(data: &[u8]) -> F3dzResult<[u16; 256]> {
         let symbol = (0..256)
             .filter(|&symbol| frequencies[symbol] > 1)
             .max_by_key(|&symbol| (frequencies[symbol], counts[symbol], 255 - symbol))
-            .ok_or_else(|| {
-                F3dzError::InvalidArgument(
-                    "too many nonzero symbols for 12-bit rANS table".to_string(),
-                )
-            })?;
+            .or_message(
+                F3dzError::InvalidArgument,
+                "too many nonzero symbols for 12-bit rANS table",
+            )?;
         frequencies[symbol] -= 1;
         sum -= 1;
     }
@@ -401,44 +333,9 @@ fn cumulative(frequencies: &[u16; 256]) -> F3dzResult<[u32; 256]> {
 
 fn validate_frequencies(frequencies: &[u16; 256]) -> F3dzResult<()> {
     let sum: u32 = frequencies.iter().map(|&value| u32::from(value)).sum();
-    if sum != SCALE {
-        return Err(F3dzError::InvalidArgument(format!(
-            "rANS frequencies sum to {sum}, expected {SCALE}"
-        )));
-    }
+    reject_if!(sum != SCALE =>
+        F3dzError::InvalidArgument(format!("rANS frequencies sum to {sum}, expected {SCALE}")));
     Ok(())
-}
-
-fn require_len(data: &[u8], needed: usize) -> F3dzResult<()> {
-    if data.len() < needed {
-        Err(F3dzError::Truncated {
-            needed,
-            available: data.len(),
-        })
-    } else {
-        Ok(())
-    }
-}
-
-fn get_u16(data: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([data[offset], data[offset + 1]])
-}
-
-fn get_u32(data: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        data[offset],
-        data[offset + 1],
-        data[offset + 2],
-        data[offset + 3],
-    ])
-}
-
-fn put_u16(data: &mut [u8], offset: usize, value: u16) {
-    data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put_u32(data: &mut [u8], offset: usize, value: u32) {
-    data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 #[cfg(test)]

@@ -1,11 +1,42 @@
 use std::sync::Mutex;
 
-use crate::core::error::RenderError;
+use crate::core::error::{RenderError, OrError as _};
 use glam::Vec2;
-use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{ndarray::ArrayView2, Element, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
 use super::core::{CrsType, GraphDef, PointDef, PolygonDef, PolylineDef, VectorApi, VectorStyle};
+
+fn pair_array<'a, T: Element>(
+    data: &'a PyReadonlyArray2<'_, T>,
+    name: &str,
+    dimension: char,
+) -> Result<ArrayView2<'a, T>, String> {
+    reject_if!(!data.is_contiguous() =>
+        format!("{name} array must be C-contiguous (row-major); use np.ascontiguousarray()"));
+    let rows = data.as_array();
+    let (height, width) = rows.dim();
+    reject_if!(
+        width != 2 => format!("{name} must have shape ({dimension}, 2); got shape ({height}, {width})")
+    );
+    Ok(rows)
+}
+
+fn checked_vector_rows<V>(
+    row_count: usize,
+    name: &str,
+    coordinates: impl Fn(usize) -> (f32, f32),
+    vertex: impl Fn(Vec2) -> V,
+) -> Result<Vec<V>, String> {
+    let mut vertices = Vec::with_capacity(row_count);
+    for i in 0..row_count {
+        let (x, y) = coordinates(i);
+        reject_if!(!x.is_finite() || !y.is_finite() =>
+            format!("{name} {i} has non-finite coordinates: ({x}, {y})"));
+        vertices.push(vertex(Vec2::new(x, y)));
+    }
+    Ok(vertices)
+}
 
 /// NOTE: Numpy inputs must be 2D arrays shaped (N, 2). Parameters are accepted as
 /// `PyReadonlyArray2<'py, T>` (owned pyo3 handles). Do not use `&PyReadonlyArray2<T>`
@@ -13,37 +44,19 @@ use super::core::{CrsType, GraphDef, PointDef, PolygonDef, PolylineDef, VectorAp
 pub fn parse_polygon_from_numpy<'py>(
     exterior: PyReadonlyArray2<'py, f64>,
 ) -> Result<Vec<Vec2>, RenderError> {
-    if !exterior.is_contiguous() {
-        return Err(RenderError::Upload(
-            "Polygon exterior array must be C-contiguous (row-major); use np.ascontiguousarray()"
-                .to_string(),
-        ));
-    }
-
-    let exterior_arr = exterior.as_array();
-    if exterior_arr.shape()[1] != 2 {
-        return Err(RenderError::Upload(format!(
-            "Polygon exterior must have shape (N, 2); got shape ({}, {})",
-            exterior_arr.shape()[0],
-            exterior_arr.shape()[1]
-        )));
-    }
-
-    let mut vertices = Vec::with_capacity(exterior_arr.shape()[0]);
-    for i in 0..exterior_arr.shape()[0] {
-        let x = exterior_arr[[i, 0]] as f32;
-        let y = exterior_arr[[i, 1]] as f32;
-
-        if !x.is_finite() || !y.is_finite() {
-            return Err(RenderError::Upload(format!(
-                "Polygon vertex {} has non-finite coordinates: ({}, {})",
-                i, x, y
-            )));
-        }
-
-        vertices.push(Vec2::new(x, y));
-    }
-
+    let exterior_arr =
+        pair_array(&exterior, "Polygon exterior", 'N').map_err(RenderError::Upload)?;
+    let vertices = checked_vector_rows(
+        exterior_arr.nrows(),
+        "Polygon vertex",
+        |i| {
+            let x = exterior_arr[[i, 0]] as f32;
+            let y = exterior_arr[[i, 1]] as f32;
+            (x, y)
+        },
+        std::convert::identity,
+    )
+    .map_err(RenderError::Upload)?;
     Ok(vertices)
 }
 
@@ -53,13 +66,10 @@ fn with_global_api<F, T>(f: F) -> PyResult<T>
 where
     F: FnOnce(&mut VectorApi) -> Result<T, RenderError>,
 {
-    let mut api_guard = GLOBAL_VECTOR_API.lock().map_err(|_| {
-        pyo3::exceptions::PyRuntimeError::new_err("Failed to acquire vector API lock")
-    })?;
+    let mut api_guard = GLOBAL_VECTOR_API.lock()
+        .or_runtime_error("Failed to acquire vector API lock")?;
 
-    if api_guard.is_none() {
-        *api_guard = Some(VectorApi::new());
-    }
+    apply_if!(api_guard.is_none() => *api_guard = Some(VectorApi::new()));
 
     let api = api_guard
         .as_mut()
@@ -114,35 +124,19 @@ pub fn add_lines_py<'py>(
     stroke_color: Option<[f32; 4]>,
     stroke_width: Option<f32>,
 ) -> PyResult<Vec<u32>> {
-    if !path_coords.is_contiguous() {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "Path array must be C-contiguous (row-major); use np.ascontiguousarray()",
-        ));
-    }
-
-    let path_arr = path_coords.as_array();
-    if path_arr.shape()[1] != 2 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "Path must have shape (N, 2); got shape ({}, {})",
-            path_arr.shape()[0],
-            path_arr.shape()[1]
-        )));
-    }
-
-    let mut path = Vec::with_capacity(path_arr.shape()[0]);
-    for i in 0..path_arr.shape()[0] {
-        let x = path_arr[[i, 0]] as f32;
-        let y = path_arr[[i, 1]] as f32;
-
-        if !x.is_finite() || !y.is_finite() {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Path vertex {} has non-finite coordinates: ({}, {})",
-                i, x, y
-            )));
-        }
-
-        path.push(Vec2::new(x, y));
-    }
+    let path_arr =
+        pair_array(&path_coords, "Path", 'N').map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let path = checked_vector_rows(
+        path_arr.nrows(),
+        "Path vertex",
+        |i| {
+            let x = path_arr[[i, 0]] as f32;
+            let y = path_arr[[i, 1]] as f32;
+            (x, y)
+        },
+        std::convert::identity,
+    )
+    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
     let polyline = PolylineDef {
         path,
@@ -168,43 +162,27 @@ pub fn add_points_py<'py>(
     fill_color: Option<[f32; 4]>,
     point_size: Option<f32>,
 ) -> PyResult<Vec<u32>> {
-    if !positions.is_contiguous() {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "Positions array must be C-contiguous (row-major); use np.ascontiguousarray()",
-        ));
-    }
-
-    let pos_arr = positions.as_array();
-    if pos_arr.shape()[1] != 2 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "Positions must have shape (N, 2); got shape ({}, {})",
-            pos_arr.shape()[0],
-            pos_arr.shape()[1]
-        )));
-    }
-
-    let mut points = Vec::with_capacity(pos_arr.shape()[0]);
-    for i in 0..pos_arr.shape()[0] {
-        let x = pos_arr[[i, 0]] as f32;
-        let y = pos_arr[[i, 1]] as f32;
-
-        if !x.is_finite() || !y.is_finite() {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Position {} has non-finite coordinates: ({}, {})",
-                i, x, y
-            )));
-        }
-
-        points.push(PointDef {
-            position: Vec2::new(x, y),
+    let pos_arr = pair_array(&positions, "Positions", 'N')
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let points = checked_vector_rows(
+        pos_arr.nrows(),
+        "Position",
+        |i| {
+            let x = pos_arr[[i, 0]] as f32;
+            let y = pos_arr[[i, 1]] as f32;
+            (x, y)
+        },
+        |position| PointDef {
+            position,
             style: VectorStyle {
                 fill_color: fill_color.unwrap_or([1.0, 0.0, 0.0, 1.0]),
                 stroke_color: [0.0, 0.0, 0.0, 1.0],
                 stroke_width: 1.0,
                 point_size: point_size.unwrap_or(4.0),
             },
-        });
-    }
+        },
+    )
+    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
     with_global_api(|api| {
         api.add_points(points, CrsType::Planar)
@@ -225,55 +203,23 @@ pub fn add_graph_py<'py>(
     edge_stroke_color: Option<[f32; 4]>,
     edge_width: Option<f32>,
 ) -> PyResult<u32> {
-    if !nodes.is_contiguous() {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "Nodes array must be C-contiguous (row-major); use np.ascontiguousarray()",
-        ));
-    }
-
-    let nodes_arr = nodes.as_array();
-    if nodes_arr.shape()[1] != 2 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "Nodes must have shape (N, 2); got shape ({}, {})",
-            nodes_arr.shape()[0],
-            nodes_arr.shape()[1]
-        )));
-    }
-
-    let mut node_positions = Vec::with_capacity(nodes_arr.shape()[0]);
-    for i in 0..nodes_arr.shape()[0] {
-        let x = nodes_arr[[i, 0]] as f32;
-        let y = nodes_arr[[i, 1]] as f32;
-
-        if !x.is_finite() || !y.is_finite() {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Node {} has non-finite coordinates: ({}, {})",
-                i, x, y
-            )));
-        }
-
-        node_positions.push(Vec2::new(x, y));
-    }
-
-    if !edges.is_contiguous() {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "Edges array must be C-contiguous (row-major); use np.ascontiguousarray()",
-        ));
-    }
-
-    let edges_arr = edges.as_array();
-    if edges_arr.shape()[1] != 2 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "Edges must have shape (M, 2); got shape ({}, {})",
-            edges_arr.shape()[0],
-            edges_arr.shape()[1]
-        )));
-    }
-
+    let nodes_arr =
+        pair_array(&nodes, "Nodes", 'N').map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let node_positions = checked_vector_rows(
+        nodes_arr.nrows(),
+        "Node",
+        |i| {
+            let x = nodes_arr[[i, 0]] as f32;
+            let y = nodes_arr[[i, 1]] as f32;
+            (x, y)
+        },
+        std::convert::identity,
+    )
+    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let edges_arr =
+        pair_array(&edges, "Edges", 'M').map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
     let mut edge_pairs = Vec::with_capacity(edges_arr.shape()[0]);
-    for i in 0..edges_arr.shape()[0] {
-        edge_pairs.push((edges_arr[[i, 0]], edges_arr[[i, 1]]));
-    }
+    push_each!(edge_pairs, for i in 0..edges_arr.shape()[0] => (edges_arr[[i, 0]], edges_arr[[i, 1]]));
 
     let graph = GraphDef {
         nodes: node_positions,

@@ -131,9 +131,7 @@ pub(crate) fn lat_from_epsg_t(t: f64, e: f64) -> ProjResult<f64> {
             - 2.0 * (t * ((1.0 - es) / (1.0 + es)).powf(e / 2.0)).atan();
         let delta = (next - lat).abs();
         lat = next;
-        if delta < 1e-16 {
-            return Ok(lat);
-        }
+        return_if!(delta < 1e-16 => Ok(lat));
     }
     // 1e-16 rad ≈ 0.6 nm; anything not converged by 25 rounds is a domain bug.
     Err(ProjError::Convergence(
@@ -161,13 +159,7 @@ impl ProjectionDefinition {
         match self {
             Self::Equirectangular(p) => p.forward(lon_deg, lat_deg),
             Self::PlanetocentricEquirectangular(p) => {
-                let projection = eqc::Equirectangular {
-                    ellipsoid: Ellipsoid {
-                        a: p.ellipsoid.a,
-                        f: 0.0,
-                    },
-                    ..p
-                };
+                let projection = spherical_eqc(p);
                 projection.forward(
                     lon_deg,
                     planetocentric_to_planetographic_lat(p.ellipsoid, lat_deg),
@@ -190,13 +182,7 @@ impl ProjectionDefinition {
         match self {
             Self::Equirectangular(p) => p.inverse(easting, northing),
             Self::PlanetocentricEquirectangular(p) => {
-                let projection = eqc::Equirectangular {
-                    ellipsoid: Ellipsoid {
-                        a: p.ellipsoid.a,
-                        f: 0.0,
-                    },
-                    ..p
-                };
+                let projection = spherical_eqc(p);
                 let (lon, lat) = projection.inverse(easting, northing)?;
                 Ok((lon, planetographic_to_planetocentric_lat(p.ellipsoid, lat)))
             }
@@ -211,6 +197,16 @@ impl ProjectionDefinition {
             Self::MercatorA(p) => p.inverse(easting, northing),
             Self::WebMercator => merc::web_mercator_inverse(easting, northing),
         }
+    }
+}
+
+fn spherical_eqc(projection: eqc::Equirectangular) -> eqc::Equirectangular {
+    eqc::Equirectangular {
+        ellipsoid: Ellipsoid {
+            a: projection.ellipsoid.a,
+            f: 0.0,
+        },
+        ..projection
     }
 }
 
@@ -247,9 +243,7 @@ pub fn iau_geographic(body: &crate::geo::body::Body, code: u32) -> bool {
 
 /// Ellipsoid or sphere declared by a supported IAU CRS code.
 pub fn iau_ellipsoid(body: &crate::geo::body::Body, code: u32) -> Option<Ellipsoid> {
-    if iau_body(code) != Some(body) {
-        return None;
-    }
+    return_if!(iau_body(code) != Some(body) => None);
     Some(if matches!(code, 49902 | 49912 | 49917 | 49932 | 49937) {
         body.ellipsoid
     } else {
@@ -263,88 +257,42 @@ pub fn iau_ellipsoid(body: &crate::geo::body::Body, code: u32) -> Option<Ellipso
 /// Resolve the supported IAU 2015 planetary projection codes for `body`.
 pub fn iau_projection(body: &crate::geo::body::Body, code: u32) -> Option<ProjectionDefinition> {
     let ellipsoid = iau_ellipsoid(body, code)?;
-    match code {
-        30110 | 49910 => Some(ProjectionDefinition::PlanetocentricEquirectangular(
-            eqc::Equirectangular {
+    use ProjectionDefinition as P;
+    Some(match code {
+        30110 | 49910 | 49912 | 30115 | 49915 | 49917 => {
+            P::PlanetocentricEquirectangular(eqc::Equirectangular {
                 ellipsoid,
                 lat0_deg: 0.0,
-                lon0_deg: 0.0,
+                lon0_deg: select_value!(matches!(code, 30115 | 49915 | 49917) =>
+                    180.0; otherwise 0.0),
                 lat_ts_deg: 0.0,
                 false_easting: 0.0,
                 false_northing: 0.0,
-            },
-        )),
-        49912 => Some(ProjectionDefinition::PlanetocentricEquirectangular(
-            eqc::Equirectangular {
-                ellipsoid,
-                lat0_deg: 0.0,
-                lon0_deg: 0.0,
-                lat_ts_deg: 0.0,
-                false_easting: 0.0,
-                false_northing: 0.0,
-            },
-        )),
-        30115 | 49915 => Some(ProjectionDefinition::PlanetocentricEquirectangular(
-            eqc::Equirectangular {
-                ellipsoid,
-                lat0_deg: 0.0,
-                lon0_deg: 180.0,
-                lat_ts_deg: 0.0,
-                false_easting: 0.0,
-                false_northing: 0.0,
-            },
-        )),
-        49917 => Some(ProjectionDefinition::PlanetocentricEquirectangular(
-            eqc::Equirectangular {
-                ellipsoid,
-                lat0_deg: 0.0,
-                lon0_deg: 180.0,
-                lat_ts_deg: 0.0,
-                false_easting: 0.0,
-                false_northing: 0.0,
-            },
-        )),
-        30130 | 49930 => Some(ProjectionDefinition::PlanetocentricPolarStereographicA(
-            stere::PolarStereographicA {
-                ellipsoid,
-                lat0_deg: 90.0,
-                lon0_deg: 0.0,
-                k0: 1.0,
-                false_easting: 0.0,
-                false_northing: 0.0,
-            },
-        )),
-        49932 => Some(ProjectionDefinition::PlanetocentricPolarStereographicA(
-            stere::PolarStereographicA {
-                ellipsoid,
-                lat0_deg: 90.0,
-                lon0_deg: 0.0,
-                k0: 1.0,
-                false_easting: 0.0,
-                false_northing: 0.0,
-            },
-        )),
-        30135 | 49935 => Some(ProjectionDefinition::PlanetocentricPolarStereographicA(
-            stere::PolarStereographicA {
-                ellipsoid,
-                lat0_deg: -90.0,
-                lon0_deg: 0.0,
-                k0: 1.0,
-                false_easting: 0.0,
-                false_northing: 0.0,
-            },
-        )),
-        49937 => Some(ProjectionDefinition::PlanetocentricPolarStereographicA(
-            stere::PolarStereographicA {
-                ellipsoid,
-                lat0_deg: -90.0,
-                lon0_deg: 0.0,
-                k0: 1.0,
-                false_easting: 0.0,
-                false_northing: 0.0,
-            },
-        )),
-        _ => None,
+            })
+        }
+        30130 | 49930 | 49932 => {
+            P::PlanetocentricPolarStereographicA(polar_stereographic(ellipsoid, 90.0, 1.0, 0.0))
+        }
+        30135 | 49935 | 49937 => {
+            P::PlanetocentricPolarStereographicA(polar_stereographic(ellipsoid, -90.0, 1.0, 0.0))
+        }
+        _ => return None,
+    })
+}
+
+fn polar_stereographic(
+    ellipsoid: Ellipsoid,
+    lat0_deg: f64,
+    k0: f64,
+    false_offset: f64,
+) -> stere::PolarStereographicA {
+    stere::PolarStereographicA {
+        ellipsoid,
+        lat0_deg,
+        lon0_deg: 0.0,
+        k0,
+        false_easting: false_offset,
+        false_northing: false_offset,
     }
 }
 
@@ -420,24 +368,9 @@ pub fn epsg_projection_definition(code: u32) -> Option<ProjectionDefinition> {
             easting_f: 0.0,
             northing_f: 0.0,
         }),
-        // WGS 84 / UPS North — Polar Stereographic variant A (EPSG method 9810).
-        5041 => P::PolarStereographicA(stere::PolarStereographicA {
-            ellipsoid: WGS84,
-            lat0_deg: 90.0,
-            lon0_deg: 0.0,
-            k0: 0.994,
-            false_easting: 2_000_000.0,
-            false_northing: 2_000_000.0,
-        }),
-        // WGS 84 / UPS South — Polar Stereographic variant A (EPSG method 9810).
-        5042 => P::PolarStereographicA(stere::PolarStereographicA {
-            ellipsoid: WGS84,
-            lat0_deg: -90.0,
-            lon0_deg: 0.0,
-            k0: 0.994,
-            false_easting: 2_000_000.0,
-            false_northing: 2_000_000.0,
-        }),
+        // WGS 84 / UPS North and South — Polar Stereographic variant A (9810).
+        5041 => P::PolarStereographicA(polar_stereographic(WGS84, 90.0, 0.994, 2_000_000.0)),
+        5042 => P::PolarStereographicA(polar_stereographic(WGS84, -90.0, 0.994, 2_000_000.0)),
         _ => return None,
     })
 }
@@ -471,26 +404,21 @@ impl GeodeticDatum {
     /// leave coordinate values unchanged, but they are named and reported
     /// rather than applied silently.
     pub const fn operation_to_wgs84(self) -> Option<DatumOperation> {
-        match self {
-            Self::Wgs84 => None,
-            Self::Rgf93v1 => Some(DatumOperation {
-                epsg_code: 1671,
-                name: "RGF93 v1 to WGS 84 (1)",
-                datum: self,
-                method: "Geocentric translations (geog2D domain)",
-                method_epsg_code: 9603,
-                translation_m: [0.0, 0.0, 0.0],
-                accuracy_m: 1.0,
-            }),
-            Self::Nad83 => Some(DatumOperation {
-                epsg_code: 1188,
-                name: "NAD83 to WGS 84 (1)",
-                datum: self,
-                method: "Geocentric translations (geog2D domain)",
-                method_epsg_code: 9603,
-                translation_m: [0.0, 0.0, 0.0],
-                accuracy_m: 4.0,
-            }),
+        repeat_calls! { match self;
+            before {
+                Self::Wgs84 => None,
+            }
+            using [wrapped Some; [record DatumOperation;
+                fields (epsg_code, name, datum, method, method_epsg_code, translation_m, accuracy_m)
+            ]];
+            Self::Rgf93v1 => (
+                1671, "RGF93 v1 to WGS 84 (1)", self, "Geocentric translations (geog2D domain)",
+                9603, [0.0, 0.0, 0.0], 1.0,
+            ),
+            Self::Nad83 => (
+                1188, "NAD83 to WGS 84 (1)", self, "Geocentric translations (geog2D domain)", 9603,
+                [0.0, 0.0, 0.0], 4.0,
+            ),
         }
     }
 }
@@ -520,19 +448,11 @@ pub struct DatumStep {
 
 impl DatumStep {
     pub const fn source_datum(&self) -> GeodeticDatum {
-        if self.reverse {
-            GeodeticDatum::Wgs84
-        } else {
-            self.operation.datum
-        }
+        select_value!(self.reverse => GeodeticDatum::Wgs84; otherwise self.operation.datum)
     }
 
     pub const fn target_datum(&self) -> GeodeticDatum {
-        if self.reverse {
-            self.operation.datum
-        } else {
-            GeodeticDatum::Wgs84
-        }
+        select_value!(self.reverse => self.operation.datum; otherwise GeodeticDatum::Wgs84)
     }
 }
 

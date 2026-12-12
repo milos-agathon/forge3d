@@ -2,6 +2,7 @@
 // Wavefront Path Tracer: Main scheduler and orchestration
 // Queue-based GPU path tracing with persistent threads
 
+use crate::core::gpu_types::DeviceSetup as _;
 pub mod pipeline;
 pub mod queues;
 
@@ -13,9 +14,7 @@ mod instances;
 mod render;
 mod restir;
 
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, TrackedBuffer,
-};
+use crate::core::resource_tracker::{StorageBufferUsage, TrackedBuffer};
 use crate::path_tracing::restir::{
     create_debug_aov_buffer, create_diag_flags_buffer, create_reservoir_buffer,
     create_restir_gbuffer, create_restir_gbuffer_pos, empty_alias_entries_buffer,
@@ -104,25 +103,11 @@ impl WavefrontScheduler {
         let restir_gbuffer_pos =
             create_restir_gbuffer_pos(&device, (width as usize) * (height as usize))?;
         let settings_init: [u32; 4] = [0, 1, f32::to_bits(0.25f32), 0];
-        let restir_settings = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("restir-settings-uniform"),
-                contents: bytemuck::cast_slice(&settings_init),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let restir_settings =
+            device.tracked_updatable_uniform("restir-settings-uniform", &settings_init)?;
         let mat_zero: Vec<u32> = vec![0u32; (width as usize) * (height as usize)];
-        let restir_gbuffer_mat = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("restir-gbuffer-mat"),
-                contents: bytemuck::cast_slice(&mat_zero),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            },
-        )?;
+        let restir_gbuffer_mat = StorageBufferUsage::COPY_SRC_DST
+            .initialize(&device, "restir-gbuffer-mat", bytemuck::cast_slice(&mat_zero))?;
 
         let ident: [f32; 16] = [
             1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
@@ -134,102 +119,36 @@ impl WavefrontScheduler {
             material_id: 0,
             _padding: [0; 2],
         };
-        let instances_buffer = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("instances-buffer-initial"),
-                contents: bytemuck::cast_slice(&[inst0]),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let instances_buffer = StorageBufferUsage::COPY_DST
+            .initialize(&device, "instances-buffer-initial", bytemuck::cast_slice(&[inst0]))?;
 
-        let default_desc = crate::path_tracing::mesh::BlasDesc {
-            node_offset: 0,
-            node_count: 0,
-            tri_offset: 0,
-            tri_count: 0,
-            vtx_offset: 0,
-            vtx_count: 0,
-            _pad0: 0,
-            _pad1: 0,
-        };
-        let blas_descs = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("blas-descs-default"),
-                contents: bytemuck::cast_slice(&[default_desc]),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let default_desc = record_fields!(crate::path_tracing::mesh::BlasDesc; (value 0;
+            node_offset, node_count, tri_offset, tri_count, vtx_offset, vtx_count, _pad0, _pad1,
+        ));
+        let blas_descs = StorageBufferUsage::COPY_DST
+            .initialize(&device, "blas-descs-default", bytemuck::cast_slice(&[default_desc]))?;
 
         let px_count = (width as usize) * (height as usize);
         let aov_bytes: u64 = (px_count * std::mem::size_of::<[f32; 4]>()) as u64;
-        let aov_albedo = tracked_create_buffer(
-            &device,
-            &wgpu::BufferDescriptor {
-                label: Some("aov-albedo"),
-                size: aov_bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        let aov_depth = tracked_create_buffer(
-            &device,
-            &wgpu::BufferDescriptor {
-                label: Some("aov-depth"),
-                size: aov_bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        let aov_normal = tracked_create_buffer(
-            &device,
-            &wgpu::BufferDescriptor {
-                label: Some("aov-normal"),
-                size: aov_bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let aov_albedo = StorageBufferUsage::COPY_SRC_DST
+            .allocate(&device, "aov-albedo", aov_bytes)?;
+        let aov_depth = StorageBufferUsage::COPY_SRC_DST.allocate(&device, "aov-depth", aov_bytes)?;
+        let aov_normal = StorageBufferUsage::COPY_SRC_DST
+            .allocate(&device, "aov-normal", aov_bytes)?;
 
         let medium_init: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
-        let medium_params = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("medium-params-uniform"),
-                contents: bytemuck::cast_slice(&medium_init),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let medium_params = device.tracked_updatable_uniform("medium-params-uniform", &medium_init)?;
 
         // One zeroed HairSegment: the WGSL struct (pt_intersect.wgsl) has a
         // 48-byte stride (vec3 members -> 16-byte struct alignment), so the
         // minimum valid binding is 48 bytes, not 16.
         let dummy_seg: [u32; 12] = [0; 12];
-        let hair_segments = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("hair-segments"),
-                contents: bytemuck::cast_slice(&dummy_seg),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let hair_segments = StorageBufferUsage::COPY_DST
+            .initialize(&device, "hair-segments", bytemuck::cast_slice(&dummy_seg))?;
         let environment =
             crate::path_tracing::reference_scene::adjudication_scene().environment_raw();
-        let environment_params = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("reference-environment-uniform"),
-                contents: bytemuck::bytes_of(&environment),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let environment_params = device
+            .tracked_updatable_uniform("reference-environment-uniform", &environment)?;
 
         Ok(Self {
             device,

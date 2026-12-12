@@ -48,14 +48,9 @@ impl Frustum {
             for corner in &corners {
                 let distance =
                     plane.x * corner.x + plane.y * corner.y + plane.z * corner.z + plane.w;
-                if distance >= 0.0 {
-                    inside = true;
-                    break;
-                }
+                exit_if!(distance >= 0.0 => inside = true; break)
             }
-            if !inside {
-                return false;
-            }
+            return_if!(!inside => false);
         }
 
         true

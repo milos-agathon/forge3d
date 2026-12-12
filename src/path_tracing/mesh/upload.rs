@@ -1,7 +1,6 @@
 use super::types::{BlasDesc, GpuVertex, MeshAtlas};
-use crate::accel::cpu_bvh::{BvhCPU, BvhNode, MeshCPU};
-use crate::core::resource_tracker::tracked_create_buffer_init;
-use wgpu::{BufferUsages, Device};
+use crate::{accel::cpu_bvh::{BvhCPU, BvhNode, MeshCPU}, core::resource_tracker::StorageBufferUsage};
+use wgpu::Device;
 
 /// BVH node padded to the WGSL `BvhNode` layout consumed by the wavefront
 /// kernels (pt_intersect/pt_shadow): vec3 members force a 16-byte struct
@@ -21,13 +20,11 @@ struct GpuBvhNode48 {
 
 impl From<&BvhNode> for GpuBvhNode48 {
     fn from(n: &BvhNode) -> Self {
-        Self {
-            aabb_min: n.aabb_min,
-            left: n.left,
-            aabb_max: n.aabb_max,
-            right: n.right,
-            flags: n.flags,
-            _pad: [0; 3],
+        record_fields! { Self;
+            (from n; aabb_min, left, aabb_max, right, flags)
+            (fields
+                _pad: [0; 3],
+            )
         }
     }
 }
@@ -87,41 +84,17 @@ pub fn build_mesh_atlas(device: &Device, items: &[(MeshCPU, BvhCPU)]) -> anyhow:
     }
 
     // Create GPU buffers
-    let vertex_buffer = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("atlas-vertex-buffer"),
-            contents: bytemuck::cast_slice(&all_vertices),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        },
-    )?;
+    let vertex_buffer = StorageBufferUsage::COPY_DST
+        .initialize(device, "atlas-vertex-buffer", bytemuck::cast_slice(&all_vertices))?;
 
-    let index_buffer = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("atlas-index-buffer"),
-            contents: bytemuck::cast_slice(&all_indices),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        },
-    )?;
+    let index_buffer = StorageBufferUsage::COPY_DST
+        .initialize(device, "atlas-index-buffer", bytemuck::cast_slice(&all_indices))?;
 
-    let bvh_buffer = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("atlas-bvh-buffer"),
-            contents: bytemuck::cast_slice(&all_nodes),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        },
-    )?;
+    let bvh_buffer = StorageBufferUsage::COPY_DST
+        .initialize(device, "atlas-bvh-buffer", bytemuck::cast_slice(&all_nodes))?;
 
-    let descs_buffer = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("atlas-blas-descs"),
-            contents: bytemuck::cast_slice(&descs),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        },
-    )?;
+    let descs_buffer = StorageBufferUsage::COPY_DST
+        .initialize(device, "atlas-blas-descs", bytemuck::cast_slice(&descs))?;
 
     Ok(MeshAtlas {
         vertex_buffer,

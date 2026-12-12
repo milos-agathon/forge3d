@@ -2,15 +2,11 @@ use std::path::Path;
 
 use crate::gis::affine::{raster_bounds, require_transform, transform_from_tuple};
 use crate::gis::crs::{authority_map, crs_equal, require_crs, transform_point};
-use crate::gis::error::{GisError, GisResult};
-use crate::gis::raster_info::read_raster_data;
-use crate::gis::raster_read::read_sampling_raster;
+use crate::gis::{error::{GisError, GisResult}, raster_read::read_sampling_raster};
+use crate::gis::raster_info::{read_raster_data, set_georeference_warnings};
+use crate::gis::raster_values::nodata_eq;
 use crate::gis::raster_write::{write_raster, CrsSpec, RasterArray, WriteRasterOptions};
-use crate::gis::types::{
-    AffineTransform, RasterDType, RasterInfo, RasterWarning, WARNING_ASSIGNMENT_NOT_REPROJECTION,
-    WARNING_MISSING_CRS, WARNING_MISSING_TRANSFORM, WARNING_NOT_GEOREFERENCED,
-    WARNING_PER_BAND_NODATA_MISMATCH, WARNING_ROTATED_OR_SHEARED,
-};
+use crate::gis::types::{AffineTransform, RasterDType, RasterInfo, RasterWarning};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResamplingMethod {
@@ -21,13 +17,10 @@ pub enum ResamplingMethod {
 impl ResamplingMethod {
     pub fn parse(value: Option<&str>) -> GisResult<Self> {
         match value.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-            "" => Err(GisError::ResamplingRequired(
-                "resampling_required: resampling method is required".to_string(),
-            )),
+            "" => Err(GisError::resampling_required("resampling method is required")),
             "nearest" => Ok(Self::Nearest),
             "bilinear" => Ok(Self::Bilinear),
-            other => Err(GisError::UnsupportedResamplingMethod(format!(
-                "unsupported_resampling_method: unsupported resampling method {other:?}; supported methods are nearest and bilinear"
+            other => Err(GisError::unsupported_resampling_method(format_args!("unsupported resampling method {other:?}; supported methods are nearest and bilinear"
             ))),
         }
     }
@@ -84,12 +77,11 @@ pub struct RasterOperationResult {
 pub fn assign_crs(path: impl AsRef<Path>, crs: CrsSpec, overwrite: bool) -> GisResult<RasterInfo> {
     let path = path.as_ref();
     let loaded = read_raster_data(path)?;
-    if require_crs(&loaded.info).is_ok() && !overwrite {
-        return Err(GisError::CrsAlreadyExists(
+    reject_if!(require_crs(&loaded.info).is_ok() && !overwrite =>
+        GisError::CrsAlreadyExists(
             "crs_exists: raster already has CRS metadata; pass overwrite=True to replace it"
                 .to_string(),
         ));
-    }
     let options = WriteRasterOptions {
         crs: Some(crs),
         transform: loaded
@@ -107,11 +99,7 @@ pub fn assign_crs(path: impl AsRef<Path>, crs: CrsSpec, overwrite: bool) -> GisR
         registration: loaded.info.registration,
     };
     let mut info = write_raster(path, loaded.array, options)?;
-    info.warnings.push(RasterWarning::new(
-        WARNING_ASSIGNMENT_NOT_REPROJECTION,
-        "CRS assignment updates metadata only; coordinates and pixel values were not reprojected",
-        Some("crs"),
-    ));
+    info.warnings.push(RasterWarning::crs_assignment());
     Ok(info)
 }
 
@@ -134,18 +122,15 @@ pub fn resample_raster(
             (height, width, transform)
         }
         ResampleTarget::Resolution { x, y } => {
-            if !x.is_finite() || !y.is_finite() || x <= 0.0 || y <= 0.0 {
-                return Err(GisError::InvalidArgument(
-                    "resolution target must contain positive finite magnitudes".to_string(),
+            reject_if!(!x.is_finite() || !y.is_finite() || x <= 0.0 || y <= 0.0 =>
+                GisError::argument_message(
+                    "resolution target must contain positive finite magnitudes",
                 ));
-            }
             let transform = require_transform(&loaded.info)?;
-            if transform.is_rotated_or_sheared() {
-                return Err(GisError::InvalidTransform(
-                    "rotated_or_sheared_transform: resolution resampling requires a north-up grid"
-                        .to_string(),
+            reject_if!(transform.is_rotated_or_sheared() =>
+                GisError::transform_message(
+                    "rotated_or_sheared_transform: resolution resampling requires a north-up grid",
                 ));
-            }
             let bounds = raster_bounds(&loaded.info)?;
             let width = ((bounds.right - bounds.left) / x).ceil().max(1.0) as u32;
             let height = ((bounds.top - bounds.bottom) / y).ceil().max(1.0) as u32;
@@ -161,13 +146,7 @@ pub fn resample_raster(
         method,
         &loaded.info.nodata_per_band,
     );
-    let info = operation_info(&loaded.info, width, height, transform, None, &array)?;
-    Ok(RasterOperationResult {
-        array,
-        info,
-        resampling: method.name().to_string(),
-        diagnostics: Vec::new(),
-    })
+    finish_sample(&loaded.info, array, transform, None, method, Vec::new())
 }
 
 pub fn resample_array(
@@ -187,21 +166,14 @@ pub fn resample_array(
             (height, width)
         }
         ResampleTarget::Resolution { .. } => {
-            return Err(GisError::MissingTransform(
-                "missing_transform: array sources need an affine transform for resolution targets"
-                    .to_string(),
+            return Err(GisError::missing_transform(
+                "array sources need an affine transform for resolution targets",
             ));
         }
     };
     let nodata = vec![None; array.bands];
     let array = resize_array(&array, width, height, method, &nodata);
-    let info = operation_info(&source, width, height, None, None, &array)?;
-    Ok(RasterOperationResult {
-        array,
-        info,
-        resampling: method.name().to_string(),
-        diagnostics: Vec::new(),
-    })
+    finish_sample(&source, array, None, None, method, Vec::new())
 }
 
 pub fn align_raster_to(
@@ -217,11 +189,9 @@ pub(crate) fn require_matching_registration(
     source: crate::gis::types::PixelRegistration,
     target: crate::gis::types::PixelRegistration,
 ) -> GisResult<()> {
-    if source != target {
-        return Err(GisError::InvalidRaster(
-            "raster registration mismatch; convert registration before aligning".to_string(),
-        ));
-    }
+    reject_if!(source != target => GisError::raster_message(
+        "raster registration mismatch; convert registration before aligning",
+    ));
     Ok(())
 }
 
@@ -235,11 +205,8 @@ pub(crate) fn align_raster_data(
     validate_shape(target.height, target.width)?;
     let source_crs = require_crs(source)?;
     let target_crs = require_crs(target)?;
-    if !crs_equal(&source_crs, &target_crs) {
-        return Err(GisError::CrsMismatch(
-            "crs_mismatch: align_raster_to does not reproject rasters".to_string(),
-        ));
-    }
+    reject_if!(!crs_equal(&source_crs, &target_crs) =>
+        GisError::crs_mismatch("align_raster_to does not reproject rasters"));
     let source_transform = require_transform(source)?;
     // A singular source transform cannot be inverted, so sample_to_grid would
     // silently fill every pixel with nodata and report success. Reject it here
@@ -257,20 +224,14 @@ pub(crate) fn align_raster_data(
         method,
         &source.nodata_per_band,
     );
-    let info = operation_info(
+    finish_sample(
         source,
-        target.width,
-        target.height,
+        array,
         Some(target_transform),
         Some(target_crs),
-        &array,
-    )?;
-    Ok(RasterOperationResult {
-        array,
-        info,
-        resampling: method.name().to_string(),
+        method,
         diagnostics,
-    })
+    )
 }
 
 pub fn assert_grid_compatible(
@@ -279,13 +240,12 @@ pub fn assert_grid_compatible(
     compare_nodata: bool,
 ) -> Vec<RasterWarning> {
     let mut diagnostics = Vec::new();
-    if source.registration != target.registration {
+    apply_if!(source.registration != target.registration =>
         diagnostics.push(RasterWarning::new(
             "registration_mismatch",
             "source and target raster registration differ",
             Some("registration"),
-        ));
-    }
+        )));
     match (
         CrsSpec::from_raster_info(source),
         CrsSpec::from_raster_info(target),
@@ -339,33 +299,21 @@ pub fn reproject_raster(
         -((dst_bounds.top - dst_bounds.bottom) / loaded.info.height as f64),
         dst_bounds.top,
     ])?;
-    let source_values = raster_to_f64(&loaded.array);
-    let bands = loaded.array.bands;
-    let height = loaded.array.height;
-    let width = loaded.array.width;
-    let plane = height * width;
-    let mut out = vec![0.0; bands * plane];
     // MENSURA item 5: transform failures are counted, never silently absorbed.
     // The CRS transform depends only on (row, col) — NOT the band — so it is
     // computed and counted exactly ONCE per pixel. Counting inside the band
     // loop would inflate `failure_count` by the band count (e.g. 3x for RGB),
     // corrupting the TransformFailed.count contract. Out-of-extent samples
     // remain legitimate per-band nodata.
-    let mut failure_count: usize = 0;
-    let mut first_pixel: Option<(usize, usize)> = None;
-    let fills: Vec<f64> = (0..bands)
-        .map(|band| {
-            loaded
-                .info
-                .nodata_per_band
-                .get(band)
-                .copied()
-                .flatten()
-                .unwrap_or(0.0)
-        })
-        .collect();
-    for row in 0..height {
-        for col in 0..width {
+    let mut failure_count = 0;
+    let mut first_pixel = None;
+    let out = sample_grid(
+        &loaded.array,
+        loaded.array.width,
+        loaded.array.height,
+        method,
+        &loaded.info.nodata_per_band,
+        |row, col| {
             let (x, y) = dst_transform.apply(col as f64 + 0.5, row as f64 + 0.5);
             // A destination pixel fails to map back to source space if EITHER
             // the CRS transform OR the source affine inverse fails (a singular
@@ -374,34 +322,18 @@ pub fn reproject_raster(
             // never be silently dropped to a nodata fill, which would let a
             // singular source transform report an all-nodata SUCCESS
             // (M-05: no default-value transform suppression).
-            let mut src_rc = None;
-            if let Ok((sx, sy)) = transform_point(x, y, &dst_crs, &src_crs) {
-                if let Ok(rc) = crate::gis::affine::inverse_apply(source_transform, sx, sy) {
-                    src_rc = Some(rc);
+            match transform_point(x, y, &dst_crs, &src_crs)
+                .and_then(|(sx, sy)| crate::gis::affine::inverse_apply(source_transform, sx, sy))
+            {
+                Ok((src_col, src_row)) => Some((src_col - 0.5, src_row - 0.5)),
+                Err(_) => {
+                    failure_count += 1;
+                    first_pixel.get_or_insert((row, col));
+                    None
                 }
             }
-            if src_rc.is_none() {
-                failure_count += 1;
-                if first_pixel.is_none() {
-                    first_pixel = Some((row, col));
-                }
-            }
-            for band in 0..bands {
-                let value = src_rc.and_then(|(src_col, src_row)| {
-                    sample_band(
-                        &source_values,
-                        &loaded.array,
-                        band,
-                        src_col - 0.5,
-                        src_row - 0.5,
-                        method,
-                        loaded.info.nodata_per_band.get(band).copied().flatten(),
-                    )
-                });
-                out[band * plane + row * width + col] = value.unwrap_or(fills[band]);
-            }
-        }
-    }
+        },
+    );
     // An unsupported pair has no datum operation; its per-pixel failures are
     // handled by the policy below.
     let mut diagnostics = match crate::gis::crs::datum_step_warnings(&src_crs, &dst_crs) {
@@ -441,12 +373,30 @@ pub fn reproject_raster(
         loaded.array.height,
         loaded.array.width,
     )?;
-    let info = operation_info(
+    finish_sample(
         &loaded.info,
-        loaded.info.width,
-        loaded.info.height,
+        array,
         Some(dst_transform),
         Some(dst_crs),
+        method,
+        diagnostics,
+    )
+}
+
+fn finish_sample(
+    source: &RasterInfo,
+    array: RasterArray,
+    transform: Option<AffineTransform>,
+    crs: Option<CrsSpec>,
+    method: ResamplingMethod,
+    diagnostics: Vec<RasterWarning>,
+) -> GisResult<RasterOperationResult> {
+    let info = operation_info(
+        source,
+        array.width as u32,
+        array.height as u32,
+        transform,
+        crs,
         &array,
     )?;
     Ok(RasterOperationResult {
@@ -458,13 +408,36 @@ pub fn reproject_raster(
 }
 
 fn validate_shape(height: u32, width: u32) -> GisResult<()> {
-    if height == 0 || width == 0 {
-        Err(GisError::InvalidShape(
+    result_if!(
+        unless height == 0 || width == 0 => (),
+        GisError::InvalidShape(
             "target shape must be positive".to_string(),
-        ))
-    } else {
-        Ok(())
+        ),
+    )
+}
+
+fn sample_grid(
+    array: &RasterArray,
+    width: usize,
+    height: usize,
+    method: ResamplingMethod,
+    nodata: &[Option<f64>],
+    mut source_pixel: impl FnMut(usize, usize) -> Option<(f64, f64)>,
+) -> Vec<f64> {
+    let source = raster_to_f64(array);
+    let plane = width * height;
+    let mut out = vec![0.0; array.bands * plane];
+    let markers: Vec<_> =
+        crate::util::map_collect(0..array.bands, |band| nodata.get(band).copied().flatten());
+    for (row, col) in crate::util::grid_indices(0..height, 0..width) {
+        let pixel = source_pixel(row, col);
+        for (band, &marker) in markers.iter().enumerate() {
+            let value = pixel
+                .and_then(|(x, y)| sample_band(&source, array, band, x, y, method, marker));
+            out[band * plane + row * width + col] = value.unwrap_or(marker.unwrap_or(0.0));
+        }
     }
+    out
 }
 
 fn resize_array(
@@ -474,33 +447,13 @@ fn resize_array(
     method: ResamplingMethod,
     nodata: &[Option<f64>],
 ) -> RasterArray {
-    let src = raster_to_f64(array);
-    let width_usize = width as usize;
-    let height_usize = height as usize;
-    let mut out = vec![0.0; array.bands * width_usize * height_usize];
     let sx = array.width as f64 / width as f64;
     let sy = array.height as f64 / height as f64;
-    for band in 0..array.bands {
-        let fill = nodata.get(band).copied().flatten().unwrap_or(0.0);
-        for row in 0..height_usize {
-            for col in 0..width_usize {
-                let src_col = (col as f64 + 0.5) * sx - 0.5;
-                let src_row = (row as f64 + 0.5) * sy - 0.5;
-                let value = sample_band(
-                    &src,
-                    array,
-                    band,
-                    src_col,
-                    src_row,
-                    method,
-                    nodata.get(band).copied().flatten(),
-                )
-                .unwrap_or(fill);
-                out[band * width_usize * height_usize + row * width_usize + col] = value;
-            }
-        }
-    }
-    f64_to_raster_data(array.dtype(), out, array.bands, height_usize, width_usize)
+    let (width, height) = (width as usize, height as usize);
+    let out = sample_grid(array, width, height, method, nodata, |row, col| {
+        Some(((col as f64 + 0.5) * sx - 0.5, (row as f64 + 0.5) * sy - 0.5))
+    });
+    f64_to_raster_data(array.dtype(), out, array.bands, height, width)
         .expect("resampled array shape is valid")
 }
 
@@ -513,41 +466,16 @@ fn sample_to_grid(
     method: ResamplingMethod,
     nodata: &[Option<f64>],
 ) -> RasterArray {
-    let src = raster_to_f64(array);
-    let width_usize = width as usize;
-    let height_usize = height as usize;
-    let mut out = vec![0.0; array.bands * width_usize * height_usize];
-    for band in 0..array.bands {
-        let fill = nodata.get(band).copied().flatten().unwrap_or(0.0);
-        for row in 0..height_usize {
-            for col in 0..width_usize {
-                let (x, y) = target_transform.apply(col as f64 + 0.5, row as f64 + 0.5);
-                // `source_transform` is preflighted invertible by the caller
-                // (align_raster_to::require_invertible), so inverse_apply cannot
-                // fail here; a None from sample_band is a legitimate out-of-source
-                // pixel and falls to the band's nodata fill (never a suppressed
-                // transform failure).
-                let mut value = fill;
-                if let Ok((src_col, src_row)) =
-                    crate::gis::affine::inverse_apply(source_transform, x, y)
-                {
-                    if let Some(sampled) = sample_band(
-                        &src,
-                        array,
-                        band,
-                        src_col - 0.5,
-                        src_row - 0.5,
-                        method,
-                        nodata.get(band).copied().flatten(),
-                    ) {
-                        value = sampled;
-                    }
-                }
-                out[band * width_usize * height_usize + row * width_usize + col] = value;
-            }
+    // Alignment requires an invertible source transform before sampling the grid.
+    let (width, height) = (width as usize, height as usize);
+    let out = sample_grid(array, width, height, method, nodata, |row, col| {
+        let (x, y) = target_transform.apply(col as f64 + 0.5, row as f64 + 0.5);
+        match crate::gis::affine::inverse_apply(source_transform, x, y) {
+            Ok((col, row)) => Some((col - 0.5, row - 0.5)),
+            Err(_) => None,
         }
-    }
-    f64_to_raster_data(array.dtype(), out, array.bands, height_usize, width_usize)
+    });
+    f64_to_raster_data(array.dtype(), out, array.bands, height, width)
         .expect("aligned array shape is valid")
 }
 
@@ -560,9 +488,7 @@ fn sample_band(
     method: ResamplingMethod,
     nodata: Option<f64>,
 ) -> Option<f64> {
-    if !col.is_finite() || !row.is_finite() {
-        return None;
-    }
+    return_if!(!col.is_finite() || !row.is_finite() => None);
     let missing = || {
         let inside = col >= -0.5
             && row >= -0.5
@@ -596,15 +522,12 @@ fn sample_band(
             let mut weight_sum = 0.0;
             let mut available = 0.0;
             for (sample_col, sample_row, weight) in samples {
-                if weight <= 0.0 {
-                    continue;
-                }
-                if sample_col >= 0
-                    && sample_row >= 0
-                    && sample_col < array.width as isize
-                    && sample_row < array.height as isize
-                {
-                    available += weight;
+                continue_if!(weight <= 0.0);
+                apply_if! {
+                    sample_col >= 0
+                        && sample_row >= 0
+                        && sample_col < array.width as isize
+                        && sample_row < array.height as isize => available += weight,
                 }
                 if let Some(value) =
                     get_valid_sample(values, array, band, sample_col, sample_row, nodata)
@@ -613,11 +536,8 @@ fn sample_band(
                     weight_sum += weight;
                 }
             }
-            if weight_sum > 0.0 && 2.0 * weight_sum >= available {
-                Some(weighted_sum / weight_sum)
-            } else {
-                missing()
-            }
+            select_value!(weight_sum > 0.0 && 2.0 * weight_sum >= available =>
+                Some(weighted_sum / weight_sum); otherwise missing())
         }
     }
 }
@@ -641,9 +561,8 @@ fn get_sample(
     col: isize,
     row: isize,
 ) -> Option<f64> {
-    if col < 0 || row < 0 || col >= array.width as isize || row >= array.height as isize {
-        return None;
-    }
+    return_if!(col < 0 || row < 0 || col >= array.width as isize || row >= array.height as isize =>
+        None);
     Some(values[band * array.height * array.width + row as usize * array.width + col as usize])
 }
 
@@ -717,115 +636,35 @@ pub(crate) fn operation_info(
         info.crs_authority = source.crs_authority.clone();
     }
     if let Some(transform) = transform {
-        if transform.is_rotated_or_sheared() {
-            info.warnings.push(RasterWarning::new(
-                WARNING_ROTATED_OR_SHEARED,
-                "transform contains rotation or shear terms",
-                Some("transform"),
-            ));
-        }
-        info.transform = Some(transform.tuple());
-        info.bounds = Some(transform.bounds(width, height).tuple());
-        info.resolution = Some(transform.resolution());
+        info.set_transform_metadata(transform);
     }
     info.nodata_per_band = source.nodata_per_band.clone();
-    if nodata_values_differ(&info.nodata_per_band) {
-        info.warnings.push(RasterWarning::new(
-            WARNING_PER_BAND_NODATA_MISMATCH,
-            "bands advertise different nodata values",
-            Some("nodata_per_band"),
-        ));
-    }
+    info.warn_for_mixed_nodata();
     info.block_size = source.block_size.clone();
     info.tiling = source.tiling.clone();
     info.compression = source.compression.clone();
-    info.is_georeferenced =
-        (info.crs_wkt.is_some() || info.crs_authority.is_some()) && info.transform.is_some();
-    if info.crs_wkt.is_none() && info.crs_authority.is_none() {
-        push_warning_if_absent(
-            &mut info.warnings,
-            WARNING_MISSING_CRS,
-            "raster has no CRS metadata",
-            Some("crs"),
-        );
-    }
-    if info.transform.is_none() {
-        push_warning_if_absent(
-            &mut info.warnings,
-            WARNING_MISSING_TRANSFORM,
-            "raster has no affine transform",
-            Some("transform"),
-        );
-    }
-    if !info.is_georeferenced {
-        push_warning_if_absent(
-            &mut info.warnings,
-            WARNING_NOT_GEOREFERENCED,
-            "raster is not fully georeferenced",
-            None,
-        );
-    }
+    set_georeference_warnings(&mut info, "crs", "raster has no affine transform");
     Ok(info)
-}
-
-fn push_warning_if_absent(
-    warnings: &mut Vec<RasterWarning>,
-    code: &'static str,
-    message: &'static str,
-    field: Option<&'static str>,
-) {
-    if warnings.iter().all(|warning| warning.code != code) {
-        warnings.push(RasterWarning::new(code, message, field));
-    }
 }
 
 fn alignment_diagnostics(source: &RasterInfo, target: &RasterInfo) -> Vec<RasterWarning> {
     let mut diagnostics = Vec::new();
-    if source.width != target.width || source.height != target.height {
-        diagnostics.push(RasterWarning::new(
-            "shape_mismatch",
-            "source and target raster shapes differ",
-            Some("shape"),
-        ));
-    }
-    if source.transform != target.transform {
-        diagnostics.push(RasterWarning::new(
-            "transform_mismatch",
-            "source and target affine transforms differ",
-            Some("transform"),
-        ));
-    }
-    if source.resolution != target.resolution {
-        diagnostics.push(RasterWarning::new(
-            "resolution_mismatch",
-            "source and target resolutions differ",
-            Some("resolution"),
-        ));
-    }
-    if source.bounds != target.bounds {
-        diagnostics.push(RasterWarning::new(
-            "bounds_mismatch",
-            "source and target bounds differ",
-            Some("bounds"),
-        ));
-    }
-    if !nodata_vec_eq(&source.nodata_per_band, &target.nodata_per_band) {
-        diagnostics.push(RasterWarning::new(
-            "nodata_mismatch",
-            "source and target nodata metadata differ",
-            Some("nodata_per_band"),
-        ));
+    let mut mismatch = |code, message: &'static str, field| {
+        diagnostics.push(RasterWarning::new(code, message, Some(field)));
+    };
+    apply_if! {
+        source.width != target.width || source.height != target.height =>
+            mismatch("shape_mismatch", "source and target raster shapes differ", "shape"),
+        source.transform != target.transform =>
+            mismatch("transform_mismatch", "source and target affine transforms differ", "transform"),
+        source.resolution != target.resolution =>
+            mismatch("resolution_mismatch", "source and target resolutions differ", "resolution"),
+        source.bounds != target.bounds =>
+            mismatch("bounds_mismatch", "source and target bounds differ", "bounds"),
+        !nodata_vec_eq(&source.nodata_per_band, &target.nodata_per_band) =>
+            mismatch("nodata_mismatch", "source and target nodata metadata differ", "nodata_per_band"),
     }
     diagnostics
-}
-
-fn nodata_values_differ(values: &[Option<f64>]) -> bool {
-    values.first().is_some_and(|first| {
-        values
-            .iter()
-            .skip(1)
-            .any(|value| !nodata_eq(*first, *value))
-    })
 }
 
 fn nodata_vec_eq(left: &[Option<f64>], right: &[Option<f64>]) -> bool {
@@ -834,14 +673,6 @@ fn nodata_vec_eq(left: &[Option<f64>], right: &[Option<f64>]) -> bool {
             .iter()
             .zip(right)
             .all(|(left, right)| nodata_eq(*left, *right))
-}
-
-fn nodata_eq(left: Option<f64>, right: Option<f64>) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => left == right || (left.is_nan() && right.is_nan()),
-        (None, None) => true,
-        _ => false,
-    }
 }
 
 #[cfg(test)]

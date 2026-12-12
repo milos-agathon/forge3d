@@ -1,3 +1,5 @@
+use super::dispatch::{FrameBindings, QueueStage};
+use crate::core::gpu_types::labeled_encoder;
 use super::*;
 #[cfg(feature = "extension-module")]
 use crate::path_tracing::TracerParams;
@@ -13,51 +15,47 @@ impl WavefrontScheduler {
         scene_bind_group: &BindGroup,
         accum_bind_group: &BindGroup,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("wavefront-frame"),
-            });
-        self.queue_buffers.reset_counters(&self.queue, &mut encoder);
-        self.dispatch_raygen(
-            &mut encoder,
-            uniforms_buffer,
-            scene_bind_group,
-            accum_bind_group,
-        )?;
+        let bindings = FrameBindings {
+            uniforms: uniforms_buffer,
+            scene: scene_bind_group,
+            accum: accum_bind_group,
+        };
+        let mut encoder = self.begin_frame("wavefront-frame", &bindings)?;
         let max_iterations = MAX_DEPTH * 2;
         for iteration in 0..max_iterations {
             let ray_count =
                 self.queue_buffers
                     .get_active_ray_count(&self.device, &self.queue, &mut encoder)?;
-            if ray_count == 0 {
-                break;
-            }
-            self.dispatch_intersect(&mut encoder, uniforms_buffer, scene_bind_group)?;
-            if self.restir_enabled && iteration == 0 {
-                self.dispatch_restir_for_primary(&mut encoder, uniforms_buffer, scene_bind_group)?;
-            }
-            self.dispatch_shade(
-                &mut encoder,
-                uniforms_buffer,
-                scene_bind_group,
-                accum_bind_group,
-            )?;
-            self.dispatch_shadow(
-                &mut encoder,
-                uniforms_buffer,
-                scene_bind_group,
-                accum_bind_group,
-            )?;
-            self.dispatch_scatter(
-                &mut encoder,
-                uniforms_buffer,
-                scene_bind_group,
-                accum_bind_group,
-            )?;
+            break_if!(ray_count == 0);
+            self.dispatch_iteration(&mut encoder, &bindings, iteration == 0)?;
         }
         self.queue.submit(std::iter::once(encoder.finish()));
         self.frame_index += 1;
+        Ok(())
+    }
+
+    fn begin_frame(
+        &self,
+        label: &str,
+        bindings: &FrameBindings<'_>,
+    ) -> Result<CommandEncoder, Box<dyn std::error::Error>> {
+        let mut encoder = labeled_encoder(&self.device, label);
+        self.queue_buffers.reset_counters(&self.queue, &mut encoder);
+        self.dispatch_queue_stage(QueueStage::Raygen, &mut encoder, bindings)?;
+        Ok(encoder)
+    }
+
+    fn dispatch_iteration(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        bindings: &FrameBindings<'_>,
+        primary: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.dispatch_queue_stage(QueueStage::Intersect, encoder, bindings)?;
+        apply_if!(self.restir_enabled && primary =>
+            self.dispatch_restir_for_primary(encoder, bindings.uniforms, bindings.scene)?);
+        try_each!(stage in [QueueStage::Shade, QueueStage::Shadow, QueueStage::Scatter] =>
+            self.dispatch_queue_stage(stage, encoder, bindings));
         Ok(())
     }
 
@@ -85,18 +83,12 @@ impl WavefrontScheduler {
         accum_bind_group: &BindGroup,
         mut timing: Option<(&mut crate::core::gpu_timing::OneShotTiming, &str, u32)>,
     ) -> Result<u32, Box<dyn std::error::Error>> {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("wavefront-frame-simple"),
-            });
-        self.queue_buffers.reset_counters(&self.queue, &mut encoder);
-        self.dispatch_raygen(
-            &mut encoder,
-            uniforms_buffer,
-            scene_bind_group,
-            accum_bind_group,
-        )?;
+        let bindings = FrameBindings {
+            uniforms: uniforms_buffer,
+            scene: scene_bind_group,
+            accum: accum_bind_group,
+        };
+        let mut encoder = self.begin_frame("wavefront-frame-simple", &bindings)?;
         let max_iterations = MAX_DEPTH * 2;
         let mut iterations_executed = 0u32;
         // Rays consumed in completed iterations. The ray queue is append-only
@@ -152,32 +144,10 @@ impl WavefrontScheduler {
             } else {
                 None
             };
-            self.dispatch_intersect(&mut encoder, uniforms_buffer, scene_bind_group)?;
-            if self.restir_enabled && iteration == 0 {
-                self.dispatch_restir_for_primary(&mut encoder, uniforms_buffer, scene_bind_group)?;
-            }
-            self.dispatch_shade(
-                &mut encoder,
-                uniforms_buffer,
-                scene_bind_group,
-                accum_bind_group,
-            )?;
-            self.dispatch_shadow(
-                &mut encoder,
-                uniforms_buffer,
-                scene_bind_group,
-                accum_bind_group,
-            )?;
-            self.dispatch_scatter(
-                &mut encoder,
-                uniforms_buffer,
-                scene_bind_group,
-                accum_bind_group,
-            )?;
+            self.dispatch_iteration(&mut encoder, &bindings, iteration == 0)?;
             // `end` is a no-op when `timing_scope` is None (iterations > 0).
-            if let Some((t, _, draw_calls)) = timing.as_mut() {
-                t.end(&mut encoder, timing_scope, *draw_calls);
-            }
+            apply_if!(let Some((t, _, draw_calls)) = timing.as_mut() =>
+                t.end(&mut encoder, timing_scope, *draw_calls));
             // This iteration consumes every ray present when it started.
             consumed_rays = header.in_count;
             iterations_executed += 1;
@@ -185,11 +155,9 @@ impl WavefrontScheduler {
             // queue entries and invalidate the consumed-prefix bookkeeping
             // (see the removal note in dispatch.rs).
         }
-        if let Some((t, _, _)) = timing.as_mut() {
+        apply_if!(let Some((t, _, _)) = timing.as_mut() =>
             t.submit(&self.queue, encoder);
-        } else {
-            self.queue.submit(std::iter::once(encoder.finish()));
-        }
+            otherwise self.queue.submit(std::iter::once(encoder.finish())));
         self.frame_index += 1;
         Ok(iterations_executed)
     }

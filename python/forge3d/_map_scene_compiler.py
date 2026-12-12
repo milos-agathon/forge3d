@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Iterator, Mapping
@@ -84,9 +84,7 @@ def _snapshot_label_value(value: Any) -> Any:
         return {str(key): _snapshot_label_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_snapshot_label_value(item) for item in value]
-    if isinstance(value, float) and value == 0.0:
-        return 0.0
-    return copy.deepcopy(value)
+    return 0.0 if isinstance(value, float) and value == 0.0 else copy.deepcopy(value)
 
 
 class _FrozenLabelPlans(Mapping[str, Any]):
@@ -123,6 +121,26 @@ class _FrozenLabelPlans(Mapping[str, Any]):
             return any(plan.accepted for plan in self._snapshots.values())
         plan = self._snapshots.get(layer_id)
         return plan is not None and bool(plan.accepted)
+
+
+def _assemble_compiled_plan(
+    recipe: SceneRecipe, recipe_hash: str, camera_terrain_key: str,
+    label_plans: dict[str, Any], manifest: Any, report: ValidationReport,
+) -> CompiledScenePlan:
+    from types import MappingProxyType
+
+    from .map_scene import CompiledScenePlan
+
+    return CompiledScenePlan(
+        recipe_hash=recipe_hash,
+        camera_terrain_key=camera_terrain_key,
+        label_plans=MappingProxyType(label_plans),
+        manifest=manifest,
+        validation_report=report,
+        render_passes_json=(json.dumps(manifest.compiled_render_passes, sort_keys=True, allow_nan=False)
+                            if manifest.compiled_render_passes else None),
+        render_pass_inputs=MappingProxyType(dict(recipe.pass_inputs)),
+    )
 
 
 class _SceneCompiler:
@@ -203,10 +221,7 @@ class _SceneCompiler:
         return report
 
     def compile(self, recipe: SceneRecipe) -> CompiledScenePlan:
-        from types import MappingProxyType
-
         from .recipe_manifest import RecipeManifest
-        from .map_scene import CompiledScenePlan
 
         report, label_plans = _validate_scene_recipe(recipe)
         recipe_payload = recipe.to_dict(include_pass_data=False)
@@ -299,24 +314,12 @@ class _SceneCompiler:
                 "layers": depth_cull_layers,
             },
         )
-        compiled = CompiledScenePlan(
-            recipe_hash=recipe_hash,
-            camera_terrain_key=camera_terrain_key,
-            label_plans=MappingProxyType(label_plans),
-            manifest=manifest,
-            validation_report=report,
-            render_passes_json=(json.dumps(manifest.compiled_render_passes, sort_keys=True, allow_nan=False)
-                                if manifest.compiled_render_passes else None),
-            render_pass_inputs=MappingProxyType(dict(recipe.pass_inputs)),
-        )
+        compiled = _assemble_compiled_plan(recipe, recipe_hash, camera_terrain_key, label_plans, manifest, report)
         self._publish(recipe_hash, report, label_plans, compiled)
         return compiled
 
     def restore(self, recipe: SceneRecipe, manifest: Any) -> CompiledScenePlan:
-        from types import MappingProxyType
-
         from .label_plan import LabelPlan
-        from .map_scene import CompiledScenePlan
         from .recipe_manifest import manifest_to_json
 
         recipe_hash = _stable_hash(recipe.to_dict(include_pass_data=False))
@@ -335,15 +338,9 @@ class _SceneCompiler:
         pass_payload = recipe.to_dict(include_pass_data=False).get("render_passes") or {}
         if manifest.compiled_render_passes != pass_payload:
             raise ValueError("compiled render passes do not match the bundle recipe")
-        compiled = CompiledScenePlan(
-            recipe_hash=_stable_hash(recipe.to_dict(include_pass_data=False)),
-            camera_terrain_key=str(depth_cull.get("camera_terrain_key") or ""),
-            label_plans=MappingProxyType(label_plans),
-            manifest=manifest,
-            validation_report=report,
-            render_passes_json=(json.dumps(manifest.compiled_render_passes, sort_keys=True, allow_nan=False)
-                                if manifest.compiled_render_passes else None),
-            render_pass_inputs=MappingProxyType(dict(recipe.pass_inputs)),
+        compiled = _assemble_compiled_plan(
+            recipe, _stable_hash(recipe.to_dict(include_pass_data=False)),
+            str(depth_cull.get("camera_terrain_key") or ""), label_plans, manifest, report,
         )
         self._publish(recipe_hash, report, label_plans, compiled)
         return compiled
@@ -365,6 +362,64 @@ def _validate_scene_recipe(
         reservation = projection_context.pop("depth_reservation", None)
         if reservation is not None:
             reservation.close()
+
+
+@dataclass
+class _LayerValidation:
+    layer_id: str
+    kind: str
+    unsupported_features: dict[str, str]
+    level: str = "supported"
+    diagnostics: list[Diagnostic] = field(default_factory=list)
+
+    def record(self, feature: str, diagnostic: Diagnostic, level: str = "unsupported") -> None:
+        self.diagnostics.append(diagnostic)
+        self.unsupported_features[feature] = level
+        self.level = level
+
+    def missing_source(self, feature: str, fields: tuple[str, ...]) -> None:
+        diagnostic = _missing_source_identity_diagnostic(self.kind, layer_id=self.layer_id, source_fields=fields)
+        self.record(feature, diagnostic)
+
+    def missing_data(self, feature: str, fields: tuple[str, ...]) -> None:
+        diagnostic = _missing_renderable_data_diagnostic(self.kind, layer_id=self.layer_id, required_any_of=fields)
+        self.record(feature, diagnostic)
+
+    def record_resources(
+        self, metadata: Mapping[str, Any] | None, details: dict[str, Any], *, terrain: bool = False,
+    ) -> None:
+        diagnostics, resources, support = _p2_resource_availability_diagnostics(
+            metadata, layer_id=self.layer_id, layer_type=self.kind,
+        )
+        if not diagnostics:
+            return
+        self.diagnostics.extend(diagnostics)
+        details.update(resources)
+        prefix = "terrain" if terrain else self.kind
+        if any(d.code == "unavailable_cache_lod_stats" for d in diagnostics):
+            self.unsupported_features[f"{prefix}.cache_lod_stats"] = "underdeveloped"
+        # Terrain publishes instancing diagnostics without a layer support override.
+        if terrain:
+            if support == "underdeveloped":
+                self.level = support
+            return
+        if any(d.code == "unsupported_instancing_path" for d in diagnostics):
+            self.unsupported_features[f"{prefix}.instancing"] = "unsupported"
+        if support == "unsupported" or (support == "underdeveloped" and self.level == "supported"):
+            self.level = support
+
+    def validate_asset(
+        self, feature: str, path: str | Path | None,
+        metadata: Mapping[str, Any] | None, extensions: tuple[str, ...],
+    ) -> bool:
+        self.diagnostics.extend(_asset_path_diagnostics(
+            self.kind, layer_id=self.layer_id, path=path, metadata=metadata, supported_extensions=extensions,
+        ))
+        if any(d.code in {"missing_external_asset", "unsupported_asset_format"} for d in self.diagnostics):
+            self.unsupported_features[feature] = "unsupported"
+            self.level = "unsupported"
+            return False
+        return True
 
 
 def _validate_with_projection(
@@ -408,8 +463,15 @@ def _validate_with_projection(
         "mapscene.validation": "supported",
     }
     unsupported_features: dict[str, str] = {}
-    total_memory = 0
-    memory_known = False
+
+    def merge(report: ValidationReport) -> None:
+        _merge_report(
+            report,
+            diagnostics=diagnostics,
+            layer_summaries=layer_summaries,
+            supported_features=supported_features,
+            unsupported_features=unsupported_features,
+        )
 
     preset_override = _preset_override_diagnostic(recipe.lighting)
     if preset_override is not None:
@@ -461,32 +523,22 @@ def _validate_with_projection(
         if furniture.legend is not None:
             supported_features["mapscene.legend"] = "underdeveloped"
 
-    output_bytes = _output_memory_bytes(output)
-    if output_bytes is not None:
-        total_memory += output_bytes
-        memory_known = True
+    estimated_memory = _output_memory_bytes(output)
 
     terrain = recipe.terrain
     scene_crs = recipe.target_crs or terrain.crs
     terrain_metadata = _metadata_dict(terrain.metadata)
     terrain_memory = _dimension_memory_bytes(terrain.metadata)
     if terrain_memory is not None:
-        total_memory += terrain_memory
-        memory_known = True
+        estimated_memory = (estimated_memory or 0) + terrain_memory
 
     vt_settings = _mapscene_vt_settings(recipe)
     if vt_settings is not None:
         from .terrain_params import validate_terrain_vt_support
 
-        _merge_report(
-            validate_terrain_vt_support(vt_settings, layer_id="terrain.vt"),
-            diagnostics=diagnostics,
-            layer_summaries=layer_summaries,
-            supported_features=supported_features,
-            unsupported_features=unsupported_features,
-        )
+        merge(validate_terrain_vt_support(vt_settings, layer_id="terrain.vt"))
 
-    terrain_support_level = "supported"
+    terrain_check = _LayerValidation("terrain", "terrain_source", unsupported_features)
     terrain_details = {
         "crs": scene_crs,
         "elevation_sampling_available": bool(terrain.elevation_sampling_available),
@@ -503,49 +555,17 @@ def _validate_with_projection(
             supported_features["terrain.material_recipe" if isinstance(terrain.style, TerrainMaterialStyle)
                                else "terrain.population_height_shade"] = "supported"
         except (ValueError, TypeError, RuntimeError) as exc:
-            diagnostics.append(Diagnostic(code="invalid_raster_style", severity="error", message=str(exc),
+            terrain_check.diagnostics.append(Diagnostic(code="invalid_raster_style", severity="error", message=str(exc),
                 remediation="Correct the population values, nodata or scale.", layer_id="terrain", support_level="unsupported"))
-            terrain_support_level = "unsupported"
-    terrain_resource_diagnostics, terrain_resource_details, terrain_resource_support = (
-        _p2_resource_availability_diagnostics(
-            terrain.metadata,
-            layer_id="terrain",
-            layer_type="terrain_source",
-        )
-    )
-    if terrain_resource_diagnostics:
-        diagnostics.extend(terrain_resource_diagnostics)
-        terrain_details.update(terrain_resource_details)
-        if any(diagnostic.code == "unavailable_cache_lod_stats" for diagnostic in terrain_resource_diagnostics):
-            unsupported_features["terrain.cache_lod_stats"] = "underdeveloped"
-        if terrain_resource_support == "underdeveloped":
-            terrain_support_level = "underdeveloped"
+            terrain_check.level = "unsupported"
+    terrain_check.record_resources(terrain.metadata, terrain_details, terrain=True)
     if not _has_identity_path_or_metadata(terrain.path, terrain.metadata):
-        diagnostics.append(
-            _missing_source_identity_diagnostic(
-                "terrain_source",
-                layer_id="terrain",
-                source_fields=("path", "metadata"),
-            )
-        )
-        unsupported_features["terrain.source_identity"] = "unsupported"
-        terrain_support_level = "unsupported"
+        terrain_check.missing_source("terrain.source_identity", ("path", "metadata"))
     else:
-        terrain_asset_diagnostics = _asset_path_diagnostics(
-            "terrain_source",
-            layer_id="terrain",
-            path=terrain.path,
-            metadata=terrain.metadata,
-            supported_extensions=_TERRAIN_ASSET_EXTENSIONS,
-        )
-        if terrain_asset_diagnostics:
-            diagnostics.extend(terrain_asset_diagnostics)
-            unsupported_features["terrain.asset"] = "unsupported"
-            terrain_support_level = "unsupported"
+        terrain_check.validate_asset("terrain.asset", terrain.path, terrain.metadata, _TERRAIN_ASSET_EXTENSIONS)
     if not scene_crs:
-        diagnostics.append(_missing_crs_diagnostic(None, layer_id="terrain"))
-        unsupported_features["terrain.crs"] = "unsupported"
-        terrain_support_level = "unsupported"
+        terrain_check.record("terrain.crs", _missing_crs_diagnostic(None, layer_id="terrain"))
+    diagnostics.extend(terrain_check.diagnostics)
     if terrain_metadata.get("alignment_transform_applied"):
         source_crs = str(terrain_metadata.get("source_crs") or terrain.crs or "")
         target = str(terrain_metadata.get("target_crs") or scene_crs or "")
@@ -556,7 +576,7 @@ def _validate_with_projection(
         LayerSummary(
             layer_id="terrain",
             layer_type="terrain_source",
-            support_level=terrain_support_level,
+            support_level=terrain_check.level,
             diagnostic_codes=_diagnostic_codes_for_layer(diagnostics, "terrain"),
             memory_estimate_bytes=terrain_memory,
             details=terrain_details,
@@ -570,10 +590,8 @@ def _validate_with_projection(
     raster_blocks = {block["layer"]: block for block in raster_route_blocks(recipe)}
     for index, layer in enumerate(recipe.layers):
         layer_id = _layer_id(layer, f"layer_{index}")
-        layer_diagnostics: list[Diagnostic] = []
+        check = _LayerValidation(layer_id, type(layer).__name__, unsupported_features)
         layer_memory: int | None = None
-        support_level = "supported"
-        layer_type = type(layer).__name__
         object_count: int | None = None
         details: dict[str, Any] = {}
         layer_metadata = _metadata_dict(getattr(layer, "metadata", None))
@@ -583,7 +601,7 @@ def _validate_with_projection(
             rel_x = abs(layer_resolution[0] - terrain_resolution[0]) / max(abs(terrain_resolution[0]), 1.0e-12)
             rel_y = abs(layer_resolution[1] - terrain_resolution[1]) / max(abs(terrain_resolution[1]), 1.0e-12)
             if max(rel_x, rel_y) > 1.0e-6:
-                layer_diagnostics.append(
+                check.diagnostics.append(
                     _resolution_mismatch_diagnostic(layer_id, terrain_resolution, layer_resolution)
                 )
         residual = layer_metadata.get("alignment_residual")
@@ -591,42 +609,43 @@ def _validate_with_projection(
             max_residual = float(residual.get("max", residual.get("max_error", 0.0)) or 0.0)
             threshold = float(residual.get("threshold", residual.get("tolerance", 1.0)) or 1.0)
             if max_residual > threshold:
-                layer_diagnostics.append(_alignment_residual_diagnostic(layer_id, residual))
+                check.diagnostics.append(_alignment_residual_diagnostic(layer_id, residual))
         if layer_metadata.get("alignment_transform_applied"):
             source_crs = str(layer_metadata.get("source_crs"))
             target = str(layer_metadata.get("target_crs") or scene_crs)
-            layer_diagnostics.append(_alignment_transform_diagnostic(layer_id, source_crs, target))
+            check.diagnostics.append(_alignment_transform_diagnostic(layer_id, source_crs, target))
             supported_features["mapscene.alignment"] = "supported"
 
         layer_crs = getattr(layer, "crs", None)
         has_crs_field = hasattr(layer, "crs")
         if scene_crs and has_crs_field and layer_crs is None and not _has_explicit_crs_policy(layer):
-            layer_diagnostics.append(_missing_crs_diagnostic(str(scene_crs), layer_id=layer_id))
-            support_level = "unsupported"
+            check.diagnostics.append(_missing_crs_diagnostic(str(scene_crs), layer_id=layer_id))
+            check.level = "unsupported"
         elif scene_crs and layer_crs and not _same_crs(scene_crs, str(layer_crs)) and not _has_explicit_crs_policy(layer):
-            layer_diagnostics.append(
+            check.diagnostics.append(
                 crs_mismatch_diagnostic(
                     str(scene_crs),
                     str(layer_crs),
                     layer_id=layer_id,
                 )
             )
-            support_level = "unsupported"
+            check.level = "unsupported"
 
         if isinstance(layer, RasterOverlay) and str(layer_id) in raster_blocks:
             block = raster_blocks[str(layer_id)]
-            layer_type = "raster_overlay"
+            check.kind = "raster_overlay"
             layer_memory = _dimension_memory_bytes(layer.metadata)
-            layer_diagnostics.append(Diagnostic(
-                code="unsupported_raster_route", severity="fatal",
-                message=block["reason"],
-                remediation="Use one styled overlay or an ordered stack of unstyled overlays.",
-                layer_id=layer_id, support_level="unsupported", details=block,
-            ))
-            unsupported_features["raster.overlay_route"] = "unsupported"
-            support_level = "unsupported"
+            check.record(
+                "raster.overlay_route",
+                Diagnostic(
+                    code="unsupported_raster_route", severity="fatal",
+                    message=block["reason"],
+                    remediation="Use one styled overlay or an ordered stack of unstyled overlays.",
+                    layer_id=layer_id, support_level="unsupported", details=block,
+                ),
+            )
         elif isinstance(layer, RasterOverlay) and layer.style is not None:
-            layer_type = "raster_overlay"
+            check.kind = "raster_overlay"
             layer_memory = _dimension_memory_bytes(layer.metadata)
             details = {"style": layer.style.to_dict(), "opacity": layer.opacity}
             try:
@@ -635,42 +654,20 @@ def _validate_with_projection(
                 details["legend"] = styled.legend
                 supported_features["raster.thematic_style"] = "supported"
             except (ValueError, TypeError, RuntimeError, AttributeError) as exc:
-                layer_diagnostics.append(Diagnostic(code="invalid_raster_style", severity="error", message=str(exc),
+                check.diagnostics.append(Diagnostic(code="invalid_raster_style", severity="error", message=str(exc),
                     remediation="Correct thematic inputs and align both raster axes to the terrain grid.", layer_id=layer_id, support_level="unsupported"))
-                support_level = "unsupported"
+                check.level = "unsupported"
         elif isinstance(layer, RasterOverlay):
-            layer_type = "raster_overlay"
+            check.kind = "raster_overlay"
             layer_memory = _dimension_memory_bytes(layer.metadata)
             details = {"path": _path_to_str(layer.path), "crs": layer.crs, "opacity": float(layer.opacity)}
             supported_features["layer.raster_overlay"] = "supported"
             if not _has_identity_path_or_metadata(layer.path, layer.metadata):
-                layer_diagnostics.append(
-                    _missing_source_identity_diagnostic(
-                        layer_type,
-                        layer_id=layer_id,
-                        source_fields=("path", "metadata"),
-                    )
-                )
-                unsupported_features["raster.source_identity"] = "unsupported"
-                support_level = "unsupported"
+                check.missing_source("raster.source_identity", ("path", "metadata"))
             else:
-                layer_diagnostics.extend(
-                    _asset_path_diagnostics(
-                        layer_type,
-                        layer_id=layer_id,
-                        path=layer.path,
-                        metadata=layer.metadata,
-                        supported_extensions=_RASTER_ASSET_EXTENSIONS,
-                    )
-                )
-                if any(
-                    diagnostic.code in {"missing_external_asset", "unsupported_asset_format"}
-                    for diagnostic in layer_diagnostics
-                ):
-                    unsupported_features["raster.asset"] = "unsupported"
-                    support_level = "unsupported"
+                check.validate_asset("raster.asset", layer.path, layer.metadata, _RASTER_ASSET_EXTENSIONS)
         elif isinstance(layer, VectorOverlay):
-            layer_type = "vector_overlay"
+            check.kind = "vector_overlay"
             object_count = len(layer.features or ())
             details = {
                 "path": _path_to_str(layer.path),
@@ -691,19 +688,13 @@ def _validate_with_projection(
             if layer.width_world is not None:
                 supported_features["vector.stroke.width_world"] = "supported"
             if not layer.path and not layer.features:
-                layer_diagnostics.append(
-                    _missing_renderable_data_diagnostic(
-                        layer_type,
-                        layer_id=layer_id,
-                        required_any_of=("path", "features"),
-                    )
-                )
-                unsupported_features["vector.renderable_data"] = "unsupported"
-                support_level = "unsupported"
+                check.missing_data("vector.renderable_data", ("path", "features"))
             elif layer.path and not layer.features:
-                layer_diagnostics.append(placeholder_fallback_diagnostic("vector path loader", layer_id=layer_id))
-                unsupported_features["vector.path_loader"] = "placeholder/fallback"
-                support_level = "placeholder/fallback"
+                check.record(
+                    "vector.path_loader",
+                    placeholder_fallback_diagnostic("vector path loader", layer_id=layer_id),
+                    "placeholder/fallback",
+                )
             if layer.features and _is_3d_camera_mode(_mapscene_effective_camera_mode(recipe)):
                 from ._map_scene_projection import project_vector_recipe
                 try:
@@ -711,12 +702,13 @@ def _validate_with_projection(
                     projection_recipe.layers = (layer,)
                     project_vector_recipe(projection_recipe)
                 except (MapSceneNativeUnavailable, ValueError, TypeError, RuntimeError) as exc:
-                    layer_diagnostics.append(Diagnostic(
-                        code="world_overlay_projection_unavailable", severity="error", message=str(exc),
-                        remediation="Provide finite world coordinates inside the terrain footprint.",
-                        support_level="unsupported", layer_id=layer_id))
-                    unsupported_features["vector.world_projection"] = "unsupported"
-                    support_level = "unsupported"
+                    check.record(
+                        "vector.world_projection",
+                        Diagnostic(
+                            code="world_overlay_projection_unavailable", severity="error", message=str(exc),
+                            remediation="Provide finite world coordinates inside the terrain footprint.",
+                            support_level="unsupported", layer_id=layer_id),
+                    )
             if layer.style:
                 for style_layer in (layer.style.get("layers", ()) if isinstance(layer.style, Mapping) else ()):
                     if not isinstance(style_layer, Mapping) or str(style_layer.get("type", "")).lower() != "line":
@@ -730,22 +722,16 @@ def _validate_with_projection(
                 from .style import validate_style_support
 
                 style_report = validate_style_support(dict(layer.style))
-                _merge_report(
-                    style_report,
-                    diagnostics=diagnostics,
-                    layer_summaries=layer_summaries,
-                    supported_features=supported_features,
-                    unsupported_features=unsupported_features,
-                )
+                merge(style_report)
                 if style_report.status in {"error", "fatal"}:
-                    support_level = "unsupported"
-                elif style_report.status == "warning" and support_level == "supported":
-                    support_level = "underdeveloped"
+                    check.level = "unsupported"
+                elif style_report.status == "warning" and check.level == "supported":
+                    check.level = "underdeveloped"
         elif isinstance(layer, LabelLayer):
             if layer_id in seen_label_layer_ids:
                 raise ValueError(f"Duplicate label layer id {layer_id!r}")
             seen_label_layer_ids.add(layer_id)
-            layer_type = "label_layer"
+            check.kind = "label_layer"
             labels = list(layer.labels or ())
             object_count = len(labels)
             details = {"label_count": object_count, "occlusion": str(layer.occlusion)}
@@ -761,32 +747,18 @@ def _validate_with_projection(
                     supported_features["labels.occlusion.depth_aov"] = "supported"
             else:
                 supported_features["labels.occlusion.none"] = "supported"
-            layer_diagnostics.extend(
+            check.diagnostics.extend(
                 diagnostic if isinstance(diagnostic, Diagnostic) else Diagnostic.from_dict(diagnostic)
                 for diagnostic in (layer.diagnostics or ())
             )
             if not _has_labels_or_plan(layer):
-                layer_diagnostics.append(
-                    _missing_renderable_data_diagnostic(
-                        layer_type,
-                        layer_id=layer_id,
-                        required_any_of=("labels", "plan"),
-                    )
-                )
-                unsupported_features["labels.renderable_data"] = "unsupported"
-                support_level = "unsupported"
+                check.missing_data("labels.renderable_data", ("labels", "plan"))
             label_report = validate_label_support(
                 labels,
                 atlas_glyphs=_atlas_glyph_set(layer.glyph_atlas),
                 layer_id=layer_id,
             )
-            _merge_report(
-                label_report,
-                diagnostics=diagnostics,
-                layer_summaries=layer_summaries,
-                supported_features=supported_features,
-                unsupported_features=unsupported_features,
-            )
+            merge(label_report)
             if _has_labels_or_plan(layer):
                 frozen_plans = frozen_label_plans
                 if frozen_plans is not None:
@@ -825,11 +797,11 @@ def _validate_with_projection(
                     "seed": plan.seed,
                 }
                 if any(diagnostic.severity in {"error", "fatal"} for diagnostic in plan_diagnostics):
-                    support_level = "underdeveloped"
-                elif support_level == "supported":
-                    support_level = "supported"
+                    check.level = "underdeveloped"
+                elif check.level == "supported":
+                    check.level = "supported"
         elif isinstance(layer, PointCloudLayer):
-            layer_type = "point_cloud_layer"
+            check.kind = "point_cloud_layer"
             object_count = layer.point_count
             layer_memory = _point_cloud_memory_bytes(layer.point_count)
             details = {"path": _path_to_str(layer.path), "crs": layer.crs, "point_count": layer.point_count}
@@ -837,41 +809,19 @@ def _validate_with_projection(
             supported_features["layer.point_cloud"] = "supported" if has_renderable_points else "underdeveloped"
             if has_renderable_points:
                 supported_features["point_cloud.mapscene_render"] = "supported"
-            support_level = "supported" if has_renderable_points else "underdeveloped"
+            check.level = "supported" if has_renderable_points else "underdeveloped"
             if not layer.path and layer.point_count is None and not _metadata_dict(layer.metadata):
-                layer_diagnostics.append(
-                    _missing_source_identity_diagnostic(
-                        layer_type,
-                        layer_id=layer_id,
-                        source_fields=("path", "point_count", "metadata"),
-                    )
-                )
-                unsupported_features["point_cloud.source_identity"] = "unsupported"
-                support_level = "unsupported"
+                check.missing_source("point_cloud.source_identity", ("path", "point_count", "metadata"))
             else:
-                layer_diagnostics.extend(
-                    _asset_path_diagnostics(
-                        layer_type,
-                        layer_id=layer_id,
-                        path=layer.path,
-                        metadata=layer.metadata,
-                        supported_extensions=_POINT_CLOUD_ASSET_EXTENSIONS,
-                    )
+                check.validate_asset("point_cloud.asset", layer.path, layer.metadata, _POINT_CLOUD_ASSET_EXTENSIONS)
+            if check.level == "underdeveloped":
+                check.record(
+                    "point_cloud.mapscene_render",
+                    placeholder_fallback_diagnostic("point cloud MapScene render path", layer_id=layer_id),
+                    "placeholder/fallback",
                 )
-                if any(
-                    diagnostic.code in {"missing_external_asset", "unsupported_asset_format"}
-                    for diagnostic in layer_diagnostics
-                ):
-                    unsupported_features["point_cloud.asset"] = "unsupported"
-                    support_level = "unsupported"
-            if support_level == "underdeveloped":
-                layer_diagnostics.append(
-                    placeholder_fallback_diagnostic("point cloud MapScene render path", layer_id=layer_id)
-                )
-                unsupported_features["point_cloud.mapscene_render"] = "placeholder/fallback"
-                support_level = "placeholder/fallback"
         elif isinstance(layer, Tiles3DLayer):
-            layer_type = "tiles3d_layer"
+            check.kind = "tiles3d_layer"
             object_count = None
             layer_memory = _explicit_memory_bytes(layer.metadata)
             source_path = _source_path(layer.source)
@@ -883,36 +833,27 @@ def _validate_with_projection(
                 "lod": _metadata(layer.lod),
             }
             supported_features["layer.tiles3d_intent"] = "underdeveloped"
-            support_level = layer.support_level
-            layer_diagnostics.extend(
+            check.level = layer.support_level
+            check.diagnostics.extend(
                 diagnostic if isinstance(diagnostic, Diagnostic) else Diagnostic.from_dict(diagnostic)
                 for diagnostic in (layer.diagnostics or ())
             )
             if layer.source is None and not _metadata_dict(layer.metadata):
-                layer_diagnostics.append(
-                    _missing_source_identity_diagnostic(
-                        layer_type,
-                        layer_id=layer_id,
-                        source_fields=("source", "metadata"),
-                    )
-                )
-                unsupported_features["tiles3d.source_identity"] = "unsupported"
-                support_level = "unsupported"
+                check.missing_source("tiles3d.source_identity", ("source", "metadata"))
             else:
                 if source_path:
                     if not source_path.lower().endswith(("tileset.json", ".b3dm", ".pnts")):
-                        layer_diagnostics.append(
+                        check.record(
+                            "tiles3d.format",
                             unsupported_tile_format_diagnostic(
                                 Path(source_path).suffix.lstrip(".") or source_kind or "unknown",
                                 layer_id=layer_id,
                                 object_id=source_path,
-                            )
+                            ),
                         )
-                        unsupported_features["tiles3d.format"] = "unsupported"
-                        support_level = "unsupported"
-                    layer_diagnostics.extend(
+                    check.diagnostics.extend(
                         _asset_path_diagnostics(
-                            layer_type,
+                            check.kind,
                             layer_id=layer_id,
                             path=source_path,
                             metadata=layer.metadata,
@@ -920,25 +861,26 @@ def _validate_with_projection(
                         )
                     )
                 for feature in _metadata_dict(layer.metadata).get("unsupported_features", ()) or ():
-                    layer_diagnostics.append(
-                        unsupported_tile_feature_diagnostic(str(feature), layer_id=layer_id)
+                    check.record(
+                        "tiles3d.feature",
+                        unsupported_tile_feature_diagnostic(str(feature), layer_id=layer_id),
                     )
-                    unsupported_features["tiles3d.feature"] = "unsupported"
-                    support_level = "unsupported"
-                if support_level != "unsupported" and _tiles3d_layer_has_native_geometry(layer):
+                if check.level != "unsupported" and _tiles3d_layer_has_native_geometry(layer):
                     supported_features["layer.tiles3d_intent"] = "supported"
                     supported_features["tiles3d.mapscene_render"] = "supported"
-                    support_level = "supported"
-                elif support_level != "unsupported":
-                    layer_diagnostics.append(python_public_3dtiles_incomplete_diagnostic(layer_id=layer_id))
-                    unsupported_features["tiles3d.public_python_render"] = "underdeveloped"
-                    support_level = "underdeveloped"
+                    check.level = "supported"
+                elif check.level != "unsupported":
+                    check.record(
+                        "tiles3d.public_python_render",
+                        python_public_3dtiles_incomplete_diagnostic(layer_id=layer_id),
+                        "underdeveloped",
+                    )
         elif isinstance(layer, BuildingLayer):
-            layer_type = "building_layer"
+            check.kind = "building_layer"
             object_count = layer.geometry_count
             layer_memory = _geometry_memory_bytes(layer.geometry_count)
             source_kind = _source_kind(layer.source, layer.metadata)
-            support_level = layer.support_level
+            check.level = layer.support_level
             details = {
                 "geometry_count": layer.geometry_count,
                 "material_status": layer.material_status,
@@ -950,59 +892,40 @@ def _validate_with_projection(
                 supported_features["buildings.scalar_materials"] = "supported"
                 supported_features["buildings.mapscene_render"] = "supported"
             if layer.source is None and not _metadata_dict(layer.metadata):
-                layer_diagnostics.append(
-                    _missing_source_identity_diagnostic(
-                        layer_type,
-                        layer_id=layer_id,
-                        source_fields=("source", "metadata"),
-                    )
-                )
-                unsupported_features["buildings.source_identity"] = "unsupported"
-                support_level = "unsupported"
+                check.missing_source("buildings.source_identity", ("source", "metadata"))
             elif (
                 layer.support_level == "supported"
                 or (layer.support_level == "underdeveloped" and bool(layer.features))
             ) and scalar_building:
-                layer_diagnostics.extend(
-                    _asset_path_diagnostics(
-                        layer_type,
-                        layer_id=layer_id,
-                        path=_source_path(layer.source),
-                        metadata=layer.metadata,
-                        supported_extensions=_BUILDING_ASSET_EXTENSIONS,
-                    )
-                )
-                if any(
-                    diagnostic.code in {"missing_external_asset", "unsupported_asset_format"}
-                    for diagnostic in layer_diagnostics
-                ):
-                    unsupported_features["buildings.asset"] = "unsupported"
-                    support_level = "unsupported"
-                else:
-                    support_level = "supported"
+                if check.validate_asset("buildings.asset", _source_path(layer.source), layer.metadata, _BUILDING_ASSET_EXTENSIONS):
+                    check.level = "supported"
             if source_kind == "3dtiles":
-                layer_diagnostics.append(python_public_3dtiles_incomplete_diagnostic(layer_id=layer_id))
-                unsupported_features["tiles3d.public_python_render"] = "underdeveloped"
-                support_level = "underdeveloped"
+                check.record(
+                    "tiles3d.public_python_render",
+                    python_public_3dtiles_incomplete_diagnostic(layer_id=layer_id),
+                    "underdeveloped",
+                )
             if layer.support_level == "Pro-gated":
-                layer_diagnostics.append(pro_gated_path_diagnostic("building layer", layer_id=layer_id))
+                check.diagnostics.append(pro_gated_path_diagnostic("building layer", layer_id=layer_id))
                 unsupported_features["buildings.pro_gated_path"] = "Pro-gated"
             if str(layer.material_status or "").lower() in {"textured_pbr_unsupported", "textured pbr unsupported"}:
-                layer_diagnostics.append(
+                check.diagnostics.append(
                     _unsupported_feature_diagnostic("building textured PBR", layer_id=layer_id)
                 )
                 unsupported_features["buildings.textured_pbr"] = "unsupported"
             elif layer.support_level == "placeholder/fallback" or (
                 layer.geometry_count == 0 and layer.support_level not in {"experimental", "underdeveloped"}
             ):
-                layer_diagnostics.append(placeholder_fallback_diagnostic("building layer", layer_id=layer_id))
-                unsupported_features["buildings.placeholder_fallback"] = "placeholder/fallback"
-                support_level = "placeholder/fallback"
+                check.record(
+                    "buildings.placeholder_fallback",
+                    placeholder_fallback_diagnostic("building layer", layer_id=layer_id),
+                    "placeholder/fallback",
+                )
             elif layer.support_level == "experimental":
-                layer_diagnostics.append(experimental_feature_diagnostic("building layer", layer_id=layer_id))
+                check.diagnostics.append(experimental_feature_diagnostic("building layer", layer_id=layer_id))
                 unsupported_features["buildings.experimental"] = "experimental"
             elif layer.support_level == "unsupported":
-                layer_diagnostics.append(_unsupported_feature_diagnostic("building layer", layer_id=layer_id))
+                check.diagnostics.append(_unsupported_feature_diagnostic("building layer", layer_id=layer_id))
                 unsupported_features["buildings.unsupported"] = "unsupported"
             texture_diagnostics, texture_details, texture_support = _p2_building_texture_diagnostics(
                 layer.metadata,
@@ -1011,7 +934,7 @@ def _validate_with_projection(
             if texture_details:
                 details.update(texture_details)
             if texture_diagnostics:
-                layer_diagnostics.extend(texture_diagnostics)
+                check.diagnostics.extend(texture_diagnostics)
                 if any(diagnostic.code == "missing_texture_path" for diagnostic in texture_diagnostics):
                     unsupported_features["buildings.missing_texture_path"] = "unsupported"
                 if any(diagnostic.code == "missing_uvs" for diagnostic in texture_diagnostics):
@@ -1023,46 +946,27 @@ def _validate_with_projection(
                 if any(diagnostic.code == "unsupported_feature" for diagnostic in texture_diagnostics):
                     unsupported_features["buildings.textured_pbr"] = "unsupported"
                 if texture_support == "unsupported":
-                    support_level = "unsupported"
-                elif texture_support == "placeholder/fallback" and support_level not in {"unsupported", "Pro-gated"}:
-                    support_level = "placeholder/fallback"
+                    check.level = "unsupported"
+                elif texture_support == "placeholder/fallback" and check.level not in {"unsupported", "Pro-gated"}:
+                    check.level = "placeholder/fallback"
             elif texture_support == "supported":
                 supported_features["buildings.textured_pbr"] = "supported"
         else:
-            layer_diagnostics.append(_unsupported_layer_type_diagnostic(layer, layer_id=layer_id))
-            unsupported_features["layer.unknown"] = "unsupported"
-            support_level = "unsupported"
+            check.record("layer.unknown", _unsupported_layer_type_diagnostic(layer, layer_id=layer_id))
             details = {"python_type": type(layer).__name__}
 
-        resource_diagnostics, resource_details, resource_support = _p2_resource_availability_diagnostics(
-            getattr(layer, "metadata", None),
-            layer_id=layer_id,
-            layer_type=layer_type,
-        )
-        if resource_diagnostics:
-            layer_diagnostics.extend(resource_diagnostics)
-            details.update(resource_details)
-            if any(diagnostic.code == "unavailable_cache_lod_stats" for diagnostic in resource_diagnostics):
-                unsupported_features[f"{layer_type}.cache_lod_stats"] = "underdeveloped"
-            if any(diagnostic.code == "unsupported_instancing_path" for diagnostic in resource_diagnostics):
-                unsupported_features[f"{layer_type}.instancing"] = "unsupported"
-            if resource_support == "unsupported":
-                support_level = "unsupported"
-            elif resource_support == "underdeveloped" and support_level == "supported":
-                support_level = "underdeveloped"
-
+        check.record_resources(getattr(layer, "metadata", None), details)
         if layer_memory is not None:
-            total_memory += layer_memory
-            memory_known = True
-        if any(diagnostic.code in {"crs_mismatch", "missing_crs"} for diagnostic in layer_diagnostics):
-            support_level = "unsupported"
+            estimated_memory = (estimated_memory or 0) + layer_memory
+        if any(diagnostic.code in {"crs_mismatch", "missing_crs"} for diagnostic in check.diagnostics):
+            check.level = "unsupported"
 
-        diagnostics.extend(layer_diagnostics)
+        diagnostics.extend(check.diagnostics)
         layer_summaries.append(
             LayerSummary(
                 layer_id=layer_id,
-                layer_type=layer_type,
-                support_level=support_level,
+                layer_type=check.kind,
+                support_level=check.level,
                 diagnostic_codes=_diagnostic_codes_for_layer(diagnostics, layer_id),
                 object_count=object_count,
                 bounds=getattr(layer, "bounds", None),
@@ -1071,7 +975,6 @@ def _validate_with_projection(
             )
         )
 
-    estimated_memory = total_memory if memory_known else None
     budget = None
     diagnostics_policy = _metadata_dict(recipe.diagnostics_policy)
     if "gpu_memory_budget_bytes" in diagnostics_policy:

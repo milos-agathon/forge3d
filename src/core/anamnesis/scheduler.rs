@@ -9,10 +9,7 @@ use super::key::{pass_key, InputKey, PassKey, PassKeyMaterial};
 use super::report::CacheReport;
 use super::store::ContentStore;
 use crate::core::framegraph_impl::{PassDesc, RendererGraphPlan, ResourceBarrier, ResourceHandle};
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Result;
-use std::io::{Error, ErrorKind};
-use std::time::Instant;
+use std::{collections::{BTreeMap, BTreeSet}, io::{Result, Error, ErrorKind}, time::Instant};
 
 pub struct PassRequest<'a> {
     pub label: &'a str,
@@ -127,36 +124,7 @@ impl GraphScheduler {
     {
         let mut resource_keys = leaf_keys.clone();
         for pass in graph.ordered_passes() {
-            let inputs = pass
-                .reads
-                .iter()
-                .map(|handle| {
-                    let resource = graph.resource(*handle).ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::InvalidInput,
-                            format!("framegraph pass {:?} reads an unknown resource", pass.name),
-                        )
-                    })?;
-                    let key = resource_keys.get(handle).copied().ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::InvalidInput,
-                            format!(
-                                "framegraph pass {:?} reads resource {:?} before it has a key",
-                                pass.name, resource.desc.name
-                            ),
-                        )
-                    })?;
-                    Ok(InputKey::new(resource.desc.name.clone(), key))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let (key, derivation) = pass_key(
-                &pass.name,
-                &pass.pipeline_descriptor_bytes,
-                &pass.uniform_bytes,
-                &inputs,
-                &self.capability_fingerprint_bytes,
-                &self.engine_fingerprint_bytes,
-            );
+            let (key, derivation) = self.derive_pass_key(graph, pass, &resource_keys)?;
             let barriers = graph.barriers_before(&pass.name);
             let cacheable = pass.cache_disabled_reason.is_none();
             let blob = match (cacheable, self.store.as_ref()) {
@@ -185,9 +153,7 @@ impl GraphScheduler {
                 },
                 _ => {
                     let blob = execute(pass, &barriers)?;
-                    if self.store.is_some() {
-                        self.report.misses.push(pass.name.clone());
-                    }
+                    apply_if!(self.store.is_some() => self.report.misses.push(pass.name.clone()));
                     blob
                 }
             };
@@ -221,36 +187,7 @@ impl GraphScheduler {
         // Graph indices of restored and elided passes, reported in graph order.
         let mut hit_indices: Vec<usize> = Vec::new();
         for (index, pass) in ordered.iter().copied().enumerate() {
-            let inputs = pass
-                .reads
-                .iter()
-                .map(|handle| {
-                    let resource = graph.resource(*handle).ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::InvalidInput,
-                            format!("framegraph pass {:?} reads an unknown resource", pass.name),
-                        )
-                    })?;
-                    let key = resource_keys.get(handle).copied().ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::InvalidInput,
-                            format!(
-                                "framegraph pass {:?} reads resource {:?} before it has a key",
-                                pass.name, resource.desc.name
-                            ),
-                        )
-                    })?;
-                    Ok(InputKey::new(resource.desc.name.clone(), key))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let (key, derivation) = pass_key(
-                &pass.name,
-                &pass.pipeline_descriptor_bytes,
-                &pass.uniform_bytes,
-                &inputs,
-                &self.capability_fingerprint_bytes,
-                &self.engine_fingerprint_bytes,
-            );
+            let (key, derivation) = self.derive_pass_key(graph, pass, &resource_keys)?;
             let barriers = graph.barriers_before(&pass.name);
             let cacheable = pass.cache_disabled_reason.is_none();
             if pass.materialize_on_demand && !cacheable && self.store.is_some() {
@@ -330,9 +267,7 @@ impl GraphScheduler {
                         ))
                     }
                 }
-                if self.store.is_some() {
-                    self.report.misses.push(pass.name.clone());
-                }
+                apply_if!(self.store.is_some() => self.report.misses.push(pass.name.clone()))
             }
             for output in &pass.writes {
                 resource_keys.insert(*output, key);
@@ -348,12 +283,44 @@ impl GraphScheduler {
         Ok(resource_keys)
     }
 
-    pub fn report(&self) -> &CacheReport {
-        &self.report
+    fn derive_pass_key(
+        &self,
+        graph: &RendererGraphPlan,
+        pass: &PassDesc,
+        resource_keys: &BTreeMap<ResourceHandle, PassKey>,
+    ) -> Result<(PassKey, PassKeyMaterial)> {
+        let inputs = crate::util::map_collect::<_, _, Result<Vec<_>>>(pass.reads.iter(), |handle| {
+            let resource = graph.resource(*handle).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("framegraph pass {:?} reads an unknown resource", pass.name),
+                )
+            })?;
+            let key = resource_keys.get(handle).copied().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "framegraph pass {:?} reads resource {:?} before it has a key",
+                        pass.name, resource.desc.name
+                    ),
+                )
+            })?;
+            Ok(InputKey::new(resource.desc.name.clone(), key))
+        })?;
+        Ok(pass_key(
+            &pass.name,
+            &pass.pipeline_descriptor_bytes,
+            &pass.uniform_bytes,
+            &inputs,
+            &self.capability_fingerprint_bytes,
+            &self.engine_fingerprint_bytes,
+        ))
     }
 
-    pub fn into_report(self) -> CacheReport {
-        self.report
+    field_getters! {
+        pub fn report(&self) -> &CacheReport = &report;
+
+        pub fn into_report(self) -> CacheReport = report;
     }
 }
 
@@ -448,11 +415,9 @@ impl Scheduler {
         Ok((key, blob))
     }
 
-    pub fn report(&self) -> &CacheReport {
-        &self.report
-    }
-    pub fn into_report(self) -> CacheReport {
-        self.report
+    field_getters! {
+        pub fn report(&self) -> &CacheReport = &report;
+        pub fn into_report(self) -> CacheReport = report;
     }
 }
 
@@ -464,13 +429,65 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[test]
-    fn verified_hit_skips_the_encoder() {
+    use crate::core::framegraph_impl::{
+        PassType, RendererGraphBuilder, ResourceDesc, ResourceHandle, ResourceType,
+    };
+    use wgpu::{Extent3d, TextureFormat, TextureUsages};
+
+    fn test_store_path(case: &str) -> std::path::PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("forge3d-anamnesis-scheduler-{nonce}"));
+        std::env::temp_dir().join(format!("forge3d-anamnesis-{case}-{nonce}"))
+    }
+
+    fn color_resource(name: &str, is_transient: bool) -> ResourceDesc {
+        ResourceDesc {
+            name: name.into(),
+            resource_type: ResourceType::ColorAttachment,
+            format: Some(TextureFormat::Rgba8Unorm),
+            extent: Some(Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            }),
+            size: None,
+            usage: Some(TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING),
+            can_alias: false,
+            is_transient,
+        }
+    }
+
+    fn two_pass_graph(first_uniform: &[u8]) -> (RendererGraphPlan, ResourceHandle) {
+        let mut builder = RendererGraphBuilder::new();
+        let leaf = builder.add_resource(color_resource("leaf", false));
+        let middle = builder.add_resource(color_resource("middle", true));
+        let output = builder.add_resource(color_resource("output", true));
+        builder
+            .add_pass("first", PassType::Graphics, |pass| {
+                pass.read(leaf)
+                    .write(middle)
+                    .pipeline_descriptor(b"first-pipeline".to_vec())
+                    .uniform_bytes(first_uniform.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        builder
+            .add_pass("second", PassType::Graphics, |pass| {
+                pass.read(middle)
+                    .write(output)
+                    .pipeline_descriptor(b"second-pipeline".to_vec())
+                    .uniform_bytes(b"second-uniform".to_vec());
+                Ok(())
+            })
+            .unwrap();
+        (builder.compile().unwrap(), leaf)
+    }
+
+    #[test]
+    fn verified_hit_skips_the_encoder() {
+        let root = test_store_path("scheduler");
         // Linux allocates 4 KiB per directory; leave enough room for the
         // self-describing entry plus root, quarantine, and hash-prefix dirs.
         let store = ContentStore::new(&root, 64 * 1024, true).unwrap();
@@ -513,54 +530,9 @@ mod tests {
 
     #[test]
     fn graph_hits_restore_resources_under_the_compiled_barriers() {
-        use crate::core::framegraph_impl::{
-            PassType, RendererGraphBuilder, ResourceDesc, ResourceType,
-        };
-        use wgpu::{Extent3d, TextureFormat, TextureUsages};
-
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("forge3d-anamnesis-graph-{nonce}"));
+        let root = test_store_path("graph");
         let store = ContentStore::new(&root, 64 * 1024, true).unwrap();
-        let mut builder = RendererGraphBuilder::new();
-        let desc = |name: &str, is_transient: bool| ResourceDesc {
-            name: name.into(),
-            resource_type: ResourceType::ColorAttachment,
-            format: Some(TextureFormat::Rgba8Unorm),
-            extent: Some(Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            }),
-            size: None,
-            usage: Some(TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING),
-            can_alias: false,
-            is_transient,
-        };
-        let leaf = builder.add_resource(desc("leaf", false));
-        let middle = builder.add_resource(desc("middle", true));
-        let output = builder.add_resource(desc("output", true));
-        builder
-            .add_pass("first", PassType::Graphics, |pass| {
-                pass.read(leaf)
-                    .write(middle)
-                    .pipeline_descriptor(b"first-pipeline".to_vec())
-                    .uniform_bytes(b"first-uniform".to_vec());
-                Ok(())
-            })
-            .unwrap();
-        builder
-            .add_pass("second", PassType::Graphics, |pass| {
-                pass.read(middle)
-                    .write(output)
-                    .pipeline_descriptor(b"second-pipeline".to_vec())
-                    .uniform_bytes(b"second-uniform".to_vec());
-                Ok(())
-            })
-            .unwrap();
-        let graph = builder.compile().unwrap();
+        let (graph, leaf) = two_pass_graph(b"first-uniform");
         let leaf_keys = BTreeMap::from([(leaf, super::super::leaf_key(b"leaf"))]);
         let engine = EngineFingerprint::current().canonical_bytes();
 
@@ -603,60 +575,11 @@ mod tests {
 
     #[test]
     fn all_miss_invalidation_reports_zero_bytes_read() {
-        use crate::core::framegraph_impl::{
-            PassType, RendererGraphBuilder, ResourceDesc, ResourceType,
-        };
-        use wgpu::{Extent3d, TextureFormat, TextureUsages};
-
-        let build_graph = |first_uniform: &[u8]| {
-            let mut builder = RendererGraphBuilder::new();
-            let desc = |name: &str, is_transient: bool| ResourceDesc {
-                name: name.into(),
-                resource_type: ResourceType::ColorAttachment,
-                format: Some(TextureFormat::Rgba8Unorm),
-                extent: Some(Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                }),
-                size: None,
-                usage: Some(TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING),
-                can_alias: false,
-                is_transient,
-            };
-            let leaf = builder.add_resource(desc("leaf", false));
-            let middle = builder.add_resource(desc("middle", true));
-            let output = builder.add_resource(desc("output", true));
-            builder
-                .add_pass("first", PassType::Graphics, |pass| {
-                    pass.read(leaf)
-                        .write(middle)
-                        .pipeline_descriptor(b"first-pipeline".to_vec())
-                        .uniform_bytes(first_uniform.to_vec());
-                    Ok(())
-                })
-                .unwrap();
-            builder
-                .add_pass("second", PassType::Graphics, |pass| {
-                    pass.read(middle)
-                        .write(output)
-                        .pipeline_descriptor(b"second-pipeline".to_vec())
-                        .uniform_bytes(b"second-uniform".to_vec());
-                    Ok(())
-                })
-                .unwrap();
-            (builder.compile().unwrap(), leaf)
-        };
-
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("forge3d-anamnesis-all-miss-{nonce}"));
+        let root = test_store_path("all-miss");
         let store = ContentStore::new(&root, 64 * 1024, true).unwrap();
         let engine = EngineFingerprint::current().canonical_bytes();
 
-        let (cold_graph, cold_leaf) = build_graph(b"first-uniform");
+        let (cold_graph, cold_leaf) = two_pass_graph(b"first-uniform");
         let cold_leaf_keys = BTreeMap::from([(cold_leaf, super::super::leaf_key(b"leaf"))]);
         let mut cold = GraphScheduler::new(store.clone(), b"caps".to_vec(), engine.clone());
         cold.execute_graph_with(&cold_graph, &cold_leaf_keys, |pass, action| match action {
@@ -668,7 +591,7 @@ mod tests {
         })
         .unwrap();
 
-        let (changed_graph, changed_leaf) = build_graph(b"changed-first-uniform");
+        let (changed_graph, changed_leaf) = two_pass_graph(b"changed-first-uniform");
         let changed_leaf_keys = BTreeMap::from([(changed_leaf, super::super::leaf_key(b"leaf"))]);
         let mut rejected = GraphScheduler::new(store.clone(), b"caps".to_vec(), engine.clone());
         rejected.defer_cache_writes();
@@ -719,31 +642,12 @@ mod tests {
 
     #[test]
     fn on_demand_pass_is_never_served_and_runs_only_for_executing_consumers() {
-        use crate::core::framegraph_impl::{
-            PassType, RendererGraphBuilder, ResourceDesc, ResourceType,
-        };
-        use wgpu::{Extent3d, TextureFormat, TextureUsages};
-
         let build_graph = |resolve_uniform: &[u8]| {
             let mut builder = RendererGraphBuilder::new();
-            let desc = |name: &str| ResourceDesc {
-                name: name.into(),
-                resource_type: ResourceType::ColorAttachment,
-                format: Some(TextureFormat::Rgba8Unorm),
-                extent: Some(Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                }),
-                size: None,
-                usage: Some(TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING),
-                can_alias: false,
-                is_transient: false,
-            };
-            let leaf = builder.add_resource(desc("leaf"));
-            let depth = builder.add_resource(desc("depth"));
-            let beauty = builder.add_resource(desc("beauty"));
-            let output = builder.add_resource(desc("output"));
+            let leaf = builder.add_resource(color_resource("leaf", false));
+            let depth = builder.add_resource(color_resource("depth", false));
+            let beauty = builder.add_resource(color_resource("beauty", false));
+            let output = builder.add_resource(color_resource("output", false));
             builder
                 .add_pass("shadow", PassType::Graphics, |pass| {
                     pass.read(leaf)
@@ -817,11 +721,7 @@ mod tests {
         assert_eq!(order, ["shadow", "forward", "resolve"]);
         assert!(inert.report().hits.is_empty() && inert.report().misses.is_empty());
 
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("forge3d-anamnesis-on-demand-{nonce}"));
+        let root = test_store_path("on-demand");
         let store = ContentStore::new(&root, 64 * 1024, true).unwrap();
 
         // Cold: the on-demand pass runs immediately before its consumer.

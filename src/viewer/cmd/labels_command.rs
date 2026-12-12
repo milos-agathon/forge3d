@@ -1,5 +1,4 @@
-use crate::viewer::viewer_enums::ViewerCmd;
-use crate::viewer::Viewer;
+use crate::{labels::LabelStyleOverrides, viewer::{viewer_enums::ViewerCmd, Viewer}};
 
 pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
     match cmd {
@@ -21,8 +20,6 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             leader,
             horizon_fade_angle,
         } => {
-            use crate::labels::LabelStyle;
-
             let world = glam::DVec3::from(*world_pos);
             if let Err(err) = viewer.validate_content_points([world]) {
                 eprintln!("[label] rejected '{text}': {err}");
@@ -32,50 +29,25 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 return true;
             }
 
-            let mut style = LabelStyle::default();
-            if let Some(size) = size {
-                style.size = *size;
+            let style = LabelStyleOverrides {
+                size: *size,
+                color: *color,
+                halo_color: *halo_color,
+                halo_width: *halo_width,
+                priority: *priority,
+                min_zoom: *min_zoom,
+                max_zoom: *max_zoom,
+                offset: *offset,
+                rotation: *rotation,
+                underline: *underline,
+                small_caps: *small_caps,
+                leader: *leader,
+                horizon_fade_angle: *horizon_fade_angle,
             }
-            if let Some(color) = color {
-                style.color = *color;
-            }
-            if let Some(halo_color) = halo_color {
-                style.halo_color = *halo_color;
-            }
-            if let Some(halo_width) = halo_width {
-                style.halo_width = *halo_width;
-            }
-            if let Some(priority) = priority {
-                style.priority = *priority;
-            }
-            if let Some(min_zoom) = min_zoom {
-                style.min_zoom = *min_zoom;
-            }
-            if let Some(max_zoom) = max_zoom {
-                style.max_zoom = *max_zoom;
-            }
-            if let Some(offset) = offset {
-                style.offset = *offset;
-            }
-            if let Some(rotation) = rotation {
-                style.rotation = *rotation;
-            }
-            if let Some(underline) = underline {
-                style.flags.underline = *underline;
-            }
-            if let Some(small_caps) = small_caps {
-                style.flags.small_caps = *small_caps;
-            }
-            if let Some(leader) = leader {
-                style.flags.leader = *leader;
-            }
-            if let Some(angle) = horizon_fade_angle {
-                style.horizon_fade_angle = *angle;
-            }
+            .resolve();
 
             let id = viewer.add_label_with_id(*id, text, (world.x, world.y, world.z), Some(style));
             println!("[label] added id={} text=\"{}\"", id, text);
-            true
         }
         ViewerCmd::AddLineLabel {
             id,
@@ -91,7 +63,7 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             min_zoom,
             max_zoom,
         } => {
-            use crate::labels::{LabelStyle, LineLabelPlacement};
+            use crate::labels::LineLabelPlacement;
             use glam::DVec3;
 
             let world_points: Vec<DVec3> = polyline.iter().copied().map(DVec3::from).collect();
@@ -103,28 +75,17 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 return true;
             }
 
-            let mut style = LabelStyle::default();
-            if let Some(size) = size {
-                style.size = *size;
+            let style = LabelStyleOverrides {
+                size: *size,
+                color: *color,
+                halo_color: *halo_color,
+                halo_width: *halo_width,
+                priority: *priority,
+                min_zoom: *min_zoom,
+                max_zoom: *max_zoom,
+                ..Default::default()
             }
-            if let Some(color) = color {
-                style.color = *color;
-            }
-            if let Some(halo_color) = halo_color {
-                style.halo_color = *halo_color;
-            }
-            if let Some(halo_width) = halo_width {
-                style.halo_width = *halo_width;
-            }
-            if let Some(priority) = priority {
-                style.priority = *priority;
-            }
-            if let Some(min_zoom) = min_zoom {
-                style.min_zoom = *min_zoom;
-            }
-            if let Some(max_zoom) = max_zoom {
-                style.max_zoom = *max_zoom;
-            }
+            .resolve();
 
             let placement = match placement.as_deref() {
                 Some("along") => LineLabelPlacement::Along,
@@ -140,22 +101,18 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 repeat_distance,
             );
             println!("[label] added line label id={} text=\"{}\"", id.0, text);
-            true
         }
         ViewerCmd::RemoveLabel { id } => {
             let removed = viewer.remove_label(*id);
             println!("[label] remove id={} success={}", id, removed);
-            true
         }
         ViewerCmd::ClearLabels => {
             viewer.clear_labels();
             println!("[label] cleared all labels");
-            true
         }
         ViewerCmd::SetLabelsEnabled { enabled } => {
             viewer.set_labels_enabled(*enabled);
             println!("[label] enabled={}", enabled);
-            true
         }
         ViewerCmd::LoadLabelAtlas {
             atlas_png_path,
@@ -167,18 +124,15 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                     eprintln!("[label] failed to load atlas: {}", e);
                     viewer.reject_command(format!("label_atlas_execution_failed: {e}"));
                 }
-            }
-            true
+            };
         }
         ViewerCmd::SetLabelZoom { zoom } => {
             viewer.label_manager.set_zoom(*zoom);
             println!("[label] zoom={:.2}", zoom);
-            true
         }
         ViewerCmd::SetMaxVisibleLabels { max } => {
             viewer.label_manager.set_max_visible(*max);
             println!("[label] max_visible={}", max);
-            true
         }
         ViewerCmd::AddCurvedLabel {
             id,
@@ -192,7 +146,7 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             tracking: _tracking,
             center_on_path: _center_on_path,
         } => {
-            use crate::labels::{LabelStyle, LineLabelPlacement};
+            use crate::labels::LineLabelPlacement;
             use glam::DVec3;
 
             let world_points: Vec<DVec3> = polyline.iter().copied().map(DVec3::from).collect();
@@ -204,22 +158,15 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 return true;
             }
 
-            let mut style = LabelStyle::default();
-            if let Some(size) = size {
-                style.size = *size;
+            let style = LabelStyleOverrides {
+                size: *size,
+                color: *color,
+                halo_color: *halo_color,
+                halo_width: *halo_width,
+                priority: *priority,
+                ..Default::default()
             }
-            if let Some(color) = color {
-                style.color = *color;
-            }
-            if let Some(halo_color) = halo_color {
-                style.halo_color = *halo_color;
-            }
-            if let Some(halo_width) = halo_width {
-                style.halo_width = *halo_width;
-            }
-            if let Some(priority) = priority {
-                style.priority = *priority;
-            }
+            .resolve();
 
             let id = viewer.label_manager.add_line_label_with_id(
                 (*id).map(crate::labels::LabelId),
@@ -230,7 +177,6 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 0.0,
             );
             println!("[label] added curved label id={} text=\"{}\"", id.0, text);
-            true
         }
         ViewerCmd::AddCallout {
             id,
@@ -245,8 +191,6 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             text_size,
             text_color,
         } => {
-            use crate::labels::LabelStyle;
-
             let world = glam::DVec3::from(*anchor);
             if let Err(err) = viewer.validate_content_points([world]) {
                 eprintln!("[label] rejected callout '{text}': {err}");
@@ -256,26 +200,14 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 return true;
             }
 
-            let mut style = LabelStyle::default();
-            if let Some(size) = text_size {
-                style.size = *size;
-            }
-            if let Some(color) = text_color {
-                style.color = *color;
-            }
-            if let Some(offset) = offset {
-                style.offset = *offset;
-                style.flags.leader = true;
-            }
+            let style = LabelStyleOverrides::callout(*text_size, *text_color, *offset);
             let world_pos = (world.x, world.y, world.z);
             let id = viewer.add_label_with_id(*id, text, world_pos, Some(style));
             println!("[label] added callout id={} text=\"{}\"", id, text);
-            true
         }
         ViewerCmd::RemoveCallout { id } => {
             let removed = viewer.remove_label(*id);
             println!("[label] remove callout id={} success={}", id, removed);
-            true
         }
         ViewerCmd::SetLabelTypography {
             tracking,
@@ -287,7 +219,6 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 .label_manager
                 .set_typography(*tracking, *kerning, *line_height, *word_spacing);
             println!("[label] typography settings updated");
-            true
         }
         ViewerCmd::SetDeclutterAlgorithm {
             algorithm,
@@ -305,8 +236,8 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 .label_manager
                 .set_declutter_algorithm(algorithm_kind, *seed, *max_iterations);
             println!("[label] declutter algorithm set to: {}", algorithm);
-            true
         }
-        _ => false,
+        _ => return false,
     }
+    true
 }

@@ -4,10 +4,11 @@
 //! Provides helper functions for translation, rotation, scaling, and matrix composition
 //! following right-handed coordinate conventions.
 
+use crate::geometry::array_convert::mat4_to_numpy;
 use glam::{Mat4, Quat, Vec3};
 use numpy::PyArray2;
 use pyo3::prelude::*;
-use pyo3::Bound;
+use pyo3::{Bound, types::PyAny};
 
 /// Create a translation matrix
 #[pyfunction]
@@ -157,10 +158,7 @@ pub fn multiply_matrices<'py>(
 /// Compute the inverse of a 4x4 matrix
 #[pyfunction]
 #[pyo3(text_signature = "(matrix)")]
-pub fn invert_matrix<'py>(
-    py: Python<'py>,
-    matrix: &pyo3::types::PyAny,
-) -> PyResult<Bound<'py, PyArray2<f32>>> {
+pub fn invert_matrix<'py>(py: Python<'py>, matrix: &PyAny) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let mat = numpy_to_mat4(matrix)?;
     let inverse = mat.inverse();
     mat4_to_numpy(py, inverse)
@@ -194,62 +192,31 @@ pub fn compute_normal_matrix<'py>(
 
 // Helper functions for matrix conversion
 
-/// Convert a Mat4 to a NumPy array with shape (4,4) and dtype float32, C-contiguous
-fn mat4_to_numpy<'py>(py: Python<'py>, mat: Mat4) -> PyResult<Bound<'py, PyArray2<f32>>> {
-    // glam Mat4 is column-major, but we want to return it as a (4,4) array
-    // where the indexing matches mathematical conventions
-    let data = mat.to_cols_array_2d();
-
-    // Create a flattened array in row-major order for NumPy
-    let flat: Vec<f32> = (0..4)
-        .flat_map(|row| (0..4).map(move |col| data[col][row]))
-        .collect();
-
-    let array = PyArray2::from_vec2_bound(
-        py,
-        &[
-            flat[0..4].to_vec(),
-            flat[4..8].to_vec(),
-            flat[8..12].to_vec(),
-            flat[12..16].to_vec(),
-        ],
-    )?;
-
-    Ok(array)
-}
-
 /// Convert a NumPy array to a Mat4
 fn numpy_to_mat4(array: &pyo3::types::PyAny) -> PyResult<Mat4> {
-    use numpy::PyReadonlyArray2;
-    use numpy::PyUntypedArrayMethods;
+    use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 
     // Try to convert to readonly array
     let array_f32: PyReadonlyArray2<f32> = array.extract()?;
 
     // Check shape
-    if array_f32.shape() != [4, 4] {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+    reject_if!(array_f32.shape() != [4, 4] =>
+        pyo3::exceptions::PyRuntimeError::new_err(format!(
             "Expected (4,4) matrix, got shape {:?}",
             array_f32.shape()
         )));
-    }
 
     // Check contiguity
-    if !array_f32.is_contiguous() {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "Matrix must be C-contiguous",
-        ));
-    }
+    reject_if!(!array_f32.is_contiguous() =>
+        pyo3::exceptions::PyRuntimeError::new_err("Matrix must be C-contiguous"));
 
     // Extract data (NumPy is row-major, glam expects column-major)
     let data = array_f32.as_slice()?;
     let mut cols_array = [0.0f32; 16];
 
     // Convert from row-major to column-major
-    for row in 0..4 {
-        for col in 0..4 {
-            cols_array[col * 4 + row] = data[row * 4 + col];
-        }
+    for (row, col) in crate::util::grid_indices(0..4, 0..4) {
+        cols_array[col * 4 + row] = data[row * 4 + col];
     }
 
     Ok(Mat4::from_cols_array(&cols_array))

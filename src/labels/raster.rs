@@ -1,7 +1,10 @@
 //! Outline coverage from lyon non-zero fill tessellation. Pixel-square clipping
 //! integrates triangle area analytically; no sample grid participates.
-use crate::labels::positioned::PositionedOutline;
-use lyon_path::{math::Point, Event};
+use crate::labels::{font::outline::command_points, positioned::PositionedOutline};
+use lyon_path::{
+    iterator::PathIterator,
+    math::{Point, Translation},
+};
 use lyon_tessellation::{BuffersBuilder, FillOptions, FillTessellator, FillVertex, VertexBuffers};
 use ndarray::Array2;
 use std::collections::BTreeMap;
@@ -20,9 +23,7 @@ fn clip_impl(
     stable_edges: bool,
 ) -> Vec<Position> {
     let mut output = Vec::with_capacity(polygon.len() + 1);
-    let Some(mut previous) = polygon.last().copied() else {
-        return output;
-    };
+    let_or!(Some(mut previous) = polygon.last().copied() => return output);
     let inside = |point: Position| (point[axis] >= boundary) == greater;
     for &point in polygon {
         if inside(previous) != inside(point) {
@@ -37,16 +38,11 @@ fn clip_impl(
                 (previous, point)
             };
             let t = (boundary - from[axis]) / (to[axis] - from[axis]);
-            let mut intersection = [
-                from[0] + t * (to[0] - from[0]),
-                from[1] + t * (to[1] - from[1]),
-            ];
+            let mut intersection = [0, 1].map(|i| from[i] + t * (to[i] - from[i]));
             intersection[axis] = boundary;
             output.push(intersection);
         }
-        if inside(point) {
-            output.push(point);
-        }
+        apply_if!(inside(point) => output.push(point));
         previous = point;
     }
     output
@@ -66,9 +62,7 @@ fn polygon_area(polygon: &[Position]) -> f64 {
 
 fn signed_polygon_area(polygon: &[Position]) -> f64 {
     // Translation avoids cancellation at large screen coordinates.
-    let Some(anchor) = polygon.first() else {
-        return 0.0;
-    };
+    let_or!(Some(anchor) = polygon.first() => return 0.0);
     polygon
         .windows(2)
         .map(|edge| {
@@ -84,24 +78,15 @@ fn signed_polygon_area(polygon: &[Position]) -> f64 {
 /// the analytic slab sweep; densely subdivided triangle interiors cost nothing
 /// in that sweep. Positive winding integrates overlaps exactly once.
 fn union_area(polygons: &[Vec<Position>]) -> f64 {
-    if polygons.len() == 1 {
-        return polygon_area(&polygons[0]);
-    }
+    return_if!(polygons.len() == 1 => polygon_area(&polygons[0]));
     let mut boundary: BTreeMap<[u64; 4], (Position, Position, isize)> = BTreeMap::new();
     for polygon in polygons {
-        let orientation = if signed_polygon_area(polygon) >= 0.0 {
-            1
-        } else {
-            -1
-        };
+        let orientation = select_value!(signed_polygon_area(polygon) >= 0.0 => 1; otherwise -1);
         for (index, &from) in polygon.iter().enumerate() {
             let to = polygon[(index + 1) % polygon.len()];
             if from[0] != to[0] {
-                let (a, b, winding) = if from[0] < to[0] {
-                    (from, to, orientation)
-                } else {
-                    (to, from, -orientation)
-                };
+                let (a, b, winding) = select_value!(from[0] < to[0] =>
+                    (from, to, orientation); otherwise (to, from, -orientation));
                 let bits = |v: f64| if v == 0.0 { 0 } else { v.to_bits() };
                 let key = [bits(a[0]), bits(a[1]), bits(b[0]), bits(b[1])];
                 boundary.entry(key).or_insert((a, b, 0)).2 += winding;
@@ -114,20 +99,14 @@ fn union_area(polygons: &[Vec<Position>]) -> f64 {
     for (index, &(a, b, _)) in edges.iter().enumerate() {
         let ab = [b[0] - a[0], b[1] - a[1]];
         for &(c, d, _) in &edges[index + 1..] {
-            if a[0].max(b[0]) <= c[0].min(d[0]) || c[0].max(d[0]) <= a[0].min(b[0]) {
-                continue;
-            }
+            continue_if!(a[0].max(b[0]) <= c[0].min(d[0]) || c[0].max(d[0]) <= a[0].min(b[0]));
             let cd = [d[0] - c[0], d[1] - c[1]];
             let denominator = cross(ab, cd);
-            if denominator == 0.0 {
-                continue;
-            }
+            continue_if!(denominator == 0.0);
             let ac = [c[0] - a[0], c[1] - a[1]];
             let t = cross(ac, cd) / denominator;
             let u = cross(ac, ab) / denominator;
-            if t > 0.0 && t < 1.0 && u > 0.0 && u < 1.0 {
-                cuts.push(a[0] + t * ab[0]);
-            }
+            apply_if!(t > 0.0 && t < 1.0 && u > 0.0 && u < 1.0 => cuts.push(a[0] + t * ab[0]))
         }
     }
     cuts.sort_by(f64::total_cmp);
@@ -147,9 +126,7 @@ fn union_area(polygons: &[Vec<Position>]) -> f64 {
         let mut winding = 0;
         let mut previous_y = 0.0;
         for (y, delta) in crossings {
-            if winding > 0 {
-                length += y - previous_y;
-            }
+            apply_if!(winding > 0 => length += y - previous_y);
             winding += delta;
             previous_y = y;
         }
@@ -165,73 +142,25 @@ pub fn rasterize_with_halo(
     origin: (f32, f32),
     halo_width: f32,
 ) -> Result<Array2<f32>, String> {
-    if !halo_width.is_finite() || halo_width < 0.0 {
-        return Err("outline halo width must be finite and non-negative".to_owned());
-    }
-    if !origin.0.is_finite() || !origin.1.is_finite() {
-        return Err("outline raster origin must be finite".to_owned());
-    }
+    reject_if!(!halo_width.is_finite() || halo_width < 0.0 =>
+        "outline halo width must be finite and non-negative".to_owned());
+    reject_if!(!origin.0.is_finite() || !origin.1.is_finite() =>
+        "outline raster origin must be finite".to_owned());
     let mut output = Array2::<f64>::zeros((height, width));
     if width == 0 || height == 0 || outlines.is_empty() {
         return Ok(output.mapv(|value| value as f32));
     }
-    let offset = |point: Point| Point::new(point.x + origin.0, point.y + origin.1);
+    let offset = Translation::new(origin.0, origin.1);
     let events: Vec<_> = outlines
         .iter()
         .flat_map(|outline| outline.path.iter())
-        .map(|event| match event {
-            Event::Begin { at } => Event::Begin { at: offset(at) },
-            Event::Line { from, to } => Event::Line {
-                from: offset(from),
-                to: offset(to),
-            },
-            Event::Quadratic { from, ctrl, to } => Event::Quadratic {
-                from: offset(from),
-                ctrl: offset(ctrl),
-                to: offset(to),
-            },
-            Event::Cubic {
-                from,
-                ctrl1,
-                ctrl2,
-                to,
-            } => Event::Cubic {
-                from: offset(from),
-                ctrl1: offset(ctrl1),
-                ctrl2: offset(ctrl2),
-                to: offset(to),
-            },
-            Event::End { last, first, close } => Event::End {
-                last: offset(last),
-                first: offset(first),
-                close,
-            },
-        })
+        .transformed(&offset)
         .collect();
     let mut coordinate_scale = 1.0f32;
-    for event in &events {
-        let points = match *event {
-            Event::Begin { at } => vec![at],
-            Event::Line { from, to }
-            | Event::End {
-                last: from,
-                first: to,
-                ..
-            } => vec![from, to],
-            Event::Quadratic { from, ctrl, to } => vec![from, ctrl, to],
-            Event::Cubic {
-                from,
-                ctrl1,
-                ctrl2,
-                to,
-            } => vec![from, ctrl1, ctrl2, to],
-        };
-        for point in points {
-            if !point.x.is_finite() || !point.y.is_finite() {
-                return Err("outline raster coordinates must be finite".to_owned());
-            }
-            coordinate_scale = coordinate_scale.max(point.x.abs()).max(point.y.abs());
-        }
+    for point in events.iter().copied().flat_map(command_points) {
+        reject_if!(!point.x.is_finite() || !point.y.is_finite() =>
+            "outline raster coordinates must be finite".to_owned());
+        coordinate_scale = coordinate_scale.max(point.x.abs()).max(point.y.abs());
     }
     let mut geometry: VertexBuffers<Point, u32> = VertexBuffers::new();
     // Resolve curves to the representable precision of f32 screen coordinates.
@@ -301,36 +230,32 @@ pub fn rasterize_with_halo(
                 .ceil()
                 .min(height as f64)
                 .max(0.0) as usize;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    if halo_width == 0.0 {
-                        output[(y, x)] += pixel_area(&triangle, x, y);
-                    } else if output[(y, x)] < 1.0 {
-                        let polygon = clip_impl(&triangle, 0, x as f64, true, true);
-                        let polygon = clip_impl(&polygon, 0, x as f64 + 1.0, false, true);
-                        let polygon = clip_impl(&polygon, 1, y as f64, true, true);
-                        let mut polygon = clip_impl(&polygon, 1, y as f64 + 1.0, false, true);
-                        let area = polygon_area(&polygon);
-                        if area >= 1.0 {
-                            output[(y, x)] = 1.0;
-                            partial.remove(&(y * width + x));
-                        } else if area > 0.0 {
-                            if mesh_index == 0 {
-                                // Fill tessellation has non-overlapping
-                                // interiors. Multiple pieces can cover a full
-                                // pixel even when none does so alone.
-                                output[(y, x)] += area;
-                                if output[(y, x)] >= 1.0 {
-                                    partial.remove(&(y * width + x));
-                                    continue;
-                                }
-                            }
-                            for point in &mut polygon {
-                                point[0] -= x as f64;
-                                point[1] -= y as f64;
-                            }
-                            partial.entry(y * width + x).or_default().push(polygon);
+            for (y, x) in crate::util::grid_indices(y0..y1, x0..x1) {
+                if halo_width == 0.0 {
+                    output[(y, x)] += pixel_area(&triangle, x, y);
+                } else if output[(y, x)] < 1.0 {
+                    let polygon = clip_impl(&triangle, 0, x as f64, true, true);
+                    let polygon = clip_impl(&polygon, 0, x as f64 + 1.0, false, true);
+                    let polygon = clip_impl(&polygon, 1, y as f64, true, true);
+                    let mut polygon = clip_impl(&polygon, 1, y as f64 + 1.0, false, true);
+                    let area = polygon_area(&polygon);
+                    if area >= 1.0 {
+                        output[(y, x)] = 1.0;
+                        partial.remove(&(y * width + x));
+                    } else if area > 0.0 {
+                        if mesh_index == 0 {
+                            // Fill tessellation has non-overlapping
+                            // interiors. Multiple pieces can cover a full
+                            // pixel even when none does so alone.
+                            output[(y, x)] += area;
+                            exit_if!(output[(y, x)] >= 1.0 =>
+                                partial.remove(&(y * width + x)); continue)
                         }
+                        for point in &mut polygon {
+                            point[0] -= x as f64;
+                            point[1] -= y as f64;
+                        }
+                        partial.entry(y * width + x).or_default().push(polygon);
                     }
                 }
             }

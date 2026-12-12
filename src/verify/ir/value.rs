@@ -41,6 +41,21 @@ pub(super) enum Root {
 }
 
 impl Value {
+    pub(super) const U32_RANGE: Self = Self::integer_range(0, u32::MAX as i64);
+    pub(super) const ANY_BOOL: Self = Self::Bool { can_false: true, can_true: true };
+
+    pub(super) const fn integer_range(lo: i64, hi: i64) -> Self {
+        Self::Int { lo, hi }
+    }
+
+    pub(super) fn integer(value: i64) -> Self {
+        Self::integer_range(value, value)
+    }
+
+    pub(super) fn boolean(value: bool) -> Self {
+        Self::Bool { can_false: !value, can_true: value }
+    }
+
     pub(super) fn from_range(
         module: &naga::Module,
         ty: naga::Handle<naga::Type>,
@@ -51,68 +66,17 @@ impl Value {
     }
 
     pub(super) fn zero(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Self {
-        Self::zero_inner(module, &module.types[ty].inner)
+        use naga::ScalarKind;
+        Self::from_type(module, &module.types[ty].inner, &|kind| match kind {
+            ScalarKind::Float => Value::Float(Interval::constant(0.0)),
+            ScalarKind::Uint | ScalarKind::Sint => Value::integer(0),
+            ScalarKind::Bool => Value::boolean(false),
+            _ => Value::Opaque,
+        })
     }
 
     pub(super) fn unknown(module: &naga::Module, inner: &naga::TypeInner) -> Self {
         Self::from_inner(module, inner, None)
-    }
-
-    fn zero_inner(module: &naga::Module, inner: &naga::TypeInner) -> Self {
-        use naga::{ArraySize, ScalarKind, TypeInner};
-        match inner {
-            TypeInner::Scalar(scalar) | TypeInner::Atomic(scalar) => match scalar.kind {
-                ScalarKind::Float => Value::Float(Interval::constant(0.0)),
-                ScalarKind::Uint | ScalarKind::Sint => Value::Int { lo: 0, hi: 0 },
-                ScalarKind::Bool => Value::Bool {
-                    can_false: true,
-                    can_true: false,
-                },
-                _ => Value::Opaque,
-            },
-            TypeInner::Vector { size, scalar } => Value::Composite(
-                (0..lanes(*size))
-                    .map(|_| Self::zero_inner(module, &TypeInner::Scalar(*scalar)))
-                    .collect(),
-            ),
-            TypeInner::Matrix {
-                columns,
-                rows,
-                scalar,
-            } => Value::Composite(
-                (0..lanes(*columns))
-                    .map(|_| {
-                        Self::zero_inner(
-                            module,
-                            &TypeInner::Vector {
-                                size: *rows,
-                                scalar: *scalar,
-                            },
-                        )
-                    })
-                    .collect(),
-            ),
-            TypeInner::Struct { members, .. } => Value::Composite(
-                members
-                    .iter()
-                    .map(|member| Self::zero(module, member.ty))
-                    .collect(),
-            ),
-            TypeInner::Array {
-                base,
-                size: ArraySize::Constant(size),
-                ..
-            } => Value::Composite((0..size.get()).map(|_| Self::zero(module, *base)).collect()),
-            TypeInner::Array {
-                base,
-                size: ArraySize::Dynamic,
-                ..
-            } => Value::Array {
-                element: Box::new(Self::zero(module, *base)),
-                length: None,
-            },
-            _ => Value::Opaque,
-        }
     }
 
     fn from_inner(
@@ -120,71 +84,52 @@ impl Value {
         inner: &naga::TypeInner,
         range: Option<(f32, f32)>,
     ) -> Self {
-        use naga::{ArraySize, ScalarKind, TypeInner};
-        match inner {
-            TypeInner::Scalar(scalar) | TypeInner::Atomic(scalar) => match scalar.kind {
-                ScalarKind::Float => Value::Float(
-                    range.map_or_else(Interval::unknown, |(lo, hi)| Interval::new(lo, hi)),
-                ),
-                ScalarKind::Uint => Value::Int {
-                    lo: range.map_or(0, |(lo, _)| lo.max(0.0) as i64),
-                    hi: range.map_or(u32::MAX as i64, |(_, hi)| hi.min(u32::MAX as f32) as i64),
-                },
-                ScalarKind::Sint => Value::Int {
-                    lo: range.map_or(i32::MIN as i64, |(lo, _)| lo.max(i32::MIN as f32) as i64),
-                    hi: range.map_or(i32::MAX as i64, |(_, hi)| hi.min(i32::MAX as f32) as i64),
-                },
-                ScalarKind::Bool => Value::Bool {
-                    can_false: true,
-                    can_true: true,
-                },
-                _ => Value::Opaque,
+        use naga::ScalarKind;
+        Self::from_type(module, inner, &|kind| match kind {
+            ScalarKind::Float => {
+                Value::Float(range.map_or_else(Interval::unknown, |(lo, hi)| Interval::new(lo, hi)))
+            }
+            ScalarKind::Uint => Value::Int {
+                lo: range.map_or(0, |(lo, _)| lo.max(0.0) as i64),
+                hi: range.map_or(u32::MAX as i64, |(_, hi)| hi.min(u32::MAX as f32) as i64),
             },
-            TypeInner::Vector { size, scalar } => Value::Composite(
-                (0..lanes(*size))
-                    .map(|_| Self::from_inner(module, &TypeInner::Scalar(*scalar), range))
-                    .collect(),
-            ),
+            ScalarKind::Sint => Value::Int {
+                lo: range.map_or(i32::MIN as i64, |(lo, _)| lo.max(i32::MIN as f32) as i64),
+                hi: range.map_or(i32::MAX as i64, |(_, hi)| hi.min(i32::MAX as f32) as i64),
+            },
+            ScalarKind::Bool => Value::ANY_BOOL,
+            _ => Value::Opaque,
+        })
+    }
+
+    fn from_type(
+        module: &naga::Module,
+        inner: &naga::TypeInner,
+        scalar_value: &impl Fn(naga::ScalarKind) -> Self,
+    ) -> Self {
+        use naga::{ArraySize, TypeInner};
+        let member_value = |ty: naga::Handle<naga::Type>| {
+            Self::from_type(module, &module.types[ty].inner, scalar_value)
+        };
+        match inner {
+            TypeInner::Scalar(scalar) | TypeInner::Atomic(scalar) => scalar_value(scalar.kind),
+            TypeInner::Vector { size, scalar } => scalar_value(scalar.kind).splat(*size),
             TypeInner::Matrix {
                 columns,
                 rows,
                 scalar,
-            } => Value::Composite(
-                (0..lanes(*columns))
-                    .map(|_| {
-                        Self::from_inner(
-                            module,
-                            &TypeInner::Vector {
-                                size: *rows,
-                                scalar: *scalar,
-                            },
-                            range,
-                        )
-                    })
-                    .collect(),
-            ),
+            } => scalar_value(scalar.kind).splat(*rows).splat(*columns),
             TypeInner::Struct { members, .. } => Value::Composite(
-                members
-                    .iter()
-                    .map(|member| Self::from_inner(module, &module.types[member.ty].inner, range))
-                    .collect(),
+                crate::util::map_collect(members.iter(), |member| member_value(member.ty)),
             ),
-            TypeInner::Array {
-                base,
-                size: ArraySize::Constant(size),
-                ..
-            } => Value::Composite(
-                (0..size.get())
-                    .map(|_| Self::from_inner(module, &module.types[*base].inner, range))
-                    .collect(),
-            ),
-            TypeInner::Array {
-                base,
-                size: ArraySize::Dynamic,
-                ..
-            } => Value::Array {
-                element: Box::new(Self::from_inner(module, &module.types[*base].inner, range)),
-                length: None,
+            TypeInner::Array { base, size, .. } => match size {
+                ArraySize::Constant(size) => {
+                    Value::Composite((0..size.get()).map(|_| member_value(*base)).collect())
+                }
+                ArraySize::Dynamic => Value::Array {
+                    element: Box::new(member_value(*base)),
+                    length: None,
+                },
             },
             _ => Value::Opaque,
         }
@@ -208,11 +153,22 @@ impl Value {
     }
 
     pub(super) fn join(&self, rhs: &Self) -> Self {
+        self.merge(rhs, false)
+    }
+
+    pub(super) fn widen(&self, rhs: &Self) -> Self {
+        self.merge(rhs, true)
+    }
+
+    fn merge(&self, rhs: &Self, widen: bool) -> Self {
         match (self, rhs) {
-            (Value::Float(left), Value::Float(right)) => Value::Float(left.join(*right)),
-            (Value::Int { lo: ll, hi: lh }, Value::Int { lo: rl, hi: rh }) => Value::Int {
-                lo: (*ll).min(*rl),
-                hi: (*lh).max(*rh),
+            (Value::Float(left), Value::Float(right)) => Value::Float(if widen {
+                left.widen(*right)
+            } else {
+                left.join(*right)
+            }),
+            (Value::Int { lo: ll, hi: lh }, Value::Int { lo: rl, hi: rh }) => {
+                Value::integer_range(select_value!(widen && rl < ll => i32::MIN as i64; otherwise (*ll).min(*rl)), select_value!(widen && rh > lh => u32::MAX as i64; otherwise (*lh).max(*rh)))
             },
             (
                 Value::Bool {
@@ -229,10 +185,9 @@ impl Value {
             },
             (Value::Composite(left), Value::Composite(right)) if left.len() == right.len() => {
                 Value::Composite(
-                    left.iter()
-                        .zip(right)
-                        .map(|(left, right)| left.join(right))
-                        .collect(),
+                    crate::util::map_collect(left.iter().zip(right), |(left, right)| {
+                        left.merge(right, widen)
+                    }),
                 )
             }
             (Value::Pointer(left), Value::Pointer(right)) if left == right => {
@@ -248,8 +203,8 @@ impl Value {
                     length: rl,
                 },
             ) => Value::Array {
-                element: Box::new(left.join(right)),
-                length: if ll == rl { *ll } else { None },
+                element: Box::new(left.merge(right, widen)),
+                length: if widen || ll == rl { *ll } else { None },
             },
             (
                 Value::Image {
@@ -268,70 +223,18 @@ impl Value {
         }
     }
 
-    pub(super) fn widen(&self, rhs: &Self) -> Self {
-        match (self, rhs) {
-            (Value::Float(left), Value::Float(right)) => Value::Float(left.widen(*right)),
-            (Value::Int { lo: ll, hi: lh }, Value::Int { lo: rl, hi: rh }) => Value::Int {
-                lo: if rl < ll {
-                    i32::MIN as i64
-                } else {
-                    (*ll).min(*rl)
-                },
-                hi: if rh > lh {
-                    u32::MAX as i64
-                } else {
-                    (*lh).max(*rh)
-                },
-            },
-            (Value::Composite(left), Value::Composite(right)) if left.len() == right.len() => {
-                Value::Composite(
-                    left.iter()
-                        .zip(right)
-                        .map(|(left, right)| left.widen(right))
-                        .collect(),
-                )
-            }
-            (
-                Value::Array {
-                    element: left,
-                    length,
-                },
-                Value::Array { element: right, .. },
-            ) => Value::Array {
-                element: Box::new(left.widen(right)),
-                length: *length,
-            },
-            _ => self.join(rhs),
-        }
-    }
-
     pub(super) fn binary_int(self, rhs: Self, op: impl Fn(i64, i64) -> i64 + Copy) -> Option<Self> {
-        match (self, rhs) {
-            (Value::Int { lo: ll, hi: lh }, Value::Int { lo: rl, hi: rh }) => {
+        self.binary_numeric(
+            rhs,
+            |value| match value {
+                Value::Int { lo, hi } => Some((*lo, *hi)),
+                _ => None,
+            },
+            |(ll, lh), (rl, rh)| {
                 let values = [op(ll, rl), op(ll, rh), op(lh, rl), op(lh, rh)];
-                Some(Value::Int {
-                    lo: *values.iter().min().unwrap(),
-                    hi: *values.iter().max().unwrap(),
-                })
-            }
-            (Value::Composite(left), Value::Composite(right)) if left.len() == right.len() => left
-                .into_iter()
-                .zip(right)
-                .map(|(left, right)| left.binary_int(right, op))
-                .collect::<Option<Vec<_>>>()
-                .map(Value::Composite),
-            (Value::Composite(left), right @ Value::Int { .. }) => left
-                .into_iter()
-                .map(|left| left.binary_int(right.clone(), op))
-                .collect::<Option<Vec<_>>>()
-                .map(Value::Composite),
-            (left @ Value::Int { .. }, Value::Composite(right)) => right
-                .into_iter()
-                .map(|right| left.clone().binary_int(right, op))
-                .collect::<Option<Vec<_>>>()
-                .map(Value::Composite),
-            _ => None,
-        }
+                Value::integer_range(*values.iter().min().unwrap(), *values.iter().max().unwrap())
+            },
+        )
     }
 
     pub(super) fn unary_float(self, op: impl Fn(Interval) -> Interval + Copy) -> Option<Self> {
@@ -351,25 +254,40 @@ impl Value {
         rhs: Self,
         op: impl Fn(Interval, Interval) -> Interval + Copy,
     ) -> Option<Self> {
+        self.binary_numeric(
+            rhs,
+            |value| match value {
+                Value::Float(value) => Some(*value),
+                _ => None,
+            },
+            |left, right| Value::Float(op(left, right)),
+        )
+    }
+
+    fn binary_numeric<T>(
+        self,
+        rhs: Self,
+        scalar: impl Fn(&Self) -> Option<T> + Copy,
+        op: impl Fn(T, T) -> Self + Copy,
+    ) -> Option<Self> {
         match (self, rhs) {
-            (Value::Float(left), Value::Float(right)) => Some(Value::Float(op(left, right))),
             (Value::Composite(left), Value::Composite(right)) if left.len() == right.len() => left
                 .into_iter()
                 .zip(right)
-                .map(|(left, right)| left.binary_float(right, op))
+                .map(|(left, right)| left.binary_numeric(right, scalar, op))
                 .collect::<Option<Vec<_>>>()
                 .map(Value::Composite),
-            (Value::Composite(left), right @ Value::Float(_)) => left
+            (Value::Composite(left), right) if scalar(&right).is_some() => left
                 .into_iter()
-                .map(|left| left.binary_float(right.clone(), op))
+                .map(|left| left.binary_numeric(right.clone(), scalar, op))
                 .collect::<Option<Vec<_>>>()
                 .map(Value::Composite),
-            (left @ Value::Float(_), Value::Composite(right)) => right
+            (left, Value::Composite(right)) if scalar(&left).is_some() => right
                 .into_iter()
-                .map(|right| left.clone().binary_float(right, op))
+                .map(|right| left.clone().binary_numeric(right, scalar, op))
                 .collect::<Option<Vec<_>>>()
                 .map(Value::Composite),
-            _ => None,
+            (left, right) => Some(op(scalar(&left)?, scalar(&right)?)),
         }
     }
 
@@ -393,35 +311,26 @@ impl Value {
     }
 
     pub(super) fn within(&self, lo: f32, hi: f32) -> bool {
+        self.within_bounds(lo, hi, false)
+    }
+
+    pub(super) fn within_bounds(&self, lo: f32, hi: f32, allow_nan: bool) -> bool {
         match self {
+            Value::Float(value) if allow_nan => {
+                !value.may_pos_inf && !value.may_neg_inf && value.lo >= lo && value.hi <= hi
+            }
             Value::Float(value) => value.is_within(lo, hi),
             Value::Int {
                 lo: value_lo,
                 hi: value_hi,
             } => *value_lo as f64 >= lo as f64 && *value_hi as f64 <= hi as f64,
-            Value::Composite(values) => values.iter().all(|value| value.within(lo, hi)),
+            Value::Composite(values) => values
+                .iter()
+                .all(|value| value.within_bounds(lo, hi, allow_nan)),
             Value::Array { element, .. }
             | Value::Image {
                 sample: element, ..
-            } => element.within(lo, hi),
-            _ => false,
-        }
-    }
-
-    pub(super) fn within_allow_nan(&self, lo: f32, hi: f32) -> bool {
-        match self {
-            Value::Float(value) => {
-                !value.may_pos_inf && !value.may_neg_inf && value.lo >= lo && value.hi <= hi
-            }
-            Value::Int {
-                lo: value_lo,
-                hi: value_hi,
-            } => *value_lo as f64 >= lo as f64 && *value_hi as f64 <= hi as f64,
-            Value::Composite(values) => values.iter().all(|value| value.within_allow_nan(lo, hi)),
-            Value::Array { element, .. }
-            | Value::Image {
-                sample: element, ..
-            } => element.within_allow_nan(lo, hi),
+            } => element.within_bounds(lo, hi, allow_nan),
             _ => false,
         }
     }
@@ -449,9 +358,7 @@ impl Value {
     /// untouched.
     fn weak_write_path(&mut self, path: &[usize], value: Value) -> bool {
         let mut updated = self.clone();
-        if !updated.write_path(path, value) {
-            return false;
-        }
+        return_if!(!updated.write_path(path, value) => false);
         *self = self.join(&updated);
         true
     }
@@ -461,20 +368,17 @@ impl Value {
             *self = value;
             return true;
         };
-        if first == usize::MAX {
-            return match self {
+        return_if!(first == usize::MAX =>
+            match self {
                 Value::Array { element, .. } => element.weak_write_path(rest, value),
                 Value::Composite(values) => {
                     for slot in values {
-                        if !slot.weak_write_path(rest, value.clone()) {
-                            return false;
-                        }
+                        return_if!(!slot.weak_write_path(rest, value.clone()) => false);
                     }
                     true
                 }
                 _ => false,
-            };
-        }
+            });
         match self {
             Value::Array { element, length }
                 if length.is_none_or(|length| first < length as usize) =>
@@ -490,9 +394,5 @@ impl Value {
 }
 
 pub(super) fn lanes(size: naga::VectorSize) -> usize {
-    match size {
-        naga::VectorSize::Bi => 2,
-        naga::VectorSize::Tri => 3,
-        naga::VectorSize::Quad => 4,
-    }
+    size as usize
 }

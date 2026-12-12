@@ -1,6 +1,5 @@
-use anyhow::{bail, Context};
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use anyhow::{bail, ensure, Context};
+use std::{collections::{BTreeMap, BTreeSet}, time::{SystemTime, UNIX_EPOCH}};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Contract {
@@ -34,6 +33,32 @@ impl EntryContract {
                 || matches!(input, InputContract::BufferField(_))
                     && input.name().replace("[]", "") == name
         })
+    }
+
+    pub(super) fn output(&self, name: &str) -> Option<&RangeContract> {
+        self.outputs.iter().find(|range| range.name == name)
+    }
+
+    pub(super) fn declared_abs_min(&self, name: &str) -> Option<f32> {
+        self.invariants
+            .iter()
+            .find_map(|invariant| match invariant {
+                InvariantContract::AbsGreaterEqual { value, minimum } if value == name => {
+                    Some(*minimum)
+                }
+                _ => None,
+            })
+    }
+
+    pub(super) fn declared_norm_min(&self, name: &str) -> Option<f32> {
+        self.invariants
+            .iter()
+            .find_map(|invariant| match invariant {
+                InvariantContract::NormGreaterEqual { value, minimum } if value == name => {
+                    Some(*minimum)
+                }
+                _ => None,
+            })
     }
 }
 
@@ -126,38 +151,25 @@ pub(crate) fn validate_contract_semantics(
 
     let mut expected = BTreeMap::new();
     collect_argument_inputs(module, root, &mut expected);
-    for function in std::iter::once(root).chain(functions.iter().copied()) {
-        collect_global_inputs(module, function, &mut expected)?;
-    }
+    try_each!(function in std::iter::once(root).chain(functions.iter().copied()) =>
+        collect_global_inputs(module, function, &mut expected));
 
-    let actual: BTreeMap<_, _> = contract
-        .inputs
-        .iter()
-        .map(|input| (input.name().to_string(), input_kind(input)))
-        .collect();
+    let actual: BTreeMap<_, _> = crate::util::map_collect(
+        contract.inputs.iter(),
+        |input| (input.name().to_string(), input_kind(input)),
+    );
     let mut component_covered = BTreeSet::new();
     for (name, kind) in &expected {
-        let Some(ty) = known_symbol_type(module, root, name) else {
-            continue;
-        };
-        let naga::TypeInner::Vector { size, .. } = module.types[ty].inner else {
-            continue;
-        };
-        let components = ["x", "y", "z", "w"]
-            .iter()
-            .take(match size {
-                naga::VectorSize::Bi => 2,
-                naga::VectorSize::Tri => 3,
-                naga::VectorSize::Quad => 4,
-            })
-            .map(|component| format!("{name}.{component}"))
-            .collect::<Vec<_>>();
-        if components
-            .iter()
-            .all(|component| actual.get(component) == Some(kind))
-        {
-            component_covered.extend(components);
+        let_or! {
+            Some(ty) = known_symbol_type(module, root, name) => continue,
+            naga::TypeInner::Vector { size, .. } = module.types[ty].inner => continue,
         }
+        let components = crate::util::map_vec(
+            ["x", "y", "z", "w"].iter().take(size as usize),
+            |component| format!("{name}.{component}"),
+        );
+        apply_if!(components.iter().all(|component| actual.get(component) == Some(kind)) =>
+            component_covered.extend(components));
     }
     let missing: Vec<_> = expected
         .keys()
@@ -182,37 +194,25 @@ pub(crate) fn validate_contract_semantics(
         })
         .cloned()
         .collect();
-    let wrong_kind: Vec<_> = expected
-        .iter()
-        .filter_map(|(name, kind)| {
-            actual
-                .get(name)
-                .filter(|actual| *actual != kind)
-                .map(|actual| format!("{name}: expected {kind:?}, got {actual:?}"))
-        })
-        .collect();
+    let wrong_kind: Vec<_> = crate::util::filter_map_collect(expected.iter(), |(name, kind)| {
+        actual
+            .get(name)
+            .filter(|actual| *actual != kind)
+            .map(|actual| format!("{name}: expected {kind:?}, got {actual:?}"))
+    });
     anyhow::ensure!(
         missing.is_empty() && extra.is_empty() && wrong_kind.is_empty(),
         "contract input mismatch; missing={missing:?}, extra={extra:?}, wrong_kind={wrong_kind:?}"
     );
-    let mut outputs = BTreeSet::new();
-    if let Some(result) = &root.result {
-        add_output_leaves(
-            module,
-            result.ty,
-            result.binding.as_ref(),
-            is_entry,
-            &mut outputs,
-        );
-    }
+    let mut outputs = return_output_names(module, root, is_entry)
+        .into_iter()
+        .flatten()
+        .collect::<BTreeSet<_>>();
     for function in std::iter::once(root).chain(functions.iter().copied()) {
         collect_written_globals(module, function, &mut outputs);
     }
-    let actual_outputs: BTreeSet<_> = contract
-        .outputs
-        .iter()
-        .map(|range| range.name.clone())
-        .collect();
+    let actual_outputs: BTreeSet<_> =
+        crate::util::map_collect(contract.outputs.iter(), |range| range.name.clone());
     anyhow::ensure!(
         outputs == actual_outputs,
         "contract output mismatch; expected={outputs:?}, actual={actual_outputs:?}"
@@ -280,18 +280,16 @@ fn resolve_reference_type(
     known: &BTreeSet<String>,
     reference: &str,
 ) -> Option<ResolvedReference> {
-    if known.contains(reference) {
-        return known_symbol_type(module, root, reference).map(ResolvedReference::Type);
+    return_if!(known.contains(reference) =>
+        known_symbol_type(module, root, reference).map(ResolvedReference::Type));
+    let_or! {
+        Some(base) = known
+            .iter()
+            .filter(|name| {
+                reference.starts_with(&format!("{name}.")) || reference.starts_with(&format!("{name}["))
+            })
+            .max_by_key(|name| name.len()) => return None,
     }
-    let Some(base) = known
-        .iter()
-        .filter(|name| {
-            reference.starts_with(&format!("{name}.")) || reference.starts_with(&format!("{name}["))
-        })
-        .max_by_key(|name| name.len())
-    else {
-        return None;
-    };
     let ty = known_symbol_type(module, root, base)?;
     resolve_type_suffix(module, ty, &reference[base.len()..])
 }
@@ -302,19 +300,17 @@ fn known_symbol_type(
     name: &str,
 ) -> Option<naga::Handle<naga::Type>> {
     let (head, tail) = name.split_once('.').map_or((name, ""), |parts| parts);
-    if let Some(argument) = root
-        .arguments
-        .iter()
-        .find(|argument| argument.name.as_deref() == Some(head))
-    {
-        return traverse_named_members(module, argument.ty, tail);
-    }
-    if let Some((_, global)) = module
-        .global_variables
-        .iter()
-        .find(|(_, global)| global.name.as_deref() == Some(head))
-    {
-        return traverse_named_members(module, global.ty, tail);
+    apply_if! {
+        let Some(argument) = root
+            .arguments
+            .iter()
+            .find(|argument| argument.name.as_deref() == Some(head)) =>
+            return traverse_named_members(module, argument.ty, tail),
+        let Some((_, global)) = module
+            .global_variables
+            .iter()
+            .find(|(_, global)| global.name.as_deref() == Some(head)) =>
+            return traverse_named_members(module, global.ty, tail),
     }
     let result = root.result.as_ref()?;
     let naga::TypeInner::Struct { members, .. } = &module.types[result.ty].inner else {
@@ -331,13 +327,9 @@ fn traverse_named_members(
     mut ty: naga::Handle<naga::Type>,
     path: &str,
 ) -> Option<naga::Handle<naga::Type>> {
-    if path.is_empty() {
-        return Some(ty);
-    }
+    return_if!(path.is_empty() => Some(ty));
     for name in path.split('.') {
-        let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner else {
-            return None;
-        };
+        let_or!(naga::TypeInner::Struct { members, .. } = &module.types[ty].inner => return None);
         ty = members
             .iter()
             .find(|member| member.name.as_deref() == Some(name))?
@@ -361,20 +353,17 @@ fn resolve_type_suffix(
             suffix = rest;
             continue;
         }
-        let Some(rest) = suffix.strip_prefix('.') else {
-            return None;
-        };
+        let_or!(Some(rest) = suffix.strip_prefix('.') => return None);
         let end = rest.find(['.', '[']).unwrap_or(rest.len());
         let member = &rest[..end];
         suffix = &rest[end..];
         match &module.types[ty].inner {
             naga::TypeInner::Struct { members, .. } => {
-                let Some(found) = members
-                    .iter()
-                    .find(|candidate| candidate.name.as_deref() == Some(member))
-                else {
-                    return None;
-                };
+                let_or! {
+                    Some(found) = members
+                        .iter()
+                        .find(|candidate| candidate.name.as_deref() == Some(member)) => return None,
+                }
                 ty = found.ty;
             }
             naga::TypeInner::Vector { size, scalar } => {
@@ -385,11 +374,7 @@ fn resolve_type_suffix(
                     "w" | "a" => 4,
                     _ => return None,
                 };
-                let width = match size {
-                    naga::VectorSize::Bi => 2,
-                    naga::VectorSize::Tri => 3,
-                    naga::VectorSize::Quad => 4,
-                };
+                let width = *size as u8;
                 return (component <= width && suffix.is_empty())
                     .then_some(ResolvedReference::Scalar(*scalar));
             }
@@ -652,9 +637,7 @@ fn validate_invariant_directions(
                     );
                 }
                 let output_max = contract
-                    .outputs
-                    .iter()
-                    .find(|range| range.name == *output)
+                    .output(output)
                     .map(|range| range.max)
                     .context("additive texture budget output has no output range")?;
                 anyhow::ensure!(
@@ -679,14 +662,7 @@ fn numeric_shape(module: &naga::Module, reference: ResolvedReference) -> Option<
         ResolvedReference::Scalar(scalar) => (scalar, 1),
         ResolvedReference::Type(ty) => match module.types[ty].inner {
             naga::TypeInner::Scalar(scalar) => (scalar, 1),
-            naga::TypeInner::Vector { size, scalar } => {
-                let lanes = match size {
-                    naga::VectorSize::Bi => 2,
-                    naga::VectorSize::Tri => 3,
-                    naga::VectorSize::Quad => 4,
-                };
-                (scalar, lanes)
-            }
+            naga::TypeInner::Vector { size, scalar } => (scalar, size as u8),
             _ => return None,
         },
     };
@@ -710,9 +686,7 @@ fn image_shape(
     module: &naga::Module,
     reference: ResolvedReference,
 ) -> Option<(naga::ImageDimension, bool)> {
-    let ResolvedReference::Type(ty) = reference else {
-        return None;
-    };
+    let_or!(ResolvedReference::Type(ty) = reference => return None);
     match module.types[ty].inner {
         naga::TypeInner::Image { dim, arrayed, .. } => Some((dim, arrayed)),
         _ => None,
@@ -720,9 +694,7 @@ fn image_shape(
 }
 
 fn image_class(module: &naga::Module, reference: ResolvedReference) -> Option<naga::ImageClass> {
-    let ResolvedReference::Type(ty) = reference else {
-        return None;
-    };
+    let_or!(ResolvedReference::Type(ty) = reference => return None);
     match module.types[ty].inner {
         naga::TypeInner::Image { class, .. } => Some(class),
         _ => None,
@@ -747,53 +719,6 @@ fn array_element(
         }
         naga::TypeInner::Struct { members, .. } => array_element(module, members.last()?.ty),
         _ => None,
-    }
-}
-
-fn invariant_references(invariant: &InvariantContract) -> Vec<&str> {
-    match invariant {
-        InvariantContract::GreaterEqual { value, .. }
-        | InvariantContract::AbsGreaterEqual { value, .. }
-        | InvariantContract::NormGreaterEqual { value, .. } => vec![value],
-        InvariantContract::SumAbsGreaterEqual { left, right, .. }
-        | InvariantContract::DifferenceGreaterEqual { left, right, .. }
-        | InvariantContract::DistanceGreaterEqual { left, right, .. }
-        | InvariantContract::SameDimensions { left, right }
-        | InvariantContract::IndicesWithin {
-            indices: left,
-            target: right,
-        } => vec![left, right],
-        InvariantContract::LengthAtLeastProduct {
-            buffer,
-            width,
-            height,
-        }
-        | InvariantContract::LengthAtLeastProductCastU32 {
-            buffer,
-            width,
-            height,
-        }
-        | InvariantContract::DimensionsCover {
-            texture: buffer,
-            width,
-            height,
-        } => {
-            vec![buffer, width, height]
-        }
-        InvariantContract::LengthAtLeastProductMaxOne {
-            buffer, factors, ..
-        } => std::iter::once(buffer.as_str())
-            .chain(factors.iter().map(String::as_str))
-            .collect(),
-        InvariantContract::AdditiveTextureBudget {
-            output,
-            diffuse,
-            indirect,
-            specular,
-            reflection,
-            ..
-        } => vec![output, diffuse, indirect, specular, reflection],
-        InvariantContract::CountWithin { count, buffer } => vec![count, buffer],
     }
 }
 
@@ -828,13 +753,12 @@ fn validate_resource_shapes(
     }
 
     for input in &contract.inputs {
-        let Some((_, global)) = module
-            .global_variables
-            .iter()
-            .find(|(_, global)| global.name.as_deref() == Some(input.name()))
-        else {
-            continue;
-        };
+        let_or! {
+            Some((_, global)) = module
+                .global_variables
+                .iter()
+                .find(|(_, global)| global.name.as_deref() == Some(input.name())) => continue,
+        }
         match input {
             InputContract::Texture { dimensions, .. } => {
                 let naga::TypeInner::Image { dim, arrayed, .. } = module.types[global.ty].inner
@@ -948,21 +872,14 @@ fn collect_argument_inputs(
     out: &mut BTreeMap<String, ExpectedKind>,
 ) {
     let mut paths = BTreeSet::new();
-    let identity: Vec<_> = function
-        .arguments
-        .iter()
-        .enumerate()
-        .map(|(index, _)| Some((index as u32, Vec::new())))
-        .collect();
+    let identity: Vec<_> = crate::util::map_collect(
+        function.arguments.iter().enumerate(),
+        |(index, _)| Some((index as u32, Vec::new())),
+    );
     collect_mapped_argument_paths(module, function, function, &identity, &mut paths, 0);
-    for path in &paths {
-        if !paths
-            .iter()
-            .any(|other| other.starts_with(&format!("{path}.")))
-        {
-            out.insert(path.clone(), ExpectedKind::Value);
-        }
-    }
+    apply_if!(for path in &paths;
+        !paths.iter().any(|other| other.starts_with(&format!("{path}."))) =>
+            out.insert(path.clone(), ExpectedKind::Value));
 }
 
 fn collect_mapped_argument_paths(
@@ -973,19 +890,13 @@ fn collect_mapped_argument_paths(
     paths: &mut BTreeSet<String>,
     depth: usize,
 ) {
-    if depth > module.functions.len() {
-        return;
-    }
+    return_if!(depth > module.functions.len());
     for (handle, _) in function.expressions.iter() {
-        let Some((local_argument, indices)) = argument_access(function, handle) else {
-            continue;
-        };
-        let Some(Some((root_argument, prefix))) = mapping.get(local_argument as usize) else {
-            continue;
-        };
-        let Some(argument) = root.arguments.get(*root_argument as usize) else {
-            continue;
-        };
+        let_or! {
+            Some((local_argument, indices)) = argument_access(function, handle) => continue,
+            Some(Some((root_argument, prefix))) = mapping.get(local_argument as usize) => continue,
+            Some(argument) = root.arguments.get(*root_argument as usize) => continue,
+        }
         let mut full_path = prefix.clone();
         full_path.extend(indices);
         let name = argument
@@ -996,37 +907,27 @@ fn collect_mapped_argument_paths(
             module.types[argument.ty].inner,
             naga::TypeInner::Struct { .. }
         ) {
-            if let Some(path) = named_member_path(module, argument.ty, &full_path) {
-                paths.insert(format!("{name}.{path}"));
-            }
+            apply_if!(let Some(path) = named_member_path(module, argument.ty, &full_path) =>
+                paths.insert(format!("{name}.{path}")));
         } else {
             paths.insert(name);
         }
     }
 
     let mut calls = Vec::new();
-    walk_statements(&function.body, &mut |statement| {
-        if let naga::Statement::Call {
-            function,
-            arguments,
-            ..
-        } = statement
-        {
-            calls.push((*function, arguments.clone()));
-        }
+    super::visit_statements(&function.body, |statement, _| {
+        apply_if!(let naga::Statement::Call { function, arguments,.. } = statement =>
+            calls.push((*function, arguments.clone())));
     });
     for (callee_handle, actuals) in calls {
         let callee = &module.functions[callee_handle];
-        let callee_mapping: Vec<_> = actuals
-            .iter()
-            .map(|actual| {
-                let (local_argument, indices) = argument_access(function, *actual)?;
-                let (root_argument, prefix) = mapping.get(local_argument as usize)?.as_ref()?;
-                let mut full_path = prefix.clone();
-                full_path.extend(indices);
-                Some((*root_argument, full_path))
-            })
-            .collect();
+        let callee_mapping: Vec<_> = crate::util::map_collect(actuals.iter(), |actual| {
+            let (local_argument, indices) = argument_access(function, *actual)?;
+            let (root_argument, prefix) = mapping.get(local_argument as usize)?.as_ref()?;
+            let mut full_path = prefix.clone();
+            full_path.extend(indices);
+            Some((*root_argument, full_path))
+        });
         collect_mapped_argument_paths(module, root, callee, &callee_mapping, paths, depth + 1);
     }
 }
@@ -1056,15 +957,11 @@ fn collect_global_inputs(
 ) -> anyhow::Result<()> {
     let mut uniform_paths = BTreeMap::<naga::Handle<naga::GlobalVariable>, BTreeSet<String>>::new();
     for (handle, _) in function.expressions.iter() {
-        let Some((global_handle, indices)) = global_access(function, handle) else {
-            continue;
-        };
+        let_or!(Some((global_handle, indices)) = global_access(function, handle) => continue);
         let global = &module.global_variables[global_handle];
-        if global.binding.is_none() && !matches!(global.space, naga::AddressSpace::PushConstant) {
-            continue;
-        }
-        if !global_is_readable(module, global) {
-            continue;
+        continue_if! {
+            global.binding.is_none() && !matches!(global.space, naga::AddressSpace::PushConstant),
+            !global_is_readable(module, global),
         }
         let name = global
             .name
@@ -1090,14 +987,9 @@ fn collect_global_inputs(
         }
     }
     for paths in uniform_paths.into_values() {
-        for path in &paths {
-            if !paths
-                .iter()
-                .any(|other| other.starts_with(&format!("{path}.")))
-            {
-                out.insert(path.clone(), ExpectedKind::Uniform);
-            }
-        }
+        apply_if!(for path in &paths;
+            !paths.iter().any(|other| other.starts_with(&format!("{path}."))) =>
+                out.insert(path.clone(), ExpectedKind::Uniform));
     }
     Ok(())
 }
@@ -1169,10 +1061,8 @@ fn named_member_path(
 
 fn called_functions(block: &naga::Block) -> Vec<naga::Handle<naga::Function>> {
     let mut calls = Vec::new();
-    walk_statements(block, &mut |statement| {
-        if let naga::Statement::Call { function, .. } = statement {
-            calls.push(*function);
-        }
+    super::visit_statements(block, |statement, _| {
+        apply_if!(let naga::Statement::Call { function, .. } = statement => calls.push(*function));
     });
     calls
 }
@@ -1182,7 +1072,7 @@ fn collect_written_globals(
     function: &naga::Function,
     outputs: &mut BTreeSet<String>,
 ) {
-    walk_statements(&function.body, &mut |statement| {
+    super::visit_statements(&function.body, |statement, _| {
         let root = match statement {
             naga::Statement::Store { pointer, .. } | naga::Statement::Atomic { pointer, .. } => {
                 global_access(function, *pointer)
@@ -1197,60 +1087,24 @@ fn collect_written_globals(
                 naga::AddressSpace::Storage { .. } | naga::AddressSpace::Handle
             );
             if externally_observable {
-                if let Some(name) = &global.name {
-                    outputs.insert(name.clone());
-                }
+                apply_if!(let Some(name) = &global.name => outputs.insert(name.clone()))
             }
         }
     });
 }
 
-fn walk_statements(block: &naga::Block, visit: &mut impl FnMut(&naga::Statement)) {
-    for statement in block {
-        visit(statement);
-        match statement {
-            naga::Statement::Block(block) => walk_statements(block, visit),
-            naga::Statement::If { accept, reject, .. } => {
-                walk_statements(accept, visit);
-                walk_statements(reject, visit);
-            }
-            naga::Statement::Switch { cases, .. } => {
-                for case in cases {
-                    walk_statements(&case.body, visit);
-                }
-            }
-            naga::Statement::Loop {
-                body, continuing, ..
-            } => {
-                walk_statements(body, visit);
-                walk_statements(continuing, visit);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn add_output_leaves(
+pub(super) fn return_output_names(
     module: &naga::Module,
-    ty: naga::Handle<naga::Type>,
-    binding: Option<&naga::Binding>,
+    function: &naga::Function,
     is_entry: bool,
-    outputs: &mut BTreeSet<String>,
-) {
-    match &module.types[ty].inner {
+) -> Vec<Option<String>> {
+    let_or!(Some(result) = &function.result => return Vec::new());
+    match &module.types[result.ty].inner {
         naga::TypeInner::Struct { members, .. } => {
-            for member in members {
-                if let Some(name) = &member.name {
-                    outputs.insert(name.clone());
-                }
-            }
+            members.iter().map(|member| member.name.clone()).collect()
         }
-        _ if is_entry => {
-            outputs.insert(binding_name(binding));
-        }
-        _ => {
-            outputs.insert("return".into());
-        }
+        _ if is_entry => vec![Some(binding_name(result.binding.as_ref()))],
+        _ => vec![Some("return".into())],
     }
 }
 
@@ -1262,75 +1116,60 @@ fn binding_name(binding: Option<&naga::Binding>) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum InvariantContract {
-    GreaterEqual {
-        value: String,
-        minimum: f32,
-    },
-    AbsGreaterEqual {
-        value: String,
-        minimum: f32,
-    },
-    NormGreaterEqual {
-        value: String,
-        minimum: f32,
-    },
-    DistanceGreaterEqual {
-        left: String,
-        right: String,
-        minimum: f32,
-    },
-    SumAbsGreaterEqual {
-        left: String,
-        right: String,
-        minimum: f32,
-    },
-    DifferenceGreaterEqual {
-        left: String,
-        right: String,
-        minimum: f32,
-    },
-    LengthAtLeastProduct {
-        buffer: String,
-        width: String,
-        height: String,
-    },
-    LengthAtLeastProductCastU32 {
-        buffer: String,
-        width: String,
-        height: String,
-    },
-    LengthAtLeastProductMaxOne {
-        buffer: String,
-        constant: u32,
-        factors: Vec<String>,
-    },
-    AdditiveTextureBudget {
-        output: String,
-        diffuse: String,
-        indirect: String,
-        specular: String,
-        reflection: String,
-        maximum: f32,
-    },
-    DimensionsCover {
-        texture: String,
-        width: String,
-        height: String,
-    },
-    SameDimensions {
-        left: String,
-        right: String,
-    },
-    CountWithin {
-        count: String,
-        buffer: String,
-    },
-    IndicesWithin {
-        indices: String,
-        target: String,
-    },
+// Fixed symbol fields are both parsed and checked as WGSL references. Numeric
+// bounds and the variable-length product have their own wire formats.
+macro_rules! shader_invariants {
+    ($($tag:literal => $variant:ident($($name:ident),+
+        $(; bound $bound:ident)? $(; product $constant:ident, $factors:ident)?);)+) => {
+        #[derive(Debug, Clone, PartialEq)]
+        pub(crate) enum InvariantContract {
+            $($variant {
+                $($name: String,)+
+                $($bound: f32,)?
+                $($constant: u32, $factors: Vec<String>,)?
+            },)+
+        }
+
+        fn parse_invariant(fact: &str) -> anyhow::Result<InvariantContract> {
+            let parts: Vec<_> = fact.split(':').collect();
+            match parts.as_slice() {
+                $([$tag, $($name,)+ $($bound,)? $($constant, $factors @ ..)?]
+                    $(if !$factors.is_empty())? => Ok(InvariantContract::$variant {
+                        $($name: invariant_name($name)?,)+
+                        $($bound: invariant_bound($bound)?,)?
+                        $($constant: positive_u32($constant, "length product constant")?,
+                          $factors: $factors.iter().map(|name| invariant_name(name))
+                              .collect::<anyhow::Result<_>>()?,)?
+                    }),)+
+                _ => bail!("unsupported invariant {fact:?}"),
+            }
+        }
+
+        fn invariant_references(invariant: &InvariantContract) -> Vec<&str> {
+            match invariant {
+                $(InvariantContract::$variant { $($name,)+ $($factors,)? .. } =>
+                    [$($name.as_str()),+].into_iter()
+                        $(.chain($factors.iter().map(String::as_str)))?.collect(),)+
+            }
+        }
+    };
+}
+
+shader_invariants! {
+    "ge" => GreaterEqual(value; bound minimum);
+    "abs_ge" => AbsGreaterEqual(value; bound minimum);
+    "norm_ge" => NormGreaterEqual(value; bound minimum);
+    "distance_ge" => DistanceGreaterEqual(left, right; bound minimum);
+    "sum_abs_ge" => SumAbsGreaterEqual(left, right; bound minimum);
+    "difference_ge" => DifferenceGreaterEqual(left, right; bound minimum);
+    "length_product" => LengthAtLeastProduct(buffer, width, height);
+    "length_product_u32_cast" => LengthAtLeastProductCastU32(buffer, width, height);
+    "length_product_max1" => LengthAtLeastProductMaxOne(buffer; product constant, factors);
+    "additive_texture_budget" => AdditiveTextureBudget(output, diffuse, indirect, specular, reflection; bound maximum);
+    "dimensions_cover" => DimensionsCover(texture, width, height);
+    "same_dimensions" => SameDimensions(left, right);
+    "count_within" => CountWithin(count, buffer);
+    "indices_within" => IndicesWithin(indices, target);
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1364,57 +1203,57 @@ enum Section {
     Entry(usize),
 }
 
+/// Ignore blank lines and comments without losing source locations.
+fn contract_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.lines().enumerate().filter_map(|(index, raw)| {
+        let line = raw.split('#').next().unwrap_or_default().trim();
+        (!line.is_empty()).then_some((index + 1, line))
+    })
+}
+
 pub(crate) fn parse_contract(text: &str) -> anyhow::Result<Contract> {
     let mut module = ModuleBuilder::default();
     let mut entries = Vec::<EntryBuilder>::new();
     let mut section = Section::None;
-    for (line_index, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or_default().trim();
-        if line.is_empty() {
-            continue;
-        }
+    for (line_number, line) in contract_lines(text) {
         match line {
             "[module]" => {
-                if !matches!(section, Section::None) {
-                    bail!("line {}: duplicate or misplaced [module]", line_index + 1);
-                }
+                ensure!(matches!(section, Section::None),
+                    "line {line_number}: duplicate or misplaced [module]");
                 section = Section::Module;
                 continue;
             }
             "[[entry]]" => {
-                if matches!(section, Section::None) {
-                    bail!("line {}: [module] must come first", line_index + 1);
-                }
+                ensure!(!matches!(section, Section::None),
+                    "line {line_number}: [module] must come first");
                 entries.push(EntryBuilder::default());
                 section = Section::Entry(entries.len() - 1);
                 continue;
             }
-            _ if line.starts_with('[') => bail!("line {}: unknown table {line}", line_index + 1),
+            _ if line.starts_with('[') => bail!("line {line_number}: unknown table {line}"),
             _ => {}
         }
-        let (key, value) = key_value(line).with_context(|| format!("line {}", line_index + 1))?;
+        let (key, value) = key_value(line).with_context(|| format!("line {line_number}"))?;
         match section {
-            Section::None => bail!("line {}: value outside a table", line_index + 1),
+            Section::None => bail!("line {line_number}: value outside a table"),
             Section::Module => match key {
                 "path" => set_once(&mut module.path, parse_string(value)?, key)?,
                 "owner" => set_once(&mut module.owner, parse_string(value)?, key)?,
                 "expiry" => set_once(&mut module.expiry, parse_string(value)?, key)?,
-                _ => bail!("line {}: unknown module key {key}", line_index + 1),
+                _ => bail!("line {line_number}: unknown module key {key}"),
             },
             Section::Entry(index) => {
                 let entry = &mut entries[index];
-                match key {
-                    "name" => set_once(&mut entry.name, parse_string(value)?, key)?,
-                    "proof_status" => set_once(&mut entry.proof_status, parse_string(value)?, key)?,
-                    "inputs" => set_once(&mut entry.inputs, parse_inputs(value)?, key)?,
-                    "outputs" => set_once(&mut entry.outputs, parse_outputs(value)?, key)?,
-                    "invariants" => set_once(&mut entry.invariants, parse_invariants(value)?, key)?,
-                    "requires_guards" => set_once(
-                        &mut entry.requires_guards,
-                        parse_unique_strings(value)?,
-                        key,
-                    )?,
-                    _ => bail!("line {}: unknown entry key {key}", line_index + 1),
+                repeat_calls! { match key; using [function set_once; after (key) then (?)];
+                    "name" => (&mut entry.name, parse_string(value)?),
+                    "proof_status" => (&mut entry.proof_status, parse_string(value)?),
+                    "inputs" => (&mut entry.inputs, parse_inputs(value)?),
+                    "outputs" => (&mut entry.outputs, parse_outputs(value)?),
+                    "invariants" => (&mut entry.invariants, parse_invariants(value)?),
+                    "requires_guards" => (&mut entry.requires_guards, parse_unique_strings(value)?),
+                    ; after {
+                        _ => bail!("line {line_number}: unknown entry key {key}"),
+                    }
                 }
             }
         }
@@ -1422,31 +1261,24 @@ pub(crate) fn parse_contract(text: &str) -> anyhow::Result<Contract> {
 
     let module = ModuleContract {
         path: required(module.path, "module.path")?,
-        owner: nonempty(required(module.owner, "module.owner")?, "module.owner")?,
+        owner: required_text(module.owner, "module.owner")?,
         expiry: required(module.expiry, "module.expiry")?,
     };
     validate_path(&module.path)?;
     validate_unexpired(&module.expiry)?;
-    if entries.is_empty() {
-        bail!("contract has no entries");
-    }
+    ensure!(!entries.is_empty(), "contract has no entries");
     let mut names = BTreeSet::new();
-    let entries = entries
-        .into_iter()
-        .map(|entry| {
-            let name = nonempty(required(entry.name, "entry.name")?, "entry.name")?;
-            if !names.insert(name.clone()) {
-                bail!("duplicate entry {name}");
-            }
+    let entries =
+        crate::util::map_collect::<_, _, anyhow::Result<Vec<_>>>(entries.into_iter(), |entry| {
+            let name = required_text(entry.name, "entry.name")?;
+            ensure!(names.insert(name.clone()), "duplicate entry {name}");
             let proof_status = required(entry.proof_status, "entry.proof_status")?;
-            if !matches!(proof_status.as_str(), "proven" | "must_reject") {
-                bail!("invalid proof_status {proof_status}");
-            }
+            ensure!(matches!(proof_status.as_str(), "proven" | "must_reject"),
+                "invalid proof_status {proof_status}");
             let inputs = required(entry.inputs, "entry.inputs")?;
             let outputs = required(entry.outputs, "entry.outputs")?;
-            if inputs.is_empty() || outputs.is_empty() {
-                bail!("entry {name} must declare inputs and outputs");
-            }
+            ensure!(!inputs.is_empty() && !outputs.is_empty(),
+                "entry {name} must declare inputs and outputs");
             Ok(EntryContract {
                 name,
                 proof_status,
@@ -1455,269 +1287,139 @@ pub(crate) fn parse_contract(text: &str) -> anyhow::Result<Contract> {
                 invariants: entry.invariants.unwrap_or_default(),
                 requires_guards: entry.requires_guards.unwrap_or_default(),
             })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+        })?;
     Ok(Contract { module, entries })
 }
 
 pub(crate) fn parse_ledger(text: &str) -> anyhow::Result<Vec<LedgerRow>> {
-    let mut rows = Vec::<ModuleBuilder>::new();
-    let mut reasons = Vec::<Option<String>>::new();
-    let mut current = None;
-    for (line_index, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or_default().trim();
-        if line.is_empty() {
-            continue;
-        }
+    let mut rows = Vec::new();
+    for (line_number, line) in contract_lines(text) {
         if line == "[[unproven]]" {
-            rows.push(ModuleBuilder::default());
-            reasons.push(None);
-            current = Some(rows.len() - 1);
+            rows.push((ModuleBuilder::default(), None));
             continue;
         }
-        if line.starts_with('[') {
-            bail!("line {}: unknown ledger table {line}", line_index + 1);
-        }
-        let index = current.context("ledger value before [[unproven]]")?;
-        let (key, value) = key_value(line).with_context(|| format!("line {}", line_index + 1))?;
+        ensure!(!line.starts_with('['), "line {line_number}: unknown ledger table {line}");
+        let (row, reason) = rows.last_mut().context("ledger value before [[unproven]]")?;
+        let (key, value) = key_value(line).with_context(|| format!("line {line_number}"))?;
         let value = parse_string(value)?;
         match key {
-            "path" => set_once(&mut rows[index].path, value, key)?,
-            "reason" => set_once(&mut reasons[index], value, key)?,
-            "owner" => set_once(&mut rows[index].owner, value, key)?,
-            "expiry" => set_once(&mut rows[index].expiry, value, key)?,
-            _ => bail!("line {}: unknown ledger key {key}", line_index + 1),
+            "path" => set_once(&mut row.path, value, key)?,
+            "reason" => set_once(reason, value, key)?,
+            "owner" => set_once(&mut row.owner, value, key)?,
+            "expiry" => set_once(&mut row.expiry, value, key)?,
+            _ => bail!("line {line_number}: unknown ledger key {key}"),
         }
     }
     let mut paths = BTreeSet::new();
     let mut unique_reasons = BTreeSet::new();
-    rows.into_iter()
-        .zip(reasons)
-        .map(|(row, reason)| {
-            let path = required(row.path, "unproven.path")?;
-            validate_path(&path)?;
-            if !paths.insert(path.clone()) {
-                bail!("duplicate ledger path {path}");
-            }
-            let reason = nonempty(required(reason, "unproven.reason")?, "unproven.reason")?;
-            if reason.len() < 24
-                || !["not yet modeled", "unsupported", "widening", "precision"]
-                    .iter()
-                    .any(|term| reason.contains(term))
-            {
-                bail!("ledger reason for {path} does not identify a verifier imprecision");
-            }
-            let module = path
-                .strip_prefix("src/shaders/")
-                .or_else(|| path.strip_prefix("src/"))
-                .context("ledger path is outside src")?;
-            anyhow::ensure!(
-                reason.starts_with(&format!("{module}: ")),
-                "ledger reason for {path} is not module-specific"
-            );
-            anyhow::ensure!(
-                unique_reasons.insert(reason.clone()),
-                "duplicate ledger reason {reason}"
-            );
-            let owner = nonempty(required(row.owner, "unproven.owner")?, "unproven.owner")?;
-            let expiry = required(row.expiry, "unproven.expiry")?;
-            validate_unexpired(&expiry)?;
-            Ok(LedgerRow {
-                path,
-                reason,
-                owner,
-                expiry,
-            })
+    crate::util::map_collect(rows.into_iter(), |(row, reason)| {
+        let path = required(row.path, "unproven.path")?;
+        validate_path(&path)?;
+        ensure!(paths.insert(path.clone()), "duplicate ledger path {path}");
+        let reason = required_text(reason, "unproven.reason")?;
+        if reason.len() < 24
+            || !["not yet modeled", "unsupported", "widening", "precision"]
+                .iter()
+                .any(|term| reason.contains(term))
+        {
+            bail!("ledger reason for {path} does not identify a verifier imprecision");
+        }
+        let module = path
+            .strip_prefix("src/shaders/")
+            .or_else(|| path.strip_prefix("src/"))
+            .context("ledger path is outside src")?;
+        anyhow::ensure!(
+            reason.starts_with(&format!("{module}: ")),
+            "ledger reason for {path} is not module-specific"
+        );
+        anyhow::ensure!(
+            unique_reasons.insert(reason.clone()),
+            "duplicate ledger reason {reason}"
+        );
+        let owner = required_text(row.owner, "unproven.owner")?;
+        let expiry = required(row.expiry, "unproven.expiry")?;
+        validate_unexpired(&expiry)?;
+        Ok(LedgerRow {
+            path,
+            reason,
+            owner,
+            expiry,
         })
-        .collect()
+    })
 }
 
 fn parse_inputs(value: &str) -> anyhow::Result<Vec<InputContract>> {
     let mut names = BTreeSet::new();
-    parse_string_array(value)?
-        .into_iter()
-        .map(|item| {
-            let parts: Vec<_> = item.split(':').collect();
-            let input = match parts.as_slice() {
-                ["value", name, min, max] => InputContract::Value(range(name, min, max)?),
-                ["uniform", name, min, max] => InputContract::Uniform(range(name, min, max)?),
-                ["texture", name, min, max, rank, dimensions @ ..] => {
-                    let rank = positive_u32(rank, "texture rank")? as usize;
-                    if dimensions.len() != rank {
-                        bail!("texture {name} rank does not match its dimensions");
-                    }
-                    InputContract::Texture {
-                        range: range(name, min, max)?,
-                        dimensions: dimensions
-                            .iter()
-                            .map(|value| parse_dimension(value))
-                            .collect::<anyhow::Result<_>>()?,
-                    }
-                }
-                ["buffer", name, min, max, length] => InputContract::Buffer {
+    crate::util::map_collect(parse_string_array(value)?.into_iter(), |item| {
+        let parts: Vec<_> = item.split(':').collect();
+        let input = match parts.as_slice() {
+            ["value", name, min, max] => InputContract::Value(range(name, min, max)?),
+            ["uniform", name, min, max] => InputContract::Uniform(range(name, min, max)?),
+            ["texture", name, min, max, rank, dimensions @ ..] => {
+                let rank = positive_u32(rank, "texture rank")? as usize;
+                ensure!(dimensions.len() == rank,
+                    "texture {name} rank does not match its dimensions");
+                InputContract::Texture {
                     range: range(name, min, max)?,
-                    length: if *length == "dynamic" {
-                        BufferLength::Dynamic
-                    } else if length.parse::<u32>().is_err() {
-                        BufferLength::Symbol(parse_symbol(length, "buffer length")?)
-                    } else {
-                        BufferLength::Fixed(positive_u32(length, "buffer length")?)
-                    },
-                },
-                ["buffer_field", name, min, max] => {
-                    if !name.contains("[]") {
-                        bail!("buffer field {name} must include [] after the buffer name");
-                    }
-                    InputContract::BufferField(range(name, min, max)?)
+                    dimensions: dimensions
+                        .iter()
+                        .map(|value| parse_dimension(value))
+                        .collect::<anyhow::Result<_>>()?,
                 }
-                ["sampler", name] if !name.is_empty() => InputContract::Sampler((*name).into()),
-                _ => bail!("malformed input {item:?}"),
-            };
-            if !names.insert(input.name().to_string()) {
-                bail!("duplicate input {}", input.name());
             }
-            Ok(input)
-        })
-        .collect()
+            ["buffer", name, min, max, length] => InputContract::Buffer {
+                range: range(name, min, max)?,
+                length: select_value! {
+                    *length == "dynamic" => BufferLength::Dynamic,
+                    length.parse::<u32>().is_err() =>
+                        BufferLength::Symbol(parse_symbol(length, "buffer length")?);
+                    otherwise BufferLength::Fixed(positive_u32(length, "buffer length")?),
+                },
+            },
+            ["buffer_field", name, min, max] => {
+                ensure!(name.contains("[]"),
+                    "buffer field {name} must include [] after the buffer name");
+                InputContract::BufferField(range(name, min, max)?)
+            }
+            ["sampler", name] if !name.is_empty() => InputContract::Sampler((*name).into()),
+            _ => bail!("malformed input {item:?}"),
+        };
+        ensure!(names.insert(input.name().to_string()), "duplicate input {}", input.name());
+        Ok(input)
+    })
 }
 
 fn parse_outputs(value: &str) -> anyhow::Result<Vec<RangeContract>> {
     let mut names = BTreeSet::new();
-    parse_string_array(value)?
-        .into_iter()
-        .map(|item| {
-            let parts: Vec<_> = item.split(':').collect();
-            let output = match parts.as_slice() {
-                [name, min, max] => range(name, min, max)?,
-                [name, min, max, "nan"] => {
-                    let mut output = range(name, min, max)?;
-                    output.allow_nan = true;
-                    output
-                }
-                _ => bail!("malformed output {item:?}"),
-            };
-            if !names.insert(output.name.clone()) {
-                bail!("duplicate output {}", output.name);
+    crate::util::map_collect(parse_string_array(value)?.into_iter(), |item| {
+        let parts: Vec<_> = item.split(':').collect();
+        let output = match parts.as_slice() {
+            [name, min, max] => range(name, min, max)?,
+            [name, min, max, "nan"] => {
+                let mut output = range(name, min, max)?;
+                output.allow_nan = true;
+                output
             }
-            Ok(output)
-        })
-        .collect()
+            _ => bail!("malformed output {item:?}"),
+        };
+        ensure!(names.insert(output.name.clone()), "duplicate output {}", output.name);
+        Ok(output)
+    })
+}
+
+fn invariant_name(name: &str) -> anyhow::Result<String> {
+    ensure!(!name.is_empty(), "invariant value name is empty");
+    Ok(name.into())
+}
+
+fn invariant_bound(value: &str) -> anyhow::Result<f32> {
+    let value = value.parse::<f32>().context("invalid invariant bound")?;
+    ensure!(value.is_finite(), "invariant bound must be finite");
+    Ok(value)
 }
 
 fn parse_invariants(value: &str) -> anyhow::Result<Vec<InvariantContract>> {
-    let facts = parse_unique_strings(value)?;
-    facts
-        .into_iter()
-        .map(|fact| {
-            let parts: Vec<_> = fact.split(':').collect();
-            let finite = |value: &str| -> anyhow::Result<f32> {
-                let value = value.parse::<f32>().context("invalid invariant bound")?;
-                if !value.is_finite() {
-                    bail!("invariant bound must be finite");
-                }
-                Ok(value)
-            };
-            let nonempty = |value: &str| -> anyhow::Result<String> {
-                if value.is_empty() {
-                    bail!("invariant value name is empty");
-                }
-                Ok(value.into())
-            };
-            match parts.as_slice() {
-                ["ge", value, minimum] => Ok(InvariantContract::GreaterEqual {
-                    value: nonempty(value)?,
-                    minimum: finite(minimum)?,
-                }),
-                ["abs_ge", value, minimum] => Ok(InvariantContract::AbsGreaterEqual {
-                    value: nonempty(value)?,
-                    minimum: finite(minimum)?,
-                }),
-                ["norm_ge", value, minimum] => Ok(InvariantContract::NormGreaterEqual {
-                    value: nonempty(value)?,
-                    minimum: finite(minimum)?,
-                }),
-                ["distance_ge", left, right, minimum] => {
-                    Ok(InvariantContract::DistanceGreaterEqual {
-                        left: nonempty(left)?,
-                        right: nonempty(right)?,
-                        minimum: finite(minimum)?,
-                    })
-                }
-                ["sum_abs_ge", left, right, minimum] => Ok(InvariantContract::SumAbsGreaterEqual {
-                    left: nonempty(left)?,
-                    right: nonempty(right)?,
-                    minimum: finite(minimum)?,
-                }),
-                ["difference_ge", left, right, minimum] => {
-                    Ok(InvariantContract::DifferenceGreaterEqual {
-                        left: nonempty(left)?,
-                        right: nonempty(right)?,
-                        minimum: finite(minimum)?,
-                    })
-                }
-                ["length_product", buffer, width, height] => {
-                    Ok(InvariantContract::LengthAtLeastProduct {
-                        buffer: nonempty(buffer)?,
-                        width: nonempty(width)?,
-                        height: nonempty(height)?,
-                    })
-                }
-                ["length_product_u32_cast", buffer, width, height] => {
-                    Ok(InvariantContract::LengthAtLeastProductCastU32 {
-                        buffer: nonempty(buffer)?,
-                        width: nonempty(width)?,
-                        height: nonempty(height)?,
-                    })
-                }
-                ["length_product_max1", buffer, constant, factors @ ..] if !factors.is_empty() => {
-                    Ok(InvariantContract::LengthAtLeastProductMaxOne {
-                        buffer: nonempty(buffer)?,
-                        constant: positive_u32(constant, "length product constant")?,
-                        factors: factors
-                            .iter()
-                            .map(|factor| nonempty(factor))
-                            .collect::<anyhow::Result<Vec<_>>>()?,
-                    })
-                }
-                [
-                    "additive_texture_budget",
-                    output,
-                    diffuse,
-                    indirect,
-                    specular,
-                    reflection,
-                    maximum,
-                ] => Ok(InvariantContract::AdditiveTextureBudget {
-                    output: nonempty(output)?,
-                    diffuse: nonempty(diffuse)?,
-                    indirect: nonempty(indirect)?,
-                    specular: nonempty(specular)?,
-                    reflection: nonempty(reflection)?,
-                    maximum: finite(maximum)?,
-                }),
-                ["dimensions_cover", texture, width, height] => {
-                    Ok(InvariantContract::DimensionsCover {
-                        texture: nonempty(texture)?,
-                        width: nonempty(width)?,
-                        height: nonempty(height)?,
-                    })
-                }
-                ["same_dimensions", left, right] => Ok(InvariantContract::SameDimensions {
-                    left: nonempty(left)?,
-                    right: nonempty(right)?,
-                }),
-                ["count_within", count, buffer] => Ok(InvariantContract::CountWithin {
-                    count: nonempty(count)?,
-                    buffer: nonempty(buffer)?,
-                }),
-                ["indices_within", indices, target] => Ok(InvariantContract::IndicesWithin {
-                    indices: nonempty(indices)?,
-                    target: nonempty(target)?,
-                }),
-                _ => bail!("unsupported invariant {fact:?}"),
-            }
-        })
-        .collect()
+    crate::util::map_collect(parse_unique_strings(value)?.into_iter(), |fact| parse_invariant(&fact))
 }
 
 fn parse_unique_strings(value: &str) -> anyhow::Result<Vec<String>> {
@@ -1730,14 +1432,11 @@ fn parse_unique_strings(value: &str) -> anyhow::Result<Vec<String>> {
 }
 
 fn range(name: &str, min: &str, max: &str) -> anyhow::Result<RangeContract> {
-    if name.is_empty() {
-        bail!("range name is empty");
-    }
+    ensure!(!name.is_empty(), "range name is empty");
     let min = min.parse::<f32>().context("invalid range minimum")?;
     let max = max.parse::<f32>().context("invalid range maximum")?;
-    if !min.is_finite() || !max.is_finite() || min > max {
-        bail!("range {name} must have finite ordered bounds");
-    }
+    ensure!(min.is_finite() && max.is_finite() && min <= max,
+        "range {name} must have finite ordered bounds");
     Ok(RangeContract {
         name: name.into(),
         min,
@@ -1753,9 +1452,7 @@ fn parse_string_array(value: &str) -> anyhow::Result<Vec<String>> {
         .and_then(|value| value.strip_suffix(']'))
         .context("expected a string array")?
         .trim();
-    if inner.is_empty() {
-        return Ok(Vec::new());
-    }
+    return_if!(inner.is_empty() => Ok(Vec::new()));
     let mut values = Vec::new();
     let mut quoted = false;
     let mut start = 0;
@@ -1767,9 +1464,7 @@ fn parse_string_array(value: &str) -> anyhow::Result<Vec<String>> {
             start = index + 1;
         }
     }
-    if quoted {
-        bail!("unterminated string array item");
-    }
+    ensure!(!quoted, "unterminated string array item");
     values.push(parse_string(inner[start..].trim())?);
     Ok(values)
 }
@@ -1780,25 +1475,20 @@ fn parse_string(value: &str) -> anyhow::Result<String> {
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
         .context("expected a quoted string")?;
-    if inner.contains('"') || inner.contains('\\') {
-        bail!("escapes are not supported in proof contracts");
-    }
+    ensure!(!inner.contains('"') && !inner.contains('\\'),
+        "escapes are not supported in proof contracts");
     Ok(inner.into())
 }
 
 fn key_value(line: &str) -> anyhow::Result<(&str, &str)> {
     let (key, value) = line.split_once('=').context("expected key = value")?;
     let key = key.trim();
-    if key.is_empty() || value.trim().is_empty() {
-        bail!("empty key or value");
-    }
+    ensure!(!key.is_empty() && !value.trim().is_empty(), "empty key or value");
     Ok((key, value.trim()))
 }
 
 fn set_once<T>(slot: &mut Option<T>, value: T, key: &str) -> anyhow::Result<()> {
-    if slot.replace(value).is_some() {
-        bail!("duplicate key {key}");
-    }
+    ensure!(slot.replace(value).is_none(), "duplicate key {key}");
     Ok(())
 }
 
@@ -1806,10 +1496,9 @@ fn required<T>(value: Option<T>, name: &str) -> anyhow::Result<T> {
     value.with_context(|| format!("missing required {name}"))
 }
 
-fn nonempty(value: String, name: &str) -> anyhow::Result<String> {
-    if value.trim().is_empty() {
-        bail!("{name} is empty");
-    }
+fn required_text(value: Option<String>, name: &str) -> anyhow::Result<String> {
+    let value = required(value, name)?;
+    ensure!(!value.trim().is_empty(), "{name} is empty");
     Ok(value)
 }
 
@@ -1817,19 +1506,16 @@ fn positive_u32(value: &str, name: &str) -> anyhow::Result<u32> {
     let value = value
         .parse::<u32>()
         .with_context(|| format!("invalid {name}"))?;
-    if value == 0 {
-        bail!("{name} must be positive");
-    }
+    ensure!(value > 0, "{name} must be positive");
     Ok(value)
 }
 
 fn parse_dimension(value: &str) -> anyhow::Result<DimensionContract> {
-    if let Some(minimum) = value.strip_prefix("min") {
+    apply_if!(let Some(minimum) = value.strip_prefix("min") =>
         return Ok(DimensionContract::Minimum(positive_u32(
             minimum,
             "texture minimum dimension",
-        )?));
-    }
+        )?)));
     if value.parse::<u32>().is_ok() {
         bail!("texture dimensions are symbolic or explicit minima (for example min1)");
     }
@@ -1867,9 +1553,7 @@ fn validate_unexpired(expiry: &str) -> anyhow::Result<()> {
         .context("system clock predates Unix epoch")?
         .as_secs()
         / 86_400;
-    if expiry_days < today_days as i64 {
-        bail!("expired on {expiry}");
-    }
+    ensure!(expiry_days >= today_days as i64, "expired on {expiry}");
     Ok(())
 }
 
@@ -1884,23 +1568,8 @@ fn parse_date(value: &str) -> anyhow::Result<i64> {
     if parts.next().is_some() || !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
         bail!("invalid ISO date {value}");
     }
-    let month_days = [
-        31,
-        28 + u32::from(is_leap(year)),
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if day == 0 || day > month_days[month as usize - 1] {
-        bail!("invalid ISO date {value}");
-    }
+    let days = crate::util::days_in_month(year as i32, month).unwrap_or(0);
+    ensure!((1..=u32::from(days)).contains(&day), "invalid ISO date {value}");
     let adjusted_year = year - i64::from(month <= 2);
     let era = adjusted_year.div_euclid(400);
     let year_of_era = adjusted_year - era * 400;
@@ -1908,10 +1577,6 @@ fn parse_date(value: &str) -> anyhow::Result<i64> {
     let day_of_year = (153 * shifted_month + 2) / 5 + day as i64 - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     Ok(era * 146_097 + day_of_era - 719_468)
-}
-
-fn is_leap(year: i64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
 #[cfg(test)]

@@ -1,4 +1,11 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::*;
+use crate::core::resource_tracker::{tracked_updatable_uniform_buffer, StorageBufferUsage};
+use crate::core::gpu_types::layout::compute::{
+    storage as storage_buffer_entry,
+    uniform as uniform_buffer_entry,
+    write_only_texture_2d as storage_texture_entry,
+};
 
 pub(super) fn create_dispatch_resources(
     width: u32,
@@ -6,165 +13,75 @@ pub(super) fn create_dispatch_resources(
     spheres: &[Sphere],
     uniforms: Uniforms,
 ) -> crate::core::error::RenderResult<DispatchResources> {
+    use crate::core::gpu_types::{descriptor, binding};
     let g = try_ctx()?;
-    let shader = crate::core::shader_registry::create_labeled_shader_module(
-        &g.device,
-        "pt_kernel",
-        include_str!("../../shaders/pt_kernel.wgsl"),
-    );
+    let shader = g.device.registered_shader("pt_kernel", include_str!("../../shaders/pt_kernel.wgsl"));
 
-    let bgl0 = g
-        .device
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pt-bgl0-uniforms"),
-            entries: &[uniform_buffer_entry(0)],
-        });
-    let bgl1 = g
-        .device
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pt-bgl1-scene"),
-            entries: &[
+    repeat_calls! {
+        bind [method g
+        .device => bind_group_layout];
+        bgl0 => ("pt-bgl0-uniforms", &[uniform_buffer_entry(0)]),
+        bgl1 => (
+            "pt-bgl1-scene",
+            &[
                 storage_buffer_entry(0, true),
                 storage_buffer_entry(1, true),
                 storage_buffer_entry(2, true),
                 storage_buffer_entry(3, true),
             ],
-        });
-    let bgl2 = g
-        .device
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pt-bgl2-accum"),
-            entries: &[storage_buffer_entry(0, false)],
-        });
-    let bgl3 = g
-        .device
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pt-bgl3-out"),
-            entries: &[storage_texture_entry(0, wgpu::TextureFormat::Rgba16Float)],
-        });
-    let bgl4 = g
-        .device
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pt-bgl4-aovs"),
-            entries: &[
-                storage_texture_entry(0, wgpu::TextureFormat::Rgba16Float),
-                storage_texture_entry(1, wgpu::TextureFormat::Rgba16Float),
-                storage_texture_entry(2, wgpu::TextureFormat::R32Float),
-                storage_texture_entry(3, wgpu::TextureFormat::Rgba16Float),
-                storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
-                storage_texture_entry(5, wgpu::TextureFormat::Rgba16Float),
-                storage_texture_entry(6, wgpu::TextureFormat::R8Unorm),
-            ],
-        });
-
-    let pipeline_layout = g
-        .device
-        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pt-pipeline-layout"),
-            bind_group_layouts: &[&bgl0, &bgl1, &bgl2, &bgl3, &bgl4],
-            push_constant_ranges: &[],
-        });
-    let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
-        &g.device,
-        &wgpu::ComputePipelineDescriptor {
-            label: Some("pt-compute"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: "main",
-        },
+        ),
+        bgl2 => ("pt-bgl2-accum", &[storage_buffer_entry(0, false)]),
+        bgl3 => ("pt-bgl3-out", &[storage_texture_entry(0, wgpu::TextureFormat::Rgba16Float)]),
+    };
+    let bgl4 = g.device.bind_group_layout(
+        "pt-bgl4-aovs",
+        &[
+            storage_texture_entry(0, wgpu::TextureFormat::Rgba16Float),
+            storage_texture_entry(1, wgpu::TextureFormat::Rgba16Float),
+            storage_texture_entry(2, wgpu::TextureFormat::R32Float),
+            storage_texture_entry(3, wgpu::TextureFormat::Rgba16Float),
+            storage_texture_entry(4, wgpu::TextureFormat::Rgba16Float),
+            storage_texture_entry(5, wgpu::TextureFormat::Rgba16Float),
+            storage_texture_entry(6, wgpu::TextureFormat::R8Unorm),
+        ],
     );
 
-    let ubo = tracked_create_buffer_init(
+    let pipeline_layout = g.device.pipeline_layout(
+        "pt-pipeline-layout", &[&bgl0, &bgl1, &bgl2, &bgl3, &bgl4],
+    );
+    let pipeline = crate::core::shader_registry::create_compute_pipeline_scoped(
         &g.device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("pt-ubo"),
-            contents: bytemuck::bytes_of(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        },
-    )?;
-    let scene_buf = tracked_create_buffer_init(
-        &g.device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("pt-scene"),
-            contents: bytemuck::cast_slice(spheres),
-            usage: wgpu::BufferUsages::STORAGE,
-        },
-    )?;
-    let (mesh_vertices, mesh_indices, mesh_bvh) = create_empty_mesh_buffers(&g.device)?;
-    let accum_buf = tracked_create_buffer(
-        &g.device,
-        &wgpu::BufferDescriptor {
-            label: Some("pt-accum"),
-            size: (width as u64) * (height as u64) * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )?;
-    let out_tex = tracked_create_texture(
-        &g.device,
-        &wgpu::TextureDescriptor {
-            label: Some("pt-out-tex"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        },
-    )?;
-    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        &descriptor::compute_main("pt-compute", Some(&pipeline_layout), &shader),
+    );
 
-    let bg0 = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("pt-bg0"),
-        layout: &bgl0,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: ubo.as_entire_binding(),
-        }],
-    });
-    let bg1 = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("pt-bg1"),
-        layout: &bgl1,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: scene_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: mesh_vertices.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: mesh_indices.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: mesh_bvh.as_entire_binding(),
-            },
-        ],
-    });
-    let bg2 = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("pt-bg2"),
-        layout: &bgl2,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: accum_buf.as_entire_binding(),
-        }],
-    });
-    let bg3 = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("pt-bg3"),
-        layout: &bgl3,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::TextureView(&out_view),
-        }],
-    });
+    let ubo = tracked_updatable_uniform_buffer(&g.device, "pt-ubo", bytemuck::bytes_of(&uniforms))?;
+    let scene_buf = StorageBufferUsage::NO_COPY
+        .initialize(&g.device, "pt-scene", bytemuck::cast_slice(spheres))?;
+    let (mesh_vertices, mesh_indices, mesh_bvh) = create_empty_mesh_buffers(&g.device)?;
+    let accum_buf = StorageBufferUsage::COPY_DST
+        .allocate(&g.device, "pt-accum", (width as u64) * (height as u64) * 16)?;
+    let out_tex = g.device.tracked_storage_readback(
+        "pt-out-tex", [width, height], wgpu::TextureFormat::Rgba16Float,
+    )?;
+    let out_view = out_tex.default_view();
+
+    repeat_calls! {
+        bind [method g
+        .device => bind_group];
+        bg0 => ("pt-bg0", &bgl0, &binding::buffers([(0, &ubo)])),
+        bg1 => (
+            "pt-bg1",
+            &bgl1,
+            &binding::buffers([
+                (0, &scene_buf),
+                (1, &mesh_vertices),
+                (2, &mesh_indices),
+                (3, &mesh_bvh),
+            ]),
+        ),
+        bg2 => ("pt-bg2", &bgl2, &binding::buffers([(0, &accum_buf)])),
+        bg3 => ("pt-bg3", &bgl3, &[binding::texture(0, &out_view)]),
+    };
 
     let aovs_all = [
         AovKind::Albedo,
@@ -176,19 +93,16 @@ pub(super) fn create_dispatch_resources(
         AovKind::Visibility,
     ];
     let aov_frames = AovFrames::new(&g.device, width, height, &aovs_all)?;
-    let aov_views: Vec<wgpu::TextureView> = aovs_all
-        .iter()
-        .map(|kind| {
-            aov_frames
-                .get_texture(*kind)
-                .unwrap()
-                .create_view(&wgpu::TextureViewDescriptor::default())
-        })
-        .collect();
-    let bg4 = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("pt-bg4"),
-        layout: &bgl4,
-        entries: &[
+    let aov_views: Vec<wgpu::TextureView> = crate::util::map_collect(aovs_all.iter(), |kind| {
+        aov_frames
+            .get_texture(*kind)
+            .unwrap()
+            .create_view(&wgpu::TextureViewDescriptor::default())
+    });
+    let bg4 = g.device.bind_group(
+        "pt-bg4",
+        &bgl4,
+        &[
             texture_view_entry(0, &aov_views[0]),
             texture_view_entry(1, &aov_views[1]),
             texture_view_entry(2, &aov_views[2]),
@@ -197,7 +111,7 @@ pub(super) fn create_dispatch_resources(
             texture_view_entry(5, &aov_views[5]),
             texture_view_entry(6, &aov_views[6]),
         ],
-    });
+    );
 
     Ok(DispatchResources {
         pipeline,
@@ -211,48 +125,6 @@ pub(super) fn create_dispatch_resources(
     })
 }
 
-fn uniform_buffer_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
-fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
-fn storage_texture_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::StorageTexture {
-            access: wgpu::StorageTextureAccess::WriteOnly,
-            format,
-            view_dimension: wgpu::TextureViewDimension::D2,
-        },
-        count: None,
-    }
-}
-
 fn texture_view_entry<'a>(binding: u32, view: &'a wgpu::TextureView) -> wgpu::BindGroupEntry<'a> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: wgpu::BindingResource::TextureView(view),
-    }
+    crate::core::gpu_types::binding::texture(binding, view)
 }

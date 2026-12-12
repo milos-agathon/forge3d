@@ -6,11 +6,7 @@ pub const EPSILON: f32 = 1e-4;
 /// Convert sRGB channel to linear space.
 pub fn srgb_to_linear(channel: u8) -> f32 {
     let c = channel as f32 / 255.0;
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+    crate::core::color_composite::srgb_to_linear(c)
 }
 
 /// Compute Rec.709 luminance from RGBA pixel slice in linear space.
@@ -30,12 +26,10 @@ pub fn luminance_bytes(px: &[u8]) -> f32 {
 pub fn compute_roi_luminance(img: &image::RgbaImage, x0: u32, x1: u32, y0: u32, y1: u32) -> f32 {
     let mut sum = 0.0f64;
     let mut count = 0u32;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let px = img.get_pixel(x, y).0;
-            sum += luminance_bytes(&px) as f64;
-            count += 1;
-        }
+    for (y, x) in crate::util::grid_indices(y0..y1, x0..x1) {
+        let px = img.get_pixel(x, y).0;
+        sum += luminance_bytes(&px) as f64;
+        count += 1;
     }
     if count == 0 {
         0.0

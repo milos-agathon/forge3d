@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(feature = "extension-module")]
 #[pymethods]
 impl Scene {
     // B5: Planar Reflections API
@@ -14,8 +13,7 @@ impl Scene {
             "ultra" => crate::core::reflections::ReflectionQuality::Ultra,
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "Invalid quality '{}' . Use 'low', 'medium', 'high', or 'ultra'",
-                    other
+                    "Invalid quality '{other}' . Use 'low', 'medium', 'high', or 'ultra'"
                 )))
             }
         };
@@ -64,11 +62,9 @@ impl Scene {
         point: (f32, f32, f32),
         size: (f32, f32, f32),
     ) -> PyResult<()> {
-        if !self.reflections_enabled {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Reflections not enabled. Call enable_reflections() first.",
-            ));
-        }
+        reject_if!(!self.reflections_enabled => pyo3::exceptions::PyRuntimeError::new_err(
+            "Reflections not enabled. Call enable_reflections() first.",
+        ));
         let Some(ref mut renderer) = self.reflection_renderer else {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "Reflections not enabled. Call enable_reflections() first.",
@@ -85,11 +81,9 @@ impl Scene {
 
     #[pyo3(text_signature = "($self, intensity)")]
     pub fn set_reflection_intensity(&mut self, intensity: f32) -> PyResult<()> {
-        if !self.reflections_enabled {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Reflections not enabled. Call enable_reflections() first.",
-            ));
-        }
+        reject_if!(!self.reflections_enabled => pyo3::exceptions::PyRuntimeError::new_err(
+            "Reflections not enabled. Call enable_reflections() first.",
+        ));
         let Some(ref mut renderer) = self.reflection_renderer else {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "Reflections not enabled. Call enable_reflections() first.",
@@ -103,15 +97,13 @@ impl Scene {
 
     #[pyo3(text_signature = "($self, power)")]
     pub fn set_reflection_fresnel_power(&mut self, power: f32) -> PyResult<()> {
-        if power <= 0.0 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
+        reject_if! {
+            power <= 0.0 => pyo3::exceptions::PyValueError::new_err(
                 "Fresnel power must be positive.",
-            ));
-        }
-        if !self.reflections_enabled {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            ),
+            !self.reflections_enabled => pyo3::exceptions::PyRuntimeError::new_err(
                 "Reflections not enabled. Call enable_reflections() first.",
-            ));
+            ),
         }
         let Some(ref mut renderer) = self.reflection_renderer else {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
@@ -126,15 +118,13 @@ impl Scene {
 
     #[pyo3(text_signature = "($self, start, end)")]
     pub fn set_reflection_distance_fade(&mut self, start: f32, end: f32) -> PyResult<()> {
-        if end <= 0.0 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
+        reject_if! {
+            end <= 0.0 => pyo3::exceptions::PyValueError::new_err(
                 "distance_fade_end must be positive.",
-            ));
-        }
-        if !self.reflections_enabled {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            ),
+            !self.reflections_enabled => pyo3::exceptions::PyRuntimeError::new_err(
                 "Reflections not enabled. Call enable_reflections() first.",
-            ));
+            ),
         }
         let Some(ref mut renderer) = self.reflection_renderer else {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
@@ -149,15 +139,13 @@ impl Scene {
 
     #[pyo3(text_signature = "($self, mode)")]
     pub fn set_reflection_debug_mode(&mut self, mode: u32) -> PyResult<()> {
-        if mode > 4 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
+        reject_if! {
+            mode > 4 => pyo3::exceptions::PyValueError::new_err(
                 "Debug mode must be an integer in [0, 4].",
-            ));
-        }
-        if !self.reflections_enabled {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            ),
+            !self.reflections_enabled => pyo3::exceptions::PyRuntimeError::new_err(
                 "Reflections not enabled. Call enable_reflections() first.",
-            ));
+            ),
         }
         let Some(ref mut renderer) = self.reflection_renderer else {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
@@ -172,11 +160,9 @@ impl Scene {
 
     #[pyo3(text_signature = "()")]
     pub fn reflection_performance_info(&self) -> PyResult<(f32, bool)> {
-        if !self.reflections_enabled {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "Reflections not enabled. Call enable_reflections() first.",
-            ));
-        }
+        reject_if!(!self.reflections_enabled => pyo3::exceptions::PyRuntimeError::new_err(
+            "Reflections not enabled. Call enable_reflections() first.",
+        ));
         let Some(ref renderer) = self.reflection_renderer else {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "Reflections not enabled. Call enable_reflections() first.",

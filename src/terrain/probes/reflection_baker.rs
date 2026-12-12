@@ -1,6 +1,8 @@
 use std::f32::consts::PI;
 
+use super::baker::reconstruct_height;
 use crate::formats::hdr::HdrImage;
+use crate::math::{add as add3, cross as cross3, dot as dot3, scale as mul3};
 use crate::terrain::probes::types::{
     ProbeError, ProbePlacement, ReflectionProbe, ReflectionProbeMip, ReflectionProbeSet,
     REFLECTION_PROBE_FACE_COUNT,
@@ -88,20 +90,13 @@ struct SurfaceHit {
 }
 
 impl<'a> HeightfieldReflectionBaker<'a> {
-    fn sample_texel_raw(&self, x: u32, y: u32) -> Option<f32> {
-        let value = self.heightfield[(y * self.height_dims.0 + x) as usize];
-        value.is_finite().then_some(value)
-    }
-
     fn sample_height_raw(&self, world_x: f32, world_y: f32) -> Option<f32> {
         let (w, h) = self.height_dims;
-        if w == 0 || h == 0 || self.heightfield.is_empty() {
-            return None;
-        }
-        if w == 1 || h == 1 {
-            return self.heightfield[0]
+        return_if! {
+            w == 0 || h == 0 || self.heightfield.is_empty() => None,
+            w == 1 || h == 1 => self.heightfield[0]
                 .is_finite()
-                .then_some(self.heightfield[0]);
+                .then_some(self.heightfield[0]),
         }
 
         let u = (world_x / self.terrain_span[0]) + 0.5;
@@ -119,22 +114,7 @@ impl<'a> HeightfieldReflectionBaker<'a> {
         let tx = fx - x0 as f32;
         let ty = fy - y0 as f32;
 
-        let samples = [
-            ((1.0 - tx) * (1.0 - ty), self.sample_texel_raw(x0, y0)),
-            (tx * (1.0 - ty), self.sample_texel_raw(x1, y0)),
-            ((1.0 - tx) * ty, self.sample_texel_raw(x0, y1)),
-            (tx * ty, self.sample_texel_raw(x1, y1)),
-        ];
-
-        let mut sum = 0.0;
-        let mut weight = 0.0;
-        for (wgt, sample) in samples {
-            if let Some(value) = sample {
-                sum += value * wgt;
-                weight += wgt;
-            }
-        }
-        (weight >= 0.5).then(|| sum / weight)
+        reconstruct_height(&self.heightfield, w, [x0, x1], [y0, y1], [tx, ty])
     }
 
     fn sample_height_scaled(&self, world_x: f32, world_y: f32) -> Option<f32> {
@@ -182,35 +162,22 @@ impl<'a> HeightfieldReflectionBaker<'a> {
 
         for step in 1..=step_count {
             let t = step as f32 * step_size;
-            let sample_pos = [
-                origin[0] + dir[0] * t,
-                origin[1] + dir[1] * t,
-                origin[2] + dir[2] * t,
-            ];
-            let raw_height = match self.sample_height_raw(sample_pos[0], sample_pos[1]) {
-                Some(value) => value,
-                None => {
+            let sample_pos = [0, 1, 2].map(|i| origin[i] + dir[i] * t);
+            let raw_height = value_or!(
+                self.sample_height_raw(sample_pos[0], sample_pos[1]), value => {
                     prev_t = t;
                     continue;
-                }
-            };
+                },
+            );
             let terrain_z = raw_height * self.z_scale;
             if terrain_z >= sample_pos[2] {
                 let mut low = prev_t;
                 let mut high = t;
                 for _ in 0..self.trace_refine_steps {
                     let mid = 0.5 * (low + high);
-                    let mid_pos = [
-                        origin[0] + dir[0] * mid,
-                        origin[1] + dir[1] * mid,
-                        origin[2] + dir[2] * mid,
-                    ];
+                    let mid_pos = [0, 1, 2].map(|i| origin[i] + dir[i] * mid);
                     if let Some(mid_height) = self.sample_height_scaled(mid_pos[0], mid_pos[1]) {
-                        if mid_height >= mid_pos[2] {
-                            high = mid;
-                        } else {
-                            low = mid;
-                        }
+                        apply_if!(mid_height >= mid_pos[2] => high = mid; otherwise low = mid);
                     }
                 }
                 let hit_pos = [origin[0] + dir[0] * high, origin[1] + dir[1] * high, 0.0];
@@ -243,33 +210,16 @@ impl<'a> HeightfieldReflectionBaker<'a> {
 
     fn sample_overlay_color(&self, raw_height: f32) -> Option<[f32; 3]> {
         let overlay = self.material.overlay.as_ref()?;
-        if overlay.stops.is_empty() {
-            return None;
-        }
+        return_if!(overlay.stops.is_empty() => None);
         let domain_min = overlay.domain.0;
         let domain_max = overlay.domain.1.max(domain_min + 1e-6);
         let value = (raw_height + overlay.offset).clamp(domain_min, domain_max);
-        if value <= overlay.stops[0].0 {
-            return Some(overlay.stops[0].1);
-        }
-        if let Some((_, color)) = overlay.stops.last() {
-            if value >= overlay.stops.last().map(|(x, _)| *x).unwrap_or(value) {
-                return Some(*color);
-            }
-        }
-        for window in overlay.stops.windows(2) {
-            let (v0, c0) = window[0];
-            let (v1, c1) = window[1];
-            if value >= v0 && value <= v1 {
-                let t = if v1 > v0 {
-                    (value - v0) / (v1 - v0)
-                } else {
-                    0.0
-                };
-                return Some(lerp3(c0, c1, t));
-            }
-        }
-        overlay.stops.last().map(|(_, color)| *color)
+        Some(crate::colormap::interpolate_color_stops(
+            &overlay.stops,
+            value,
+            |index| overlay.stops[index].1,
+            lerp3,
+        ))
     }
 
     fn resolve_material_albedo(&self, hit: &SurfaceHit) -> [f32; 3] {
@@ -382,16 +332,14 @@ impl<'a> HeightfieldReflectionBaker<'a> {
         let size = self.resolution.max(4);
         let mut texels =
             Vec::with_capacity((REFLECTION_PROBE_FACE_COUNT as u32 * size * size) as usize);
-        for face in 0..REFLECTION_PROBE_FACE_COUNT {
-            for y in 0..size {
-                for x in 0..size {
-                    let uv = [
-                        ((x as f32 + 0.5) / size as f32) * 2.0 - 1.0,
-                        ((y as f32 + 0.5) / size as f32) * 2.0 - 1.0,
-                    ];
-                    let dir = cube_face_direction(face, uv[0], uv[1]);
-                    texels.push(self.capture_direction(origin, dir));
-                }
+        for (face, y) in crate::util::grid_indices(0..REFLECTION_PROBE_FACE_COUNT, 0..size) {
+            for x in 0..size {
+                let uv = [
+                    ((x as f32 + 0.5) / size as f32) * 2.0 - 1.0,
+                    ((y as f32 + 0.5) / size as f32) * 2.0 - 1.0,
+                ];
+                let dir = cube_face_direction(face, uv[0], uv[1]);
+                texels.push(self.capture_direction(origin, dir));
             }
         }
         ReflectionProbeMip { size, texels }
@@ -413,40 +361,36 @@ impl<'a> HeightfieldReflectionBaker<'a> {
         let mut texels =
             Vec::with_capacity((REFLECTION_PROBE_FACE_COUNT as u32 * size * size) as usize);
 
-        for face in 0..REFLECTION_PROBE_FACE_COUNT {
-            for y in 0..size {
-                for x in 0..size {
-                    let uv = [
-                        ((x as f32 + 0.5) / size as f32) * 2.0 - 1.0,
-                        ((y as f32 + 0.5) / size as f32) * 2.0 - 1.0,
-                    ];
-                    let normal = cube_face_direction(face, uv[0], uv[1]);
-                    if roughness <= 1e-3 {
-                        texels.push(sample_cubemap(base_mip, normal));
-                        continue;
-                    }
+        for (face, y) in crate::util::grid_indices(0..REFLECTION_PROBE_FACE_COUNT, 0..size) {
+            for x in 0..size {
+                let uv = [
+                    ((x as f32 + 0.5) / size as f32) * 2.0 - 1.0,
+                    ((y as f32 + 0.5) / size as f32) * 2.0 - 1.0,
+                ];
+                let normal = cube_face_direction(face, uv[0], uv[1]);
+                exit_if!(roughness <= 1e-3 =>
+                    texels.push(sample_cubemap(base_mip, normal)); continue);
 
-                    let mut accum = [0.0; 3];
-                    let mut total_weight = 0.0;
-                    for sample_index in 0..sample_count {
-                        let xi = hammersley_2d(sample_index, sample_count);
-                        let half_dir = importance_sample_ggx(xi, normal, roughness);
-                        let light_dir = reflect3(neg3(normal), half_dir);
-                        let n_dot_l = dot3(normal, light_dir).max(0.0);
-                        if n_dot_l > 0.0 {
-                            let color = sample_cubemap(base_mip, light_dir);
-                            accum = add3(accum, mul3([color[0], color[1], color[2]], n_dot_l));
-                            total_weight += n_dot_l;
-                        }
+                let mut accum = [0.0; 3];
+                let mut total_weight = 0.0;
+                for sample_index in 0..sample_count {
+                    let xi = hammersley_2d(sample_index, sample_count);
+                    let half_dir = importance_sample_ggx(xi, normal, roughness);
+                    let light_dir = reflect3(neg3(normal), half_dir);
+                    let n_dot_l = dot3(normal, light_dir).max(0.0);
+                    if n_dot_l > 0.0 {
+                        let color = sample_cubemap(base_mip, light_dir);
+                        accum = add3(accum, mul3([color[0], color[1], color[2]], n_dot_l));
+                        total_weight += n_dot_l;
                     }
-                    let filtered = if total_weight > 0.0 {
-                        mul3(accum, 1.0 / total_weight)
-                    } else {
-                        let color = sample_cubemap(base_mip, normal);
-                        [color[0], color[1], color[2]]
-                    };
-                    texels.push([filtered[0], filtered[1], filtered[2], 1.0]);
                 }
+                let filtered = if total_weight > 0.0 {
+                    mul3(accum, 1.0 / total_weight)
+                } else {
+                    let color = sample_cubemap(base_mip, normal);
+                    [color[0], color[1], color[2]]
+                };
+                texels.push([filtered[0], filtered[1], filtered[2], 1.0]);
             }
         }
 
@@ -467,9 +411,8 @@ impl<'a> HeightfieldReflectionBaker<'a> {
 
         let mut mips = Vec::with_capacity(mip_count as usize);
         mips.push(base_mip.clone());
-        for mip_index in 1..mip_count {
-            mips.push(self.prefilter_mip(&base_mip, mip_index, mip_count));
-        }
+        push_each!(mips, for mip_index in 1..mip_count =>
+            self.prefilter_mip(&base_mip, mip_index, mip_count));
 
         ReflectionProbe {
             position_ws: origin,
@@ -479,16 +422,12 @@ impl<'a> HeightfieldReflectionBaker<'a> {
     }
 
     pub fn bake(&self, placement: &ProbePlacement) -> Result<ReflectionProbeSet, ProbeError> {
-        if self.resolution == 0 {
-            return Err(ProbeError::BakeFailed(
-                "reflection probe resolution must be > 0".to_string(),
-            ));
-        }
-        let probes = placement
-            .positions_ws
-            .iter()
-            .map(|position| self.bake_probe(*position))
-            .collect();
+        reject_if!(self.resolution == 0 =>
+            ProbeError::BakeFailed("reflection probe resolution must be > 0".to_string()));
+        let probes = crate::util::map_collect(
+            placement.positions_ws.iter(),
+            |position| self.bake_probe(*position),
+        );
         Ok(ReflectionProbeSet {
             resolution: self.resolution,
             mip_level_count: self.resolution.max(1).ilog2() + 1,
@@ -558,20 +497,16 @@ fn cube_face_direction(face_index: usize, u: f32, v: f32) -> [f32; 3] {
 }
 
 fn direction_to_face_uv(direction: [f32; 3]) -> (usize, f32, f32) {
-    let ax = direction[0].abs();
-    let ay = direction[1].abs();
-    let az = direction[2].abs();
+    let [ax, ay, az] = [0, 1, 2].map(|i| direction[i].abs());
     let (face, uc, vc, ma) = if ax >= ay && ax >= az {
-        if direction[0] > 0.0 {
-            (0usize, -direction[2], -direction[1], ax)
-        } else {
-            (1usize, direction[2], -direction[1], ax)
+        select_value! {
+            direction[0] > 0.0 => (0usize, -direction[2], -direction[1], ax);
+            otherwise (1usize, direction[2], -direction[1], ax),
         }
     } else if ay >= ax && ay >= az {
-        if direction[1] > 0.0 {
-            (2usize, direction[0], direction[2], ay)
-        } else {
-            (3usize, direction[0], -direction[2], ay)
+        select_value! {
+            direction[1] > 0.0 => (2usize, direction[0], direction[2], ay);
+            otherwise (3usize, direction[0], -direction[2], ay),
         }
     } else if direction[2] > 0.0 {
         (4usize, direction[0], -direction[1], az)
@@ -598,11 +533,7 @@ fn importance_sample_ggx(xi: [f32; 2], normal: [f32; 3], roughness: f32) -> [f32
     let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
 
     let h = [phi.cos() * sin_theta, phi.sin() * sin_theta, cos_theta];
-    let up = if normal[2].abs() < 0.999 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
+    let up = select_value!(normal[2].abs() < 0.999 => [0.0, 0.0, 1.0]; otherwise [1.0, 0.0, 0.0]);
     let tangent = normalize3(cross3(up, normal));
     let bitangent = cross3(normal, tangent);
     normalize3(add3(
@@ -626,33 +557,13 @@ fn apply_overlay_blend(
     }
 }
 
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
     let len = dot3(v, v).sqrt().max(1e-6);
     [v[0] / len, v[1] / len, v[2] / len]
 }
 
-fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
 fn neg3(v: [f32; 3]) -> [f32; 3] {
     [-v[0], -v[1], -v[2]]
-}
-
-fn mul3(v: [f32; 3], scalar: f32) -> [f32; 3] {
-    [v[0] * scalar, v[1] * scalar, v[2] * scalar]
 }
 
 fn mul3_components(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -664,20 +575,11 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [
-        lerp(a[0], b[0], t),
-        lerp(a[1], b[1], t),
-        lerp(a[2], b[2], t),
-    ]
+    [0, 1, 2].map(|i| lerp(a[i], b[i], t))
 }
 
 fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
-    [
-        lerp(a[0], b[0], t),
-        lerp(a[1], b[1], t),
-        lerp(a[2], b[2], t),
-        lerp(a[3], b[3], t),
-    ]
+    [0, 1, 2, 3].map(|i| lerp(a[i], b[i], t))
 }
 
 fn reflect3(i: [f32; 3], n: [f32; 3]) -> [f32; 3] {

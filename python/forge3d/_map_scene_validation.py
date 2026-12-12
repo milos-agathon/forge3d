@@ -15,6 +15,7 @@ from .diagnostics import (
     missing_uvs_diagnostic,
     placeholder_fallback_diagnostic,
     unavailable_cache_lod_stats_diagnostic,
+    _unsupported_diagnostic,
     unsupported_instancing_path_diagnostic,
     unsupported_texture_format_diagnostic,
 )
@@ -122,9 +123,7 @@ def _dimension_memory_bytes(metadata: Mapping[str, Any] | None, *, channels: int
         height_i = int(height)
     except (TypeError, ValueError):
         return None
-    if width_i <= 0 or height_i <= 0:
-        return None
-    return width_i * height_i * channels
+    return None if width_i <= 0 or height_i <= 0 else width_i * height_i * channels
 
 
 def _explicit_memory_bytes(metadata: Mapping[str, Any] | None) -> int | None:
@@ -141,34 +140,26 @@ def _explicit_memory_bytes(metadata: Mapping[str, Any] | None) -> int | None:
     return None
 
 
-def _point_cloud_memory_bytes(point_count: int | None) -> int | None:
-    if point_count is None:
+def _counted_memory_bytes(count: int | None, bytes_per_object: int) -> int | None:
+    if count is None:
         return None
     try:
-        count = int(point_count)
+        count = int(count)
     except (TypeError, ValueError):
         return None
-    if count < 0:
-        return None
-    return count * 24
+    return count * bytes_per_object if count >= 0 else None
+
+
+def _point_cloud_memory_bytes(point_count: int | None) -> int | None:
+    return _counted_memory_bytes(point_count, 24)
 
 
 def _geometry_memory_bytes(geometry_count: int | None) -> int | None:
-    if geometry_count is None:
-        return None
-    try:
-        count = int(geometry_count)
-    except (TypeError, ValueError):
-        return None
-    if count < 0:
-        return None
-    return count * 96
+    return _counted_memory_bytes(geometry_count, 96)
 
 
 def _output_memory_bytes(output: "OutputSpec | None") -> int | None:
-    if output is None:
-        return None
-    return int(output.width) * int(output.height) * 4
+    return None if output is None else int(output.width) * int(output.height) * 4
 
 
 def _diagnostic_codes_for_layer(diagnostics: Sequence[Diagnostic], layer_id: str) -> list[str]:
@@ -195,12 +186,10 @@ def _unsupported_feature_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
-    return Diagnostic(
+    return _unsupported_diagnostic(
         code="unsupported_feature",
-        severity="error",
         message="Requested MapScene feature is not supported by the MVP workflow.",
         remediation="Remove the feature or use a documented supported MapScene path.",
-        support_level="unsupported",
         layer_id=layer_id,
         object_id=object_id,
         details={"feature": feature},
@@ -208,12 +197,10 @@ def _unsupported_feature_diagnostic(
 
 
 def _unsupported_layer_type_diagnostic(layer: Any, *, layer_id: str) -> Diagnostic:
-    return Diagnostic(
+    return _unsupported_diagnostic(
         code="unsupported_layer_type",
-        severity="error",
         message="Recipe layer type is not supported by MapScene validation.",
         remediation="Use a typed MapScene recipe layer or keep this path out of the MVP workflow.",
-        support_level="unsupported",
         layer_id=layer_id,
         details={"python_type": type(layer).__name__},
     )
@@ -236,12 +223,10 @@ def _missing_source_identity_diagnostic(
     layer_id: str,
     source_fields: Sequence[str],
 ) -> Diagnostic:
-    return Diagnostic(
+    return _unsupported_diagnostic(
         code="missing_source_identity",
-        severity="error",
         message="MapScene layer is missing source identity required for review and render preparation.",
         remediation="Set a source path, stable source metadata, or an equivalent source identifier.",
-        support_level="unsupported",
         layer_id=layer_id,
         details={"layer_type": layer_type, "source_fields": [str(field) for field in source_fields]},
     )
@@ -253,24 +238,20 @@ def _missing_renderable_data_diagnostic(
     layer_id: str,
     required_any_of: Sequence[str],
 ) -> Diagnostic:
-    return Diagnostic(
+    return _unsupported_diagnostic(
         code="missing_renderable_data",
-        severity="error",
         message="MapScene layer has no renderable source data for the requested workflow.",
         remediation="Provide at least one supported source field before validation, render, or bundle save.",
-        support_level="unsupported",
         layer_id=layer_id,
         details={"layer_type": layer_type, "required_any_of": [str(field) for field in required_any_of]},
     )
 
 
 def _missing_crs_diagnostic(scene_crs: str | None, *, layer_id: str) -> Diagnostic:
-    return Diagnostic(
+    return _unsupported_diagnostic(
         code="missing_crs",
-        severity="error",
         message="Layer CRS metadata is missing and cannot be assumed compatible with the scene CRS.",
         remediation="Set the layer CRS or provide an explicit compatible CRS policy before rendering.",
-        support_level="unsupported",
         layer_id=layer_id,
         details={"layer_crs": None, "scene_crs": scene_crs},
     )
@@ -289,12 +270,10 @@ def _unsupported_asset_format_diagnostic(
     path: str,
     supported_extensions: Sequence[str],
 ) -> Diagnostic:
-    return Diagnostic(
+    return _unsupported_diagnostic(
         code="unsupported_asset_format",
-        severity="error",
         message="MapScene layer references an asset format that is not supported by the MVP workflow.",
         remediation="Use a supported asset format or keep this layer out of the MVP render path.",
-        support_level="unsupported",
         layer_id=layer_id,
         details={
             "layer_type": layer_type,
@@ -322,7 +301,7 @@ def _asset_path_diagnostics(
     layer_type: str,
     *,
     layer_id: str,
-    path: str | None,
+    path: str | Path | None,
     metadata: Mapping[str, Any] | None,
     supported_extensions: Sequence[str],
 ) -> list[Diagnostic]:
@@ -539,11 +518,7 @@ def _large_scene_resource_summary(
             unavailable_stats.append({"layer_id": summary.layer_id, "stats": ["memory"]})
 
     bottleneck_layers = [
-        {
-            "layer_id": item["layer_id"],
-            "layer_type": item["layer_type"],
-            "memory_estimate_bytes": item["memory_estimate_bytes"],
-        }
+        item.copy()
         for item in sorted(
             memory_estimates,
             key=lambda value: (-int(value["memory_estimate_bytes"]), value["layer_type"], value["layer_id"]),

@@ -3,6 +3,7 @@
 //! The analytic theories are deliberately bounded: callers get an error
 //! outside the interval validated against the committed Horizons oracle.
 
+mod assets;
 pub mod catalog;
 pub mod frames;
 pub mod moon;
@@ -14,7 +15,6 @@ pub mod vsop;
 
 use crate::geo::units::{Angle, Degree};
 use glam::{DMat3, DVec3};
-use std::fmt;
 
 const LIGHT_SPEED_AU_PER_DAY: f64 = 173.144_632_684_669_3;
 const MOON_RADIUS_KM: f64 = 1_737.4;
@@ -73,13 +73,12 @@ impl Observer {
         longitude: Angle<Degree>,
         height_m: f64,
     ) -> Result<Self, AstroError> {
-        if !latitude.value().is_finite()
-            || !(-90.0..=90.0).contains(&latitude.value())
-            || !longitude.value().is_finite()
-            || !(-180.0..=180.0).contains(&longitude.value())
-            || !height_m.is_finite()
-        {
-            return Err(AstroError::InvalidObserver);
+        reject_if! {
+            !latitude.value().is_finite()
+                || !(-90.0..=90.0).contains(&latitude.value())
+                || !longitude.value().is_finite()
+                || !(-180.0..=180.0).contains(&longitude.value())
+                || !height_m.is_finite() => AstroError::InvalidObserver,
         }
         Ok(Self {
             latitude,
@@ -88,16 +87,12 @@ impl Observer {
         })
     }
 
-    pub fn latitude(self) -> Angle<Degree> {
-        self.latitude
-    }
+    field_getters! {
+        pub fn latitude(self) -> Angle<Degree> = latitude;
 
-    pub fn longitude(self) -> Angle<Degree> {
-        self.longitude
-    }
+        pub fn longitude(self) -> Angle<Degree> = longitude;
 
-    pub fn height_m(self) -> f64 {
-        self.height_m
+        pub fn height_m(self) -> f64 = height_m;
     }
 }
 
@@ -129,11 +124,8 @@ pub fn body_position(
         frames::equatorial_to_horizontal(topocentric, observer, sidereal);
     Ok(BodyPosition {
         azimuth,
-        altitude: if refraction {
-            frames::refract_altitude(true_altitude)
-        } else {
-            true_altitude
-        },
+        altitude: select_value!(refraction =>
+            frames::refract_altitude(true_altitude); otherwise true_altitude),
         distance_au: topocentric.length(),
     })
 }
@@ -211,27 +203,16 @@ fn apparent_geocentric_equatorial(body: Body, jd_tt: f64) -> Result<DVec3, Astro
     Ok(apparent * distance)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum AstroError {
+    #[error("invalid UTC date/time")]
     InvalidDateTime,
+    #[error("ephemeris date must be within {MIN_YEAR}–{MAX_YEAR}")]
     OutsideValidityWindow,
+    #[error("invalid WGS84 observer coordinates")]
     InvalidObserver,
+    #[error("unsupported astronomical body: {0}")]
     UnknownBody(String),
+    #[error("invalid committed astronomical data: {0}")]
     InvalidData(&'static str),
 }
-
-impl fmt::Display for AstroError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidDateTime => f.write_str("invalid UTC date/time"),
-            Self::OutsideValidityWindow => {
-                write!(f, "ephemeris date must be within {MIN_YEAR}–{MAX_YEAR}")
-            }
-            Self::InvalidObserver => f.write_str("invalid WGS84 observer coordinates"),
-            Self::UnknownBody(name) => write!(f, "unsupported astronomical body: {name}"),
-            Self::InvalidData(name) => write!(f, "invalid committed astronomical data: {name}"),
-        }
-    }
-}
-
-impl std::error::Error for AstroError {}

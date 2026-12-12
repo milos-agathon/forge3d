@@ -1,4 +1,7 @@
+use crate::core::error::{OrError as _, runtime_error};
+use crate::core::gpu_types::{labeled_encoder, DeviceSetup as _};
 use super::*;
+use crate::core::resource_tracker::tracked_updatable_uniform_buffer;
 
 #[derive(Clone, Copy)]
 struct InteractiveExports {
@@ -40,39 +43,34 @@ impl TerrainScene {
         } else {
             params
         };
-        if params.render_scale != 1.0 {
-            return Err(anyhow!(
+        reject_if! {
+            params.render_scale != 1.0 => anyhow!(
                 "CONCORDIA equal-resolution TAA requires render_scale=1; TAAU is unavailable"
-            ));
-        }
-        if params.msaa_samples != 1 {
-            return Err(anyhow!("CONCORDIA shared G-buffer requires msaa_samples=1; multisample resolve is unavailable"));
-        }
-        if params.shading != "forward" {
-            return Err(anyhow!("CONCORDIA requires forward shading: the visibility-buffer resolve has no shared GBuffer outputs"));
+            ),
+            params.msaa_samples != 1 =>
+                anyhow!("CONCORDIA shared G-buffer requires msaa_samples=1; multisample resolve is unavailable"),
+            params.shading != "forward" =>
+                anyhow!("CONCORDIA requires forward shading: the visibility-buffer resolve has no shared GBuffer outputs"),
         }
         #[cfg(feature = "enable-globe")]
         if self.orbis_capture_request.is_some() {
             return Err(anyhow!("CONCORDIA shared MRT outputs cannot include the queued ORBIS coverage attachment; use the dedicated capture entry"));
         }
         let decoded = params.decoded();
-        if (exports.hdr || exports.visibility) && decoded.screen_space.taa_enabled {
-            return Err(anyhow!("CONCORDIA HDR and visibility export require an unjittered one-shot frame; disable TAA"));
-        }
+        reject_if!((exports.hdr || exports.visibility) && decoded.screen_space.taa_enabled =>
+            anyhow!("CONCORDIA HDR and visibility export require an unjittered one-shot frame; disable TAA"));
         let image_transfers = crate::core::texture_readback::ImageTransferScope::begin();
         let (capture, _allocation_scope) =
             self.begin_certificate_capture("terrain.render_interactive");
         let mut timing = self.take_render_timing();
         let mut stages = ExecutedStages::default();
-        if decoded.height_ao.enabled
+        reject_if!(decoded.height_ao.enabled
             && params.height_curve_strength > 0.0
             && matches!(
                 params.height_curve_mode.as_str(),
                 "pow" | "smoothstep" | "lut"
-            )
-        {
-            return Err(anyhow!("height AO has no curved-height binding; nonlinear height curves cannot join the shared raw-DEM horizon pass"));
-        }
+            ) =>
+            anyhow!("height AO has no curved-height binding; nonlinear height curves cannot join the shared raw-DEM horizon pass"));
         self.ensure_shadow_atlas(&decoded.shadow)?;
         self.prepare_frame_lighting(decoded)?;
         use sha2::Digest;
@@ -87,55 +85,14 @@ impl TerrainScene {
                 radiance.update(value.to_bits().to_le_bytes());
             }
         }
-        let mut height_inputs = self.upload_height_inputs(heightmap, water_mask, params)?;
-        self.prepare_geometry(
-            params,
-            &height_inputs.heightmap_data,
-            (height_inputs.width, height_inputs.height),
-            height_inputs.terrain_data_hash,
-        )?;
+        let mut height_inputs = self.prepare_height_inputs(heightmap, water_mask, params)?;
         let world_span = params.terrain_span.max(f32::MIN_POSITIVE);
-        super::super::probes::prepare_probes(
-            self,
-            &decoded.probes,
-            world_span,
-            &height_inputs.heightmap_data,
-            (height_inputs.width, height_inputs.height),
-            params.z_scale,
-            height_inputs.terrain_data_hash,
+        let materials = self.prepare_frame_materials(
+            material_set, env_maps, params, decoded, &height_inputs, world_span, true, None,
         )?;
-        super::super::probes::prepare_reflection_probes(
-            self,
-            &decoded.reflection_probes,
-            material_set,
-            env_maps,
-            params,
-            decoded,
-            world_span,
-            &height_inputs.heightmap_data,
-            (height_inputs.width, height_inputs.height),
-            params.z_scale,
-            height_inputs.terrain_data_hash,
-        )?;
-        let materials =
-            self.prepare_material_context_with_mode(material_set, params, decoded, true, None)?;
         let ibl = self.prepare_ibl_bind_group(env_maps)?;
-        let curve = if params.height_curve_mode == "lut" {
-            params
-                .height_curve_lut
-                .as_ref()
-                .map(|lut| self.upload_height_curve_lut(lut.as_ref().as_slice()))
-                .transpose()?
-        } else {
-            None
-        };
-        let curve_view = curve
-            .as_ref()
-            .map(|(texture, _)| texture.create_view(&Default::default()))
-            .unwrap_or_else(|| {
-                self._height_curve_identity_texture
-                    .create_view(&Default::default())
-            });
+        let curve = self.prepare_height_curve(params)?;
+        let curve_view = self.height_curve_view(curve.as_ref());
         self.ensure_pipeline_sample_count(
             1,
             is_clipmap_camera_mode(&params.camera_mode),
@@ -158,19 +115,11 @@ impl TerrainScene {
         let sky = &decoded.sky;
         radiance.update([u8::from(sky.enabled), u8::from(sky.aerial_perspective)]);
         radiance.update(sky.model.to_le_bytes());
-        radiance.update(bytemuck::cast_slice(&[
-            sky.turbidity,
-            sky.ground_albedo,
-            sky.ozone_du,
-            sky.mie_g,
-            sky.sun_intensity,
-            sky.sun_size,
-            sky.aerial_density,
-            sky.sky_exposure,
-        ]));
-        if let Some(lut) = &sky.lut_handle {
-            radiance.update(lut.deterministic_sha256());
-        }
+        radiance.update(bytemuck::cast_slice(&field_values!(sky;
+            turbidity, ground_albedo, ozone_du, mie_g, sun_intensity, sun_size, aerial_density,
+            sky_exposure,
+        )));
+        apply_if!(let Some(lut) = &sky.lut_handle => radiance.update(lut.deterministic_sha256()));
         radiance.update(bytemuck::bytes_of(&materials.overlay_binding.uniform));
         if let Some(lut) = &materials.overlay_binding.lut {
             radiance.update(lut.texture.width().to_le_bytes());
@@ -204,16 +153,12 @@ impl TerrainScene {
             glam::Mat4::from_cols_array_2d(&state.current_uniforms.view),
             glam::Mat4::from_cols_array_2d(&state.current_uniforms.proj),
         );
-        if let Some(blend) = self.height_detail_blend_override {
-            uniforms[39] = -(blend.clamp(0.0, 1.0) + 1.0);
-        }
-        let uniform_buffer = Arc::new(tracked_create_buffer_init(
+        apply_if!(let Some(blend) = self.height_detail_blend_override =>
+            uniforms[39] = -(blend.clamp(0.0, 1.0) + 1.0));
+        let uniform_buffer = Arc::new(tracked_updatable_uniform_buffer(
             &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("concordia.terrain.uniform"),
-                contents: bytemuck::cast_slice(&uniforms),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
+            "concordia.terrain.uniform",
+            bytemuck::cast_slice(&uniforms),
         )?);
         let cartography_requested = vector_batches
             .map(|value| value.len())
@@ -226,11 +171,10 @@ impl TerrainScene {
                 .unwrap_or(0)
                 > 0;
         if cartography_requested {
-            if state.cartography_depth.is_none() {
+            apply_if!(state.cartography_depth.is_none() =>
                 state.cartography_depth = Some(super::cartographic_depth::CartographyDepth::new(
                     self, params, &state,
-                )?);
-            }
+                )?));
         } else {
             state.cartography_depth = None;
         }
@@ -241,10 +185,7 @@ impl TerrainScene {
             self,
             vector_batches,
             params,
-            targets
-                .concordia
-                .as_ref()
-                .ok_or_else(|| anyhow!("CONCORDIA frame state is unavailable"))?
+            targets.concordia.as_ref().or_failure("CONCORDIA frame state is unavailable")?
                 .cartographic_depth_view(),
             targets
                 .concordia
@@ -256,27 +197,17 @@ impl TerrainScene {
             self,
             furniture_batches,
             params,
-            targets
-                .concordia
-                .as_ref()
-                .ok_or_else(|| anyhow!("CONCORDIA frame state is unavailable"))?
+            targets.concordia.as_ref().or_failure("CONCORDIA frame state is unavailable")?
                 .cartographic_depth_view(),
             None,
         )?;
         let points = super::points::prepare(
             self,
             point_batches,
-            targets
-                .concordia
-                .as_ref()
-                .ok_or_else(|| anyhow!("CONCORDIA frame state is unavailable"))?,
+            targets.concordia.as_ref().or_failure("CONCORDIA frame state is unavailable")?,
             params,
         )?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("concordia.interactive.frame"),
-            });
+        let mut encoder = labeled_encoder(&self.device, "concordia.interactive.frame");
         let resources_scope = stages.begin(&mut timing, &mut encoder, "concordia.resources");
         let material_vt = self.prepare_material_vt_frame(
             &mut encoder,
@@ -288,10 +219,7 @@ impl TerrainScene {
         )?;
         if cloud_enabled {
             let scope = stages.begin(&mut timing, &mut encoder, "concordia.cloud_shadows");
-            targets
-                .concordia
-                .as_ref()
-                .ok_or_else(|| anyhow!("CONCORDIA frame state is unavailable"))?
+            targets.concordia.as_ref().or_failure("CONCORDIA frame state is unavailable")?
                 .cloud
                 .generate_shadows(&mut encoder);
             stages.end(&mut timing, &mut encoder, scope, 0);
@@ -319,10 +247,8 @@ impl TerrainScene {
         )?;
         stages.end(&mut timing, &mut encoder, shadow_scope, 0);
         let geometry_scope = stages.begin(&mut timing, &mut encoder, "concordia.geometry");
-        let mut cartography = targets
-            .concordia
-            .as_mut()
-            .ok_or_else(|| anyhow!("CONCORDIA frame state is unavailable"))?
+        let mut cartography = targets.concordia.as_mut()
+            .or_failure("CONCORDIA frame state is unavailable")?
             .cartography_depth
             .take();
         if let Some(depth) = cartography.as_mut() {
@@ -347,10 +273,7 @@ impl TerrainScene {
             )?;
             stages.end(&mut timing, &mut encoder, scope, draws);
         }
-        targets
-            .concordia
-            .as_mut()
-            .ok_or_else(|| anyhow!("CONCORDIA frame state is unavailable"))?
+        targets.concordia.as_mut().or_failure("CONCORDIA frame state is unavailable")?
             .cartography_depth = cartography;
         super::cartographic_depth::clear_shared_geometry(&mut encoder, &targets)?;
         let mut staged_selection = None;
@@ -381,10 +304,8 @@ impl TerrainScene {
             .map(|depth| Ok::<_, anyhow::Error>([depth, self.capture_visibility_depth(&mut encoder, &targets)?]))
             .transpose()?;
         stages.end(&mut timing, &mut encoder, geometry_scope, 1);
-        let mut state = targets
-            .concordia
-            .take()
-            .ok_or_else(|| anyhow!("CONCORDIA frame state is unavailable"))?;
+        let mut state = targets.concordia.take()
+            .or_failure("CONCORDIA frame state is unavailable")?;
 
         let settings = &decoded.screen_space;
         let mut source = targets.internal_texture.create_view(&Default::default());
@@ -412,22 +333,21 @@ impl TerrainScene {
                 decoded,
                 Some(&state.height_ao_pipeline),
             )?;
-            if settings.ssao_enabled {
+            apply_if!(settings.ssao_enabled =>
                 state.effects.execute_effect(
                     &self.device,
                     &mut encoder,
                     ScreenSpaceEffect::SSAO,
                     timing.as_mut(),
-                )?;
-            }
-            let horizon = self
-                .height_ao_sample_view
-                .lock()
-                .map_err(|_| anyhow!("height AO view mutex poisoned"))?;
+                )?);
+            let horizon = lock_resource(
+                &self.height_ao_output.sample_view,
+                "height AO view mutex poisoned",
+            )?;
             let horizon = if decoded.height_ao.enabled {
-                horizon.as_ref().unwrap_or(&self.height_ao_fallback_view)
+                horizon.as_ref().unwrap_or(&self.heightfield_resources.height_ao_fallback_view)
             } else {
-                &self.height_ao_fallback_view
+                &self.heightfield_resources.height_ao_fallback_view
             };
             state.compose(self, &mut encoder, &source, horizon, ComposePass::Ao)?;
             source = state.scratch[state.current_scratch].create_view(&Default::default());
@@ -536,11 +456,8 @@ impl TerrainScene {
         // Snapshot the exact pre-tonemap source while it still belongs to this
         // submission. The scratch textures can be overwritten by the next frame.
         let hdr = if exports.hdr {
-            let texture = if state.composition_encoded {
-                &*state.scratch[state.current_scratch]
-            } else {
-                &**targets.internal_texture
-            };
+            let texture = select_value!(state.composition_encoded =>
+                &*state.scratch[state.current_scratch]; otherwise &**targets.internal_texture);
             let snapshot = copy_export_attachment(
                 &self.device,
                 &mut encoder,
@@ -554,25 +471,8 @@ impl TerrainScene {
         } else {
             None
         };
-        let output = Arc::new(tracked_create_texture(
-            &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("concordia.final.color"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            },
+        let output = Arc::new(self.device.tracked_storage_target_readback(
+            "concordia.final.color", [width, height], wgpu::TextureFormat::Rgba8Unorm,
         )?);
         let output_view = output.create_view(&Default::default());
         let output_scope = stages.begin(&mut timing, &mut encoder, "concordia.output_transform");
@@ -598,11 +498,8 @@ impl TerrainScene {
             super::overlays::composite(self, &mut encoder, &mut cartography, &vectors)?;
             stages.end(&mut timing, &mut encoder, scope, vectors.len() as u32);
         }
-        let label_scope = if labels.is_empty() {
-            None
-        } else {
-            stages.begin(&mut timing, &mut encoder, "concordia.labels")
-        };
+        let label_scope = select_value!(labels.is_empty() =>
+            None; otherwise stages.begin(&mut timing, &mut encoder, "concordia.labels"));
         super::labels::render_labels(self, &mut encoder, &mut cartography, &labels)?;
         stages.end(&mut timing, &mut encoder, label_scope, labels.len() as u32);
         if !furniture.is_empty() {
@@ -620,14 +517,8 @@ impl TerrainScene {
         self.queue.submit(Some(encoder.finish()));
         let submitted_provenance = staged_selection.map(|selection| selection.provenance);
         if let Some(ticket) = staged_selection.and_then(|selection| selection.ticket) {
-            if !self
-                .geometry_provider()?
-                .mark_lod_selection_submitted(ticket)
-            {
-                return Err(anyhow!(
-                    "CONCORDIA submission lost its exact LOD readback ticket"
-                ));
-            }
+            reject_if!(!self.geometry_provider()?.mark_lod_selection_submitted(ticket) =>
+                anyhow!("CONCORDIA submission lost its exact LOD readback ticket"));
         }
         // These observation/feedback maps occur only after the final image was
         // encoded; there is no image readback or CPU upload between GPU passes.
@@ -664,15 +555,13 @@ impl TerrainScene {
             state.cloud.shadow_texture().width(),
             state.cloud.shadow_texture().height(),
         ];
-        let height_ao_size = *self
-            .height_ao_size
-            .lock()
-            .map_err(|_| anyhow!("height AO size mutex poisoned"))?;
+        let height_ao_size = self
+            .height_ao_output
+            .dimensions("height AO size mutex poisoned")?;
         let shadow_extent = texture_extent(&self.csm_renderer.shadow_maps);
-        let sun_vis_size = *self
-            .sun_vis_size
-            .lock()
-            .map_err(|_| anyhow!("sun visibility size mutex poisoned"))?;
+        let sun_vis_size = self
+            .sun_vis_output
+            .dimensions("sun visibility size mutex poisoned")?;
         let auxiliary_sizes = serde_json::json!({
             "heightmap":[height_inputs.width,height_inputs.height],
             "cartography_depth":state.cartography_depth.as_ref().map(|depth|texture_extent(&depth.linear)),
@@ -691,13 +580,11 @@ impl TerrainScene {
             "temporal_history":if settings.taa_enabled {Some(texture_extent(state.taa.history_texture()))} else {None},
         });
         let executed_ao = state.effects.ssao_settings();
-        let ao_parameters = if settings.ssao_enabled {
-            Some(serde_json::json!({
+        let ao_parameters = option_if!(
+            settings.ssao_enabled => serde_json::json!({
             "radius":executed_ao.radius,"intensity":executed_ao.intensity,"bias":executed_ao.bias,
-            "num_samples":executed_ao.num_samples,"technique":"gtao"}))
-        } else {
-            None
-        };
+            "num_samples":executed_ao.num_samples,"technique":"gtao"}),
+        );
         let raster_jitter = [
             state.current_uniforms.geometry[2],
             state.current_uniforms.geometry[3],
@@ -776,18 +663,8 @@ fn copy_export_attachment(
     source: &wgpu::Texture,
     label: &str,
 ) -> Result<TrackedTexture> {
-    let texture = tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some(label),
-            size: source.size(),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: source.format(),
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        },
+    let texture = device.tracked_transfer_texture(
+        label, (source.size(), wgpu::TextureDimension::D2), source.format(),
     )?;
     encoder.copy_texture_to_texture(source.as_image_copy(), texture.as_image_copy(), source.size());
     Ok(texture)
@@ -820,25 +697,18 @@ impl TerrainRenderer {
     ) -> PyResult<Py<crate::Frame>> {
         self.last_anamnesis_report = crate::core::anamnesis::CacheReport::default();
         self.last_anamnesis_graph_submissions = 0;
-        if cache.as_ref().is_some_and(|value| !value.is_none()) {
-            return Err(PyRuntimeError::new_err(
-                "native terrain ANAMNESIS does not yet serialize the shared-depth HDR graph; use cache=None",
-            ));
-        }
+        reject_if!(cache.as_ref().is_some_and(|value| !value.is_none()) => PyRuntimeError::new_err(
+            "native terrain ANAMNESIS does not yet serialize the shared-depth HDR graph; use cache=None",
+        ));
         self.scene
             .validate_material_vt_request(params, material_set.materials().len() as u32)
             .map_err(|error| {
                 PyRuntimeError::new_err(format!("CONCORDIA request failed: {error:#}"))
             })?;
-        if self
-            .scene
-            .offline_session_active()
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
-        {
-            return Err(PyRuntimeError::new_err(
+        reject_if!(self.scene.offline_session_active().map_err(runtime_error)? =>
+            PyRuntimeError::new_err(
                 "End the offline accumulation session before interactive rendering",
             ));
-        }
         let frame = self
             .scene
             .render_interactive_internal(
@@ -865,10 +735,9 @@ impl TerrainRenderer {
     fn interactive_pipeline_info(&self) -> String {
         let mut report: serde_json::Value = serde_json::from_str(&self.scene.concordia_report)
             .unwrap_or_else(|_| serde_json::json!({}));
-        if let Some(counter) = self.scene.concordia_readbacks.as_ref() {
+        apply_if!(let Some(counter) = self.scene.concordia_readbacks.as_ref() =>
             report["beauty_readbacks"] =
-                serde_json::json!(counter.load(std::sync::atomic::Ordering::Relaxed));
-        }
+            serde_json::json!(counter.load(std::sync::atomic::Ordering::Relaxed)));
         report["compiled_features"] =
             serde_json::json!({"weighted_oit":cfg!(feature="weighted-oit")});
         report.to_string()

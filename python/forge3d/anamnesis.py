@@ -53,6 +53,8 @@ _BLOB_NAME = "blob"
 _LAST_MANIFEST = "last_manifest.json"
 _ACCESS_LOG = "access.log"
 _STORE_POOL_LIMIT = 4
+_MATERIAL_BUFFER_FIELDS = ("pipeline_descriptor_hex", "uniform_hex")
+_MATERIAL_FINGERPRINT_FIELDS = ("capability_fingerprint_hex", "engine_fingerprint_hex")
 
 
 def _segment(tag: bytes, value: bytes) -> bytes:
@@ -408,6 +410,15 @@ class _CompletedRead:
         return self.value
 
 
+def _decode_material_pair(material, fields):
+    first, second = fields
+    return bytes.fromhex(str(material[first])), bytes.fromhex(str(material[second]))
+
+
+def _decode_material_bindings(records):
+    return [(str(item["binding"]), str(item["key"])) for item in records]
+
+
 class _Store:
     """Version 2: one append-only payload file and one self-describing index."""
 
@@ -555,7 +566,10 @@ class _Store:
     def _reserve_growth(self, additional):
         if self._current_bytes + additional > self.max_bytes:
             self.gc(max(0, self.max_bytes - additional))
-        if self._current_bytes + additional > self.max_bytes:
+        self._check_footprint(self._current_bytes + additional)
+
+    def _check_footprint(self, footprint):
+        if footprint > self.max_bytes:
             raise ValueError("ANAMNESIS complete on-disk footprint exceeds max_bytes")
 
     def disk_bytes(self):
@@ -741,19 +755,16 @@ class _Store:
             data_growth = offset - len(self._data)
             growth = data_growth + index_growth
             appendable = self._current_bytes + growth <= self.max_bytes
+        if appendable:
+            # A concurrent writer invalidates the batch's frozen snapshot.
+            # The next pooled reuse refreshes residency from the new snapshot.
+            if self._packed_signature() != self._signature:
+                raise RuntimeError("ANAMNESIS packed store changed during batched append")
+            before_reservation = self._signature
+            self._reserve_growth(growth)
+            # Admission/GC may relocate offsets. Replan against the new snapshot.
+            appendable = self._signature == before_reservation
         if not appendable:
-            for key, blob, material, frame, elapsed in writes:
-                self.put_pass(key, blob, material, frame=frame, measured_wall_ms=elapsed)
-            return
-        # A concurrent store writer cannot be merged with this frozen append.
-        # The next pooled reuse refreshes residency from its new snapshot.
-        if self._packed_signature() != self._signature:
-            raise RuntimeError("ANAMNESIS packed store changed during batched append")
-        before_reservation = self._signature
-        self._reserve_growth(growth)
-        if self._signature != before_reservation:
-            # Admission/GC may relocate offsets. Reuse the established path
-            # rather than publishing a batch built against the old snapshot.
             for key, blob, material, frame, elapsed in writes:
                 self.put_pass(key, blob, material, frame=frame, measured_wall_ms=elapsed)
             return
@@ -786,8 +797,7 @@ class _Store:
         self._current_bytes += index_growth
         for key, blob, meta in prepared:
             self._memory_entries[key] = (blob, meta, signature)
-        if self._current_bytes > self.max_bytes:
-            raise ValueError("ANAMNESIS complete on-disk footprint exceeds max_bytes")
+        self._check_footprint(self._current_bytes)
 
     def _put(self, key, blob, *, pass_label, input_keys, derivation, frame, measured_wall_ms):
         if not self._batch_depth:
@@ -842,8 +852,7 @@ class _Store:
         # directory entry's length. Admission/GC/control creation still measure
         # the full tree; this reserved append accounts for its exact growth.
         self._current_bytes += (len(encoded) - old_size if append is None else len(append) - 2)
-        if self._current_bytes > self.max_bytes:
-            raise ValueError("ANAMNESIS complete on-disk footprint exceeds max_bytes")
+        self._check_footprint(self._current_bytes)
 
     def _invalidate_manifest(self):
         (self.root / _LAST_MANIFEST).unlink(missing_ok=True)
@@ -865,8 +874,7 @@ class _Store:
             if (self.root / name).exists():
                 os.truncate(self.root / name, 0)
         self._current_bytes = self.disk_bytes()
-        if self._current_bytes + len(data) + len(index) > self.max_bytes:
-            raise ValueError("ANAMNESIS complete on-disk footprint exceeds max_bytes")
+        self._check_footprint(self._current_bytes + len(data) + len(index))
         (self.root / self.DATA).write_bytes(data)
         (self.root / self.INDEX).write_bytes(index)
         self._records, self._data = rewritten, _PackedBytes(data)
@@ -1067,24 +1075,10 @@ class _Store:
             return False
         material = dict(derivation.get("material", {}))
         try:
-            pipeline = bytes.fromhex(str(material["pipeline_descriptor_hex"]))
-            uniforms = bytes.fromhex(str(material["uniform_hex"]))
-            capabilities = bytes.fromhex(
-                str(material["capability_fingerprint_hex"])
-            )
-            engine = bytes.fromhex(str(material["engine_fingerprint_hex"]))
-            inputs = [
-                (str(item["binding"]), str(item["key"]))
-                for item in material.get("input_keys", ())
-            ]
-            reconstructed = pass_key(
-                str(material["label"]),
-                pipeline,
-                uniforms,
-                inputs,
-                capabilities,
-                engine,
-            )
+            pipeline, uniforms = _decode_material_pair(material, _MATERIAL_BUFFER_FIELDS)
+            capabilities, engine = _decode_material_pair(material, _MATERIAL_FINGERPRINT_FIELDS)
+            inputs = _decode_material_bindings(material.get("input_keys", ()))
+            reconstructed = pass_key(str(material["label"]), pipeline, uniforms, inputs, capabilities, engine)
         except (KeyError, TypeError, ValueError):
             return False
         return (
@@ -1153,11 +1147,15 @@ class _Store:
             stream.write(payload)
         self._current_bytes += len(payload) + self.root.stat().st_size - before_root
         self._touched_keys.clear()
-        if self._current_bytes > self.max_bytes:
-            raise ValueError("ANAMNESIS complete on-disk footprint exceeds max_bytes")
+        self._check_footprint(self._current_bytes)
         if target.stat().st_size > max(1024 * 1024, before * 2):
             self._compact_access_log()
 
+
+    def _write_control_file(self, target: Path, payload: bytes, old_size: int) -> None:
+        before_root = self.root.stat().st_size
+        target.write_bytes(payload)
+        self._current_bytes += len(payload) - old_size + self.root.stat().st_size - before_root
 
     def _replace_control(
         self,
@@ -1174,9 +1172,7 @@ class _Store:
             # cannot create a directory entry or grow the file during cleanup.
             if not target.exists() or len(payload) > old_size:
                 raise ValueError("ANAMNESIS access-log compaction must only shrink")
-            before_root = self.root.stat().st_size
-            target.write_bytes(payload)
-            self._current_bytes += len(payload) - old_size + self.root.stat().st_size - before_root
+            self._write_control_file(target, payload, old_size)
             return
         if name == _LAST_MANIFEST:
             payload = self._resident_manifest(payload)
@@ -1187,9 +1183,7 @@ class _Store:
                 if os.name == "nt" and self._current_bytes == 0:
                     growth = 0
                 self._reserve_growth(growth)
-            before_root = self.root.stat().st_size
-            target.write_bytes(b"")
-            self._current_bytes += self.root.stat().st_size - before_root - old_size
+            self._write_control_file(target, b"", old_size)
             if self._current_bytes + len(payload) > self.max_bytes:
                 self.gc(max(0, self.max_bytes - len(payload)))
                 payload = self._resident_manifest(payload)
@@ -1197,9 +1191,7 @@ class _Store:
             # GC can remove more inputs while reserving. Publish only the
             # resident plan, preserving the existing empty directory entry.
             payload = self._resident_manifest(payload)
-            before_root = self.root.stat().st_size
-            target.write_bytes(payload)
-            self._current_bytes += len(payload) + self.root.stat().st_size - before_root
+            self._write_control_file(target, payload, 0)
             self._manifest_may_be_incomplete = False
         else:
             # Generic controls retain atomic publication. Reserve both the
@@ -1214,8 +1206,7 @@ class _Store:
             finally:
                 temporary.unlink(missing_ok=True)
             self._current_bytes += len(payload) - old_size + self.root.stat().st_size - before_root
-        if self._current_bytes > self.max_bytes:
-            raise ValueError("ANAMNESIS complete on-disk footprint exceeds max_bytes")
+        self._check_footprint(self._current_bytes)
 
 
     def write_control(self, name: str, payload: bytes) -> None:
@@ -1368,21 +1359,23 @@ def _pass_material(
     capabilities: bytes,
     engine: bytes,
 ) -> dict[str, Any]:
+    pipeline_field, uniform_field = _MATERIAL_BUFFER_FIELDS
+    capability_field, engine_field = _MATERIAL_FINGERPRINT_FIELDS
     return {
         "label": label,
         "pipeline_descriptor_hash": _sha256(pipeline),
-        "pipeline_descriptor_hex": pipeline.hex(),
+        pipeline_field: pipeline.hex(),
         "uniform_sha256": _sha256(uniforms),
         "uniform_byte_length": len(uniforms),
-        "uniform_hex": uniforms.hex(),
+        uniform_field: uniforms.hex(),
         "input_keys": [
             {"binding": binding, "key": key}
             for binding, key in sorted(inputs)
         ],
         "capability_fingerprint_sha256": _sha256(capabilities),
-        "capability_fingerprint_hex": capabilities.hex(),
+        capability_field: capabilities.hex(),
         "engine_fingerprint_sha256": _sha256(engine),
-        "engine_fingerprint_hex": engine.hex(),
+        engine_field: engine.hex(),
     }
 
 
@@ -1718,7 +1711,6 @@ def render_sequence(
     predicted_plans = [
         plan for plan in plans if previous_manifest.get(plan.instance) != plan.key
     ]
-    predicted = [(plan.frame, plan.label) for plan in predicted_plans]
     predicted_instances = {plan.instance for plan in predicted_plans}
 
     # An unchanged cached node is already represented by its Merkle key in a
@@ -1922,14 +1914,9 @@ def _explain_tree(store: _Store, key: str, seen: set[str]) -> dict[str, Any]:
     try:
         reconstructed = pass_key(
             str(material["label"]),
-            bytes.fromhex(str(material["pipeline_descriptor_hex"])),
-            bytes.fromhex(str(material["uniform_hex"])),
-            [
-                (str(item["binding"]), str(item["key"]))
-                for item in input_records
-            ],
-            bytes.fromhex(str(material["capability_fingerprint_hex"])),
-            bytes.fromhex(str(material["engine_fingerprint_hex"])),
+            *_decode_material_pair(material, _MATERIAL_BUFFER_FIELDS),
+            _decode_material_bindings(input_records),
+            *_decode_material_pair(material, _MATERIAL_FINGERPRINT_FIELDS),
         )
     except (KeyError, TypeError, ValueError):
         pass

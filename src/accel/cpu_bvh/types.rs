@@ -1,17 +1,17 @@
+use crate::accel::types::Triangle;
 use bytemuck::{Pod, Zeroable};
 
-/// Triangle mesh for BVH construction - simple vertex/index representation
-#[derive(Debug, Clone)]
-pub struct MeshCPU {
-    pub vertices: Vec<[f32; 3]>,
-    pub indices: Vec<[u32; 3]>, // triangle indices (CCW winding)
+crate::core::record_with_constructor! {
+    /// Triangle mesh for BVH construction - simple vertex/index representation
+    #[derive(Debug, Clone)]
+    pub struct MeshCPU {
+        pub vertices: Vec<[f32; 3]>,
+        pub indices: Vec<[u32; 3]>, // triangle indices (CCW winding)
+    }
+    pub fn new(fields);
 }
 
 impl MeshCPU {
-    pub fn new(vertices: Vec<[f32; 3]>, indices: Vec<[u32; 3]>) -> Self {
-        Self { vertices, indices }
-    }
-
     pub fn triangle_count(&self) -> u32 {
         self.indices.len() as u32
     }
@@ -22,34 +22,23 @@ impl MeshCPU {
 
     /// Get triangle vertices by index
     pub fn get_triangle(&self, tri_idx: usize) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
-        if tri_idx >= self.indices.len() {
-            return None;
-        }
-        let indices = self.indices[tri_idx];
-        let v0 = *self.vertices.get(indices[0] as usize)?;
-        let v1 = *self.vertices.get(indices[1] as usize)?;
-        let v2 = *self.vertices.get(indices[2] as usize)?;
-        Some((v0, v1, v2))
+        self.triangle(tri_idx).map(|t| (t.v0, t.v1, t.v2))
+    }
+
+    pub(crate) fn triangle(&self, tri_idx: usize) -> Option<Triangle> {
+        let [a, b, c] = *self.indices.get(tri_idx)?;
+        let vertex = |i: u32| self.vertices.get(i as usize).copied();
+        Some(Triangle::new(vertex(a)?, vertex(b)?, vertex(c)?))
     }
 
     /// Compute triangle centroid
     pub fn triangle_centroid(&self, tri_idx: usize) -> Option<[f32; 3]> {
-        let (v0, v1, v2) = self.get_triangle(tri_idx)?;
-        Some([
-            (v0[0] + v1[0] + v2[0]) / 3.0,
-            (v0[1] + v1[1] + v2[1]) / 3.0,
-            (v0[2] + v1[2] + v2[2]) / 3.0,
-        ])
+        self.triangle(tri_idx).map(|t| t.centroid())
     }
 
     /// Compute triangle AABB
     pub fn triangle_aabb(&self, tri_idx: usize) -> Option<Aabb> {
-        let (v0, v1, v2) = self.get_triangle(tri_idx)?;
-        let mut aabb = Aabb::empty();
-        aabb.expand_point(v0);
-        aabb.expand_point(v1);
-        aabb.expand_point(v2);
-        Some(aabb)
+        Some(Aabb::from_triangle(&self.triangle(tri_idx)?))
     }
 }
 
@@ -63,67 +52,7 @@ pub struct Aabb {
     pub _pad1: f32,
 }
 
-impl Aabb {
-    pub fn empty() -> Self {
-        Self {
-            min: [f32::INFINITY; 3],
-            _pad0: 0.0,
-            max: [f32::NEG_INFINITY; 3],
-            _pad1: 0.0,
-        }
-    }
-
-    pub fn new(min: [f32; 3], max: [f32; 3]) -> Self {
-        Self {
-            min,
-            _pad0: 0.0,
-            max,
-            _pad1: 0.0,
-        }
-    }
-
-    pub fn expand_point(&mut self, point: [f32; 3]) {
-        for i in 0..3 {
-            self.min[i] = self.min[i].min(point[i]);
-            self.max[i] = self.max[i].max(point[i]);
-        }
-    }
-
-    pub fn expand_aabb(&mut self, other: &Aabb) {
-        for i in 0..3 {
-            self.min[i] = self.min[i].min(other.min[i]);
-            self.max[i] = self.max[i].max(other.max[i]);
-        }
-    }
-
-    pub fn center(&self) -> [f32; 3] {
-        [
-            (self.min[0] + self.max[0]) * 0.5,
-            (self.min[1] + self.max[1]) * 0.5,
-            (self.min[2] + self.max[2]) * 0.5,
-        ]
-    }
-
-    pub fn extent(&self) -> [f32; 3] {
-        [
-            self.max[0] - self.min[0],
-            self.max[1] - self.min[1],
-            self.max[2] - self.min[2],
-        ]
-    }
-
-    pub fn surface_area(&self) -> f32 {
-        let extent = self.extent();
-        if extent[0] < 0.0 || extent[1] < 0.0 || extent[2] < 0.0 {
-            return 0.0;
-        }
-        2.0 * (extent[0] * extent[1] + extent[1] * extent[2] + extent[2] * extent[0])
-    }
-
-    pub fn is_valid(&self) -> bool {
-        self.min[0] <= self.max[0] && self.min[1] <= self.max[1] && self.min[2] <= self.max[2]
-    }
-}
+crate::accel::types::impl_aabb!(Aabb);
 
 /// GPU-compatible BVH node layout as specified in task A3.
 #[repr(C)]
@@ -151,12 +80,8 @@ impl BvhNode {
 
     pub fn leaf(aabb: Aabb, first_tri: u32, tri_count: u32) -> Self {
         Self {
-            aabb_min: aabb.min,
-            left: first_tri,
-            aabb_max: aabb.max,
-            right: tri_count,
             flags: 1,
-            _pad: 0,
+            ..Self::internal(aabb, first_tri, tri_count)
         }
     }
 
@@ -169,30 +94,17 @@ impl BvhNode {
     }
 
     pub fn aabb(&self) -> Aabb {
-        Aabb {
-            min: self.aabb_min,
-            _pad0: 0.0,
-            max: self.aabb_max,
-            _pad1: 0.0,
-        }
+        Aabb::new(self.aabb_min, self.aabb_max)
     }
 
     /// Get child indices for internal nodes
     pub fn children(&self) -> Option<(u32, u32)> {
-        if self.is_internal() {
-            Some((self.left, self.right))
-        } else {
-            None
-        }
+        self.is_internal().then_some((self.left, self.right))
     }
 
     /// Get triangle range for leaf nodes
     pub fn triangles(&self) -> Option<(u32, u32)> {
-        if self.is_leaf() {
-            Some((self.left, self.right))
-        } else {
-            None
-        }
+        self.is_leaf().then_some((self.left, self.right))
     }
 }
 
@@ -201,19 +113,12 @@ const _: () = {
     assert!(std::mem::align_of::<BvhNode>() == 4);
 };
 
-/// Build options for BVH construction
-#[derive(Debug, Clone)]
-pub struct BuildOptions {
-    pub max_leaf_size: u32,
-    pub method: BuildMethod,
-}
-
-impl Default for BuildOptions {
-    fn default() -> Self {
-        Self {
-            max_leaf_size: 4,
-            method: BuildMethod::MedianSplit,
-        }
+settings_with_defaults! {
+    /// Build options for BVH construction
+    #[derive(Debug, Clone)]
+    pub struct BuildOptions {
+        pub max_leaf_size: u32 = 4,
+        pub method: BuildMethod = BuildMethod::MedianSplit,
     }
 }
 

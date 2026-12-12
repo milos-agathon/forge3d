@@ -1,3 +1,4 @@
+use crate::core::gpu_types::labeled_encoder;
 use glam::Mat4;
 
 use crate::viewer::{SkyUniforms, Viewer, VIEWER_SNAPSHOT_MAX_MEGAPIXELS};
@@ -29,6 +30,7 @@ impl Viewer {
         ),
         wgpu::SurfaceError,
     > {
+        use crate::core::gpu_types::{descriptor, color_attachment};
         let output = self.surface.get_current_texture()?;
         let view = output
             .texture
@@ -87,11 +89,7 @@ impl Viewer {
             None
         };
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Render Encoder"),
-            });
+        let mut encoder = labeled_encoder(&self.device, "Render Encoder");
 
         // Update labels with current camera (before any rendering)
         // Use terrain camera if terrain is loaded, otherwise use viewer camera
@@ -124,12 +122,12 @@ impl Viewer {
             ];
             // Write matrices
             self.queue
-                .write_buffer(&self.sky_camera, 0, bytemuck::cast_slice(&cam_buf));
+                .write_buffer(&self.sky_resources.sky_camera, 0, bytemuck::cast_slice(&cam_buf));
             // Write eye position (vec4 packed)
             let eye4: [f32; 4] = [eye.x, eye.y, eye.z, 0.0];
             let base = (std::mem::size_of::<[[f32; 4]; 4]>() * 4) as u64;
             self.queue
-                .write_buffer(&self.sky_camera, base, bytemuck::cast_slice(&eye4));
+                .write_buffer(&self.sky_resources.sky_camera, base, bytemuck::cast_slice(&eye4));
             let viewport: [f32; 4] = [
                 self.config.width as f32,
                 self.config.height as f32,
@@ -137,7 +135,7 @@ impl Viewer {
                 1.0 / self.config.height as f32,
             ];
             self.queue.write_buffer(
-                &self.sky_camera,
+                &self.sky_resources.sky_camera,
                 base + std::mem::size_of::<[f32; 4]>() as u64,
                 bytemuck::cast_slice(&viewport),
             );
@@ -168,7 +166,7 @@ impl Viewer {
                 model_id,
             );
             self.queue
-                .write_buffer(&self.sky_params, 0, bytemuck::bytes_of(&sky_params_frame));
+                .write_buffer(&self.sky_resources.sky_params, 0, bytemuck::bytes_of(&sky_params_frame));
 
             self.ensure_sky_bind_groups();
             let sky_bg0 = self.sky_bg0_cache.borrow();
@@ -176,11 +174,9 @@ impl Viewer {
             let gx = (self.config.width + 7) / 8;
             let gy = (self.config.height + 7) / 8;
             {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("viewer.sky.compute"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.sky_pipeline);
+                let mut cpass =
+                    encoder.begin_compute_pass(&descriptor::compute_pass("viewer.sky.compute"));
+                cpass.set_pipeline(&self.sky_resources.sky_pipeline);
                 cpass.set_bind_group(0, sky_bg0.as_ref().unwrap(), &[]);
                 cpass.set_bind_group(1, sky_bg1.as_ref().unwrap(), &[]);
                 cpass.dispatch_workgroups(gx, gy, 1);
@@ -188,20 +184,14 @@ impl Viewer {
             if self.sky_lighting.night_instance_count() > 0 {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("viewer.night.overlay"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.sky_output_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
+                    color_attachments: &[Some(color_attachment(
+                        &self.sky_resources.sky.view,
+                        wgpu::LoadOp::Load,
+                    ))],
+                    ..Default::default()
                 });
-                pass.set_pipeline(&self.night_pipeline);
-                pass.set_bind_group(0, &self.night_bind_group, &[]);
+                pass.set_pipeline(&self.sky_resources.night_pipeline);
+                pass.set_bind_group(0, &self.sky_resources.night_bind_group, &[]);
                 pass.set_bind_group(1, sky_bg1.as_ref().unwrap(), &[]);
                 pass.draw(0..6, 0..self.sky_lighting.night_instance_count());
             }

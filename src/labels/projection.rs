@@ -40,9 +40,7 @@ impl LabelProjector {
         let clip = view_proj * Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
 
         // Check if behind camera (w <= 0 means behind or at camera plane)
-        if clip.w <= 0.0001 {
-            return None;
-        }
+        return_if!(clip.w <= 0.0001 => None);
 
         // Perspective divide to get NDC
         let ndc = Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
@@ -50,18 +48,15 @@ impl LabelProjector {
         // Check if within NDC bounds [-1, 1] for x,y and [0, 1] for z (wgpu clip space)
         // Allow some margin for labels near edges
         let margin = 0.1;
-        if ndc.x < -1.0 - margin
-            || ndc.x > 1.0 + margin
-            || ndc.y < -1.0 - margin
-            || ndc.y > 1.0 + margin
-        {
-            return None;
+        return_if! {
+            ndc.x < -1.0 - margin
+                || ndc.x > 1.0 + margin
+                || ndc.y < -1.0 - margin
+                || ndc.y > 1.0 + margin => None,
         }
 
         // Check depth (wgpu uses [0, 1] depth range)
-        if ndc.z < 0.0 || ndc.z > 1.0 {
-            return None;
-        }
+        return_if!(ndc.z < 0.0 || ndc.z > 1.0 => None);
 
         // Convert NDC to screen coordinates
         // NDC x: -1 (left) to 1 (right) -> screen x: 0 to width
@@ -84,9 +79,7 @@ impl LabelProjector {
     ) -> Option<([f32; 2], f32)> {
         let projected = self.project(world_pos, view_proj)?;
         if let Some(depth) = scene_depth {
-            if projected.1 > depth {
-                return None;
-            }
+            return_if!(projected.1 > depth => None);
         }
         Some(projected)
     }

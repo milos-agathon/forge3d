@@ -1,47 +1,94 @@
+use crate::core::error::{OrError as _, error_string, string_context};
 use std::collections::{HashMap, HashSet};
 
 use glam::DVec3;
-use serde::Deserialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::labels::{LabelStyle, LineLabelPlacement};
-use crate::viewer::event_loop::update_scene_review_state;
+use crate::labels::{LabelStyle, LabelStyleOverrides, LineLabelPlacement};
+use crate::viewer::{event_loop::update_scene_review_state, Viewer};
 use crate::viewer::terrain::vector_overlay::{
     OverlayPrimitive, VectorOverlayLayer, VectorSourceVertex,
 };
-use crate::viewer::viewer_enums::ViewerTerrainScatterBatchConfig;
 use crate::viewer::viewer_enums::{
-    ViewerDenoiseConfig, ViewerDensityVolumeConfig, ViewerDofConfig, ViewerHeightAoConfig,
-    ViewerLensEffectsConfig, ViewerMaterialLayerConfig, ViewerMotionBlurConfig, ViewerSkyConfig,
-    ViewerSunVisConfig, ViewerTonemapConfig, ViewerVectorOverlayConfig, ViewerVectorVertex,
-    ViewerVolumetricsConfig,
+    ViewerTerrainScatterBatchConfig, ViewerDenoiseConfig, ViewerDensityVolumeConfig,
+    ViewerDofConfig, ViewerHeightAoConfig, ViewerLensEffectsConfig, ViewerMaterialLayerConfig,
+    ViewerMotionBlurConfig, ViewerSkyConfig, ViewerSunVisConfig, ViewerTonemapConfig,
+    ViewerVectorOverlayConfig, ViewerVectorVertex, ViewerVolumetricsConfig,
 };
-use crate::viewer::Viewer;
 
-#[derive(Debug, Clone, Default)]
-pub struct ViewerRasterOverlayConfig {
-    pub name: String,
-    pub path: String,
-    pub extent: Option<[f32; 4]>,
-    pub opacity: Option<f32>,
-    pub z_order: Option<i32>,
+// These scene-review records cross IPC without changing any field values.
+macro_rules! scene_review_records {
+    ($record:ident) => {
+        $record! {
+            #[derive(Debug, Clone, Deserialize, Default)]
+            IpcRasterOverlaySpec => ViewerRasterOverlayConfig {
+                name: String,
+                path: String,
+                #[serde(default)]
+                extent: Option<[f32; 4]>,
+                #[serde(default)]
+                opacity: Option<f32>,
+                #[serde(default)]
+                z_order: Option<i32>,
+            }
+        }
+        $record! {
+            #[derive(Debug, Clone, Deserialize)]
+            IpcSceneVectorOverlay => ViewerVectorOverlayLayerConfig {
+                name: String,
+                #[serde(default)]
+                vertices: Vec<ViewerVectorVertex>,
+                #[serde(default)]
+                indices: Vec<u32>,
+                #[serde(default = "super::defaults::default_primitive")]
+                primitive: String,
+                #[serde(default)]
+                drape: bool,
+                #[serde(default = "super::defaults::default_drape_offset")]
+                drape_offset: f32,
+                #[serde(default = "super::defaults::default_opacity")]
+                opacity: f32,
+                #[serde(default = "super::defaults::default_depth_bias")]
+                depth_bias: f32,
+                #[serde(default = "super::defaults::default_line_width")]
+                line_width: f32,
+                #[serde(default = "super::defaults::default_point_size")]
+                point_size: f32,
+                #[serde(default)]
+                z_order: i32,
+            }
+        }
+        $record! {
+            #[derive(Debug, Clone, Deserialize, Default)]
+            IpcSceneVariant => ViewerSceneVariantConfig {
+                id: String,
+                #[serde(default)]
+                name: Option<String>,
+                #[serde(default)]
+                description: Option<String>,
+                #[serde(default)]
+                active_layer_ids: Vec<String>,
+                #[serde(default)]
+                preset: Option<Map<String, Value>>,
+            }
+        }
+    };
+}
+pub(super) use scene_review_records;
+
+macro_rules! scene_review_config {
+    ($(#[$wire_attr:meta])* $wire:ident => $config:ident {
+        $($(#[$attr:meta])* $field:ident: $ty:ty),+ $(,)?
+    }) => {
+        #[derive(Debug, Clone, Default)]
+        pub struct $config {
+            $(pub $field: $ty,)+
+        }
+    };
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ViewerVectorOverlayLayerConfig {
-    pub name: String,
-    pub vertices: Vec<ViewerVectorVertex>,
-    pub indices: Vec<u32>,
-    pub primitive: String,
-    pub drape: bool,
-    pub drape_offset: f32,
-    pub opacity: f32,
-    pub depth_bias: f32,
-    pub line_width: f32,
-    pub point_size: f32,
-    pub z_order: i32,
-}
+scene_review_records!(scene_review_config);
 
 #[derive(Debug, Clone, Default)]
 pub struct ViewerSceneBaseStateConfig {
@@ -61,15 +108,6 @@ pub struct ViewerReviewLayerConfig {
     pub vector_overlays: Vec<ViewerVectorOverlayLayerConfig>,
     pub labels: Vec<Map<String, Value>>,
     pub scatter_batches: Vec<ViewerTerrainScatterBatchConfig>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ViewerSceneVariantConfig {
-    pub id: String,
-    pub name: Option<String>,
-    pub description: Option<String>,
-    pub active_layer_ids: Vec<String>,
-    pub preset: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,70 +163,57 @@ impl ViewerSceneReviewStateConfig {
     pub fn validate(&self) -> Result<(), String> {
         let mut layer_ids = HashSet::new();
         for layer in &self.review_layers {
-            if layer.id.is_empty() {
-                return Err("review layer id must be non-empty".to_string());
-            }
-            if !layer_ids.insert(layer.id.clone()) {
-                return Err(format!("Duplicate review layer ID: {}", layer.id));
+            reject_if! {
+                layer.id.is_empty() => "review layer id must be non-empty".to_string(),
+                !layer_ids.insert(layer.id.clone()) =>
+                    format!("Duplicate review layer ID: {}", layer.id),
             }
         }
 
         let mut variant_ids = HashSet::new();
         for variant in &self.variants {
-            if variant.id.is_empty() {
-                return Err("scene variant id must be non-empty".to_string());
-            }
-            if !variant_ids.insert(variant.id.clone()) {
-                return Err(format!("Duplicate scene variant ID: {}", variant.id));
+            reject_if! {
+                variant.id.is_empty() => "scene variant id must be non-empty".to_string(),
+                !variant_ids.insert(variant.id.clone()) =>
+                    format!("Duplicate scene variant ID: {}", variant.id),
             }
             for layer_id in &variant.active_layer_ids {
-                if !layer_ids.contains(layer_id) {
-                    return Err(format!(
+                reject_if!(!layer_ids.contains(layer_id) =>
+                    format!(
                         "Variant '{}' references unknown review layer ID '{}'",
                         variant.id, layer_id
                     ));
-                }
             }
         }
 
         if let Some(active_variant_id) = &self.active_variant_id {
-            if !variant_ids.contains(active_variant_id) {
-                return Err(format!(
-                    "active_variant_id '{}' does not match any variant",
-                    active_variant_id
-                ));
-            }
+            reject_if!(!variant_ids.contains(active_variant_id) =>
+                format!("active_variant_id '{}' does not match any variant", active_variant_id));
         }
 
         Ok(())
     }
 
     pub fn variant_summaries(&self) -> Vec<SceneVariantSummary> {
-        self.variants
-            .iter()
-            .map(|variant| SceneVariantSummary {
-                id: variant.id.clone(),
-                name: variant.name.clone(),
-                description: variant.description.clone(),
-                active_layer_ids: variant.active_layer_ids.clone(),
-                has_preset: variant.preset.is_some(),
-            })
-            .collect()
+        crate::util::map_collect(self.variants.iter(), |variant| SceneVariantSummary {
+            id: variant.id.clone(),
+            name: variant.name.clone(),
+            description: variant.description.clone(),
+            active_layer_ids: variant.active_layer_ids.clone(),
+            has_preset: variant.preset.is_some(),
+        })
     }
 
     pub fn review_layer_summaries(&self) -> Vec<ReviewLayerSummary> {
-        self.review_layers
-            .iter()
-            .map(|layer| ReviewLayerSummary {
-                id: layer.id.clone(),
-                name: layer.name.clone(),
-                description: layer.description.clone(),
-                raster_overlay_count: layer.raster_overlays.len(),
-                vector_overlay_count: layer.vector_overlays.len(),
-                label_count: layer.labels.len(),
-                scatter_batch_count: layer.scatter_batches.len(),
-            })
-            .collect()
+        crate::util::map_collect(self.review_layers.iter(), |layer| ReviewLayerSummary {
+            id: layer.id.clone(),
+            name: layer.name.clone(),
+            description: layer.description.clone(),
+            raster_overlay_count: layer.raster_overlays.len(),
+            vector_overlay_count: layer.vector_overlays.len(),
+            label_count: layer.labels.len(),
+            scatter_batch_count: layer.scatter_batches.len(),
+        })
     }
 
     pub fn snapshot(&self) -> SceneReviewSnapshot {
@@ -219,9 +244,8 @@ impl ViewerSceneReviewRegistry {
     }
 
     pub fn apply_variant(&mut self, variant_id: &str) -> Result<(), String> {
-        if self.state.variant_by_id(variant_id).is_none() {
-            return Err(format!("Unknown scene variant: {variant_id}"));
-        }
+        reject_if!(self.state.variant_by_id(variant_id).is_none() =>
+            format!("Unknown scene variant: {variant_id}"));
         self.state.active_variant_id = Some(variant_id.to_string());
         self.layer_visibility_overrides.clear();
         Ok(())
@@ -232,9 +256,8 @@ impl ViewerSceneReviewRegistry {
         layer_id: &str,
         visible: bool,
     ) -> Result<(), String> {
-        if self.state.layer_by_id(layer_id).is_none() {
-            return Err(format!("Unknown review layer: {layer_id}"));
-        }
+        reject_if!(self.state.layer_by_id(layer_id).is_none() =>
+            format!("Unknown review layer: {layer_id}"));
         let default_visible = self.default_visible_layer_ids().contains(layer_id);
         if visible == default_visible {
             self.layer_visibility_overrides.remove(layer_id);
@@ -265,9 +288,7 @@ impl ViewerSceneReviewRegistry {
         }
         if let Some(active_variant_id) = &self.state.active_variant_id {
             if let Some(variant) = self.state.variant_by_id(active_variant_id) {
-                if let Some(preset) = &variant.preset {
-                    result.preset = Some(preset.clone());
-                }
+                apply_if!(let Some(preset) = &variant.preset => result.preset = Some(preset.clone()));
             }
         }
         Ok(result)
@@ -285,11 +306,8 @@ impl ViewerSceneReviewRegistry {
     fn visible_layer_ids(&self) -> HashSet<String> {
         let mut visible = self.default_visible_layer_ids();
         for (layer_id, override_visible) in &self.layer_visibility_overrides {
-            if *override_visible {
-                visible.insert(layer_id.clone());
-            } else {
-                visible.remove(layer_id);
-            }
+            apply_if!(*override_visible =>
+                visible.insert(layer_id.clone()); otherwise visible.remove(layer_id));
         }
         visible
     }
@@ -302,10 +320,8 @@ impl Viewer {
     ) -> Result<(), String> {
         let previous = self.scene_review_registry.clone();
         self.scene_review_registry.install(state)?;
-        if let Err(err) = self.reapply_scene_review_state() {
-            self.scene_review_registry = previous;
-            return Err(err);
-        }
+        exit_if!(let Err(err) = self.reapply_scene_review_state() =>
+            self.scene_review_registry = previous; return Err(err));
         update_scene_review_state(self.scene_review_registry.snapshot());
         Ok(())
     }
@@ -313,10 +329,8 @@ impl Viewer {
     pub(crate) fn apply_scene_variant(&mut self, variant_id: &str) -> Result<(), String> {
         let previous = self.scene_review_registry.clone();
         self.scene_review_registry.apply_variant(variant_id)?;
-        if let Err(err) = self.reapply_scene_review_state() {
-            self.scene_review_registry = previous;
-            return Err(err);
-        }
+        exit_if!(let Err(err) = self.reapply_scene_review_state() =>
+            self.scene_review_registry = previous; return Err(err));
         update_scene_review_state(self.scene_review_registry.snapshot());
         Ok(())
     }
@@ -329,29 +343,22 @@ impl Viewer {
         let previous = self.scene_review_registry.clone();
         self.scene_review_registry
             .set_review_layer_visible(layer_id, visible)?;
-        if let Err(err) = self.reapply_scene_review_state() {
-            self.scene_review_registry = previous;
-            return Err(err);
-        }
+        exit_if!(let Err(err) = self.reapply_scene_review_state() =>
+            self.scene_review_registry = previous; return Err(err));
         update_scene_review_state(self.scene_review_registry.snapshot());
         Ok(())
     }
 
     pub(crate) fn reapply_scene_review_state(&mut self) -> Result<(), String> {
         let effective = self.scene_review_registry.effective_state()?;
-        let content_anchor = self.validate_scene_review_effective(&effective)?;
+        let (content_anchor, labels) = self.validate_scene_review_effective(&effective)?;
         // All fallible parsing happens before any live registry/runtime change.
-        let staged_labels = effective
-            .labels
-            .iter()
-            .map(|payload| stage_review_label(payload, &content_anchor))
-            .collect::<Result<Vec<_>, _>>()?;
+        let staged_labels = crate::util::try_map_vec(labels.into_iter(), |payload| {
+            stage_review_label(payload, &content_anchor)
+        })?;
         scene_review_injected_failure("after_label_staging")?;
-        let staged_vector_layers = effective
-            .vector_overlays
-            .iter()
-            .map(review_vector_layer)
-            .collect::<Vec<_>>();
+        let staged_vector_layers =
+            crate::util::map_vec(effective.vector_overlays.iter(), review_vector_layer);
 
         let old_raster_ids = self
             .scene_review_registry
@@ -369,25 +376,23 @@ impl Viewer {
             if let Some(terrain_viewer) = self.terrain_viewer.as_ref() {
                 let (raster_stack, raster_ids) = terrain_viewer
                     .stage_review_raster_replacement(&old_raster_ids, &effective.raster_overlays)
-                    .map_err(|error| format!("review raster staging failed: {error}"))?;
+                    .map_err(string_context("review raster staging failed"))?;
                 scene_review_injected_failure("after_raster_composite")?;
                 let (vector_stack, vector_ids) = terrain_viewer
                     .stage_review_vector_replacement(
                         &old_vector_ids,
                         staged_vector_layers,
                         &content_anchor,
-                    )
-                    .map_err(|error| format!("review vector staging failed: {error}"))?;
+                    ).map_err(string_context("review vector staging failed"))?;
                 scene_review_injected_failure("after_vector_allocation")?;
-                let staged_bvhs = vector_stack
-                    .render_layer_data()
-                    .filter(|(id, ..)| vector_ids.contains(id))
-                    .filter_map(|(id, name, vertices, indices, primitive)| {
+                let staged_bvhs = crate::util::filter_map_collect::<_, _, Vec<_>>(
+                    vector_stack.render_layer_data().filter(|(id, ..)| vector_ids.contains(id)),
+                    |(id, name, vertices, indices, primitive)| {
                         crate::viewer::terrain::vector_overlay::build_layer_bvh(
                             id, name, vertices, indices, primitive,
                         )
-                    })
-                    .collect::<Vec<_>>();
+                    },
+                );
                 (
                     Some((raster_stack, vector_stack)),
                     raster_ids,
@@ -409,12 +414,8 @@ impl Viewer {
             .map_err(|err| format!("Failed to stage review scatter batches: {err:#}"))?;
         #[cfg(not(feature = "enable-gpu-instancing"))]
         {
-            if !effective.scatter_batches.is_empty() {
-                return Err(
-                    "Review scatter batches require Cargo feature 'enable-gpu-instancing'"
-                        .to_string(),
-                );
-            }
+            reject_if!(!effective.scatter_batches.is_empty() =>
+                "Review scatter batches require Cargo feature 'enable-gpu-instancing'".to_string());
         }
 
         // The PBR setter stages its fallible shadow replacement transactionally.
@@ -427,11 +428,9 @@ impl Viewer {
         for id in &old_vector_ids {
             self.unified_picking.remove_layer_bvh(*id);
         }
-        if let (Some(terrain_viewer), Some((raster_stack, vector_stack))) =
-            (self.terrain_viewer.as_mut(), staged_stacks)
-        {
-            terrain_viewer.commit_review_stacks(raster_stack, vector_stack);
-        }
+        apply_if!(let (Some(terrain_viewer), Some((raster_stack, vector_stack))) =
+            (self.terrain_viewer.as_mut(), staged_stacks) =>
+            terrain_viewer.commit_review_stacks(raster_stack, vector_stack));
         #[cfg(feature = "enable-gpu-instancing")]
         if let (Some(terrain_viewer), Some(scatter_batches)) =
             (self.terrain_viewer.as_mut(), staged_scatter_batches)
@@ -444,10 +443,7 @@ impl Viewer {
         for id in old_label_ids {
             let _ = self.remove_label(id);
         }
-        let label_ids = staged_labels
-            .into_iter()
-            .map(|label| label.commit(self))
-            .collect::<Vec<_>>();
+        let label_ids = crate::util::map_vec(staged_labels.into_iter(), |label| label.commit(self));
         self.apply_scene_review_preset(effective.preset.as_ref());
 
         self.scene_review_registry.managed_raster_overlay_ids = raster_ids;
@@ -460,7 +456,7 @@ impl Viewer {
     fn validate_scene_review_effective(
         &self,
         effective: &ViewerSceneBaseStateConfig,
-    ) -> Result<crate::camera::Anchor, String> {
+    ) -> Result<(crate::camera::Anchor, Vec<ReviewLabelPayload>), String> {
         let mut anchor = self.prospective_frame_camera().anchor;
         if let (Some(terrain), Some(preset)) = (
             self.terrain_viewer
@@ -489,8 +485,7 @@ impl Viewer {
                     radius,
                     fov,
                     terrain.cam_target,
-                )
-                .map_err(|err| err.to_string())?;
+                ).map_err(error_string)?;
             anchor = self.camera_anchor;
             anchor.rebase_if_needed(DVec3::new(terrain.cam_target.x, 0.0, terrain.cam_target.z));
         }
@@ -501,45 +496,45 @@ impl Viewer {
                     crate::viewer::camera_controller::CoordRole::Content,
                     DVec3::from(vertex.position),
                     &anchor,
-                )
-                .map_err(|err| err.to_string())?;
+                ).map_err(error_string)?;
             }
         }
+        let mut labels = Vec::with_capacity(effective.labels.len());
         for payload in &effective.labels {
-            for point in review_label_world_points(payload)? {
+            let label = ReviewLabelPayload::decode(payload)?;
+            for point in review_label_world_points(&label) {
                 crate::viewer::camera_controller::validate_world_point(
                     crate::viewer::camera_controller::CoordRole::Content,
                     point,
                     &anchor,
-                )
-                .map_err(|err| err.to_string())?;
+                ).map_err(error_string)?;
             }
+            labels.push(label);
         }
-        Ok(anchor)
+        Ok((anchor, labels))
     }
 }
 
 fn review_vector_layer(overlay: &ViewerVectorOverlayLayerConfig) -> VectorOverlayLayer {
     let primitive =
         OverlayPrimitive::from_str(&overlay.primitive).unwrap_or(OverlayPrimitive::Triangles);
-    VectorOverlayLayer {
-        name: overlay.name.clone(),
-        source_vertices: overlay
-            .vertices
-            .iter()
-            .map(|vertex| VectorSourceVertex::from(*vertex))
-            .collect(),
-        vertices: Vec::new(),
-        indices: overlay.indices.clone(),
-        primitive,
-        drape: overlay.drape,
-        drape_offset: overlay.drape_offset,
-        opacity: overlay.opacity,
-        depth_bias: overlay.depth_bias,
-        line_width: overlay.line_width,
-        point_size: overlay.point_size,
-        visible: true,
-        z_order: overlay.z_order,
+    record_fields! { VectorOverlayLayer;
+        (fields
+            name: overlay.name.clone(),
+            source_vertices: overlay
+                .vertices
+                .iter()
+                .map(|vertex| VectorSourceVertex::from(*vertex))
+                .collect(),
+            vertices: Vec::new(),
+            indices: overlay.indices.clone(),
+            primitive,
+        )
+        (from overlay; drape, drape_offset, opacity, depth_bias, line_width, point_size)
+        (fields
+            visible: true,
+            z_order: overlay.z_order,
+        )
     }
 }
 
@@ -548,9 +543,7 @@ impl Viewer {
         &mut self,
         preset: Option<&Map<String, Value>>,
     ) -> Result<(), String> {
-        let Some(preset) = preset else {
-            return Ok(());
-        };
+        let_or!(Some(preset) = preset => return Ok(()));
 
         let enabled = first_bool(preset, &["enabled", "terrain_pbr_enabled"]);
         let hdr_path = first_string(preset, &["hdr_path", "hdr"]);
@@ -579,39 +572,35 @@ impl Viewer {
         let volumetrics = preset.get("volumetrics").and_then(parse_volumetrics_config);
         let debug_mode = first_u32(preset, &["debug_mode"]);
 
-        if let Some(terrain_viewer) = self.terrain_viewer.as_mut() {
+        apply_if!(let Some(terrain_viewer) = self.terrain_viewer.as_mut() =>
             terrain_viewer
-                .set_terrain_pbr(
-                    enabled,
-                    hdr_path,
-                    ibl_intensity,
-                    hdr_rotate_deg,
-                    shadow_technique,
-                    shadow_map_res,
-                    exposure,
-                    msaa,
-                    normal_strength,
-                    height_ao,
-                    sun_visibility,
-                    materials,
-                    vector_overlay,
-                    tonemap,
-                    lens_effects,
-                    dof,
-                    motion_blur,
-                    volumetrics,
-                    denoise,
-                    debug_mode,
-                )
-                .map_err(|error| format!("scene-review terrain PBR preset rejected: {error}"))?;
-        }
+            .set_terrain_pbr(
+                enabled,
+                hdr_path,
+                ibl_intensity,
+                hdr_rotate_deg,
+                shadow_technique,
+                shadow_map_res,
+                exposure,
+                msaa,
+                normal_strength,
+                height_ao,
+                sun_visibility,
+                materials,
+                vector_overlay,
+                tonemap,
+                lens_effects,
+                dof,
+                motion_blur,
+                volumetrics,
+                denoise,
+                debug_mode,
+            ).map_err(string_context("scene-review terrain PBR preset rejected"))?);
         Ok(())
     }
 
     fn apply_scene_review_preset(&mut self, preset: Option<&Map<String, Value>>) {
-        let Some(preset) = preset else {
-            return;
-        };
+        let_or!(Some(preset) = preset => return);
 
         let mut phi_deg = first_f32(preset, &["cam_phi", "phi_deg", "phi"]);
         let mut theta_deg = first_f32(preset, &["cam_theta", "theta_deg", "theta"]);
@@ -644,44 +633,24 @@ impl Viewer {
 
         if let Some(ref mut terrain_viewer) = self.terrain_viewer {
             if let Some(ref mut terrain) = terrain_viewer.terrain {
-                if let Some(phi) = phi_deg {
-                    terrain.cam_phi_deg = phi;
+                apply_if! {
+                    let Some(phi) = phi_deg => terrain.cam_phi_deg = phi,
+                    let Some(theta) = theta_deg => terrain.cam_theta_deg = theta.clamp(5.0, 85.0),
+                    let Some(r) = radius => terrain.cam_radius = r.clamp(100.0, 50_000.0),
+                    let Some(fov) = fov_deg => terrain.cam_fov_deg = fov.clamp(10.0, 120.0),
+                    let Some(value) = ambient => terrain.ambient = value.clamp(0.0, 1.0),
+                    let Some(value) = zscale => terrain.z_scale = value.max(0.01),
+                    let Some(value) = shadow => terrain.shadow_intensity = value.clamp(0.0, 1.0),
+                    let Some(value) = background => terrain.background_color = value,
+                    let Some(value) = water_level => terrain.water_level = value,
                 }
-                if let Some(theta) = theta_deg {
-                    terrain.cam_theta_deg = theta.clamp(5.0, 85.0);
-                }
-                if let Some(r) = radius {
-                    terrain.cam_radius = r.clamp(100.0, 50_000.0);
-                }
-                if let Some(fov) = fov_deg {
-                    terrain.cam_fov_deg = fov.clamp(10.0, 120.0);
-                }
-                if let Some(value) = ambient {
-                    terrain.ambient = value.clamp(0.0, 1.0);
-                }
-                if let Some(value) = zscale {
-                    terrain.z_scale = value.max(0.01);
-                }
-                if let Some(value) = shadow {
-                    terrain.shadow_intensity = value.clamp(0.0, 1.0);
-                }
-                if let Some(value) = background {
-                    terrain.background_color = value;
-                }
-                if let Some(value) = water_level {
-                    terrain.water_level = value;
-                }
-                if let Some(value) = water_color {
-                    terrain.water_color = value;
-                }
+                apply_if!(let Some(value) = water_color => terrain.water_color = value)
             }
         }
-        if let Some((azimuth, elevation, intensity)) =
+        apply_if!(let Some((azimuth, elevation, intensity)) =
             self.sky_lighting
-                .requested_manual_sun(sun_azimuth, sun_elevation, sun_intensity)
-        {
-            self.apply_manual_sun(azimuth, elevation, Some(intensity));
-        }
+                .requested_manual_sun(sun_azimuth, sun_elevation, sun_intensity) =>
+            self.apply_manual_sun(azimuth, elevation, Some(intensity)));
 
         if let Some(cfg) = sky {
             self.sky_enabled = cfg.enabled;
@@ -693,26 +662,37 @@ impl Viewer {
     }
 }
 
-fn review_label_world_points(payload: &Map<String, Value>) -> Result<Vec<DVec3>, String> {
-    let kind = payload
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Review label payload missing 'kind'".to_string())?;
-    let value = Value::Object(payload.clone());
-    match kind {
-        "point" => serde_json::from_value::<PointLabelPayload>(value)
-            .map(|item| vec![DVec3::from(item.world_pos)])
-            .map_err(|err| err.to_string()),
-        "line" => serde_json::from_value::<LineLabelPayload>(value)
-            .map(|item| item.polyline.into_iter().map(DVec3::from).collect())
-            .map_err(|err| err.to_string()),
-        "curved" => serde_json::from_value::<CurvedLabelPayload>(value)
-            .map(|item| item.polyline.into_iter().map(DVec3::from).collect())
-            .map_err(|err| err.to_string()),
-        "callout" => serde_json::from_value::<CalloutLabelPayload>(value)
-            .map(|item| vec![DVec3::from(item.anchor)])
-            .map_err(|err| err.to_string()),
-        other => Err(format!("Unsupported review label kind: {other}")),
+fn review_label_world_points(label: &ReviewLabelPayload) -> impl Iterator<Item = DVec3> + '_ {
+    let points: &[[f64; 3]] = match label {
+        ReviewLabelPayload::Point(label) => std::slice::from_ref(&label.world_pos),
+        ReviewLabelPayload::Line(label) => &label.polyline,
+        ReviewLabelPayload::Curved(label) => &label.polyline,
+        ReviewLabelPayload::Callout(label) => std::slice::from_ref(&label.anchor),
+    };
+    points.iter().copied().map(DVec3::from)
+}
+
+enum ReviewLabelPayload {
+    Point(PointLabelPayload),
+    Line(LineLabelPayload),
+    Curved(CurvedLabelPayload),
+    Callout(CalloutLabelPayload),
+}
+
+impl ReviewLabelPayload {
+    fn decode(payload: &Map<String, Value>) -> Result<Self, String> {
+        let kind = payload
+            .get("kind")
+            .and_then(Value::as_str).or_string_error("Review label payload missing 'kind'")?;
+        let value = Value::Object(payload.clone());
+        match kind {
+            "point" => serde_json::from_value(value).map(Self::Point),
+            "line" => serde_json::from_value(value).map(Self::Line),
+            "curved" => serde_json::from_value(value).map(Self::Curved),
+            "callout" => serde_json::from_value(value).map(Self::Callout),
+            other => return Err(format!("Unsupported review label kind: {other}")),
+        }
+        .map_err(|err| err.to_string())
     }
 }
 
@@ -756,108 +736,62 @@ impl StagedReviewLabel {
 }
 
 fn stage_review_label(
-    payload: &Map<String, Value>,
+    payload: ReviewLabelPayload,
     anchor: &crate::camera::Anchor,
 ) -> Result<StagedReviewLabel, String> {
-    let kind = payload
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Review label payload missing 'kind'".to_string())?;
-    let payload_value = Value::Object(payload.clone());
-    match kind {
-        "point" => {
-            let point: PointLabelPayload =
-                serde_json::from_value(payload_value).map_err(|e| e.to_string())?;
-            let mut style = LabelStyle::default();
-            apply_point_style(&mut style, &point);
-            crate::viewer::camera_controller::validate_world_point(
-                crate::viewer::camera_controller::CoordRole::Content,
-                DVec3::from(point.world_pos),
-                anchor,
-            )
-            .map_err(|err| err.to_string())?;
-            Ok(StagedReviewLabel::Point {
-                text: point.text,
-                world_pos: DVec3::from(point.world_pos),
-                style,
-            })
-        }
-        "line" => {
-            let line: LineLabelPayload =
-                serde_json::from_value(payload_value).map_err(|e| e.to_string())?;
-            let mut style = LabelStyle::default();
-            apply_line_style(&mut style, &line);
-            let placement = match line.placement.as_deref() {
+    use crate::viewer::camera_controller::{validate_world_point, CoordRole};
+
+    try_each!(point in review_label_world_points(&payload) =>
+        validate_world_point(CoordRole::Content, point, anchor).map_err(|err| err.to_string()));
+    Ok(match payload {
+        ReviewLabelPayload::Point(point) => StagedReviewLabel::Point {
+            style: record_fields!(LabelStyleOverrides; (from point;
+                size, color, halo_color, halo_width, priority, min_zoom, max_zoom, offset, rotation,
+                underline, small_caps, leader, horizon_fade_angle,
+            ))
+            .resolve(),
+            text: point.text,
+            world_pos: DVec3::from(point.world_pos),
+        },
+        ReviewLabelPayload::Line(line) => StagedReviewLabel::Line {
+            style: record_fields! { LabelStyleOverrides;
+                (from line; size, color, halo_color, halo_width, priority, min_zoom, max_zoom)
+                (fields
+                    ..Default::default()
+                )
+            }
+            .resolve(),
+            text: line.text,
+            polyline: line.polyline.into_iter().map(DVec3::from).collect(),
+            placement: match line.placement.as_deref() {
                 Some("along") => LineLabelPlacement::Along,
                 _ => LineLabelPlacement::Center,
-            };
-            let polyline: Vec<DVec3> = line.polyline.iter().copied().map(DVec3::from).collect();
-            for point in polyline.iter().copied() {
-                crate::viewer::camera_controller::validate_world_point(
-                    crate::viewer::camera_controller::CoordRole::Content,
-                    point,
-                    anchor,
+            },
+            repeat_distance: line.repeat_distance.unwrap_or(0.0),
+        },
+        ReviewLabelPayload::Curved(curved) => StagedReviewLabel::Line {
+            style: record_fields! { LabelStyleOverrides;
+                (from curved; size, color, halo_color, halo_width, priority)
+                (fields
+                    ..Default::default()
                 )
-                .map_err(|err| err.to_string())?;
             }
-            Ok(StagedReviewLabel::Line {
-                text: line.text,
-                polyline,
-                style,
-                placement,
-                repeat_distance: line.repeat_distance.unwrap_or(0.0),
-            })
-        }
-        "curved" => {
-            let curved: CurvedLabelPayload =
-                serde_json::from_value(payload_value).map_err(|e| e.to_string())?;
-            let mut style = LabelStyle::default();
-            apply_curved_style(&mut style, &curved);
-            let polyline: Vec<DVec3> = curved.polyline.iter().copied().map(DVec3::from).collect();
-            for point in polyline.iter().copied() {
-                crate::viewer::camera_controller::validate_world_point(
-                    crate::viewer::camera_controller::CoordRole::Content,
-                    point,
-                    anchor,
-                )
-                .map_err(|err| err.to_string())?;
-            }
-            Ok(StagedReviewLabel::Line {
-                text: curved.text,
-                polyline,
-                style,
-                placement: LineLabelPlacement::Along,
-                repeat_distance: 0.0,
-            })
-        }
-        "callout" => {
-            let callout: CalloutLabelPayload =
-                serde_json::from_value(payload_value).map_err(|e| e.to_string())?;
-            let mut style = LabelStyle::default();
-            if let Some(size) = callout.text_size {
-                style.size = size;
-            }
-            if let Some(color) = callout.text_color {
-                style.color = color;
-            }
-            if let Some(offset) = callout.offset {
-                style.offset = offset;
-                style.flags.leader = true;
-            }
-            crate::viewer::camera_controller::validate_world_point(
-                crate::viewer::camera_controller::CoordRole::Content,
-                DVec3::from(callout.anchor),
-                anchor,
-            )
-            .map_err(|err| err.to_string())?;
-            Ok(StagedReviewLabel::Point {
-                text: callout.text,
-                world_pos: DVec3::from(callout.anchor),
-                style,
-            })
-        }
-        other => Err(format!("Unsupported review label kind: {other}")),
-    }
+            .resolve(),
+            text: curved.text,
+            polyline: curved.polyline.into_iter().map(DVec3::from).collect(),
+            placement: LineLabelPlacement::Along,
+            repeat_distance: 0.0,
+        },
+        ReviewLabelPayload::Callout(callout) => StagedReviewLabel::Point {
+            style: LabelStyleOverrides::callout(
+                callout.text_size,
+                callout.text_color,
+                callout.offset,
+            ),
+            text: callout.text,
+            world_pos: DVec3::from(callout.anchor),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -905,90 +839,6 @@ fn scene_review_injected_failure(point: &str) -> Result<(), String> {
         ))
     } else {
         Ok(())
-    }
-}
-
-fn apply_point_style(style: &mut LabelStyle, payload: &PointLabelPayload) {
-    if let Some(size) = payload.size {
-        style.size = size;
-    }
-    if let Some(color) = payload.color {
-        style.color = color;
-    }
-    if let Some(color) = payload.halo_color {
-        style.halo_color = color;
-    }
-    if let Some(width) = payload.halo_width {
-        style.halo_width = width;
-    }
-    if let Some(priority) = payload.priority {
-        style.priority = priority;
-    }
-    if let Some(min_zoom) = payload.min_zoom {
-        style.min_zoom = min_zoom;
-    }
-    if let Some(max_zoom) = payload.max_zoom {
-        style.max_zoom = max_zoom;
-    }
-    if let Some(offset) = payload.offset {
-        style.offset = offset;
-    }
-    if let Some(rotation) = payload.rotation {
-        style.rotation = rotation;
-    }
-    if let Some(underline) = payload.underline {
-        style.flags.underline = underline;
-    }
-    if let Some(small_caps) = payload.small_caps {
-        style.flags.small_caps = small_caps;
-    }
-    if let Some(leader) = payload.leader {
-        style.flags.leader = leader;
-    }
-    if let Some(angle) = payload.horizon_fade_angle {
-        style.horizon_fade_angle = angle;
-    }
-}
-
-fn apply_line_style(style: &mut LabelStyle, payload: &LineLabelPayload) {
-    if let Some(size) = payload.size {
-        style.size = size;
-    }
-    if let Some(color) = payload.color {
-        style.color = color;
-    }
-    if let Some(color) = payload.halo_color {
-        style.halo_color = color;
-    }
-    if let Some(width) = payload.halo_width {
-        style.halo_width = width;
-    }
-    if let Some(priority) = payload.priority {
-        style.priority = priority;
-    }
-    if let Some(min_zoom) = payload.min_zoom {
-        style.min_zoom = min_zoom;
-    }
-    if let Some(max_zoom) = payload.max_zoom {
-        style.max_zoom = max_zoom;
-    }
-}
-
-fn apply_curved_style(style: &mut LabelStyle, payload: &CurvedLabelPayload) {
-    if let Some(size) = payload.size {
-        style.size = size;
-    }
-    if let Some(color) = payload.color {
-        style.color = color;
-    }
-    if let Some(color) = payload.halo_color {
-        style.halo_color = color;
-    }
-    if let Some(width) = payload.halo_width {
-        style.halo_width = width;
-    }
-    if let Some(priority) = payload.priority {
-        style.priority = priority;
     }
 }
 
@@ -1046,346 +896,52 @@ fn value_as_array4(value: &Value) -> Option<[f32; 4]> {
     ])
 }
 
-fn parse_height_ao_config(value: &Value) -> Option<ViewerHeightAoConfig> {
-    let map = value.as_object()?;
-    let mut cfg = ViewerHeightAoConfig::default();
-    if let Some(v) = first_bool(map, &["enabled"]) {
-        cfg.enabled = v;
-    }
-    if let Some(v) = first_u32(map, &["directions"]) {
-        cfg.directions = v;
-    }
-    if let Some(v) = first_u32(map, &["steps"]) {
-        cfg.steps = v;
-    }
-    if let Some(v) = first_f32(map, &["max_distance"]) {
-        cfg.max_distance = v;
-    }
-    if let Some(v) = first_f32(map, &["strength"]) {
-        cfg.strength = v;
-    }
-    if let Some(v) = first_f32(map, &["resolution_scale"]) {
-        cfg.resolution_scale = v;
-    }
-    Some(cfg)
-}
-
-fn parse_sun_visibility_config(value: &Value) -> Option<ViewerSunVisConfig> {
-    let map = value.as_object()?;
-    let mut cfg = ViewerSunVisConfig::default();
-    if let Some(v) = first_bool(map, &["enabled"]) {
-        cfg.enabled = v;
-    }
-    if let Some(v) = first_string(map, &["mode"]) {
-        cfg.mode = v;
-    }
-    if let Some(v) = first_u32(map, &["samples"]) {
-        cfg.samples = v;
-    }
-    if let Some(v) = first_u32(map, &["steps"]) {
-        cfg.steps = v;
-    }
-    if let Some(v) = first_f32(map, &["max_distance"]) {
-        cfg.max_distance = v;
-    }
-    if let Some(v) = first_f32(map, &["softness"]) {
-        cfg.softness = v;
-    }
-    if let Some(v) = first_f32(map, &["bias"]) {
-        cfg.bias = v;
-    }
-    if let Some(v) = first_f32(map, &["resolution_scale"]) {
-        cfg.resolution_scale = v;
-    }
-    Some(cfg)
-}
-
-fn parse_materials_config(value: &Value) -> Option<ViewerMaterialLayerConfig> {
-    let map = value.as_object()?;
-    let mut cfg = ViewerMaterialLayerConfig::default();
-    if let Some(v) = first_bool(map, &["snow_enabled"]) {
-        cfg.snow_enabled = v;
-    }
-    if let Some(v) = first_f32(map, &["snow_altitude_min"]) {
-        cfg.snow_altitude_min = v;
-    }
-    if let Some(v) = first_f32(map, &["snow_altitude_blend"]) {
-        cfg.snow_altitude_blend = v;
-    }
-    if let Some(v) = first_f32(map, &["snow_slope_max"]) {
-        cfg.snow_slope_max = v;
-    }
-    if let Some(v) = first_bool(map, &["rock_enabled"]) {
-        cfg.rock_enabled = v;
-    }
-    if let Some(v) = first_f32(map, &["rock_slope_min"]) {
-        cfg.rock_slope_min = v;
-    }
-    if let Some(v) = first_bool(map, &["wetness_enabled"]) {
-        cfg.wetness_enabled = v;
-    }
-    if let Some(v) = first_f32(map, &["wetness_strength"]) {
-        cfg.wetness_strength = v;
-    }
-    Some(cfg)
-}
-
-fn parse_vector_overlay_config(value: &Value) -> Option<ViewerVectorOverlayConfig> {
-    let map = value.as_object()?;
-    let mut cfg = ViewerVectorOverlayConfig::default();
-    if let Some(v) = first_bool(map, &["depth_test"]) {
-        cfg.depth_test = v;
-    }
-    if let Some(v) = first_f32(map, &["depth_bias"]) {
-        cfg.depth_bias = v;
-    }
-    if let Some(v) = first_bool(map, &["halo_enabled"]) {
-        cfg.halo_enabled = v;
-    }
-    if let Some(v) = first_f32(map, &["halo_width"]) {
-        cfg.halo_width = v;
-    }
-    if let Some(value) = map.get("halo_color").and_then(value_as_array4) {
-        cfg.halo_color = value;
-    }
-    Some(cfg)
-}
-
-fn parse_tonemap_config(value: &Value) -> Option<ViewerTonemapConfig> {
-    let map = value.as_object()?;
-    let mut cfg = ViewerTonemapConfig::default();
-    if let Some(v) = first_string(map, &["operator"]) {
-        cfg.operator = v;
-    }
-    if let Some(v) = first_f32(map, &["white_point"]) {
-        cfg.white_point = v;
-    }
-    if let Some(v) = first_bool(map, &["white_balance_enabled"]) {
-        cfg.white_balance_enabled = v;
-    }
-    if let Some(v) = first_f32(map, &["temperature"]) {
-        cfg.temperature = v;
-    }
-    if let Some(v) = first_f32(map, &["tint"]) {
-        cfg.tint = v;
-    }
-    Some(cfg)
-}
-
-fn parse_dof_config(value: &Value) -> Option<ViewerDofConfig> {
-    let map = value.as_object()?;
-    let mut cfg = ViewerDofConfig::default();
-    if let Some(v) = first_bool(map, &["enabled"]) {
-        cfg.enabled = v;
-    }
-    if let Some(v) = first_f32(map, &["f_stop"]) {
-        cfg.f_stop = v;
-    }
-    if let Some(v) = first_f32(map, &["focus_distance"]) {
-        cfg.focus_distance = v;
-    }
-    if let Some(v) = first_f32(map, &["focal_length"]) {
-        cfg.focal_length = v;
-    }
-    if let Some(v) = first_f32(map, &["tilt_pitch"]) {
-        cfg.tilt_pitch = v;
-    }
-    if let Some(v) = first_f32(map, &["tilt_yaw"]) {
-        cfg.tilt_yaw = v;
-    }
-    if let Some(v) = first_string(map, &["quality"]) {
-        cfg.quality = v;
-    }
-    Some(cfg)
-}
-
-fn parse_motion_blur_config(value: &Value) -> Option<ViewerMotionBlurConfig> {
-    let map = value.as_object()?;
-    let mut cfg = ViewerMotionBlurConfig::default();
-    if let Some(v) = first_bool(map, &["enabled"]) {
-        cfg.enabled = v;
-    }
-    if let Some(v) = first_u32(map, &["samples"]) {
-        cfg.samples = v;
-    }
-    if let Some(v) = first_f32(map, &["shutter_open"]) {
-        cfg.shutter_open = v;
-    }
-    if let Some(v) = first_f32(map, &["shutter_close"]) {
-        cfg.shutter_close = v;
-    }
-    if let Some(v) = first_f32(map, &["cam_phi_delta"]) {
-        cfg.cam_phi_delta = v;
-    }
-    if let Some(v) = first_f32(map, &["cam_theta_delta"]) {
-        cfg.cam_theta_delta = v;
-    }
-    if let Some(v) = first_f32(map, &["cam_radius_delta"]) {
-        cfg.cam_radius_delta = v;
-    }
-    Some(cfg)
-}
-
-fn parse_lens_effects_config(value: &Value) -> Option<ViewerLensEffectsConfig> {
-    let map = value.as_object()?;
-    let mut cfg = ViewerLensEffectsConfig::default();
-    if let Some(v) = first_bool(map, &["enabled"]) {
-        cfg.enabled = v;
-    }
-    if let Some(v) = first_f32(map, &["distortion"]) {
-        cfg.distortion = v;
-    }
-    if let Some(v) = first_f32(map, &["chromatic_aberration"]) {
-        cfg.chromatic_aberration = v;
-    }
-    if let Some(v) = first_f32(map, &["vignette_strength"]) {
-        cfg.vignette_strength = v;
-    }
-    if let Some(v) = first_f32(map, &["vignette_radius"]) {
-        cfg.vignette_radius = v;
-    }
-    if let Some(v) = first_f32(map, &["vignette_softness"]) {
-        cfg.vignette_softness = v;
-    }
-    Some(cfg)
-}
-
-fn parse_denoise_config(value: &Value) -> Option<ViewerDenoiseConfig> {
-    let map = value.as_object()?;
-    let mut cfg = ViewerDenoiseConfig::default();
-    if let Some(v) = first_bool(map, &["enabled"]) {
-        cfg.enabled = v;
-    }
-    if let Some(v) = first_string(map, &["method"]) {
-        cfg.method = v;
-    }
-    if let Some(v) = first_u32(map, &["iterations"]) {
-        cfg.iterations = v;
-    }
-    if let Some(v) = first_f32(map, &["sigma_color"]) {
-        cfg.sigma_color = v;
-    }
-    Some(cfg)
-}
-
-fn parse_density_volume_config(value: &Value) -> Option<ViewerDensityVolumeConfig> {
-    let map = value.as_object()?;
-    let mut cfg = ViewerDensityVolumeConfig::default();
-    if let Some(v) = first_string(map, &["preset"]) {
-        cfg.preset = v;
-    }
-    if let Some(v) = map.get("center").and_then(value_as_array3) {
-        cfg.center = v;
-    }
-    if let Some(v) = map.get("size").and_then(value_as_array3) {
-        cfg.size = v;
-    }
-    if let Some(v) = map.get("resolution").and_then(Value::as_array) {
-        if v.len() == 3 {
-            let parsed = [
-                v[0].as_u64().unwrap_or(cfg.resolution[0] as u64) as u32,
-                v[1].as_u64().unwrap_or(cfg.resolution[1] as u64) as u32,
-                v[2].as_u64().unwrap_or(cfg.resolution[2] as u64) as u32,
-            ];
-            cfg.resolution = parsed;
+// Presets keep the Rust default when a scalar is missing or malformed.
+macro_rules! viewer_effect_preset {
+    ($(#[$doc:meta])* $wire:ident => $viewer:ident [$parser:ident] $(as $renderer:ident)? {
+        $($field:ident: $ty:tt = $default:expr),+ $(,)?
+    } $(with $list:ident: Vec<$item:ident> from $wire_item:ident [$read_item:ident])?) => {
+        fn $parser(value: &Value) -> Option<$viewer> {
+            let map = value.as_object()?;
+            let mut cfg = $viewer::default();
+            $(
+                if let Some(value) = viewer_effect_preset!(@read map, cfg, $field, $ty) {
+                    cfg.$field = value;
+                }
+            )+
+            $(
+                if let Some(items) = map.get(stringify!($list)).and_then(Value::as_array) {
+                    cfg.$list = items.iter().filter_map($read_item).collect();
+                }
+            )?
+            Some(cfg)
         }
-    }
-    if let Some(v) = first_f32(map, &["density_scale"]) {
-        cfg.density_scale = v;
-    }
-    if let Some(v) = first_f32(map, &["edge_softness"]) {
-        cfg.edge_softness = v;
-    }
-    if let Some(v) = first_f32(map, &["noise_strength"]) {
-        cfg.noise_strength = v;
-    }
-    if let Some(v) = first_f32(map, &["floor_offset"]) {
-        cfg.floor_offset = v;
-    }
-    if let Some(v) = first_f32(map, &["ceiling"]) {
-        cfg.ceiling = v;
-    }
-    if let Some(v) = first_f32(map, &["plume_spread"]) {
-        cfg.plume_spread = v;
-    }
-    if let Some(v) = map.get("wind").and_then(value_as_array3) {
-        cfg.wind = v;
-    }
-    if let Some(v) = first_u32(map, &["seed"]) {
-        cfg.seed = v;
-    }
-    Some(cfg)
+    };
+    // A wire setting without a parser is only available in IPC commands.
+    ($(#[$doc:meta])* $wire:ident => $viewer:ident { $($fields:tt)* }) => {};
+    (@read $map:ident, $cfg:ident, sky_exposure, f32) => {
+        first_f32($map, &["sky_exposure", "exposure"])
+    };
+    (@read $map:ident, $cfg:ident, $field:ident, [f32; 3]) => {
+        $map.get(stringify!($field)).and_then(value_as_array3)
+    };
+    (@read $map:ident, $cfg:ident, $field:ident, [u32; 3]) => {
+        $map.get(stringify!($field)).and_then(Value::as_array)
+            .filter(|lanes| lanes.len() == 3)
+            .map(|lanes| std::array::from_fn(|i| {
+                lanes[i].as_u64().unwrap_or(u64::from($cfg.$field[i])) as u32
+            }))
+    };
+    (@read $map:ident, $cfg:ident, $field:ident, bool) => { first_bool($map, &[stringify!($field)]) };
+    (@read $map:ident, $cfg:ident, $field:ident, f32) => { first_f32($map, &[stringify!($field)]) };
+    (@read $map:ident, $cfg:ident, $field:ident, u32) => { first_u32($map, &[stringify!($field)]) };
+    (@read $map:ident, $cfg:ident, $field:ident, String) => { first_string($map, &[stringify!($field)]) };
+    (@read $map:ident, $cfg:ident, $field:ident, [f32; 4]) => {
+        $map.get(stringify!($field)).and_then(value_as_array4)
+    };
 }
 
-fn parse_volumetrics_config(value: &Value) -> Option<ViewerVolumetricsConfig> {
-    let map = value.as_object()?;
-    let mut cfg = ViewerVolumetricsConfig::default();
-    if let Some(v) = first_bool(map, &["enabled"]) {
-        cfg.enabled = v;
-    }
-    if let Some(v) = first_string(map, &["mode"]) {
-        cfg.mode = v;
-    }
-    if let Some(v) = first_f32(map, &["density"]) {
-        cfg.density = v;
-    }
-    if let Some(v) = first_f32(map, &["height_falloff"]) {
-        cfg.height_falloff = v;
-    }
-    if let Some(v) = first_f32(map, &["scattering"]) {
-        cfg.scattering = v;
-    }
-    if let Some(v) = first_f32(map, &["absorption"]) {
-        cfg.absorption = v;
-    }
-    if let Some(v) = first_bool(map, &["light_shafts"]) {
-        cfg.light_shafts = v;
-    }
-    if let Some(v) = first_f32(map, &["shaft_intensity"]) {
-        cfg.shaft_intensity = v;
-    }
-    if let Some(v) = first_u32(map, &["steps"]) {
-        cfg.steps = v;
-    }
-    if let Some(v) = first_bool(map, &["half_res"]) {
-        cfg.half_res = v;
-    }
-    cfg.density_volumes = map
-        .get("density_volumes")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(parse_density_volume_config)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    Some(cfg)
-}
-
-fn parse_sky_config(value: &Value) -> Option<ViewerSkyConfig> {
-    let map = value.as_object()?;
-    let mut cfg = ViewerSkyConfig::default();
-    if let Some(v) = first_bool(map, &["enabled"]) {
-        cfg.enabled = v;
-    }
-    if let Some(v) = first_f32(map, &["turbidity"]) {
-        cfg.turbidity = v;
-    }
-    if let Some(v) = first_f32(map, &["ground_albedo"]) {
-        cfg.ground_albedo = v;
-    }
-    if let Some(v) = first_f32(map, &["sun_intensity"]) {
-        cfg.sun_intensity = v;
-    }
-    if let Some(v) = first_bool(map, &["aerial_perspective"]) {
-        cfg.aerial_perspective = v;
-    }
-    if let Some(v) = first_f32(map, &["sky_exposure", "exposure"]) {
-        cfg.sky_exposure = v;
-    }
-    Some(cfg)
-}
+crate::viewer::viewer_enums::for_each_viewer_effect!(viewer_effect_preset, viewer_effect_preset);
 
 #[derive(Debug, Clone, Deserialize)]
 struct PointLabelPayload {

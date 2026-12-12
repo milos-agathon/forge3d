@@ -1,32 +1,26 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use crate::core::error::OrError as _;
+use std::{collections::HashMap, path::PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::gis::error::{GisError, GisResult};
-use crate::gis::types::{RasterBounds, RasterWarning};
+use crate::gis::{error::{GisError, GisResult}, types::{warnings_json, RasterBounds, RasterWarning}};
 
 pub fn parse_osm_features_value(osm_json: &Value, tags: Option<&Value>) -> GisResult<Value> {
     let elements = osm_json
         .get("elements")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            GisError::InvalidArgument(
-                "malformed_payload: OSM JSON payload must include an elements array".to_string(),
-            )
-        })?;
+        .and_then(Value::as_array).or_message(
+        GisError::InvalidArgument,
+        "malformed_payload: OSM JSON payload must include an elements array",
+    )?;
     let mut nodes = HashMap::<i64, (f64, f64, Option<Map<String, Value>>)>::new();
     for element in elements {
         if element.get("type").and_then(Value::as_str) == Some("node") {
-            let id = element.get("id").and_then(Value::as_i64).ok_or_else(|| {
-                GisError::InvalidArgument("malformed_payload: OSM node is missing id".to_string())
-            })?;
-            let lat = element.get("lat").and_then(Value::as_f64).ok_or_else(|| {
-                GisError::InvalidArgument("malformed_payload: OSM node is missing lat".to_string())
-            })?;
-            let lon = element.get("lon").and_then(Value::as_f64).ok_or_else(|| {
-                GisError::InvalidArgument("malformed_payload: OSM node is missing lon".to_string())
-            })?;
+            let id = element.get("id").and_then(Value::as_i64)
+                .or_message(GisError::InvalidArgument, "malformed_payload: OSM node is missing id")?;
+            let lat = element.get("lat").and_then(Value::as_f64)
+                .or_message(GisError::InvalidArgument, "malformed_payload: OSM node is missing lat")?;
+            let lon = element.get("lon").and_then(Value::as_f64)
+                .or_message(GisError::InvalidArgument, "malformed_payload: OSM node is missing lon")?;
             let tags = element.get("tags").and_then(Value::as_object).cloned();
             nodes.insert(id, (lon, lat, tags));
         }
@@ -41,9 +35,7 @@ pub fn parse_osm_features_value(osm_json: &Value, tags: Option<&Value>) -> GisRe
                 let Some(element_tags) = element.get("tags").and_then(Value::as_object) else {
                     continue;
                 };
-                if !tags_match(element_tags, tags) {
-                    continue;
-                }
+                continue_if!(!tags_match(element_tags, tags));
                 let lon = element.get("lon").and_then(Value::as_f64).unwrap_or(0.0);
                 let lat = element.get("lat").and_then(Value::as_f64).unwrap_or(0.0);
                 features.push(feature(
@@ -57,17 +49,13 @@ pub fn parse_osm_features_value(osm_json: &Value, tags: Option<&Value>) -> GisRe
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
-                if element_tags.is_empty() || !tags_match(&element_tags, tags) {
-                    continue;
-                }
+                continue_if!(element_tags.is_empty() || !tags_match(&element_tags, tags));
                 let node_ids = element
                     .get("nodes")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        GisError::InvalidArgument(
-                            "malformed_payload: OSM way is missing nodes".to_string(),
-                        )
-                    })?;
+                    .and_then(Value::as_array).or_message(
+                    GisError::InvalidArgument,
+                    "malformed_payload: OSM way is missing nodes",
+                )?;
                 let mut coords = Vec::with_capacity(node_ids.len());
                 let mut incomplete = false;
                 for node_id in node_ids {
@@ -75,11 +63,8 @@ pub fn parse_osm_features_value(osm_json: &Value, tags: Option<&Value>) -> GisRe
                         incomplete = true;
                         break;
                     };
-                    if let Some((lon, lat, _)) = nodes.get(&node_id) {
-                        coords.push(json!([lon, lat]));
-                    } else {
-                        incomplete = true;
-                    }
+                    apply_if!(let Some((lon, lat, _)) = nodes.get(&node_id) =>
+                        coords.push(json!([lon, lat])); otherwise incomplete = true);
                 }
                 if incomplete || coords.len() < 2 {
                     increment(&mut skipped, "incomplete_way");
@@ -91,10 +76,9 @@ pub fn parse_osm_features_value(osm_json: &Value, tags: Option<&Value>) -> GisRe
                     continue;
                 }
                 let closed = coords.len() >= 4 && coords.first() == coords.last();
-                let geometry = if closed {
-                    json!({"type": "Polygon", "coordinates": [coords]})
-                } else {
-                    json!({"type": "LineString", "coordinates": coords})
+                let geometry = select_value! {
+                    closed => json!({"type": "Polygon", "coordinates": [coords]});
+                    otherwise json!({"type": "LineString", "coordinates": coords}),
                 };
                 features.push(feature(element_tags, geometry));
             }
@@ -109,27 +93,22 @@ pub fn parse_osm_features_value(osm_json: &Value, tags: Option<&Value>) -> GisRe
             _ => {}
         }
     }
-    if features.is_empty() {
+    apply_if!(features.is_empty() =>
         push_warning_once(
             &mut warnings,
             "empty_feature_set",
             "empty_feature_set: OSM payload parsed to zero features",
-        );
-    }
+        ));
     let bounds = bounds_for_features(&features).map(RasterBounds::tuple);
     let mut result = Map::new();
-    result.insert(
-        "type".to_string(),
-        Value::String("FeatureCollection".to_string()),
-    );
-    result.insert("features".to_string(), Value::Array(features));
-    result.insert("crs".to_string(), json!({"name": "EPSG", "code": "4326"}));
-    result.insert(
-        "bounds".to_string(),
-        bounds.map_or(Value::Null, |bounds| json!(bounds)),
-    );
+    repeat_calls! { run [method result => insert];
+        ("type".to_string(), Value::String("FeatureCollection".to_string())),
+        ("features".to_string(), Value::Array(features)),
+        ("crs".to_string(), json!({"name": "EPSG", "code": "4326"})),
+        ("bounds".to_string(), bounds.map_or(Value::Null, |bounds| json!(bounds))),
+    };
     result.insert("skipped".to_string(), Value::Object(skipped));
-    result.insert("warnings".to_string(), warnings_to_json(&warnings));
+    result.insert("warnings".to_string(), warnings_json(&warnings));
     Ok(Value::Object(result))
 }
 
@@ -150,21 +129,24 @@ pub fn query_osm_features_value(
             payload.clone()
         };
         let mut out = Map::new();
-        out.insert("osm_json".to_string(), osm_json);
-        out.insert("query".to_string(), Value::String(query));
-        out.insert("bounds".to_string(), json!(aoi.tuple()));
-        out.insert(
-            "remote".to_string(),
-            json!({"status": "mocked", "from_cache": true}),
-        );
+        repeat_calls! { run [method out => insert];
+            ("osm_json".to_string(), osm_json),
+            ("query".to_string(), Value::String(query)),
+            ("bounds".to_string(), json!(aoi.tuple())),
+            ("remote".to_string(), json!({"status": "mocked", "from_cache": true})),
+        };
         out.insert("warnings".to_string(), Value::Array(Vec::new()));
         return Ok(Value::Object(out));
     }
     let endpoint = endpoint
-        .or_else(|| cache.and_then(|cache| cache.get("endpoint")).and_then(Value::as_str))
+        .or_else(|| {
+            cache
+                .and_then(|cache| cache.get("endpoint"))
+                .and_then(Value::as_str)
+        })
         .ok_or_else(|| {
-            GisError::BackendUnavailable(
-                "backend_unavailable: explicit Overpass endpoint or cache payload required; no hidden default downloads".to_string(),
+            GisError::backend_unavailable(
+                "explicit Overpass endpoint or cache payload required; no hidden default downloads",
             )
         })?;
     crate::gis::remote::ensure_remote_url(endpoint)?;
@@ -179,11 +161,10 @@ pub fn query_osm_features_value(
     let osm_json = serde_json::from_slice::<Value>(&bytes).map_err(|err| {
         GisError::InvalidArgument(format!("malformed_payload: invalid OSM JSON: {err}"))
     })?;
-    if osm_json.get("elements").and_then(Value::as_array).is_none() {
-        return Err(GisError::InvalidArgument(
-            "malformed_payload: Overpass response must include an elements array".to_string(),
+    reject_if!(osm_json.get("elements").and_then(Value::as_array).is_none() =>
+        GisError::argument_message(
+            "malformed_payload: Overpass response must include an elements array",
         ));
-    }
     Ok(json!({
         "osm_json": osm_json,
         "query": query,
@@ -196,7 +177,7 @@ pub fn query_osm_features_value(
             "byte_size": remote.byte_size,
             "checksum": remote.checksum,
         },
-        "warnings": warnings_to_json(&remote.warnings),
+        "warnings": warnings_json(&remote.warnings),
     }))
 }
 
@@ -214,9 +195,9 @@ fn percent_encode_query(value: &str) -> String {
 }
 
 fn overpass_query(aoi: RasterBounds, tags: &Value) -> GisResult<String> {
-    let tag_filters = tags.as_object().ok_or_else(|| {
-        GisError::InvalidArgument("invalid_argument: tags must be a dict".to_string())
-    })?;
+    let tag_filters = tags
+        .as_object()
+        .ok_or_else(|| GisError::invalid_argument("tags must be a dict"))?;
     let mut filters = String::new();
     for (key, value) in tag_filters {
         if value.as_bool() == Some(true) {
@@ -232,16 +213,10 @@ fn overpass_query(aoi: RasterBounds, tags: &Value) -> GisResult<String> {
 }
 
 fn tags_match(element_tags: &Map<String, Value>, filter: Option<&Value>) -> bool {
-    let Some(filter) = filter.and_then(Value::as_object) else {
-        return true;
-    };
+    let_or!(Some(filter) = filter.and_then(Value::as_object) => return true);
     filter.iter().all(|(key, expected)| {
-        let Some(actual) = element_tags.get(key) else {
-            return false;
-        };
-        if expected.as_bool() == Some(true) {
-            return true;
-        }
+        let_or!(Some(actual) = element_tags.get(key) => return false);
+        return_if!(expected.as_bool() == Some(true) => true);
         expected
             .as_str()
             .map(|expected| actual.as_str() == Some(expected))
@@ -257,25 +232,11 @@ fn feature(properties: Map<String, Value>, geometry: Value) -> Value {
     Value::Object(feature)
 }
 
-fn bounds_for_features(features: &[Value]) -> Option<RasterBounds> {
+pub(super) fn bounds_for_features(features: &[Value]) -> Option<RasterBounds> {
     let mut bounds: Option<RasterBounds> = None;
     for feature in features {
         visit_coords(feature.get("geometry")?, &mut |x, y| {
-            bounds = Some(match bounds {
-                Some(mut b) => {
-                    b.left = b.left.min(x);
-                    b.right = b.right.max(x);
-                    b.bottom = b.bottom.min(y);
-                    b.top = b.top.max(y);
-                    b
-                }
-                None => RasterBounds {
-                    left: x,
-                    bottom: y,
-                    right: x,
-                    top: y,
-                },
-            });
+            RasterBounds::include_point(&mut bounds, x, y);
         });
     }
     bounds
@@ -283,16 +244,7 @@ fn bounds_for_features(features: &[Value]) -> Option<RasterBounds> {
 
 fn visit_coords(geometry: &Value, f: &mut impl FnMut(f64, f64)) {
     match geometry.get("type").and_then(Value::as_str) {
-        Some("Point") => {
-            if let Some(coords) = geometry.get("coordinates").and_then(Value::as_array) {
-                if let (Some(x), Some(y)) = (
-                    coords.first().and_then(Value::as_f64),
-                    coords.get(1).and_then(Value::as_f64),
-                ) {
-                    f(x, y);
-                }
-            }
-        }
+        Some("Point") => visit_coord(geometry.get("coordinates"), f),
         Some("LineString") => visit_coord_array(geometry.get("coordinates"), f),
         Some("Polygon") => {
             if let Some(rings) = geometry.get("coordinates").and_then(Value::as_array) {
@@ -306,20 +258,19 @@ fn visit_coords(geometry: &Value, f: &mut impl FnMut(f64, f64)) {
 }
 
 fn visit_coord_array(value: Option<&Value>, f: &mut impl FnMut(f64, f64)) {
-    let Some(items) = value.and_then(Value::as_array) else {
-        return;
-    };
-    for coord in items {
-        let Some(coord) = coord.as_array() else {
-            continue;
-        };
-        if let (Some(x), Some(y)) = (
-            coord.first().and_then(Value::as_f64),
-            coord.get(1).and_then(Value::as_f64),
-        ) {
-            f(x, y);
+    if let Some(coords) = value.and_then(Value::as_array) {
+        for coord in coords {
+            visit_coord(Some(coord), f);
         }
     }
+}
+
+fn visit_coord(value: Option<&Value>, f: &mut impl FnMut(f64, f64)) {
+    let_or!(Some(coord) = value.and_then(Value::as_array) => return);
+    apply_if!(let (Some(x), Some(y)) = (
+        coord.first().and_then(Value::as_f64),
+        coord.get(1).and_then(Value::as_f64),
+    ) => f(x, y));
 }
 
 fn increment(map: &mut Map<String, Value>, key: &str) {
@@ -328,24 +279,8 @@ fn increment(map: &mut Map<String, Value>, key: &str) {
 }
 
 fn push_warning_once(warnings: &mut Vec<RasterWarning>, code: &'static str, message: &'static str) {
-    if warnings.iter().all(|warning| warning.code != code) {
-        warnings.push(RasterWarning::new(code, message, None));
-    }
-}
-
-fn warnings_to_json(warnings: &[RasterWarning]) -> Value {
-    Value::Array(
-        warnings
-            .iter()
-            .map(|warning| {
-                json!({
-                    "code": warning.code,
-                    "message": warning.message,
-                    "field": warning.field,
-                })
-            })
-            .collect(),
-    )
+    apply_if!(warnings.iter().all(|warning| warning.code != code) =>
+        warnings.push(RasterWarning::new(code, message, None)));
 }
 
 #[cfg(feature = "extension-module")]
@@ -356,8 +291,7 @@ mod py {
     use pyo3::prelude::*;
     use pyo3::types::{PyAny, PyDict};
 
-    use crate::gis::affine::validate_bounds_tuple;
-    use crate::gis::error::GisError;
+    use crate::gis::{affine::validate_bounds_tuple, error::GisError};
     use crate::gis::osm::{parse_osm_features_value, query_osm_features_value};
     use crate::gis::py_json::{json_to_py, py_to_json};
 
@@ -390,22 +324,15 @@ mod py {
     ) -> PyResult<PyObject> {
         let aoi = validate_bounds_tuple(aoi, true)?;
         let tags = py_to_json(tags)?;
-        if !tags.is_object() {
-            return Err(GisError::InvalidArgument(
-                "invalid_argument: tags must be a dict".to_string(),
-            )
-            .into());
-        }
+        reject_if!(!tags.is_object() => GisError::invalid_argument("tags must be a dict").into());
         let cache = cache
             .map(|cache| {
                 if cache.is_none() {
                     Ok(None)
                 } else {
-                    let _ = cache.downcast::<PyDict>().map_err(|_| {
-                        GisError::InvalidArgument(
-                            "invalid_argument: cache must be None or a dict".to_string(),
-                        )
-                    })?;
+                    let _ = cache
+                        .downcast::<PyDict>()
+                        .map_err(|_| GisError::invalid_argument("cache must be None or a dict"))?;
                     py_to_json(cache).map(Some)
                 }
             })

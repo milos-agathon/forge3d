@@ -5,16 +5,10 @@ pub fn apply_legacy_kern(
     face: &Face<'_>,
     buffer: &mut [PositioningGlyph],
 ) -> Result<(), super::TextError> {
-    if face.tables().gpos.is_some() {
-        return Ok(());
-    }
-    let Some(kern) = face.tables().kern else {
-        return Ok(());
-    };
+    return_if!(face.tables().gpos.is_some() => Ok(()));
+    let_or!(Some(kern) = face.tables().kern => return Ok(()));
     for subtable in kern.subtables {
-        if !subtable.horizontal || subtable.variable || subtable.has_cross_stream {
-            continue;
-        }
+        continue_if!(!subtable.horizontal || subtable.variable || subtable.has_cross_stream);
         for index in 0..buffer.len().saturating_sub(1) {
             if let Some(value) = subtable.glyphs_kerning(buffer[index].id, buffer[index + 1].id) {
                 buffer[index].x_advance = buffer[index]

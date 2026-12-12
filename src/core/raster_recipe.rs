@@ -1,10 +1,9 @@
+use crate::core::{error::OrError as _, gpu::read_mapped_vec, gpu_types::dispatch_single_group};
+use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _, labeled_encoder};
 use crate::core::gpu::{try_ctx_generation, wait_for_device_idle, GpuContext, GpuGeneration};
-use crate::core::overlay_layer::OverlayLayer;
+use crate::core::{overlay_layer::OverlayLayer, shader_registry::try_create_compute_pipeline_scoped};
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, TrackedBuffer, TrackedTexture,
-};
-use crate::core::shader_registry::{
-    create_labeled_shader_module, try_create_compute_pipeline_scoped,
+    tracked_create_unmapped_buffer, tracked_create_buffer_from_bytes, TrackedBuffer, TrackedTexture,
 };
 use crate::terrain::ColormapLUT;
 use numpy::{IntoPyArray, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -21,15 +20,7 @@ fn gpu_error(error: impl std::fmt::Display) -> PyErr {
 }
 
 fn buffer(ctx: &GpuContext, label: &str, size: u64, usage: BufferUse) -> PyResult<TrackedBuffer> {
-    tracked_create_buffer(
-        &ctx.device,
-        &wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage,
-            mapped_at_creation: false,
-        },
-    )
+    tracked_create_unmapped_buffer(&ctx.device, label, size, usage)
     .map_err(gpu_error)
 }
 
@@ -39,14 +30,7 @@ fn initialized(
     data: &[u8],
     usage: BufferUse,
 ) -> PyResult<TrackedBuffer> {
-    tracked_create_buffer_init(
-        &ctx.device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: data,
-            usage,
-        },
-    )
+    tracked_create_buffer_from_bytes(&ctx.device, label, data, usage)
     .map_err(gpu_error)
 }
 
@@ -56,9 +40,7 @@ fn scoped<T>(ctx: &GpuGeneration, operation: impl FnOnce() -> PyResult<T>) -> Py
     let result = operation();
     let validation = pollster::block_on(ctx.device.pop_error_scope());
     let memory = pollster::block_on(ctx.device.pop_error_scope());
-    if let Some(error) = validation.or(memory) {
-        return Err(gpu_error(error));
-    }
+    apply_if!(let Some(error) = validation.or(memory) => return Err(gpu_error(error)));
     ctx.check_live()?;
     result
 }
@@ -109,37 +91,20 @@ fn submit(
     texture: Option<&wgpu::TextureView>,
     groups: (u32, u32),
 ) {
-    let mut entries: Vec<_> = bindings
-        .iter()
-        .map(|(binding, buffer)| wgpu::BindGroupEntry {
-            binding: *binding,
-            resource: buffer.as_entire_binding(),
-        })
-        .collect();
-    if let Some(view) = texture {
-        entries.push(wgpu::BindGroupEntry {
-            binding: 7,
-            resource: wgpu::BindingResource::TextureView(view),
-        });
-    }
-    let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("raster_recipe.bindings"),
-        layout: &pipe.get_bind_group_layout(0),
-        entries: &entries,
+    use crate::core::gpu_types::descriptor;
+    let mut entries: Vec<_> = crate::util::map_collect(bindings.iter(), |(binding, buffer)| {
+        crate::core::gpu_types::binding::resource(*binding, buffer.as_entire_binding())
     });
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("raster_recipe.compute"),
-        });
+    apply_if!(let Some(view) = texture =>
+        entries.push(crate::core::gpu_types::binding::texture(7, view)));
+    let bind_group = ctx.device.bind_group(
+        "raster_recipe.bindings", &pipe.get_bind_group_layout(0), &entries,
+    );
+    let mut encoder = labeled_encoder(&ctx.device, "raster_recipe.compute");
     {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("raster_recipe.compute"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipe);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(groups.0, groups.1, 1);
+        let mut pass =
+            encoder.begin_compute_pass(&descriptor::compute_pass("raster_recipe.compute"));
+        dispatch_single_group(&mut pass, pipe, &bind_group, [groups.0, groups.1, 1]);
     }
     ctx.queue.submit(Some(encoder.finish()));
     // Keep tracked upload and binding resources alive until the dispatch completes.
@@ -150,31 +115,24 @@ fn submit(
 impl ResidentRasterRecipe {
     #[new]
     fn new() -> PyResult<Self> {
+        use crate::core::gpu_types::descriptor;
         let gpu_generation = try_ctx_generation()?;
         let ctx = gpu_generation.as_ref();
-        if !crate::core::gpu::is_physical_proof_adapter(
-            &ctx.adapter.get_info(),
-            ctx.software_fallback,
-        ) {
-            return Err(PyRuntimeError::new_err(
-                "Resident raster recipes require a physical GPU adapter",
-            ));
+        reject_if! {
+            !crate::core::gpu::is_physical_proof_adapter(
+                    &ctx.adapter.get_info(),
+                    ctx.software_fallback,
+                ) =>
+                PyRuntimeError::new_err("Resident raster recipes require a physical GPU adapter"),
         }
         let (normalize, classify) = scoped(ctx, || {
-            let shader = create_labeled_shader_module(
-                &ctx.device,
-                "raster_recipe.shader",
-                include_str!("../shaders/raster_recipe.wgsl"),
+            let shader = ctx.device.registered_shader(
+                "raster_recipe.shader", include_str!("../shaders/raster_recipe.wgsl"),
             );
             let pipeline = |label, entry_point| {
                 try_create_compute_pipeline_scoped(
                     &ctx.device,
-                    &wgpu::ComputePipelineDescriptor {
-                        label: Some(label),
-                        layout: None,
-                        module: &shader,
-                        entry_point,
-                    },
+                    &descriptor::compute_pipeline(label, None, &shader, entry_point),
                 )
                 .map_err(gpu_error)
             };
@@ -203,24 +161,22 @@ impl ResidentRasterRecipe {
         mask: PyReadonlyArray2<'_, u8>,
         nodata: (Option<f32>, Option<f32>),
     ) -> PyResult<()> {
-        if a.shape() != b.shape() || a.shape() != mask.shape() {
-            return Err(PyValueError::new_err("Raster input shapes must match"));
-        }
+        use crate::core::gpu_types::extent_2d;
+        reject_if!(a.shape() != b.shape() || a.shape() != mask.shape() =>
+            PyValueError::new_err("Raster input shapes must match"));
         let [height, width] = [a.shape()[0], a.shape()[1]].map(|n| u32::try_from(n).unwrap_or(0));
         let pixels = u64::from(width) * u64::from(height);
         let gpu = self.gpu_generation.checked_lease()?;
         let ctx = gpu.as_ref();
         let limits = ctx.device.limits();
-        if pixels == 0
-            || pixels > u64::from(u32::MAX)
-            || width.max(height) > limits.max_texture_dimension_2d
-            || width.max(height).div_ceil(8) > limits.max_compute_workgroups_per_dimension
-            || pixels * 8
-                > u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size)
-        {
-            return Err(PyValueError::new_err(
-                "Raster grid exceeds negotiated GPU resource limits",
-            ));
+        reject_if! {
+            pixels == 0
+                || pixels > u64::from(u32::MAX)
+                || width.max(height) > limits.max_texture_dimension_2d
+                || width.max(height).div_ceil(8) > limits.max_compute_workgroups_per_dimension
+                || pixels * 8
+                    > u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size) =>
+                PyValueError::new_err("Raster grid exceeds negotiated GPU resource limits"),
         }
         let a = bytemuck::cast_slice(a.as_slice()?);
         let b = bytemuck::cast_slice(b.as_slice()?);
@@ -253,11 +209,7 @@ impl ResidentRasterRecipe {
                 &ctx.device,
                 &wgpu::TextureDescriptor {
                     label: Some("raster_recipe.rgba"),
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
+                    size: extent_2d(width, height),
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
@@ -276,9 +228,7 @@ impl ResidentRasterRecipe {
                 BufferUse::STORAGE | BufferUse::COPY_DST,
             )?;
             let full = mask.len() - mask_tail;
-            if full != 0 {
-                ctx.queue.write_buffer(&validity, 0, &mask[..full]);
-            }
+            apply_if!(full != 0 => ctx.queue.write_buffer(&validity, 0, &mask[..full]));
             if mask_tail != 0 {
                 let mut tail = [0u8; 4];
                 tail[..mask_tail].copy_from_slice(&mask[full..]);
@@ -324,24 +274,17 @@ impl ResidentRasterRecipe {
     ) -> PyResult<()> {
         let gpu = self.gpu_generation.checked_lease()?;
         let ctx = gpu.as_ref();
-        let input = self
-            .inputs
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("Raster recipe has no inputs"))?;
-        if input.hash == Some(digest) {
-            return Ok(());
-        }
+        let input = self.inputs.as_mut().or_runtime_error("Raster recipe has no inputs")?;
+        return_if!(input.hash == Some(digest) => Ok(()));
         let bin_count = bins.len() as u64 + 1;
         let max_size = ctx.device.limits().max_storage_buffer_binding_size as u64;
-        if bin_count * 8 > max_size {
-            return Err(PyValueError::new_err(
+        reject_if! {
+            bin_count * 8 > max_size => PyValueError::new_err(
                 "Raster bins exceed negotiated GPU resource limits",
-            ));
-        }
-        if Arc::strong_count(&input.texture) != 1 {
-            return Err(PyRuntimeError::new_err(
+            ),
+            Arc::strong_count(&input.texture) != 1 => PyRuntimeError::new_err(
                 "Previous raster frame still owns the resident texture",
-            ));
+            ),
         }
         let entries: Vec<_> = bins
             .into_iter()
@@ -364,14 +307,8 @@ impl ResidentRasterRecipe {
             )?;
             input.settings[2] = bin_count as u32 - 1;
             input.settings[3] = u32::from(right);
-            ctx.queue.write_buffer(
-                &input.settings_buffer,
-                0,
-                bytemuck::bytes_of(&input.settings),
-            );
-            let view = input
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
+            ctx.queue.write_value(&input.settings_buffer, &input.settings);
+            let view = input.texture.default_view();
             submit(
                 ctx,
                 &self.classify,
@@ -408,9 +345,8 @@ impl ResidentRasterRecipe {
         let input = self.input()?;
         input.ready()?;
         let [width, height, ..] = input.settings;
-        if row >= height || col >= width {
-            return Err(PyValueError::new_err("Sample is outside the raster grid"));
-        }
+        reject_if!(row >= height || col >= width =>
+            PyValueError::new_err("Sample is outside the raster grid"));
         let result = readback(
             &self.gpu_generation,
             &input.cells,
@@ -444,16 +380,14 @@ impl ResidentRasterRecipe {
     fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let result = PyDict::new_bound(py);
         let adapter = self.gpu_generation.adapter.get_info();
-        result.set_item(
-            "backend",
-            format!("{:?}", adapter.backend),
-        )?;
-        result.set_item("adapter", adapter.name)?;
-        result.set_item("normalization_dispatches", self.normalization_dispatches)?;
-        result.set_item("classification_dispatches", self.classification_dispatches)?;
-        result.set_item("input_upload_bytes", self.input_upload_bytes)?;
-        result.set_item("parameter_upload_bytes", self.parameter_upload_bytes)?;
-        result.set_item("readback_bytes", self.readback_bytes)?;
+        set_dict_fields!(result; items
+            "backend" => format!("{:?}", adapter.backend),
+            "adapter" => adapter.name,
+        );
+        set_dict_fields!(result, self;
+            normalization_dispatches, classification_dispatches, input_upload_bytes,
+            parameter_upload_bytes, readback_bytes
+        );
         Ok(result)
     }
 }
@@ -461,9 +395,7 @@ impl ResidentRasterRecipe {
 impl ResidentRasterRecipe {
     fn input(&self) -> PyResult<&Inputs> {
         self.gpu_generation.check_handle()?;
-        self.inputs
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("Raster recipe has no inputs"))
+        self.inputs.as_ref().or_runtime_error("Raster recipe has no inputs")
     }
 }
 
@@ -475,22 +407,13 @@ fn readback(ctx: &GpuGeneration, source: &TrackedBuffer, offset: u64, size: u64)
             size,
             BufferUse::COPY_DST | BufferUse::MAP_READ,
         )?;
-        let mut encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("raster_recipe.readback"),
-            });
+        let mut encoder = labeled_encoder(&ctx.device, "raster_recipe.readback");
         encoder.copy_buffer_to_buffer(source, offset, &staging, 0, size);
         ctx.queue.submit(Some(encoder.finish()));
         let slice = staging.slice(..);
-        let (send, receive) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = send.send(result);
-        });
+        let receive = crate::core::gpu::map_read_channel(&slice);
         wait_for_device_idle(&ctx.device);
         receive.try_recv().map_err(gpu_error)?.map_err(gpu_error)?;
-        let data = bytemuck::cast_slice::<u8, u32>(&slice.get_mapped_range()).to_vec();
-        staging.unmap();
-        Ok(data)
+        Ok(read_mapped_vec(&staging, &slice))
     })
 }

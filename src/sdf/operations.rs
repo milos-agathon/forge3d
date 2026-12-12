@@ -85,9 +85,7 @@ pub mod cpu_eval {
 
     /// Smooth minimum function for smooth CSG operations
     fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
-        if k <= 0.0 {
-            return a.min(b);
-        }
+        return_if!(k <= 0.0 => a.min(b));
         let h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0);
         // Linear interpolation without unstable f32::lerp
         (1.0 - h) * b + h * a - k * h * (1.0 - h)
@@ -100,20 +98,12 @@ pub mod cpu_eval {
 
     /// Union of two SDFs (minimum distance)
     pub fn union(a: CsgResult, b: CsgResult) -> CsgResult {
-        if a.distance <= b.distance {
-            a
-        } else {
-            b
-        }
+        select_value!(a.distance <= b.distance => a; otherwise b)
     }
 
     /// Intersection of two SDFs (maximum distance)
     pub fn intersection(a: CsgResult, b: CsgResult) -> CsgResult {
-        if a.distance >= b.distance {
-            a
-        } else {
-            b
-        }
+        select_value!(a.distance >= b.distance => a; otherwise b)
     }
 
     /// Subtraction of SDF b from SDF a
@@ -129,17 +119,10 @@ pub mod cpu_eval {
     pub fn smooth_union(a: CsgResult, b: CsgResult, k: f32) -> CsgResult {
         let distance = smooth_min(a.distance, b.distance, k);
         // Blend materials based on contribution
-        let t = if a.distance + b.distance == 0.0 {
-            0.5
-        } else {
-            (b.distance) / (a.distance + b.distance)
-        };
+        let t = select_value!(a.distance + b.distance == 0.0 =>
+            0.5; otherwise (b.distance) / (a.distance + b.distance));
 
-        let material_id = if t < 0.5 {
-            a.material_id
-        } else {
-            b.material_id
-        };
+        let material_id = select_value!(t < 0.5 => a.material_id; otherwise b.material_id);
 
         CsgResult {
             distance,
@@ -150,11 +133,8 @@ pub mod cpu_eval {
     /// Smooth intersection of two SDFs
     pub fn smooth_intersection(a: CsgResult, b: CsgResult, k: f32) -> CsgResult {
         let distance = smooth_max(a.distance, b.distance, k);
-        let material_id = if a.distance >= b.distance {
-            a.material_id
-        } else {
-            b.material_id
-        };
+        let material_id = select_value!(a.distance >= b.distance =>
+            a.material_id; otherwise b.material_id);
 
         CsgResult {
             distance,
@@ -243,23 +223,15 @@ impl CsgTree {
 
     /// Evaluate the CSG tree at a point (CPU implementation)
     pub fn evaluate(&self, point: glam::Vec3, root_node: u32) -> CsgResult {
-        if root_node as usize >= self.nodes.len() {
-            return CsgResult {
-                distance: f32::INFINITY,
-                material_id: 0,
-            };
-        }
+        return_if!(root_node as usize >= self.nodes.len() =>
+            CsgResult { distance: f32::INFINITY, material_id: 0 });
 
         let node = &self.nodes[root_node as usize];
 
         if node.is_leaf != 0 {
             // Leaf node: evaluate primitive
-            if node.left_child as usize >= self.primitives.len() {
-                return CsgResult {
-                    distance: f32::INFINITY,
-                    material_id: node.material_id,
-                };
-            }
+            return_if!(node.left_child as usize >= self.primitives.len() =>
+                CsgResult { distance: f32::INFINITY, material_id: node.material_id });
 
             let primitive = &self.primitives[node.left_child as usize];
             let distance = crate::sdf::primitives::cpu_eval::evaluate_primitive(point, primitive);
@@ -289,19 +261,11 @@ impl CsgTree {
 
     /// Get the root node index (assumes last added node is root)
     pub fn root_node(&self) -> Option<u32> {
-        if self.nodes.is_empty() {
-            None
-        } else {
-            Some((self.nodes.len() - 1) as u32)
-        }
+        option_if!(unless self.nodes.is_empty() => (self.nodes.len() - 1) as u32)
     }
 }
 
-impl Default for CsgTree {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(CsgTree => new());
 
 #[cfg(test)]
 mod tests {

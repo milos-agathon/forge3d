@@ -1,7 +1,6 @@
 //! COPC chunk decoding: uncompressed point parsing and LAZ decompression.
 
-use super::copc::{CopcHeader, PointData};
-use super::error::{PointCloudError, PointCloudResult};
+use super::{copc::{CopcHeader, PointData}, error::{PointCloudError, PointCloudResult}};
 
 /// Decode a chunk of point data, dispatching to LAZ decompression if needed.
 pub(crate) fn decode_chunk(
@@ -13,9 +12,7 @@ pub(crate) fn decode_chunk(
     let record_len = header.point_record_length as usize;
     let expected = point_count as usize * record_len;
 
-    if data.len() >= expected {
-        return parse_uncompressed_points(data, point_count, header);
-    }
+    return_if!(data.len() >= expected => parse_uncompressed_points(data, point_count, header));
 
     // Data is smaller than expected: must be LAZ compressed
     decompress_and_parse(data, point_count, header, laz_vlr_data)
@@ -31,116 +28,83 @@ pub(crate) fn parse_uncompressed_points(
 ) -> PointCloudResult<PointData> {
     let record_len = header.point_record_length as usize;
     let expected = point_count as usize * record_len;
-    if data.len() < expected {
-        return Err(PointCloudError::InvalidCopc(format!(
+    reject_if!(data.len() < expected =>
+        PointCloudError::InvalidCopc(format!(
             "Buffer too small: have {} bytes, need {} ({} points * {} record_len)",
             data.len(),
             expected,
             point_count,
             record_len,
         )));
-    }
 
     let mut positions = Vec::with_capacity(point_count as usize * 3);
     let mut intensities = Vec::with_capacity(point_count as usize);
     let mut classifications = Vec::with_capacity(point_count as usize);
-    let has_rgb = header.point_format == 2
-        || header.point_format == 3
-        || header.point_format == 5
-        || header.point_format >= 7;
-    let rgb_offset = rgb_offset_for_point_format(header.point_format);
-    let mut colors = if has_rgb {
-        Some(Vec::with_capacity(point_count as usize * 3))
-    } else {
-        None
+    let rgb_offset = match header.point_format {
+        3 | 5 => Some(28),
+        7 | 8 | 10 => Some(30),
+        2 | 9 | 11.. => Some(20),
+        _ => None,
+    };
+    let mut colors =
+        rgb_offset.map(|offset| (offset, Vec::with_capacity(point_count as usize * 3)));
+    let classification_offset = match header.point_format {
+        0..=5 => Some(15),
+        6..=10 => Some(16),
+        _ => None,
     };
 
     for i in 0..point_count as usize {
         let off = i * record_len;
-        let x = i32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
-        let y = i32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]);
-        let z = i32::from_le_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]]);
-
-        positions.push(x as f64 * header.scale[0] + header.offset[0]);
-        positions.push(y as f64 * header.scale[1] + header.offset[1]);
-        positions.push(z as f64 * header.scale[2] + header.offset[2]);
-
-        if off + 14 <= data.len() {
-            intensities.push(u16::from_le_bytes([data[off + 12], data[off + 13]]));
-        }
-        if let Some(classification_off) =
-            classification_offset_for_point_format(header.point_format)
-        {
-            if off + classification_off < data.len() {
-                classifications.push(data[off + classification_off]);
-            }
+        for axis in 0..3 {
+            let start = off + 4 * axis;
+            let raw = i32::from_le_bytes(std::array::from_fn(|byte| data[start + byte]));
+            positions.push(f64::from(raw) * header.scale[axis] + header.offset[axis]);
         }
 
-        if let Some(ref mut cols) = colors {
-            let rgb_off = off + rgb_offset.unwrap_or(20);
-            if rgb_off + 6 <= data.len() {
-                cols.push((u16::from_le_bytes([data[rgb_off], data[rgb_off + 1]]) >> 8) as u8);
-                cols.push((u16::from_le_bytes([data[rgb_off + 2], data[rgb_off + 3]]) >> 8) as u8);
-                cols.push((u16::from_le_bytes([data[rgb_off + 4], data[rgb_off + 5]]) >> 8) as u8);
+        apply_if!(off + 14 <= data.len() =>
+            intensities.push(u16::from_le_bytes([data[off + 12], data[off + 13]])));
+        apply_if!(let Some(&value) = classification_offset.and_then(|offset| data.get(off + offset)) =>
+            classifications.push(value));
+
+        if let Some((offset, cols)) = &mut colors {
+            let start = off + *offset;
+            if let Some(rgb) = data.get(start..start + 6) {
+                // The high byte of each little-endian 16-bit channel is the 8-bit color.
+                cols.extend([rgb[1], rgb[3], rgb[5]]);
             }
         }
     }
 
     Ok(PointData {
         positions,
-        colors,
+        colors: colors.map(|(_, values)| values),
         intensities: (!intensities.is_empty()).then_some(intensities),
         classifications: (!classifications.is_empty()).then_some(classifications),
     })
-}
-
-fn classification_offset_for_point_format(point_format: u8) -> Option<usize> {
-    match point_format {
-        0..=5 => Some(15),
-        6..=10 => Some(16),
-        _ => None,
-    }
-}
-
-fn rgb_offset_for_point_format(point_format: u8) -> Option<usize> {
-    match point_format {
-        2 => Some(20),
-        3 | 5 => Some(28),
-        7 | 8 | 10 => Some(30),
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------------------
 // LAZ decompression (feature-gated)
 // ---------------------------------------------------------------------------
 
-/// Dispatch to the feature-gated decompressor or return an explicit error.
+#[cfg(not(feature = "copc_laz"))]
 fn decompress_and_parse(
-    data: &[u8],
-    point_count: u32,
-    header: &CopcHeader,
-    laz_vlr_data: &Option<Vec<u8>>,
+    _data: &[u8],
+    _point_count: u32,
+    _header: &CopcHeader,
+    _laz_vlr_data: &Option<Vec<u8>>,
 ) -> PointCloudResult<PointData> {
-    #[cfg(feature = "copc_laz")]
-    {
-        decompress_laz_chunk(data, point_count, header, laz_vlr_data)
-    }
-
-    #[cfg(not(feature = "copc_laz"))]
-    {
-        let _ = (data, point_count, header, laz_vlr_data);
-        Err(PointCloudError::InvalidLaz(
-            "LAZ decompression requires the 'copc_laz' Cargo feature. \
-             Rebuild with: maturin develop --release --features copc_laz"
-                .into(),
-        ))
-    }
+    Err(PointCloudError::InvalidLaz(
+        "LAZ decompression requires the 'copc_laz' Cargo feature. \
+         Rebuild with: maturin develop --release --features copc_laz"
+            .into(),
+    ))
 }
 
 /// Decompress a LAZ chunk using the `laz` crate and parse the resulting points.
 #[cfg(feature = "copc_laz")]
-fn decompress_laz_chunk(
+fn decompress_and_parse(
     compressed: &[u8],
     point_count: u32,
     header: &CopcHeader,

@@ -304,6 +304,4 @@ def whole_blocker(mesh, eye, target, forward, near, obstacle_faces, obstacles):
         if _triangles_block(triangles, eye, planes, front, depth):
             return obstacle
     terrain = mesh.candidates(eye, target, [*planes, (-front, -depth)])
-    if _triangles_block(terrain, eye, planes, front, depth):
-        return "terrain"
-    return None
+    return "terrain" if _triangles_block(terrain, eye, planes, front, depth) else None

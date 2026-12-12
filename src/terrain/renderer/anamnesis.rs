@@ -1,7 +1,7 @@
 //! Native terrain ANAMNESIS declarations and self-describing pass blobs.
 
-use crate::core::anamnesis::{CapabilityFingerprint, ContentStore, EngineFingerprint};
-use crate::core::gpu;
+use crate::core::error::OrError as _;
+use crate::core::{anamnesis::{CapabilityFingerprint, ContentStore, EngineFingerprint}, gpu};
 use anyhow::{anyhow, Context, Result};
 use std::path::PathBuf;
 
@@ -32,12 +32,10 @@ impl TerrainCacheOptions {
             .filter(|profile| profile == PORTABLE_PROFILE);
         let limits = context.device.limits();
         let capabilities = CapabilityFingerprint {
-            granted_features: context
-                .capabilities
-                .granted_names()
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
+            granted_features: crate::util::map_collect(
+                context.capabilities.granted_names().into_iter(),
+                str::to_string,
+            ),
             limits: crate::core::anamnesis::key::device_limits(&limits),
             backend: format!("{:?}", context.adapter.get_info().backend).to_lowercase(),
             dx12_compiler: context.dx12_compiler.into(),
@@ -74,11 +72,7 @@ fn cache_capability_bytes(
 ) -> Result<Vec<u8>> {
     let canonical = capabilities.canonical_bytes();
     if let Some(profile) = profile {
-        if !deterministic {
-            return Err(anyhow!(
-                "{PORTABLE_PROFILE} requires FORGE3D_DETERMINISTIC=1"
-            ));
-        }
+        reject_if!(!deterministic => anyhow!("{PORTABLE_PROFILE} requires FORGE3D_DETERMINISTIC=1"));
         let mut bytes =
             format!("forge3d.anamnesis.compatibility-profile/v1\0{profile}\0").into_bytes();
         bytes.extend_from_slice(&canonical);
@@ -119,15 +113,13 @@ pub(super) struct PassBlob<'a> {
 
 fn blob_u32(blob: &[u8], offset: usize) -> Result<u32> {
     let bytes = blob
-        .get(offset..offset + 4)
-        .ok_or_else(|| anyhow!("native terrain blob header is truncated"))?;
+        .get(offset..offset + 4).or_failure("native terrain blob header is truncated")?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 fn blob_u64(blob: &[u8], offset: usize) -> Result<u64> {
     let bytes = blob
-        .get(offset..offset + 8)
-        .ok_or_else(|| anyhow!("native terrain blob header is truncated"))?;
+        .get(offset..offset + 8).or_failure("native terrain blob header is truncated")?;
     Ok(u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]))
@@ -141,20 +133,16 @@ pub(super) fn encode_blob(
     payload: &[u8],
 ) -> Vec<u8> {
     let mut blob = Vec::with_capacity(36 + payload.len());
-    blob.extend_from_slice(BLOB_MAGIC);
-    blob.extend_from_slice(&(kind as u32).to_le_bytes());
-    blob.extend_from_slice(&width.to_le_bytes());
-    blob.extend_from_slice(&height.to_le_bytes());
-    blob.extend_from_slice(&layers.to_le_bytes());
-    blob.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    blob.extend_from_slice(payload);
+    extend_slices!(blob;
+        BLOB_MAGIC, &(kind as u32).to_le_bytes(), &width.to_le_bytes(), &height.to_le_bytes(),
+        &layers.to_le_bytes(), &(payload.len() as u64).to_le_bytes(), payload,
+    );
     blob
 }
 
 pub(super) fn decode_blob(blob: &[u8]) -> Result<PassBlob<'_>> {
-    if blob.len() < 32 || &blob[..8] != BLOB_MAGIC {
-        return Err(anyhow!("invalid native terrain ANAMNESIS blob header"));
-    }
+    reject_if!(blob.len() < 32 || &blob[..8] != BLOB_MAGIC =>
+        anyhow!("invalid native terrain ANAMNESIS blob header"));
     let kind = match blob_u32(blob, 8)? {
         1 => BlobKind::Prepared,
         2 => BlobKind::ShadowDepth32,
@@ -164,12 +152,11 @@ pub(super) fn decode_blob(blob: &[u8]) -> Result<PassBlob<'_>> {
     };
     let payload_len = blob_u64(blob, 24)?;
     let payload_len = usize::try_from(payload_len).context("terrain blob length overflow")?;
-    if blob.len() != 32 + payload_len {
-        return Err(anyhow!(
+    reject_if!(blob.len() != 32 + payload_len =>
+        anyhow!(
             "native terrain blob length mismatch: header={payload_len}, actual={}",
             blob.len().saturating_sub(32)
         ));
-    }
     Ok(PassBlob {
         kind,
         width: blob_u32(blob, 12)?,
@@ -187,12 +174,11 @@ pub(super) fn require_blob(
     layers: u32,
 ) -> Result<&[u8]> {
     let decoded = decode_blob(blob)?;
-    if decoded.kind != expected_kind
-        || decoded.width != width
-        || decoded.height != height
-        || decoded.layers != layers
-    {
-        return Err(anyhow!(
+    reject_if! {
+        decoded.kind != expected_kind
+            || decoded.width != width
+            || decoded.height != height
+            || decoded.layers != layers => anyhow!(
             "native terrain blob descriptor mismatch: got {:?} {}x{}x{}, expected {:?} {}x{}x{}",
             decoded.kind,
             decoded.width,
@@ -202,7 +188,7 @@ pub(super) fn require_blob(
             width,
             height,
             layers
-        ));
+        ),
     }
     let color_stride = match expected_kind {
         BlobKind::Rgba8 => Some(4u64),
@@ -214,10 +200,9 @@ pub(super) fn require_blob(
             .checked_mul(u64::from(height))
             .and_then(|size| size.checked_mul(u64::from(layers)))
             .and_then(|size| size.checked_mul(stride))
-            .ok_or_else(|| anyhow!("native terrain color payload size overflow"))?;
-        if decoded.payload.len() as u64 != expected {
-            return Err(anyhow!("native terrain color payload byte length mismatch"));
-        }
+            .or_failure("native terrain color payload size overflow")?;
+        reject_if!(decoded.payload.len() as u64 != expected =>
+            anyhow!("native terrain color payload byte length mismatch"));
     }
     Ok(decoded.payload)
 }
@@ -235,7 +220,6 @@ impl super::TerrainScene {
     }
 
     pub(super) fn anamnesis_cache_bypass_reason(&self) -> Option<&'static str> {
-        #[cfg(feature = "extension-module")]
         match self.material_vt.lock() {
             Ok(vt) if !vt.sources.is_empty() => return Some("material_virtual_textures"),
             Err(_) => return Some("material_vt_state_unavailable"),
@@ -245,21 +229,17 @@ impl super::TerrainScene {
         if !self.scatter_batches.is_empty() {
             return Some("scatter");
         }
-        if self.viewer_heightmap.is_some() {
-            return Some("viewer_heightmap");
-        }
-        if self.height_streaming.is_some() {
-            return Some("height_streaming");
+        return_if! {
+            self.viewer_heightmap.is_some() => Some("viewer_heightmap"),
+            self.height_streaming.is_some() => Some("height_streaming"),
         }
         None
     }
 
     pub(super) fn append_anamnesis_external_state(&self, bytes: &mut Vec<u8>) -> Result<()> {
         bytes.extend_from_slice(EXTERNAL_STATE_DOMAIN);
-        let lights = self
-            .light_override
-            .lock()
-            .map_err(|_| anyhow!("terrain light override mutex poisoned"))?;
+        let lights = self.light_override.lock()
+            .or_failure("terrain light override mutex poisoned")?;
         match lights.as_ref() {
             Some(lights) => {
                 bytes.push(1);
@@ -274,11 +254,8 @@ impl super::TerrainScene {
                 "native terrain ANAMNESIS does not yet accept mutable scatter batches"
             ));
         }
-        if self.viewer_heightmap.is_some() || self.height_streaming.is_some() {
-            return Err(anyhow!(
-                "native terrain ANAMNESIS requires one-shot heightmap ownership"
-            ));
-        }
+        reject_if!(self.viewer_heightmap.is_some() || self.height_streaming.is_some() =>
+            anyhow!("native terrain ANAMNESIS requires one-shot heightmap ownership"));
         Ok(())
     }
 }

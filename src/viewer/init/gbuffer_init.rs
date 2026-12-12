@@ -1,22 +1,22 @@
 // src/viewer/init/gbuffer_init.rs
 // GBuffer pipeline initialization for the Viewer
 
-use crate::viewer::render_targets::{Target, TargetKind};
+use crate::core::gpu_types::DeviceSetup as _;
+use crate::viewer::{render_targets::{Target, TargetKind}, viewer_types::PackedVertex};
 use std::sync::Arc;
 use wgpu::{BindGroup, BindGroupLayout, Device, RenderPipeline, Sampler, TextureView};
 
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer, TrackedTexture};
+use crate::core::{error::RenderResult, resource_tracker::{TrackedBuffer, TrackedTexture}};
 use crate::core::screen_space_effects::ScreenSpaceEffectsManager;
 
 /// Resources created during GBuffer initialization
+#[derive(Default)]
 pub struct GBufferResources {
     pub geom_bind_group_layout: Option<BindGroupLayout>,
     pub geom_pipeline: Option<RenderPipeline>,
     pub object_overlay_pipeline: Option<RenderPipeline>,
     pub geom_camera_buffer: Option<TrackedBuffer>,
     pub geom_bind_group: Option<BindGroup>,
-    pub geom_vb: Option<TrackedBuffer>,
     pub z_texture: Option<TrackedTexture>,
     pub z_view: Option<TextureView>,
     pub albedo_texture: Option<TrackedTexture>,
@@ -24,26 +24,6 @@ pub struct GBufferResources {
     pub albedo_sampler: Option<Sampler>,
     pub comp_bind_group_layout: Option<BindGroupLayout>,
     pub comp_pipeline: Option<RenderPipeline>,
-}
-
-impl Default for GBufferResources {
-    fn default() -> Self {
-        Self {
-            geom_bind_group_layout: None,
-            geom_pipeline: None,
-            object_overlay_pipeline: None,
-            geom_camera_buffer: None,
-            geom_bind_group: None,
-            geom_vb: None,
-            z_texture: None,
-            z_view: None,
-            albedo_texture: None,
-            albedo_view: None,
-            albedo_sampler: None,
-            comp_bind_group_layout: None,
-            comp_pipeline: None,
-        }
-    }
 }
 
 /// GBuffer geometry shader source
@@ -151,10 +131,8 @@ pub fn create_gbuffer_resources(
     height: u32,
     surface_format: wgpu::TextureFormat,
 ) -> RenderResult<GBufferResources> {
-    let gi_ref = match gi {
-        Some(g) => g,
-        None => return Ok(GBufferResources::default()),
-    };
+    use crate::core::gpu_types::{descriptor, layout};
+    let gi_ref = value_or!(gi, g => return Ok(GBufferResources::default()));
 
     // Z-buffer for rasterization
     let Target {
@@ -163,62 +141,20 @@ pub fn create_gbuffer_resources(
     } = TargetKind::Depth.create(device, width, height)?;
 
     // Camera uniform
-    let geom_camera_buffer = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some("viewer.gbuf.cam"),
-            size: (std::mem::size_of::<[[f32; 4]; 4]>() * 2) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
+    let geom_camera_buffer = device.tracked_uniform_upload(
+        "viewer.gbuf.cam", (std::mem::size_of::<[[f32; 4]; 4]>() * 2) as u64,
     )?;
 
     // Bind group layout: camera uniform + albedo texture + sampler
-    let geom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("viewer.gbuf.geom.bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    });
-
-    // Shader for geometry GBuffer write
-    let shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "viewer.gbuf.geom.shader",
-        GBUFFER_GEOM_SHADER,
+    let geom_bgl = device.bind_group_layout(
+        "viewer.gbuf.geom.bgl", &layout::uniform_fragment_texture_sampler(wgpu::ShaderStages::VERTEX),
     );
 
+    // Shader for geometry GBuffer write
+    let shader = device.registered_shader("viewer.gbuf.geom.shader", GBUFFER_GEOM_SHADER);
+
     // Pipeline layout
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("viewer.gbuf.geom.pl"),
-        bind_group_layouts: &[&geom_bgl],
-        push_constant_ranges: &[],
-    });
+    let pipeline_layout = device.pipeline_layout("viewer.gbuf.geom.pl", &[&geom_bgl]);
 
     let gb = gi_ref.gbuffer();
     let gb_cfg = gb.config();
@@ -226,154 +162,47 @@ pub fn create_gbuffer_resources(
         crate::core::shader_registry::with_error_scope(device, "viewer.gbuf.geom.pipeline", || {
             crate::core::shader_registry::create_render_pipeline_scoped(
                 device,
-                &wgpu::RenderPipelineDescriptor {
-                    label: Some("viewer.gbuf.geom.pipeline"),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: "vs_main",
-                        buffers: &[wgpu::VertexBufferLayout {
-                            array_stride: 40,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &[
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32x3,
-                                    offset: 0,
-                                    shader_location: 0,
-                                },
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32x3,
-                                    offset: 12,
-                                    shader_location: 1,
-                                },
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32x2,
-                                    offset: 24,
-                                    shader_location: 2,
-                                },
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32x2,
-                                    offset: 32,
-                                    shader_location: 3,
-                                },
-                            ],
-                        }],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: "fs_main",
-                        targets: &[
-                            Some(wgpu::ColorTargetState {
-                                format: gb_cfg.normal_format,
-                                blend: None,
-                                write_mask: wgpu::ColorWrites::ALL,
-                            }),
-                            Some(wgpu::ColorTargetState {
-                                format: gb_cfg.material_format,
-                                blend: None,
-                                write_mask: wgpu::ColorWrites::ALL,
-                            }),
-                            Some(wgpu::ColorTargetState {
-                                format: gb_cfg.depth_format,
-                                blend: None,
-                                write_mask: wgpu::ColorWrites::ALL,
-                            }),
+                &descriptor::mesh_color_pipeline(
+                    "viewer.gbuf.geom.pipeline",
+                    &pipeline_layout,
+                    descriptor::vertex_stage(&shader, "vs_main", &[PackedVertex::LAYOUT]),
+                    descriptor::fragment_stage(
+                        &shader,
+                        "fs_main",
+                        &[
+                            Some(wgpu::ColorTargetState::from(gb_cfg.normal_format)),
+                            Some(wgpu::ColorTargetState::from(gb_cfg.material_format)),
+                            Some(wgpu::ColorTargetState::from(gb_cfg.depth_format)),
                         ],
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: Some(wgpu::Face::Back),
-                        polygon_mode: wgpu::PolygonMode::Fill,
-                        unclipped_depth: false,
-                        conservative: false,
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: true,
-                        depth_compare: wgpu::CompareFunction::Less,
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                },
+                    ),
+                    true,
+                    wgpu::CompareFunction::Less,
+                ),
             )
         });
 
-    let object_shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "viewer.object_overlay.shader",
-        OBJECT_OVERLAY_SHADER,
-    );
+    let object_shader = device.registered_shader("viewer.object_overlay.shader", OBJECT_OVERLAY_SHADER);
     let object_overlay_pipeline = crate::core::shader_registry::with_error_scope(
         device,
         "viewer.object_overlay.pipeline",
         || {
             crate::core::shader_registry::create_render_pipeline_scoped(
                 device,
-                &wgpu::RenderPipelineDescriptor {
-                    label: Some("viewer.object_overlay.pipeline"),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &object_shader,
-                        entry_point: "vs_main",
-                        buffers: &[wgpu::VertexBufferLayout {
-                            array_stride: 40,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &[
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32x3,
-                                    offset: 0,
-                                    shader_location: 0,
-                                },
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32x3,
-                                    offset: 12,
-                                    shader_location: 1,
-                                },
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32x2,
-                                    offset: 24,
-                                    shader_location: 2,
-                                },
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32x2,
-                                    offset: 32,
-                                    shader_location: 3,
-                                },
-                            ],
-                        }],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &object_shader,
-                        entry_point: "fs_main",
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: surface_format,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: Some(wgpu::Face::Back),
-                        polygon_mode: wgpu::PolygonMode::Fill,
-                        unclipped_depth: false,
-                        conservative: false,
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: false,
-                        depth_compare: wgpu::CompareFunction::LessEqual,
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                },
+                &descriptor::mesh_color_pipeline(
+                    "viewer.object_overlay.pipeline",
+                    &pipeline_layout,
+                    descriptor::vertex_stage(&object_shader, "vs_main", &[PackedVertex::LAYOUT]),
+                    descriptor::fragment_stage(
+                        &object_shader,
+                        "fs_main",
+                        &[Some(descriptor::blended_color_target(
+                            surface_format,
+                            wgpu::BlendState::ALPHA_BLENDING,
+                        ))],
+                    ),
+                    false,
+                    wgpu::CompareFunction::LessEqual,
+                ),
             )
         },
     );
@@ -389,7 +218,6 @@ pub fn create_gbuffer_resources(
         object_overlay_pipeline: Some(object_overlay_pipeline),
         geom_camera_buffer: Some(geom_camera_buffer),
         geom_bind_group: None,
-        geom_vb: None,
         z_texture: Some(z_texture),
         z_view: Some(z_view),
         albedo_texture: None,

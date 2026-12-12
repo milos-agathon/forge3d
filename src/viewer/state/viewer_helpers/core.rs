@@ -1,3 +1,4 @@
+use crate::core::gpu_types::QueueUpload as _;
 use std::path::Path;
 
 use crate::p5::meta as p5_meta;
@@ -55,17 +56,15 @@ impl Viewer {
     }
 
     pub(crate) fn sync_ssr_params_to_gi(&mut self) {
-        if let Some(ref mut gi) = self.gi {
-            gi.set_ssr_params(&self.queue, &self.ssr_params);
-        }
+        apply_if!(let Some(ref mut gi) = self.gi => gi.set_ssr_params(&self.queue, &self.ssr_params));
     }
 
     pub(crate) fn with_comp_pipeline<T>(
         &self,
         f: impl FnOnce(&wgpu::RenderPipeline, &wgpu::BindGroupLayout) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let comp_pl = self.comp_pipeline.as_ref().context("comp pipeline")?;
-        let comp_bgl = self.comp_bind_group_layout.as_ref().context("comp bgl")?;
+        let comp_pl = self.geometry.comp_pipeline.as_ref().context("comp pipeline")?;
+        let comp_bgl = self.geometry.comp_bind_group_layout.as_ref().context("comp bgl")?;
         f(comp_pl, comp_bgl)
     }
 
@@ -91,15 +90,13 @@ impl Viewer {
             0.0,
             0.0,
         ];
-        self.queue
-            .write_buffer(&self.lit_uniform, 0, bytemuck::cast_slice(&params));
+        self.queue.write_slice(&self.lit.uniform, &params);
     }
 
     pub(crate) fn sync_terrain_sun_to_lit(&mut self) {
         let (azimuth, elevation, intensity, source) = self.sky_lighting.terrain_sun();
-        if let Some(terrain_viewer) = self.terrain_viewer.as_mut() {
-            terrain_viewer.set_sun(azimuth, elevation, intensity, source);
-        }
+        apply_if!(let Some(terrain_viewer) = self.terrain_viewer.as_mut() =>
+            terrain_viewer.set_sun(azimuth, elevation, intensity, source));
     }
 
     /// The GPU adapter publishes only complete state decisions.
@@ -108,10 +105,8 @@ impl Viewer {
         observation: &crate::astro::observation::ObservationSnapshot,
     ) {
         if self.sky_lighting.observe(observation) {
-            self.queue.write_buffer(
-                &self.night_instances,
-                0,
-                bytemuck::cast_slice(self.sky_lighting.night_instances()),
+            self.queue.write_slice(
+                &self.sky_resources.night_instances, self.sky_lighting.night_instances(),
             );
             self.update_lit_uniform();
             self.sync_terrain_sun_to_lit();
@@ -120,9 +115,8 @@ impl Viewer {
 
     pub(crate) fn sync_astro_observation(&mut self) {
         if self.sky_lighting.is_observed() {
-            if let Some(observation) = crate::astro::observation::current_observation() {
-                self.apply_sky_observation(&observation);
-            }
+            apply_if!(let Some(observation) = crate::astro::observation::current_observation() =>
+                self.apply_sky_observation(&observation));
         }
     }
 }

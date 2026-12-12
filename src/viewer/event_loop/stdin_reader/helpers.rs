@@ -1,84 +1,39 @@
 use crate::viewer::viewer_enums::ViewerCmd;
+use std::str::FromStr;
 
-pub(super) fn parse_float_or_query<F, Q>(
+pub(super) fn parse_number_or_query<T: FromStr>(
     line: &str,
-    set_cmd: F,
-    query_cmd: Q,
+    set: fn(T) -> ViewerCmd,
+    query: ViewerCmd,
     usage: &str,
-) -> Option<Vec<ViewerCmd>>
-where
-    F: FnOnce(f32) -> ViewerCmd,
-    Q: FnOnce() -> ViewerCmd,
-{
-    let mut it = line.split_whitespace();
-    let _ = it.next();
-    if let Some(val_str) = it.next() {
-        if let Ok(val) = val_str.parse::<f32>() {
-            Some(vec![set_cmd(val)])
-        } else {
+) -> Vec<ViewerCmd> {
+    parse_setting(line, set, query, usage, |token| token.parse().ok())
+}
+
+pub(super) fn parse_setting<T>(
+    line: &str,
+    set: fn(T) -> ViewerCmd,
+    query: ViewerCmd,
+    usage: &str,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Vec<ViewerCmd> {
+    let_or!(Some(token) = line.split_whitespace().nth(1) => return vec![query]);
+    match parse(token) {
+        Some(value) => vec![set(value)],
+        None => {
             println!("Usage: :{}", usage);
-            Some(vec![])
+            Vec::new()
         }
-    } else {
-        Some(vec![query_cmd()])
     }
 }
 
-pub(super) fn parse_u32_or_query<F, Q>(
-    line: &str,
-    set_cmd: F,
-    query_cmd: Q,
-    usage: &str,
-) -> Option<Vec<ViewerCmd>>
-where
-    F: FnOnce(u32) -> ViewerCmd,
-    Q: FnOnce() -> ViewerCmd,
-{
-    let mut it = line.split_whitespace();
-    let _ = it.next();
-    if let Some(val_str) = it.next() {
-        if let Ok(val) = val_str.parse::<u32>() {
-            Some(vec![set_cmd(val)])
-        } else {
-            println!("Usage: :{}", usage);
-            Some(vec![])
-        }
+pub(super) fn parse_switch(token: &str) -> Option<bool> {
+    if token == "1" || token.eq_ignore_ascii_case("on") || token.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if token == "0" || token.eq_ignore_ascii_case("off") || token.eq_ignore_ascii_case("false") {
+        Some(false)
     } else {
-        Some(vec![query_cmd()])
-    }
-}
-
-pub(super) fn parse_bool_or_query<F, Q>(
-    line: &str,
-    set_cmd: F,
-    query_cmd: Q,
-    usage: &str,
-) -> Option<Vec<ViewerCmd>>
-where
-    F: FnOnce(bool) -> ViewerCmd,
-    Q: FnOnce() -> ViewerCmd,
-{
-    if let Some(tok) = line.split_whitespace().nth(1) {
-        let state = if tok.eq_ignore_ascii_case("on")
-            || tok == "1"
-            || tok.eq_ignore_ascii_case("true")
-        {
-            Some(true)
-        } else if tok.eq_ignore_ascii_case("off") || tok == "0" || tok.eq_ignore_ascii_case("false")
-        {
-            Some(false)
-        } else {
-            None
-        };
-
-        if let Some(on) = state {
-            Some(vec![set_cmd(on)])
-        } else {
-            println!("Usage: :{}", usage);
-            Some(vec![])
-        }
-    } else {
-        Some(vec![query_cmd()])
+        None
     }
 }
 

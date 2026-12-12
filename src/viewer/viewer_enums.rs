@@ -10,6 +10,7 @@ mod modes;
 // tests assert their presence in this file specifically.
 // ViewerCmd variants include: SetTaaEnabled, GetTaaStatus.
 pub use commands::ViewerCmd;
+pub(super) use config::{for_each_viewer_effect, viewer_effect_with_wire_defaults};
 pub use config::{
     ViewerDenoiseConfig, ViewerDensityVolumeConfig, ViewerDofConfig, ViewerHeightAoConfig,
     ViewerLensEffectsConfig, ViewerMaterialLayerConfig, ViewerMotionBlurConfig, ViewerSkyConfig,

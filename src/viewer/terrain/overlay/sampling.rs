@@ -10,9 +10,7 @@ pub(super) fn sample_bilinear(
     v: f32,
     opacity: f32,
 ) -> [f32; 4] {
-    if width == 0 || height == 0 {
-        return [0.0, 0.0, 0.0, 0.0];
-    }
+    return_if!(width == 0 || height == 0 => [0.0, 0.0, 0.0, 0.0]);
 
     let (indices, tx, ty) = bilinear_footprint(width, height, u, v);
     let [idx00, idx10, idx01, idx11] = indices;
@@ -31,9 +29,7 @@ pub(super) fn sample_bilinear(
                 }
             }
         }
-        if support < 0.5 {
-            return [0.0; 4];
-        }
+        return_if!(support < 0.5 => [0.0; 4]);
         color.iter_mut().for_each(|v| *v /= support);
         color[3] *= opacity;
         return color;
@@ -91,9 +87,7 @@ pub(super) fn sample_bilinear_premultiplied(
     v: f32,
     opacity: f32,
 ) -> LinearPremultiplied {
-    if width == 0 || height == 0 {
-        return LinearPremultiplied::default();
-    }
+    return_if!(width == 0 || height == 0 => LinearPremultiplied::default());
     let (indices, tx, ty) = bilinear_footprint(width, height, u, v);
     let mut result = [0.0; 4];
     for (index, weight) in indices.into_iter().zip(bilinear_weights(tx, ty)) {

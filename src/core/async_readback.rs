@@ -7,24 +7,16 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use wgpu::{Device, Queue, Texture};
 
-/// Configuration for async readback operations.
-#[derive(Debug, Clone)]
-pub struct AsyncReadbackConfig {
-    /// Report the caller's requested double-buffering mode.
-    pub double_buffered: bool,
-    /// Retain newly allocated buffers in the pool (otherwise retain only the first).
-    pub pre_allocate: bool,
-    /// Maximum number of pending readback operations.
-    pub max_pending_ops: usize,
-}
-
-impl Default for AsyncReadbackConfig {
-    fn default() -> Self {
-        Self {
-            double_buffered: true,
-            pre_allocate: true,
-            max_pending_ops: 4,
-        }
+settings_with_defaults! {
+    /// Configuration for async readback operations.
+    #[derive(Debug, Clone)]
+    pub struct AsyncReadbackConfig {
+        /// Report the caller's requested double-buffering mode.
+        pub double_buffered: bool = true,
+        /// Retain newly allocated buffers in the pool (otherwise retain only the first).
+        pub pre_allocate: bool = true,
+        /// Maximum number of pending readback operations.
+        pub max_pending_ops: usize = 4,
     }
 }
 
@@ -69,12 +61,11 @@ struct PendingOperation {
 impl PendingOperation {
     fn reserve(count: &Arc<Mutex<usize>>, limit: usize) -> Result<Self, RenderError> {
         let mut pending = count.lock().unwrap();
-        if *pending >= limit {
-            return Err(RenderError::readback(format!(
+        reject_if!(*pending >= limit =>
+            RenderError::readback(format!(
                 "Too many pending readback operations ({}/{})",
                 *pending, limit,
             )));
-        }
         *pending += 1;
         Ok(Self {
             count: count.clone(),

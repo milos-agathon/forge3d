@@ -9,6 +9,8 @@ such as ``all``, ``any``, and ``case``.
 from __future__ import annotations
 
 import math
+import operator as _op
+from functools import partial as _partial
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -37,9 +39,7 @@ def evaluate(expr: Any, ctx: EvalContext) -> Any:
         return expr
     if isinstance(expr, list):
         return _evaluate_array(expr, ctx)
-    if isinstance(expr, dict):
-        return expr
-    return None
+    return expr if isinstance(expr, dict) else None
 
 
 def _evaluate_array(arr: list, ctx: EvalContext) -> Any:
@@ -51,128 +51,14 @@ def _evaluate_array(arr: list, ctx: EvalContext) -> Any:
     if not isinstance(op, str):
         return None
     
-    # Property access
-    if op == "get":
-        return _eval_get(arr, ctx)
-    if op == "has":
-        return _eval_has(arr, ctx)
-    if op == "at":
-        return _eval_at(arr, ctx)
-    if op == "length":
-        return _eval_length(arr, ctx)
-    
-    # Interpolation
-    if op in ("interpolate", "interpolate-hcl", "interpolate-lab"):
-        return _eval_interpolate(arr, ctx)
-    if op == "step":
-        return _eval_step(arr, ctx)
-    
-    # Pattern matching
-    if op == "match":
-        return _eval_match(arr, ctx)
-    if op == "case":
-        return _eval_case(arr, ctx)
-    if op == "coalesce":
-        return _eval_coalesce(arr, ctx)
-    
-    # Comparison
-    if op == "==":
-        return _eval_eq(arr, ctx)
-    if op == "!=":
-        return _eval_neq(arr, ctx)
-    if op == "<":
-        return _eval_lt(arr, ctx)
-    if op == "<=":
-        return _eval_lte(arr, ctx)
-    if op == ">":
-        return _eval_gt(arr, ctx)
-    if op == ">=":
-        return _eval_gte(arr, ctx)
-    
-    # Logic
-    if op == "all":
-        return _eval_all(arr, ctx)
-    if op == "any":
-        return _eval_any(arr, ctx)
-    if op == "!":
-        return _eval_not(arr, ctx)
-    
-    # Math
-    if op == "+":
-        return _eval_add(arr, ctx)
-    if op == "-":
-        return _eval_sub(arr, ctx)
-    if op == "*":
-        return _eval_mul(arr, ctx)
-    if op == "/":
-        return _eval_div(arr, ctx)
-    if op == "%":
-        return _eval_mod(arr, ctx)
-    if op == "^":
-        return _eval_pow(arr, ctx)
-    if op == "abs":
-        return _eval_abs(arr, ctx)
-    if op == "ceil":
-        return _eval_ceil(arr, ctx)
-    if op == "floor":
-        return _eval_floor(arr, ctx)
-    if op == "round":
-        return _eval_round(arr, ctx)
-    if op == "min":
-        return _eval_min(arr, ctx)
-    if op == "max":
-        return _eval_max(arr, ctx)
-    if op == "ln":
-        return _eval_ln(arr, ctx)
-    if op == "log10":
-        return _eval_log10(arr, ctx)
-    if op == "log2":
-        return _eval_log2(arr, ctx)
-    if op == "sin":
-        return _eval_sin(arr, ctx)
-    if op == "cos":
-        return _eval_cos(arr, ctx)
-    if op == "tan":
-        return _eval_tan(arr, ctx)
-    if op == "sqrt":
-        return _eval_sqrt(arr, ctx)
-    
-    # String
-    if op == "concat":
-        return _eval_concat(arr, ctx)
-    if op == "downcase":
-        return _eval_downcase(arr, ctx)
-    if op == "upcase":
-        return _eval_upcase(arr, ctx)
-    
-    # Type conversion
-    if op == "to-number":
-        return _eval_to_number(arr, ctx)
-    if op == "to-string":
-        return _eval_to_string(arr, ctx)
-    if op == "to-boolean":
-        return _eval_to_boolean(arr, ctx)
-    if op == "typeof":
-        return _eval_typeof(arr, ctx)
-    
-    # Color
-    if op == "rgb":
-        return _eval_rgb(arr, ctx)
-    if op == "rgba":
-        return _eval_rgba(arr, ctx)
-    
-    # Special
-    if op == "zoom":
-        return ctx.zoom
-    if op == "geometry-type":
-        return ctx.geometry_type
-    if op == "literal":
-        return arr[1] if len(arr) > 1 else None
-    
-    return None
+    if type(op) is str:
+        evaluator = _OPERATORS.get(op)
+    else:
+        # A str subclass may define equality without a hash.
+        evaluator = next((fn for name, fn in _OPERATORS.items() if op == name), None)
+    return evaluator(arr, ctx) if evaluator is not None else None
 
 
-# Property access
 def _eval_get(arr: list, ctx: EvalContext) -> Any:
     if len(arr) < 2:
         return None
@@ -199,13 +85,13 @@ def _eval_at(arr: list, ctx: EvalContext) -> Any:
     return None
 
 
+def _first_operand(arr: list, ctx: EvalContext) -> Any:
+    return evaluate(arr[1], ctx) if len(arr) >= 2 else None
+
+
 def _eval_length(arr: list, ctx: EvalContext) -> Optional[int]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    if isinstance(val, (str, list)):
-        return len(val)
-    return None
+    val = _first_operand(arr, ctx)
+    return len(val) if isinstance(val, (str, list)) else None
 
 
 # Interpolation
@@ -302,42 +188,28 @@ def _eval_step(arr: list, ctx: EvalContext) -> Any:
     return evaluate(result, ctx)
 
 
+def _select_branch(pairs, fallback, ctx, matches):
+    for index in range(0, len(pairs) - 1, 2):
+        if matches(pairs[index]):
+            return evaluate(pairs[index + 1], ctx)
+    return evaluate(fallback, ctx)
+
+
 def _eval_match(arr: list, ctx: EvalContext) -> Any:
     if len(arr) < 4:
         return None
-    
-    input_val = evaluate(arr[1], ctx)
-    pairs = arr[2:-1]
-    default = arr[-1]
-    
-    for i in range(0, len(pairs) - 1, 2):
-        label = pairs[i]
-        output = pairs[i + 1]
-        
-        # Label can be single value or array
-        if isinstance(label, list):
-            if input_val in label:
-                return evaluate(output, ctx)
-        else:
-            if input_val == label:
-                return evaluate(output, ctx)
-    
-    return evaluate(default, ctx)
+    value = evaluate(arr[1], ctx)
+
+    def matches(label):
+        return value in label if isinstance(label, list) else value == label
+
+    return _select_branch(arr[2:-1], arr[-1], ctx, matches)
 
 
 def _eval_case(arr: list, ctx: EvalContext) -> Any:
     if len(arr) < 3:
         return None
-    
-    pairs = arr[1:-1]
-    default = arr[-1]
-    
-    for i in range(0, len(pairs) - 1, 2):
-        condition = evaluate(pairs[i], ctx)
-        if condition:
-            return evaluate(pairs[i + 1], ctx)
-    
-    return evaluate(default, ctx)
+    return _select_branch(arr[1:-1], arr[-1], ctx, lambda condition: evaluate(condition, ctx))
 
 
 def _eval_coalesce(arr: list, ctx: EvalContext) -> Any:
@@ -349,60 +221,19 @@ def _eval_coalesce(arr: list, ctx: EvalContext) -> Any:
 
 
 # Comparison
-def _eval_eq(arr: list, ctx: EvalContext) -> bool:
+def _equality(operation, missing, arr: list, ctx: EvalContext):
+    return missing if len(arr) < 3 else operation(evaluate(arr[1], ctx), evaluate(arr[2], ctx))
+
+
+def _numeric_pair(operation, arr: list, ctx: EvalContext, *, missing=None, nonzero=False):
     if len(arr) < 3:
-        return False
-    a = evaluate(arr[1], ctx)
-    b = evaluate(arr[2], ctx)
-    return a == b
-
-
-def _eval_neq(arr: list, ctx: EvalContext) -> bool:
-    if len(arr) < 3:
-        return True
-    a = evaluate(arr[1], ctx)
-    b = evaluate(arr[2], ctx)
-    return a != b
-
-
-def _eval_lt(arr: list, ctx: EvalContext) -> bool:
-    if len(arr) < 3:
-        return False
-    a = evaluate(arr[1], ctx)
-    b = evaluate(arr[2], ctx)
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return a < b
-    return False
-
-
-def _eval_lte(arr: list, ctx: EvalContext) -> bool:
-    if len(arr) < 3:
-        return False
-    a = evaluate(arr[1], ctx)
-    b = evaluate(arr[2], ctx)
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return a <= b
-    return False
-
-
-def _eval_gt(arr: list, ctx: EvalContext) -> bool:
-    if len(arr) < 3:
-        return False
-    a = evaluate(arr[1], ctx)
-    b = evaluate(arr[2], ctx)
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return a > b
-    return False
-
-
-def _eval_gte(arr: list, ctx: EvalContext) -> bool:
-    if len(arr) < 3:
-        return False
-    a = evaluate(arr[1], ctx)
-    b = evaluate(arr[2], ctx)
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return a >= b
-    return False
+        return missing
+    left = evaluate(arr[1], ctx)
+    right = evaluate(arr[2], ctx)
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        if not nonzero or right != 0:
+            return operation(left, right)
+    return missing
 
 
 # Logic
@@ -415,169 +246,48 @@ def _eval_any(arr: list, ctx: EvalContext) -> bool:
 
 
 def _eval_not(arr: list, ctx: EvalContext) -> bool:
-    if len(arr) < 2:
-        return True
-    return not evaluate(arr[1], ctx)
+    return not _first_operand(arr, ctx)
 
 
 # Math
-def _eval_add(arr: list, ctx: EvalContext) -> Optional[float]:
-    total = 0.0
+def _numeric_fold(operation, initial, arr: list, ctx: EvalContext):
+    result = initial
     for expr in arr[1:]:
-        val = evaluate(expr, ctx)
-        if isinstance(val, (int, float)):
-            total += val
-        else:
+        value = evaluate(expr, ctx)
+        if not isinstance(value, (int, float)):
             return None
-    return total
+        result = operation(result, value)
+    return result
 
 
 def _eval_sub(arr: list, ctx: EvalContext) -> Optional[float]:
     if len(arr) == 2:
         val = evaluate(arr[1], ctx)
         return -val if isinstance(val, (int, float)) else None
-    if len(arr) < 3:
-        return None
-    a = evaluate(arr[1], ctx)
-    b = evaluate(arr[2], ctx)
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return a - b
-    return None
+    return _numeric_pair(_op.sub, arr, ctx)
 
 
-def _eval_mul(arr: list, ctx: EvalContext) -> Optional[float]:
-    product = 1.0
+def _unary_number(operation, arr: list, ctx: EvalContext):
+    value = _first_operand(arr, ctx)
+    return operation(value) if isinstance(value, (int, float)) else None
+
+
+def _extremum(operation, arr: list, ctx: EvalContext):
+    values = []
     for expr in arr[1:]:
-        val = evaluate(expr, ctx)
-        if isinstance(val, (int, float)):
-            product *= val
-        else:
-            return None
-    return product
+        value = evaluate(expr, ctx)
+        if isinstance(value, (int, float)):
+            values.append(value)
+    return operation(values) if values else None
 
 
-def _eval_div(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 3:
-        return None
-    a = evaluate(arr[1], ctx)
-    b = evaluate(arr[2], ctx)
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and b != 0:
-        return a / b
-    return None
-
-
-def _eval_mod(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 3:
-        return None
-    a = evaluate(arr[1], ctx)
-    b = evaluate(arr[2], ctx)
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and b != 0:
-        return a % b
-    return None
-
-
-def _eval_pow(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 3:
-        return None
-    a = evaluate(arr[1], ctx)
-    b = evaluate(arr[2], ctx)
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return a ** b
-    return None
-
-
-def _eval_abs(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    return abs(val) if isinstance(val, (int, float)) else None
-
-
-def _eval_ceil(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    return math.ceil(val) if isinstance(val, (int, float)) else None
-
-
-def _eval_floor(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    return math.floor(val) if isinstance(val, (int, float)) else None
-
-
-def _eval_round(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    return round(val) if isinstance(val, (int, float)) else None
-
-
-def _eval_min(arr: list, ctx: EvalContext) -> Optional[float]:
-    vals = []
-    for expr in arr[1:]:
-        val = evaluate(expr, ctx)
-        if isinstance(val, (int, float)):
-            vals.append(val)
-    return min(vals) if vals else None
-
-
-def _eval_max(arr: list, ctx: EvalContext) -> Optional[float]:
-    vals = []
-    for expr in arr[1:]:
-        val = evaluate(expr, ctx)
-        if isinstance(val, (int, float)):
-            vals.append(val)
-    return max(vals) if vals else None
-
-
-def _eval_ln(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    return math.log(val) if isinstance(val, (int, float)) and val > 0 else None
-
-
-def _eval_log10(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    return math.log10(val) if isinstance(val, (int, float)) and val > 0 else None
-
-
-def _eval_log2(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    return math.log2(val) if isinstance(val, (int, float)) and val > 0 else None
-
-
-def _eval_sin(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    return math.sin(val) if isinstance(val, (int, float)) else None
-
-
-def _eval_cos(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    return math.cos(val) if isinstance(val, (int, float)) else None
-
-
-def _eval_tan(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    return math.tan(val) if isinstance(val, (int, float)) else None
+def _logarithm(operation, arr: list, ctx: EvalContext):
+    value = _first_operand(arr, ctx)
+    return operation(value) if isinstance(value, (int, float)) and value > 0 else None
 
 
 def _eval_sqrt(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
+    val = _first_operand(arr, ctx)
     return math.sqrt(val) if isinstance(val, (int, float)) and val >= 0 else None
 
 
@@ -590,25 +300,14 @@ def _eval_concat(arr: list, ctx: EvalContext) -> str:
     return "".join(parts)
 
 
-def _eval_downcase(arr: list, ctx: EvalContext) -> Optional[str]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    return val.lower() if isinstance(val, str) else None
-
-
-def _eval_upcase(arr: list, ctx: EvalContext) -> Optional[str]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
-    return val.upper() if isinstance(val, str) else None
+def _string_case(method, arr: list, ctx: EvalContext) -> Optional[str]:
+    value = _first_operand(arr, ctx)
+    return method(value) if isinstance(value, str) else None
 
 
 # Type conversion
 def _eval_to_number(arr: list, ctx: EvalContext) -> Optional[float]:
-    if len(arr) < 2:
-        return None
-    val = evaluate(arr[1], ctx)
+    val = _first_operand(arr, ctx)
     if isinstance(val, (int, float)):
         return float(val)
     if isinstance(val, str):
@@ -616,35 +315,25 @@ def _eval_to_number(arr: list, ctx: EvalContext) -> Optional[float]:
             return float(val)
         except ValueError:
             return None
-    if isinstance(val, bool):
-        return 1.0 if val else 0.0
     return None
 
 
 def _eval_to_string(arr: list, ctx: EvalContext) -> str:
-    if len(arr) < 2:
-        return ""
-    val = evaluate(arr[1], ctx)
+    val = _first_operand(arr, ctx)
     return str(val) if val is not None else ""
 
 
 def _eval_to_boolean(arr: list, ctx: EvalContext) -> bool:
-    if len(arr) < 2:
-        return False
-    val = evaluate(arr[1], ctx)
+    val = _first_operand(arr, ctx)
     if isinstance(val, bool):
         return val
     if isinstance(val, (int, float)):
         return val != 0
-    if isinstance(val, str):
-        return len(val) > 0
-    return val is not None
+    return len(val) > 0 if isinstance(val, str) else val is not None
 
 
 def _eval_typeof(arr: list, ctx: EvalContext) -> str:
-    if len(arr) < 2:
-        return "null"
-    val = evaluate(arr[1], ctx)
+    val = _first_operand(arr, ctx)
     if val is None:
         return "null"
     if isinstance(val, bool):
@@ -655,33 +344,85 @@ def _eval_typeof(arr: list, ctx: EvalContext) -> str:
         return "string"
     if isinstance(val, list):
         return "array"
-    if isinstance(val, dict):
-        return "object"
-    return "null"
+    return "object" if isinstance(val, dict) else "null"
 
 
 # Color
-def _eval_rgb(arr: list, ctx: EvalContext) -> Optional[tuple]:
-    if len(arr) < 4:
+def _eval_rgb(count, arr: list, ctx: EvalContext) -> Optional[tuple]:
+    if len(arr) <= count:
         return None
-    r = evaluate(arr[1], ctx)
-    g = evaluate(arr[2], ctx)
-    b = evaluate(arr[3], ctx)
-    if all(isinstance(v, (int, float)) for v in [r, g, b]):
-        return (r / 255.0, g / 255.0, b / 255.0, 1.0)
-    return None
+    values = [evaluate(arr[i], ctx) for i in range(1, count + 1)]
+    if not all(isinstance(value, (int, float)) for value in values):
+        return None
+    r, g, b = values[:3]
+    alpha = values[3] if count == 4 else 1.0
+    return r / 255.0, g / 255.0, b / 255.0, alpha
 
 
-def _eval_rgba(arr: list, ctx: EvalContext) -> Optional[tuple]:
-    if len(arr) < 5:
-        return None
-    r = evaluate(arr[1], ctx)
-    g = evaluate(arr[2], ctx)
-    b = evaluate(arr[3], ctx)
-    a = evaluate(arr[4], ctx)
-    if all(isinstance(v, (int, float)) for v in [r, g, b, a]):
-        return (r / 255.0, g / 255.0, b / 255.0, a)
-    return None
+_OPERATORS = {
+    # Property access
+    "get": _eval_get,
+    "has": _eval_has,
+    "at": _eval_at,
+    "length": _eval_length,
+    # Interpolation
+    "interpolate": _eval_interpolate,
+    "interpolate-hcl": _eval_interpolate,
+    "interpolate-lab": _eval_interpolate,
+    "step": _eval_step,
+    # Pattern matching
+    "match": _eval_match,
+    "case": _eval_case,
+    "coalesce": _eval_coalesce,
+    # Comparison
+    "==": _partial(_equality, _op.eq, False),
+    "!=": _partial(_equality, _op.ne, True),
+    "<": _partial(_numeric_pair, _op.lt, missing=False),
+    "<=": _partial(_numeric_pair, _op.le, missing=False),
+    ">": _partial(_numeric_pair, _op.gt, missing=False),
+    ">=": _partial(_numeric_pair, _op.ge, missing=False),
+    # Logic
+    "all": _eval_all,
+    "any": _eval_any,
+    "!": _eval_not,
+    # Math
+    "+": _partial(_numeric_fold, _op.iadd, 0.0),
+    "-": _eval_sub,
+    "*": _partial(_numeric_fold, _op.imul, 1.0),
+    "/": _partial(_numeric_pair, _op.truediv, nonzero=True),
+    "%": _partial(_numeric_pair, _op.mod, nonzero=True),
+    "^": _partial(_numeric_pair, _op.pow),
+    "abs": _partial(_unary_number, abs),
+    "ceil": _partial(_unary_number, math.ceil),
+    "floor": _partial(_unary_number, math.floor),
+    "round": _partial(_unary_number, round),
+    "min": _partial(_extremum, min),
+    "max": _partial(_extremum, max),
+    "ln": _partial(_logarithm, math.log),
+    "log10": _partial(_logarithm, math.log10),
+    "log2": _partial(_logarithm, math.log2),
+    "sin": _partial(_unary_number, math.sin),
+    "cos": _partial(_unary_number, math.cos),
+    "tan": _partial(_unary_number, math.tan),
+    "sqrt": _eval_sqrt,
+    # String
+    "concat": _eval_concat,
+    "downcase": _partial(_string_case, _op.methodcaller("lower")),
+    "upcase": _partial(_string_case, _op.methodcaller("upper")),
+    # Type conversion
+    "to-number": _eval_to_number,
+    "to-string": _eval_to_string,
+    "to-boolean": _eval_to_boolean,
+    "typeof": _eval_typeof,
+    # Color
+    "rgb": _partial(_eval_rgb, 3),
+    "rgba": _partial(_eval_rgb, 4),
+    # Special
+    "zoom": lambda arr, ctx: ctx.zoom,
+    "geometry-type": lambda arr, ctx: ctx.geometry_type,
+    "literal": lambda arr, ctx: arr[1] if len(arr) > 1 else None,
+    # Property access
+}
 
 
 def evaluate_color(expr: Any, ctx: EvalContext) -> Optional[tuple[float, float, float, float]]:
@@ -706,6 +447,4 @@ def evaluate_color(expr: Any, ctx: EvalContext) -> Optional[tuple[float, float, 
 def evaluate_number(expr: Any, ctx: EvalContext) -> Optional[float]:
     """Evaluate expression and return as number."""
     result = evaluate(expr, ctx)
-    if isinstance(result, (int, float)):
-        return float(result)
-    return None
+    return float(result) if isinstance(result, (int, float)) else None

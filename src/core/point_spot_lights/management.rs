@@ -1,5 +1,4 @@
-use super::structs::PointSpotLightRenderer;
-use super::types::{DebugMode, Light, ShadowQuality};
+use super::{structs::PointSpotLightRenderer, types::{DebugMode, Light, ShadowQuality}};
 use glam;
 
 impl PointSpotLightRenderer {
@@ -28,9 +27,7 @@ impl PointSpotLightRenderer {
 
             // Update indices in the map
             for idx in self.light_id_map.values_mut() {
-                if *idx > index {
-                    *idx -= 1;
-                }
+                apply_if!(*idx > index => *idx -= 1)
             }
 
             self.uniforms.active_light_count = self.lights.len() as u32;
@@ -42,20 +39,14 @@ impl PointSpotLightRenderer {
 
     /// Get a mutable reference to a light by ID
     pub fn get_light_mut(&mut self, light_id: u32) -> Option<&mut Light> {
-        if let Some(index) = self.light_id_map.get(&light_id) {
-            self.lights.get_mut(*index)
-        } else {
-            None
-        }
+        select_value!(let Some(index) = self.light_id_map.get(&light_id) =>
+            self.lights.get_mut(*index); otherwise None)
     }
 
     /// Get a reference to a light by ID
     pub fn get_light(&self, light_id: u32) -> Option<&Light> {
-        if let Some(index) = self.light_id_map.get(&light_id) {
-            self.lights.get(*index)
-        } else {
-            None
-        }
+        select_value!(let Some(index) = self.light_id_map.get(&light_id) =>
+            self.lights.get(*index); otherwise None)
     }
 
     /// Clear all lights
@@ -99,13 +90,11 @@ impl PointSpotLightRenderer {
         self.uniforms.shadow_softness = softness;
     }
 
-    /// Get current uniforms for inspection
-    pub fn uniforms(&self) -> &super::types::PointSpotLightUniforms {
-        &self.uniforms
-    }
+    field_getters! {
+        /// Get current uniforms for inspection
+        pub fn uniforms(&self) -> &super::types::PointSpotLightUniforms = &uniforms;
 
-    /// Get all lights
-    pub fn lights(&self) -> &[Light] {
-        &self.lights
+        /// Get all lights
+        pub fn lights(&self) -> &[Light] = &lights;
     }
 }

@@ -1,34 +1,12 @@
 use super::*;
 
-pub(super) fn eval_eq(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
+pub(super) fn eval_equality(arr: &[Value], ctx: &EvalContext, equal: bool) -> Option<Value> {
     let a = dispatch::evaluate_expression(arr.get(1)?, ctx)?;
     let b = dispatch::evaluate_expression(arr.get(2)?, ctx)?;
-    Some(Value::Bool(values_equal(&a, &b)))
+    Some(Value::Bool(values_equal(&a, &b) == equal))
 }
 
-pub(super) fn eval_neq(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    let a = dispatch::evaluate_expression(arr.get(1)?, ctx)?;
-    let b = dispatch::evaluate_expression(arr.get(2)?, ctx)?;
-    Some(Value::Bool(!values_equal(&a, &b)))
-}
-
-pub(super) fn eval_lt(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    compare_numbers(arr, ctx, |a, b| a < b)
-}
-
-pub(super) fn eval_lte(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    compare_numbers(arr, ctx, |a, b| a <= b)
-}
-
-pub(super) fn eval_gt(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    compare_numbers(arr, ctx, |a, b| a > b)
-}
-
-pub(super) fn eval_gte(arr: &[Value], ctx: &EvalContext) -> Option<Value> {
-    compare_numbers(arr, ctx, |a, b| a >= b)
-}
-
-fn compare_numbers(
+pub(super) fn compare_numbers(
     arr: &[Value],
     ctx: &EvalContext,
     cmp: impl FnOnce(f64, f64) -> bool,

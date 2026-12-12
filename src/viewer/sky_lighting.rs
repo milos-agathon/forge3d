@@ -5,27 +5,15 @@
 
 use crate::astro::{night, observation::ObservationSnapshot};
 
-pub(crate) struct SkyLightingState {
-    light_direction: [f32; 3],
-    solar_direction: [f32; 3],
-    daylight_intensity: f32,
-    directional_scale: f32,
-    observation_revision: Option<u64>,
-    night_instances: Vec<night::NightInstance>,
-    terrain_source: String,
-}
-
-impl Default for SkyLightingState {
-    fn default() -> Self {
-        Self {
-            light_direction: [0.3, 0.6, -1.0],
-            solar_direction: [0.3, 0.6, -1.0],
-            daylight_intensity: 1.0,
-            directional_scale: 1.0,
-            observation_revision: None,
-            night_instances: Vec::new(),
-            terrain_source: "manual_angles".into(),
-        }
+settings_with_defaults! {
+    pub(crate) struct SkyLightingState {
+        light_direction: [f32; 3] = [0.3, 0.6, -1.0],
+        solar_direction: [f32; 3] = [0.3, 0.6, -1.0],
+        daylight_intensity: f32 = 1.0,
+        directional_scale: f32 = 1.0,
+        observation_revision: Option<u64> = None,
+        night_instances: Vec<night::NightInstance> = Vec::new(),
+        terrain_source: String = "manual_angles".into(),
     }
 }
 
@@ -39,9 +27,7 @@ impl SkyLightingState {
     ) {
         self.light_direction = manual_sun_direction(azimuth_deg, elevation_deg);
         self.solar_direction = self.light_direction;
-        if let Some(intensity) = intensity {
-            self.set_intensity(intensity);
-        }
+        apply_if!(let Some(intensity) = intensity => self.set_intensity(intensity));
         self.directional_scale = 1.0;
         self.observation_revision = None;
         self.night_instances.clear();
@@ -51,9 +37,7 @@ impl SkyLightingState {
     /// Publish one complete observation. Re-entering after a manual edit must
     /// rebuild instances even when the supplied observation has the same ID.
     pub(crate) fn observe(&mut self, observation: &ObservationSnapshot) -> bool {
-        if self.observation_revision == Some(observation.revision) {
-            return false;
-        }
+        return_if!(self.observation_revision == Some(observation.revision) => false);
         let sun = observation.bodies[0].1;
         let moon = observation.bodies[1].1;
         let solar_direction = night::horizontal_direction(
@@ -77,12 +61,10 @@ impl SkyLightingState {
             )
         };
         let night_instances = night::instances(observation);
-        self.solar_direction = solar_direction;
-        self.light_direction = light_direction;
+        assign_fields!(self; locals => solar_direction, light_direction);
         // Observations remain authoritative even after a manual intensity 0.
         self.daylight_intensity = 1.0;
-        self.directional_scale = directional_scale;
-        self.night_instances = night_instances;
+        assign_fields!(self; locals => directional_scale, night_instances);
         self.terrain_source = "solar_time".into();
         self.observation_revision = Some(observation.revision);
         true
@@ -92,13 +74,11 @@ impl SkyLightingState {
         self.observation_revision.is_some()
     }
 
-    pub(crate) fn light_direction(&self) -> [f32; 3] {
-        self.light_direction
-    }
+    field_getters! {
+        pub(crate) fn light_direction(&self) -> [f32; 3] = light_direction;
 
-    /// Airless, true Sun direction, independent of the active night light.
-    pub(crate) fn solar_direction(&self) -> [f32; 3] {
-        self.solar_direction
+        /// Airless, true Sun direction, independent of the active night light.
+        pub(crate) fn solar_direction(&self) -> [f32; 3] = solar_direction;
     }
 
     pub(crate) fn set_intensity(&mut self, intensity: f32) {
@@ -110,28 +90,20 @@ impl SkyLightingState {
     /// an intensity edit or terrain attachment. Explicit sun commands may
     /// supply a custom label until that next synchronization.
     pub(crate) fn reset_terrain_source(&mut self) {
-        self.terrain_source = if self.is_observed() {
-            "solar_time"
-        } else {
-            "manual_angles"
-        }
+        self.terrain_source = select_value!(self.is_observed() =>
+            "solar_time"; otherwise "manual_angles")
         .into();
     }
 
     pub(crate) fn effective_intensity(&self) -> f32 {
-        if self.light_direction[1] > 0.0 {
-            self.daylight_intensity * self.directional_scale
-        } else {
-            0.0
-        }
+        select_value!(self.light_direction[1] > 0.0 =>
+            self.daylight_intensity * self.directional_scale; otherwise 0.0)
     }
 
-    pub(crate) fn daylight_intensity(&self) -> f32 {
-        self.daylight_intensity
-    }
+    field_getters! {
+        pub(crate) fn daylight_intensity(&self) -> f32 = daylight_intensity;
 
-    pub(crate) fn night_instances(&self) -> &[night::NightInstance] {
-        &self.night_instances
+        pub(crate) fn night_instances(&self) -> &[night::NightInstance] = &night_instances;
     }
 
     pub(crate) fn night_instance_count(&self) -> u32 {
@@ -156,9 +128,7 @@ impl SkyLightingState {
         elevation: Option<f32>,
         intensity: Option<f32>,
     ) -> Option<(f32, f32, f32)> {
-        if azimuth.is_none() && elevation.is_none() && intensity.is_none() {
-            return None;
-        }
+        return_if!(azimuth.is_none() && elevation.is_none() && intensity.is_none() => None);
         let (current_azimuth, current_elevation) = terrain_sun_angles(self.light_direction);
         Some((
             azimuth.unwrap_or(current_azimuth),

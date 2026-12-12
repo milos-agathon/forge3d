@@ -1,7 +1,6 @@
 //! Mapbox Style Spec JSON parser.
 
-use std::fs;
-use std::path::Path;
+use std::{fs, path::Path};
 
 use crate::style::types::{LayerType, StyleLayer, StyleSpec};
 
@@ -31,22 +30,15 @@ pub fn parse_style_str(json: &str) -> Result<StyleSpec, StyleError> {
 
 /// Validate a parsed style specification.
 fn validate_style(spec: &StyleSpec) -> Result<(), StyleError> {
-    if spec.version != 8 {
-        return Err(StyleError::Invalid(format!(
-            "Unsupported style version: {} (expected 8)",
-            spec.version
-        )));
-    }
+    reject_if!(spec.version != 8 =>
+        StyleError::Invalid(format!("Unsupported style version: {} (expected 8)", spec.version)));
     Ok(())
 }
 
 impl StyleSpec {
     /// Get all layers of a specific type.
     pub fn layers_by_type(&self, layer_type: LayerType) -> Vec<&StyleLayer> {
-        self.layers
-            .iter()
-            .filter(|l| l.layer_type == layer_type)
-            .collect()
+        crate::util::filter_collect(self.layers.iter(), |l| l.layer_type == layer_type)
     }
 
     /// Get all fill layers.
@@ -71,10 +63,9 @@ impl StyleSpec {
 
     /// Get layers for a specific source-layer name.
     pub fn layers_for_source_layer(&self, source_layer: &str) -> Vec<&StyleLayer> {
-        self.layers
-            .iter()
-            .filter(|l| l.source_layer.as_deref() == Some(source_layer))
-            .collect()
+        crate::util::filter_collect(self.layers.iter(), |l| {
+            l.source_layer.as_deref() == Some(source_layer)
+        })
     }
 
     /// Count of layers by type.

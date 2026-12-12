@@ -1,160 +1,58 @@
-use super::structs::PointSpotLightRenderer;
-use super::types::Light;
-use super::types::PointSpotLightUniforms;
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_buffer, tracked_create_buffer_init};
+use crate::core::{gpu_types::DeviceSetup as _, error::RenderResult};
+use super::{structs::PointSpotLightRenderer, types::{Light, PointSpotLightUniforms}};
+use crate::core::resource_tracker::StorageBufferUsage;
 use std::collections::HashMap;
 use wgpu;
 
 impl PointSpotLightRenderer {
     pub fn new(device: &wgpu::Device, max_lights: usize) -> RenderResult<Self> {
+        use crate::core::gpu_types::{descriptor, layout};
         let max_lights = max_lights.min(64); // Cap at reasonable limit
 
         // Load shader
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "point_spot_lights_shader",
-            include_str!("../../shaders/point_spot_lights.wgsl"),
+        let shader = device.registered_shader(
+            "point_spot_lights_shader", include_str!("../../shaders/point_spot_lights.wgsl"),
         );
 
         // Create bind group layouts
-        let main_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("point_spot_lights_main_layout"),
-                entries: &[
-                    // Uniforms
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // Lights storage buffer
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // G-buffer albedo
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // G-buffer normal
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // G-buffer depth
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // G-buffer sampler
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
+        let main_bind_group_layout = device.bind_group_layout(
+            "point_spot_lights_main_layout",
+            &[
+                // Uniforms
+                layout::uniform(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
+                // Lights storage buffer
+                layout::read_only_storage(1, wgpu::ShaderStages::FRAGMENT),
+                // G-buffer albedo
+                layout::filterable_texture_2d(2, wgpu::ShaderStages::FRAGMENT),
+                // G-buffer normal
+                layout::filterable_texture_2d(3, wgpu::ShaderStages::FRAGMENT),
+                // G-buffer depth
+                layout::filterable_texture_2d(4, wgpu::ShaderStages::FRAGMENT),
+                // G-buffer sampler
+                layout::filtering_sampler(5, wgpu::ShaderStages::FRAGMENT),
+            ],
+        );
 
-        let shadow_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("point_spot_lights_shadow_layout"),
-                entries: &[
-                    // Shadow map array
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Depth,
-                            view_dimension: wgpu::TextureViewDimension::D2Array,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // Shadow sampler
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                        count: None,
-                    },
-                ],
-            });
+        let shadow_bind_group_layout = device.bind_group_layout(
+            "point_spot_lights_shadow_layout",
+            &[
+                // Shadow map array
+                layout::depth_texture_array(0, wgpu::ShaderStages::FRAGMENT),
+                // Shadow sampler
+                layout::comparison_sampler(1, wgpu::ShaderStages::FRAGMENT),
+            ],
+        );
 
         // Create pipeline layouts
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("point_spot_lights_pipeline_layout"),
-            bind_group_layouts: &[&main_bind_group_layout, &shadow_bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.pipeline_layout(
+            "point_spot_lights_pipeline_layout", &[&main_bind_group_layout, &shadow_bind_group_layout],
+        );
 
         // Create deferred lighting pipeline
-        let deferred_pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-            device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("point_spot_lights_deferred_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            },
+        let deferred_pipeline = descriptor::fullscreen_main(
+            device, "point_spot_lights_deferred_pipeline",
+            &pipeline_layout, &shader,
+            descriptor::additive_target(wgpu::TextureFormat::Rgba8UnormSrgb),
         );
 
         // Create forward rendering pipeline (simplified vertex layout)
@@ -169,42 +67,25 @@ impl PointSpotLightRenderer {
                     buffers: &[wgpu::VertexBufferLayout {
                         array_stride: 32, // position(12) + normal(12) + uv(8)
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &[
-                            wgpu::VertexAttribute {
-                                offset: 0,
-                                shader_location: 0,
-                                format: wgpu::VertexFormat::Float32x3,
-                            },
-                            wgpu::VertexAttribute {
-                                offset: 12,
-                                shader_location: 1,
-                                format: wgpu::VertexFormat::Float32x3,
-                            },
-                            wgpu::VertexAttribute {
-                                offset: 24,
-                                shader_location: 2,
-                                format: wgpu::VertexFormat::Float32x2,
-                            },
-                        ],
+                        attributes: &repeat_calls! { array
+                            using [record wgpu::VertexAttribute;
+                                fields (offset, shader_location, format)
+                            ];
+                            (0, 0, wgpu::VertexFormat::Float32x3),
+                            (12, 1, wgpu::VertexFormat::Float32x3),
+                            (24, 2, wgpu::VertexFormat::Float32x2),
+                        },
                     }],
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_forward",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
+                fragment: Some(descriptor::fragment_stage(
+                    &shader,
+                    "fs_forward",
+                    &[Some(wgpu::ColorTargetState::from(wgpu::TextureFormat::Rgba8UnormSrgb))],
+                )),
                 primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
+                depth_stencil: Some(descriptor::depth_test(
+                    wgpu::TextureFormat::Depth32Float, true, wgpu::CompareFunction::Less,
+                )),
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
             },
@@ -214,38 +95,20 @@ impl PointSpotLightRenderer {
         let mut uniforms = PointSpotLightUniforms::default();
         uniforms.max_lights = max_lights as u32;
 
-        let uniforms_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("point_spot_lights_uniforms"),
-                contents: bytemuck::cast_slice(&[uniforms]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let uniforms_buffer = device
+            .tracked_updatable_uniform("point_spot_lights_uniforms", &[uniforms])?;
 
         // Create lights storage buffer (initially empty)
-        let lights_buffer = tracked_create_buffer(
+        let lights_buffer = StorageBufferUsage::COPY_DST.allocate(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("point_spot_lights_buffer"),
-                size: (max_lights * std::mem::size_of::<Light>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "point_spot_lights_buffer",
+            (max_lights * std::mem::size_of::<Light>()) as u64,
         )?;
 
         // Create shadow sampler
-        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("shadow_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            compare: Some(wgpu::CompareFunction::LessEqual),
-            ..Default::default()
-        });
+        let shadow_sampler = device.create_sampler(
+            &descriptor::comparison_sampler("shadow_sampler"),
+        );
 
         Ok(Self {
             deferred_pipeline,

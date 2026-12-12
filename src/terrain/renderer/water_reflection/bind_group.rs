@@ -1,6 +1,9 @@
+use crate::core::gpu_types::{DeviceSetup as _, QueueUpload as _, RenderPassExt as _};
 use super::uniforms::{compute_mirrored_view_matrix, mul_mat4, WaterReflectionUniforms};
 use super::*;
-use crate::core::resource_tracker::tracked_create_buffer_init;
+use crate::terrain::renderer::bind_groups::TerrainPassBindGroups;
+use crate::terrain::renderer::draw::{PreparedMaterials, RenderTargets, UploadedHeightInputs};
+use crate::core::resource_tracker::tracked_uniform_buffer;
 
 impl TerrainScene {
     #[allow(clippy::too_many_arguments)]
@@ -9,30 +12,23 @@ impl TerrainScene {
         encoder: &mut wgpu::CommandEncoder,
         params: &render_params::TerrainRenderParams,
         decoded: &render_params::DecodedTerrainSettings,
-        internal_width: u32,
-        internal_height: u32,
+        render_targets: &RenderTargets,
         eye: glam::Vec3,
         view_matrix: glam::Mat4,
         proj_matrix: glam::Mat4,
-        heightmap_view: &wgpu::TextureView,
-        height_dims: (u32, u32),
-        material_view: &wgpu::TextureView,
-        material_sampler: &wgpu::Sampler,
-        shading_buffer: &wgpu::Buffer,
-        colormap_view: &wgpu::TextureView,
-        colormap_sampler: &wgpu::Sampler,
-        categorical_view: Option<&wgpu::TextureView>,
-        overlay_buffer: &wgpu::Buffer,
-        detail_normal_view: Option<&wgpu::TextureView>,
+        height_inputs: &UploadedHeightInputs,
+        materials: &PreparedMaterials,
         height_curve_view: &wgpu::TextureView,
-        water_mask_view_uploaded: Option<&wgpu::TextureView>,
         height_ao_computed: bool,
         sun_vis_computed: bool,
         ibl_bind_group: &wgpu::BindGroup,
         shadow_bind_group: &wgpu::BindGroup,
-        fog_bind_group: &wgpu::BindGroup,
-        material_layer_bind_group: &wgpu::BindGroup,
+        pass_bind_groups: &TerrainPassBindGroups,
     ) -> Result<wgpu::BindGroup> {
+        use crate::core::gpu_types::{binding, color_attachment, depth_attachment};
+        let colormap_view = materials.colormap_view();
+        bind_fields!(render_targets; internal_width, internal_height);
+        let categorical_view = materials.categorical_view();
         let reflection_settings = &decoded.reflection;
         self.ensure_reflection_texture_size(internal_width, internal_height)?;
 
@@ -46,30 +42,21 @@ impl TerrainScene {
 
             let reflection_uniforms =
                 Self::build_uniforms_with_matrices(params, decoded, mirrored_view, proj_matrix);
-            let reflection_uniform_buffer = tracked_create_buffer_init(
+            let reflection_uniform_buffer = tracked_uniform_buffer(
                 &self.device,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("terrain.reflection.uniform_buffer"),
-                    contents: bytemuck::cast_slice(&reflection_uniforms),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                },
+                "terrain.reflection.uniform_buffer",
+                bytemuck::cast_slice(&reflection_uniforms),
             )?;
 
             let reflection_bind_group = self.create_terrain_main_bind_group(
                 "terrain.reflection.bind_group",
                 &reflection_uniform_buffer,
-                heightmap_view,
+                height_inputs,
                 &params.camera_mode,
-                material_view,
-                material_sampler,
-                shading_buffer,
+                materials,
                 colormap_view,
-                colormap_sampler,
                 categorical_view,
-                overlay_buffer,
-                detail_normal_view,
                 height_curve_view,
-                water_mask_view_uploaded,
                 height_ao_computed,
                 sun_vis_computed,
             )?;
@@ -77,108 +64,62 @@ impl TerrainScene {
             let reflection_pass_water_uniforms = WaterReflectionUniforms::for_reflection_pass(
                 reflection_settings.water_plane_height,
             );
-            let reflection_pass_water_uniform_buffer = tracked_create_buffer_init(
-                &self.device,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("terrain.reflection_pass.water_uniform_buffer"),
-                    contents: bytemuck::bytes_of(&reflection_pass_water_uniforms),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                },
+            let reflection_pass_water_uniform_buffer = self.device.tracked_uniform(
+                "terrain.reflection_pass.water_uniform_buffer", &reflection_pass_water_uniforms,
             )?;
 
-            let reflection_view_guard = self
-                .water_reflection_view
-                .lock()
-                .map_err(|_| anyhow!("water_reflection_view mutex poisoned"))?;
-            let reflection_depth_guard = self
-                .water_reflection_depth_view
-                .lock()
-                .map_err(|_| anyhow!("water_reflection_depth_view mutex poisoned"))?;
+            let reflection_view_guard = lock_scene_resource!(self, water_reflection_view)?;
+            let reflection_depth_guard = lock_scene_resource!(self, water_reflection_depth_view)?;
             let reflection_pass_water_bind_group =
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("terrain.reflection_pass.water_bind_group"),
-                    layout: &self.water_reflection_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: reflection_pass_water_uniform_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.water_reflection_fallback_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(
-                                &self.water_reflection_sampler,
-                            ),
-                        },
-                    ],
-                });
+                self.device.bind_group(
+                    "terrain.reflection_pass.water_bind_group", &self.water_reflection_bind_group_layout,
+                    &binding::buffer_texture_sampler(
+                        &reflection_pass_water_uniform_buffer,
+                        &self.water_reflection_fallback_view,
+                        &self.water_reflection_sampler,
+                    ),
+                );
 
-            let light_buffer_guard = self
-                .light_buffer
-                .lock()
-                .map_err(|_| anyhow!("Light buffer mutex poisoned"))?;
+            let light_buffer_guard = self.lock_light_buffer()?;
             let light_bind_group = light_buffer_guard
                 .bind_group()
                 .expect("LightBuffer should always provide a bind group");
 
             let reflection_pipeline = self.water_reflection_pipeline.get_or_try_init(|| {
-                Self::create_render_pipeline(
+                Self::create_forward_pipeline(
                     &self.device,
-                    &self.bind_group_layout,
-                    light_buffer_guard.bind_group_layout(),
-                    &self.ibl_bind_group_layout,
-                    &self.shadow_bind_group_layout,
-                    &self.fog_bind_group_layout,
-                    &self.water_reflection_bind_group_layout,
-                    &self.material_layer_bind_group_layout,
+                    self.terrain_layouts(light_buffer_guard.bind_group_layout()),
                     self.color_format,
                     1,
-                    crate::terrain::renderer::pipeline_cache::ForwardShader::General,
+                    super::super::pipeline_cache::ForwardGeometry::Grid(
+                        super::super::pipeline_cache::ForwardShader::General,
+                    ),
                 )
             })?;
+            let mut bindings = pass_bind_groups.draw_bindings(
+                ibl_bind_group,
+                shadow_bind_group,
+                &reflection_pass_water_bind_group,
+            );
+            bindings.main = &reflection_bind_group;
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("terrain.reflection_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &reflection_view_guard,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.1,
-                                g: 0.1,
-                                b: 0.15,
-                                a: 1.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &reflection_depth_guard,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
+                let mut pass = encoder.render_pass(
+                    "terrain.reflection_pass",
+                    &[Some(color_attachment(
+                        &reflection_view_guard,
+                        wgpu::LoadOp::Clear(RenderTargets::BACKGROUND_COLOR),
+                    ))],
+                    Some(depth_attachment(
+                        &reflection_depth_guard,
+                        wgpu::LoadOp::Clear(1.0),
+                    )),
+                );
 
                 crate::core::shader_registry::record_shader_use("terrain_pbr_pom.shader");
                 pass.set_pipeline(reflection_pipeline);
-                pass.set_bind_group(0, &reflection_bind_group, &[]);
-                pass.set_bind_group(1, light_bind_group, &[]);
-                pass.set_bind_group(2, ibl_bind_group, &[]);
-                pass.set_bind_group(3, shadow_bind_group, &[]);
-                pass.set_bind_group(4, fog_bind_group, &[]);
-                pass.set_bind_group(5, &reflection_pass_water_bind_group, &[]);
-                pass.set_bind_group(6, material_layer_bind_group, &[]);
-                let vertex_count = self.terrain_vertex_count(params, height_dims)?;
+                bindings.bind(&mut pass, light_bind_group);
+                let vertex_count =
+                    self.terrain_vertex_count(params, (height_inputs.width, height_inputs.height))?;
                 pass.draw(0..vertex_count, 0..1);
             }
 
@@ -215,34 +156,15 @@ impl TerrainScene {
             WaterReflectionUniforms::disabled()
         };
         water_reflection_uniforms = water_reflection_uniforms.with_optics(&params.water_optics);
-        self.queue.write_buffer(
-            &self.water_reflection_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&water_reflection_uniforms),
-        );
+        self.queue.write_value(&self.water_reflection_uniform_buffer, &water_reflection_uniforms);
 
-        let reflection_view_guard = self
-            .water_reflection_view
-            .lock()
-            .map_err(|_| anyhow!("water_reflection_view mutex poisoned"))?;
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.water_reflection.bind_group"),
-            layout: &self.water_reflection_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.water_reflection_uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&reflection_view_guard),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.water_reflection_sampler),
-                },
-            ],
-        });
+        let reflection_view_guard = lock_scene_resource!(self, water_reflection_view)?;
+        let bind_group = self.device.bind_buffer_texture(
+            "terrain.water_reflection.bind_group", &self.water_reflection_bind_group_layout,
+            &self.water_reflection_uniform_buffer,
+            &reflection_view_guard,
+            &self.water_reflection_sampler,
+        );
         drop(reflection_view_guard);
 
         Ok(bind_group)

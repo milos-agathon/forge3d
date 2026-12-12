@@ -2,40 +2,18 @@
 //!
 //! Provides blend states for accumulation and reveal buffers used in weighted OIT.
 
+use crate::core::gpu_types::descriptor::{blend_add, blended_color_target};
+
 /// Get MRT color target states for OIT accumulation pass.
 pub fn get_mrt_color_targets() -> [Option<wgpu::ColorTargetState>; 2] {
-    [
-        // Color accumulation target (Rgba16Float)
-        Some(wgpu::ColorTargetState {
-            format: wgpu::TextureFormat::Rgba16Float,
-            blend: Some(get_accum_blend_state()),
-            write_mask: wgpu::ColorWrites::ALL,
-        }),
-        // Reveal accumulation target (R16Float)
-        Some(wgpu::ColorTargetState {
-            format: wgpu::TextureFormat::R16Float,
-            blend: Some(get_reveal_blend_state()),
-            write_mask: wgpu::ColorWrites::ALL,
-        }),
-    ]
+    [Some(accum_target_state()), Some(reveal_target_state())]
 }
 
 /// Get blend state for color accumulation buffer.
 ///
 /// Uses additive blending for weighted color accumulation.
 pub fn get_accum_blend_state() -> wgpu::BlendState {
-    wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::One,
-            operation: wgpu::BlendOperation::Add,
-        },
-        alpha: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::One,
-            operation: wgpu::BlendOperation::Add,
-        },
-    }
+    blend_add(wgpu::BlendFactor::One, wgpu::BlendFactor::One)
 }
 
 /// Get blend state for reveal accumulation buffer.
@@ -46,58 +24,23 @@ pub fn get_accum_blend_state() -> wgpu::BlendState {
 /// component rather than an alpha channel. Use OneMinusSrc, not
 /// OneMinusSrcAlpha, to multiply the destination by (1 - alpha).
 pub fn get_reveal_blend_state() -> wgpu::BlendState {
-    wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::Zero,
-            dst_factor: wgpu::BlendFactor::OneMinusSrc,
-            operation: wgpu::BlendOperation::Add,
-        },
-        alpha: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::Zero,
-            dst_factor: wgpu::BlendFactor::OneMinusSrc,
-            operation: wgpu::BlendOperation::Add,
-        },
-    }
+    blend_add(wgpu::BlendFactor::Zero, wgpu::BlendFactor::OneMinusSrc)
 }
 
 /// Get ColorTargetState for accumulation buffer (Rgba16Float format).
 pub fn accum_target_state() -> wgpu::ColorTargetState {
-    wgpu::ColorTargetState {
-        format: wgpu::TextureFormat::Rgba16Float,
-        blend: Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        write_mask: wgpu::ColorWrites::ALL,
-    }
+    blended_color_target(
+        wgpu::TextureFormat::Rgba16Float,
+        get_accum_blend_state(),
+    )
 }
 
 /// Get ColorTargetState for reveal buffer (R16Float format).
 pub fn reveal_target_state() -> wgpu::ColorTargetState {
-    wgpu::ColorTargetState {
-        format: wgpu::TextureFormat::R16Float,
-        blend: Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        write_mask: wgpu::ColorWrites::ALL,
-    }
+    blended_color_target(
+        wgpu::TextureFormat::R16Float,
+        get_reveal_blend_state(),
+    )
 }
 
 /// Calculate OIT weight for a fragment based on depth and alpha.

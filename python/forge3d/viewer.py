@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, 
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
+
 if TYPE_CHECKING:
     from .gis import RasterInfo
     from .media import Medium
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
 from ._viewer_binary import find_viewer_binary as _resolve_viewer_binary
 from ._viewer_transport import forget_connection as _forget_connection
 from ._viewer_transport import send_command as _transport_command
+from ._viewer_transport import start_viewer as _start_viewer, terminate_viewer as _terminate_viewer
 from .diagnostics import (
     Diagnostic,
     experimental_feature_diagnostic,
@@ -37,6 +40,14 @@ from .viewer_contract import (
     NormalizedExtent,
     VectorOverlayVertex,
     WorldPosition,
+    _CALLOUT_OPTIONS,
+    _LABEL_STYLE_OPTIONS,
+    _LINE_LABEL_OPTIONS,
+    _POINT_LABEL_OPTIONS,
+    _atlas_fields,
+    _label_options,
+    _pick_command,
+    _review_layer_visibility_command,
     normalized_extent as _normalized_extent,
     vector_overlay_vertices as _vector_overlay_vertices,
     world_position as _world_position,
@@ -85,10 +96,8 @@ def _write_temp_tiff_from_array(heightmap: np.ndarray) -> Path:
         ) from exc
 
     array = np.asarray(heightmap, dtype=np.float32)
-    if array.ndim != 2:
-        raise ValueError("terrain_path .npy files must contain a 2D array")
-    if array.size == 0:
-        raise ValueError("terrain_path .npy files must not be empty")
+    _reject_if(array.ndim != 2, "terrain_path .npy files must contain a 2D array")
+    _reject_if(array.size == 0, "terrain_path .npy files must not be empty")
 
     if not np.isfinite(array).all():
         finite = array[np.isfinite(array)]
@@ -285,8 +294,7 @@ class ViewerHandle:
             return
         from .media import Medium
 
-        if not isinstance(media, Medium):
-            raise TypeError("media must be forge3d.media.Medium or None")
+        _reject_if(not isinstance(media, Medium), "media must be forge3d.media.Medium or None", TypeError)
         command: Dict[str, Any] = {"cmd": "set_media", "media": media.to_dict()}
         if homogeneous_reach is not None:
             reach = float(homogeneous_reach)
@@ -302,8 +310,7 @@ class ViewerHandle:
             if isinstance(froxel_depth_slices, bool) or int(froxel_depth_slices) != froxel_depth_slices:
                 raise ValueError("froxel_depth_slices must be a positive integer")
             slices = int(froxel_depth_slices)
-            if slices < 1:
-                raise ValueError("froxel_depth_slices must be a positive integer")
+            _reject_if(slices < 1, "froxel_depth_slices must be a positive integer")
             command["froxel_depth_slices"] = slices
         self._send_command(command)
 
@@ -416,8 +423,12 @@ class ViewerHandle:
             )
         return created_id
 
-    def _send_label_create(self, cmd: Dict[str, Any]) -> int:
-        return self._send_stable_create(cmd, "label")
+    def _send_label_create(self, cmd: Dict[str, Any]) -> tuple[int, Dict[str, Any]]:
+        created_id = self._send_stable_create(cmd, "label")
+        self._commit_label_id(created_id)
+        state = self._ensure_label_api_state()
+        state["label_ids"].add(created_id)
+        return created_id, state
 
     def _text_diagnostic(
         self,
@@ -464,9 +475,7 @@ class ViewerHandle:
             rotation -= math.tau
         if rotation > math.pi / 2.0:
             return rotation - math.pi, True
-        if rotation < -math.pi / 2.0:
-            return rotation + math.pi, True
-        return rotation, False
+        return (rotation + math.pi, True) if rotation < -math.pi / 2.0 else (rotation, False)
 
     def _line_path_diagnostic(
         self,
@@ -540,17 +549,8 @@ class ViewerHandle:
         metrics_json_path: Union[str, Path],
     ) -> LabelOperationResult:
         """Load a label atlas through the public high-level viewer API."""
-        self._send_command(
-            {
-                "cmd": "load_label_atlas",
-                "atlas_png_path": str(atlas_png_path),
-                "metrics_json_path": str(metrics_json_path),
-            }
-        )
-        self._ensure_label_api_state()["active_atlas"] = {
-            "atlas_png_path": str(atlas_png_path),
-            "metrics_json_path": str(metrics_json_path),
-        }
+        self._send_command({"cmd": "load_label_atlas", **_atlas_fields(str(atlas_png_path), str(metrics_json_path))})
+        self._ensure_label_api_state()["active_atlas"] = _atlas_fields(str(atlas_png_path), str(metrics_json_path))
         return self._label_operation_result(True)
 
     def add_label(
@@ -582,35 +582,8 @@ class ViewerHandle:
             "text": str(text),
             "world_pos": _world_position(world_pos, name="world_pos"),
         }
-        if size is not None:
-            cmd["size"] = float(size)
-        if color is not None:
-            cmd["color"] = [float(v) for v in color]
-        if halo_color is not None:
-            cmd["halo_color"] = [float(v) for v in halo_color]
-        if halo_width is not None:
-            cmd["halo_width"] = float(halo_width)
-        if priority is not None:
-            cmd["priority"] = int(priority)
-        if min_zoom is not None:
-            cmd["min_zoom"] = float(min_zoom)
-        if max_zoom is not None:
-            cmd["max_zoom"] = float(max_zoom)
-        if offset is not None:
-            cmd["offset"] = [float(offset[0]), float(offset[1])]
-        if rotation is not None:
-            cmd["rotation"] = float(rotation)
-        if underline is not None:
-            cmd["underline"] = bool(underline)
-        if small_caps is not None:
-            cmd["small_caps"] = bool(small_caps)
-        if leader is not None:
-            cmd["leader"] = bool(leader)
-        if horizon_fade_angle is not None:
-            cmd["horizon_fade_angle"] = float(horizon_fade_angle)
-        created_id = self._send_label_create(cmd)
-        self._commit_label_id(created_id)
-        self._ensure_label_api_state()["label_ids"].add(created_id)
+        cmd.update(_label_options(locals(), _POINT_LABEL_OPTIONS))
+        created_id, _ = self._send_label_create(cmd)
         return created_id
 
     def add_labels(self, labels: Sequence[Mapping[str, Any]]) -> LabelBatchResult:
@@ -633,19 +606,7 @@ class ViewerHandle:
                 result = self.add_label(
                     text,
                     tuple(label.get("world_pos", (0.0, 0.0, 0.0))),  # type: ignore[arg-type]
-                    size=label.get("size"),
-                    color=label.get("color"),
-                    halo_color=label.get("halo_color"),
-                    halo_width=label.get("halo_width"),
-                    priority=label.get("priority"),
-                    min_zoom=label.get("min_zoom"),
-                    max_zoom=label.get("max_zoom"),
-                    offset=label.get("offset"),
-                    rotation=label.get("rotation"),
-                    underline=label.get("underline"),
-                    small_caps=label.get("small_caps"),
-                    leader=label.get("leader"),
-                    horizon_fade_angle=label.get("horizon_fade_angle"),
+                    **{name: label.get(name) for name in _POINT_LABEL_OPTIONS},
                 )
                 if isinstance(result, LabelOperationResult):
                     ids.append(None)
@@ -701,26 +662,8 @@ class ViewerHandle:
             "polyline": [_world_position(p, name="polyline point") for p in normalized_polyline],
             "placement": str(placement),
         }
-        if size is not None:
-            cmd["size"] = float(size)
-        if color is not None:
-            cmd["color"] = [float(v) for v in color]
-        if halo_color is not None:
-            cmd["halo_color"] = [float(v) for v in halo_color]
-        if halo_width is not None:
-            cmd["halo_width"] = float(halo_width)
-        if priority is not None:
-            cmd["priority"] = int(priority)
-        if repeat_distance is not None:
-            cmd["repeat_distance"] = float(repeat_distance)
-        if min_zoom is not None:
-            cmd["min_zoom"] = float(min_zoom)
-        if max_zoom is not None:
-            cmd["max_zoom"] = float(max_zoom)
-        created_id = self._send_label_create(cmd)
-        self._commit_label_id(created_id)
-        state = self._ensure_label_api_state()
-        state["label_ids"].add(created_id)
+        cmd.update(_label_options(locals(), _LABEL_STYLE_OPTIONS, _LINE_LABEL_OPTIONS))
+        created_id, state = self._send_label_create(cmd)
         state["line_label_glyph_instances"][created_id] = self._build_line_glyph_instances(
             created_id,
             str(text),
@@ -773,23 +716,8 @@ class ViewerHandle:
             "anchor": _world_position(anchor, name="anchor"),
             "offset": [float(offset[0]), float(offset[1])],
         }
-        if background_color is not None:
-            cmd["background_color"] = [float(v) for v in background_color]
-        if border_color is not None:
-            cmd["border_color"] = [float(v) for v in border_color]
-        if border_width is not None:
-            cmd["border_width"] = float(border_width)
-        if corner_radius is not None:
-            cmd["corner_radius"] = float(corner_radius)
-        if padding is not None:
-            cmd["padding"] = float(padding)
-        if text_size is not None:
-            cmd["text_size"] = float(text_size)
-        if text_color is not None:
-            cmd["text_color"] = [float(v) for v in text_color]
-        created_id = self._send_label_create(cmd)
-        self._commit_label_id(created_id)
-        self._ensure_label_api_state()["label_ids"].add(created_id)
+        cmd.update(_label_options(locals(), _CALLOUT_OPTIONS))
+        created_id, _ = self._send_label_create(cmd)
         return created_id
 
     def add_vector_line(
@@ -801,8 +729,7 @@ class ViewerHandle:
         See :class:`forge3d.VectorLineLayer` for world units and supported values.
         All geometry and styling validation completes before IPC submission.
         """
-        if not isinstance(line, VectorLineLayer):
-            raise TypeError("line must be a VectorLineLayer")
+        _reject_if(not isinstance(line, VectorLineLayer), "line must be a VectorLineLayer", TypeError)
         config = line.to_overlay_config()
         return self.add_vector_overlay(
             config.name, [vertex.to_array() for vertex in config.vertices],
@@ -990,15 +917,7 @@ class ViewerHandle:
         f64 viewer-world ``(X, display Y, Z)`` values.
         """
         self.poll_pick_events()
-        self._send_command(
-            {
-                "cmd": "pick_at",
-                "x": int(x),
-                "y": int(y),
-                "shift": bool(shift),
-                "ctrl": bool(ctrl),
-            }
-        )
+        self._send_command(_pick_command(x, y, shift=shift, ctrl=ctrl))
         events = self.poll_pick_events()
         correlated = [
             event
@@ -1275,13 +1194,7 @@ class ViewerHandle:
 
     def set_review_layer_visible(self, layer_id: str, visible: bool) -> None:
         """Apply a manual review-layer visibility override."""
-        self._send_command(
-            {
-                "cmd": "set_review_layer_visible",
-                "layer_id": str(layer_id),
-                "visible": bool(visible),
-            }
-        )
+        self._send_command(_review_layer_visibility_command(layer_id, visible))
     
     def set_orbit_camera(
         self,
@@ -1459,14 +1372,7 @@ class ViewerHandle:
                 _forget_connection(self._socket)
                 self._socket = None
             if self._process is not None:
-                try:
-                    self._process.terminate()
-                    self._process.wait(timeout=5.0)
-                except Exception:
-                    try:
-                        self._process.kill()
-                    except Exception:
-                        pass
+                _terminate_viewer(self._process, 5.0)
             _cleanup_paths(self._cleanup_paths)
             self._cleanup_paths.clear()
             from . import sky
@@ -1561,50 +1467,7 @@ def open_viewer_async(
         elif prepared_terrain_path is not None:
             cmd.extend(["--terrain", prepared_terrain_path])
         
-        # Start subprocess
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        
-        # Wait for READY line
-        start_time = time.time()
-        actual_port: Optional[int] = None
-        
-        while time.time() - start_time < timeout:
-            if process.poll() is not None:
-                # Process exited
-                output = process.stdout.read() if process.stdout else ""
-                raise ViewerError(f"Viewer process exited unexpectedly: {output}")
-            
-            line = process.stdout.readline() if process.stdout else ""
-            if not line:
-                time.sleep(0.01)
-                continue
-            
-            match = _READY_PATTERN.search(line)
-            if match:
-                actual_port = int(match.group(1))
-                break
-        
-        if actual_port is None:
-            process.terminate()
-            raise ViewerError(f"Timed out waiting for viewer READY line after {timeout}s")
-
-        stdout_thread: Optional[threading.Thread] = None
-        if process.stdout is not None:
-            def _drain_stdout() -> None:
-                try:
-                    for _ in process.stdout:
-                        pass
-                except Exception:
-                    pass
-
-            stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
-            stdout_thread.start()
+        process, actual_port, stdout_thread = _start_viewer(cmd, timeout, _READY_PATTERN, error_type=ViewerError)
 
         handle = ViewerHandle(
             process,

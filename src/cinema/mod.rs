@@ -22,15 +22,13 @@ impl Subject {
         (DVec3::from(self.bounds[0]) + DVec3::from(self.bounds[1])) * 0.5
     }
     pub fn corners(&self) -> Vec<DVec3> {
-        (0..8)
-            .map(|i| {
-                DVec3::new(
-                    self.bounds[(i & 1) as usize][0],
-                    self.bounds[((i >> 1) & 1) as usize][1],
-                    self.bounds[((i >> 2) & 1) as usize][2],
-                )
-            })
-            .collect()
+        crate::util::map_collect(0..8, |i| {
+            DVec3::new(
+                self.bounds[(i & 1) as usize][0],
+                self.bounds[((i >> 1) & 1) as usize][1],
+                self.bounds[((i >> 2) & 1) as usize][2],
+            )
+        })
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -82,9 +80,7 @@ impl Segment {
     pub fn sample(&self, t: f64, derivative: usize) -> (DVec3, DVec3) {
         let h = self.t1 - self.t0;
         let u = ((t - self.t0) / h).clamp(0.0, 1.0);
-        if let Some(arc) = &self.arc {
-            return arc.sample(self, u, derivative);
-        }
+        apply_if!(let Some(arc) = &self.arc => return arc.sample(self, u, derivative));
         let q = match derivative {
             0 => u.powi(3) * (10.0 + u * (-15.0 + 6.0 * u)),
             1 => 30.0 * u.powi(2) * (1.0 - u).powi(2) / h,
@@ -95,12 +91,20 @@ impl Segment {
         let b = DVec3::from(self.target0);
         let eye = (DVec3::from(self.eye1) - a) * q;
         let target = (DVec3::from(self.target1) - b) * q;
-        if derivative == 0 {
-            (a + eye, b + target)
-        } else {
-            (eye, target)
-        }
+        select_value!(derivative == 0 => (a + eye, b + target); otherwise (eye, target))
     }
+    fn unit_speed_bound(&self) -> f64 {
+        self.arc.as_ref().map_or_else(
+            || {
+                1.875
+                    * DVec3::from(self.eye0)
+                        .distance(DVec3::from(self.eye1))
+                        .max(DVec3::from(self.target0).distance(DVec3::from(self.target1)))
+            },
+            |arc| arc.unit_bounds(self).0,
+        )
+    }
+
     /// Conservative bound over the entire segment, including arc interior.
     pub fn jerk_bound(&self) -> f64 {
         if let Some(arc) = &self.arc {

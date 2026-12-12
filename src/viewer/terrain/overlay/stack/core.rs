@@ -1,7 +1,6 @@
 use super::{CategoricalLayer, CategoricalOverlayBindings, OverlayStack};
 use crate::viewer::terrain::overlay::categorical::CategoricalOverlaySpec;
-use crate::gis::raster_write::{CrsSpec, RasterData};
-use crate::gis::types::{PixelRegistration, RasterInfo};
+use crate::gis::{raster_write::{CrsSpec, RasterData}, types::{PixelRegistration, RasterInfo}};
 use crate::viewer::terrain::overlay::{BlendMode, OverlayData, OverlayLayer, OverlayLayerGpu};
 
 impl OverlayStack {
@@ -9,9 +8,6 @@ impl OverlayStack {
     pub fn new(device: std::sync::Arc<wgpu::Device>, queue: std::sync::Arc<wgpu::Queue>) -> Self {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("overlay_stack.sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Linear,
@@ -48,9 +44,8 @@ impl OverlayStack {
         blend_mode: BlendMode,
         z_order: i32,
     ) -> Result<u32, String> {
-        if self.categorical.is_some() {
-            return Err("the viewer cannot stack image overlays with a categorical overlay".into());
-        }
+        reject_if!(self.categorical.is_some() =>
+            "the viewer cannot stack image overlays with a categorical overlay".into());
         let config = Self::load_image_config(name, path, extent, opacity, blend_mode, z_order)?;
         Ok(self.add_layer_config(config))
     }
@@ -98,9 +93,7 @@ impl OverlayStack {
     ) -> anyhow::Result<Option<u32>> {
         use anyhow::ensure;
 
-        if !CategoricalOverlaySpec::recognizes(path) {
-            return Ok(None);
-        }
+        return_if!(!CategoricalOverlaySpec::recognizes(path) => Ok(None));
         ensure!(self.categorical.is_none(), "the viewer supports one categorical overlay");
         ensure!(self.layers.is_empty(), "the viewer cannot stack image overlays with a categorical overlay");
         ensure!(matches!(blend_mode, BlendMode::Normal), "categorical overlays use normal blending");
@@ -150,15 +143,13 @@ impl OverlayStack {
         let mut candidate = Self::new(self.device.clone(), self.queue.clone());
         candidate.linear_light = self.linear_light;
         candidate.next_id = self.next_id;
-        candidate.layers = self
-            .layers
-            .iter()
-            .filter(|layer| !removed_ids.contains(&layer.id))
-            .map(|layer| OverlayLayerGpu {
+        candidate.layers = crate::util::map_collect(
+            self.layers.iter().filter(|layer| !removed_ids.contains(&layer.id)),
+            |layer| OverlayLayerGpu {
                 id: layer.id,
                 config: layer.config.clone(),
-            })
-            .collect();
+            },
+        );
         candidate.registered_grids = self
             .registered_grids
             .iter()
@@ -169,20 +160,16 @@ impl OverlayStack {
             .filter(|layer| !removed_ids.contains(&layer.id)).cloned();
         anyhow::ensure!(candidate.categorical.is_none() || additions.is_empty(),
             "the viewer cannot stack image overlays with a categorical overlay");
-        let ids = additions
-            .into_iter()
-            .map(|config| candidate.add_layer_config(config))
-            .collect();
+        let ids = crate::util::map_collect(additions.into_iter(), |config| {
+            candidate.add_layer_config(config)
+        });
         Ok((candidate, ids))
     }
 
     /// Remove an overlay by ID. Returns true if found and removed.
     pub fn remove(&mut self, id: u32) -> bool {
-        if self.categorical.as_ref().is_some_and(|layer| layer.id == id) {
-            self.categorical = None;
-            self.registered_grids.remove(&id);
-            return true;
-        }
+        exit_if!(self.categorical.as_ref().is_some_and(|layer| layer.id == id) =>
+            self.categorical = None, self.registered_grids.remove(&id); return true);
         if let Some(pos) = self.layers.iter().position(|l| l.id == id) {
             let removed = self.layers.remove(pos);
             self.registered_grids.remove(&id);
@@ -198,15 +185,11 @@ impl OverlayStack {
     }
 
     pub(crate) fn set_registered_grid(&mut self, id: u32, grid: Option<RasterInfo>) {
-        if let Some(grid) = grid {
-            self.registered_grids.insert(id, grid);
-        }
+        apply_if!(let Some(grid) = grid => self.registered_grids.insert(id, grid))
     }
 
     pub(crate) fn validate_registered_grids(&self, terrain: &RasterInfo) -> anyhow::Result<()> {
-        for grid in self.registered_grids.values() {
-            check_terrain_grid(grid, terrain)?;
-        }
+        try_each!(grid in self.registered_grids.values() => check_terrain_grid(grid, terrain));
         Ok(())
     }
 
@@ -216,13 +199,9 @@ impl OverlayStack {
         extent: Option<[f32; 4]>,
     ) -> anyhow::Result<Option<RasterInfo>> {
         use anyhow::{ensure, Context};
-        if !is_tiff(path) {
-            return Ok(None);
-        }
+        return_if!(!is_tiff(path) => Ok(None));
         let grid = crate::gis::raster_info::read_raster_info(path)?;
-        if !grid.is_georeferenced && grid.registration == PixelRegistration::Area {
-            return Ok(None);
-        }
+        return_if!(!grid.is_georeferenced && grid.registration == PixelRegistration::Area => Ok(None));
         let terrain = terrain.context("GeoTIFF draping requires loaded terrain")?;
         check_terrain_grid(&grid, terrain)?;
         ensure!(
@@ -234,10 +213,8 @@ impl OverlayStack {
 
     /// Set overlay visibility
     pub fn set_visible(&mut self, id: u32, visible: bool) {
-        if let Some(layer) = self.categorical.as_mut().filter(|layer| layer.id == id) {
-            layer.visible = visible;
-            return;
-        }
+        exit_if!(let Some(layer) = self.categorical.as_mut().filter(|layer| layer.id == id) =>
+            layer.visible = visible; return);
         if let Some(layer) = self.layers.iter_mut().find(|l| l.id == id) {
             if layer.config.visible != visible {
                 layer.config.visible = visible;
@@ -248,10 +225,8 @@ impl OverlayStack {
 
     /// Set overlay opacity (0.0 - 1.0)
     pub fn set_opacity(&mut self, id: u32, opacity: f32) {
-        if let Some(layer) = self.categorical.as_mut().filter(|layer| layer.id == id) {
-            layer.opacity = opacity.clamp(0.0, 1.0);
-            return;
-        }
+        exit_if!(let Some(layer) = self.categorical.as_mut().filter(|layer| layer.id == id) =>
+            layer.opacity = opacity.clamp(0.0, 1.0); return);
         if let Some(layer) = self.layers.iter_mut().find(|l| l.id == id) {
             let clamped = opacity.clamp(0.0, 1.0);
             if (layer.config.opacity - clamped).abs() > 0.001 {
@@ -264,9 +239,8 @@ impl OverlayStack {
     /// Get list of all layer IDs in z-order
     pub fn list_ids(&self) -> Vec<u32> {
         let mut sorted: Vec<_> = self.layers.iter().map(|layer| (layer.config.z_order, layer.id)).collect();
-        if let Some(layer) = self.categorical.as_ref() {
-            sorted.push((layer.z_order, layer.id));
-        }
+        apply_if!(let Some(layer) = self.categorical.as_ref() =>
+            sorted.push((layer.z_order, layer.id)));
         sorted.sort_unstable();
         sorted.into_iter().map(|(_, id)| id).collect()
     }
@@ -324,11 +298,7 @@ impl OverlayStack {
     pub(crate) fn shader_blend_mode(&self) -> f32 {
         // Codes 0..2 are the original overlay operations. Codes 3..5 carry
         // the same operation plus the linear-premultiplied texture contract.
-        if self.linear_light {
-            3.0
-        } else {
-            0.0
-        }
+        select_value!(self.linear_light => 3.0; otherwise 0.0)
     }
 
     /// Get the overlay sampler
@@ -357,23 +327,21 @@ fn read_tiff_rgba(path: &std::path::Path) -> anyhow::Result<(Vec<u8>, u32, u32)>
         "GeoTIFF draping requires grayscale, RGB or RGBA"
     );
     let pixels = samples.len() / bands;
-    let rgba = (0..pixels)
-        .flat_map(|i| match bands {
-            1 => [samples[i], samples[i], samples[i], 255],
-            3 => [
-                samples[i],
-                samples[pixels + i],
-                samples[2 * pixels + i],
-                255,
-            ],
-            _ => [
-                samples[i],
-                samples[pixels + i],
-                samples[2 * pixels + i],
-                samples[3 * pixels + i],
-            ],
-        })
-        .collect();
+    let rgba = crate::util::flat_map_collect(0..pixels, |i| match bands {
+        1 => [samples[i], samples[i], samples[i], 255],
+        3 => [
+            samples[i],
+            samples[pixels + i],
+            samples[2 * pixels + i],
+            255,
+        ],
+        _ => [
+            samples[i],
+            samples[pixels + i],
+            samples[2 * pixels + i],
+            samples[3 * pixels + i],
+        ],
+    });
     Ok((rgba, loaded.info.width, loaded.info.height))
 }
 

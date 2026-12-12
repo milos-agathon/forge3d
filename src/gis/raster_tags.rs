@@ -4,20 +4,18 @@
 
 use std::collections::HashMap;
 
-use tiff::decoder::Decoder;
-use tiff::tags::Tag;
+use tiff::{decoder::Decoder, tags::Tag};
 
-use crate::gis::error::{GisError, GisResult};
+use crate::gis::{crs::{looks_like_wkt, validate_wkt_structure}, error::{GisError, GisResult}};
 use crate::gis::types::{AffineTransform, RasterDType};
 
-const FORGE3D_NODATA_PREFIX: &str = "forge3d:nodata_per_band=";
+pub(super) const FORGE3D_NODATA_PREFIX: &str = "forge3d:nodata_per_band=";
 
 pub(crate) fn sample_count<R: std::io::Read + std::io::Seek>(
     decoder: &mut Decoder<R>,
 ) -> GisResult<u16> {
-    if let Some(samples) = decoder.find_tag_unsigned::<u16>(Tag::SamplesPerPixel)? {
-        return Ok(samples);
-    }
+    apply_if!(let Some(samples) = decoder.find_tag_unsigned::<u16>(Tag::SamplesPerPixel)? =>
+        return Ok(samples));
     Ok(1)
 }
 
@@ -36,29 +34,19 @@ pub(crate) fn dtype_per_band<R: std::io::Read + std::io::Seek>(
     for index in 0..band_count as usize {
         let bit_depth = bits.get(index).copied().unwrap_or_else(|| bits[0]);
         let sample_format = sample_formats.get(index).copied().unwrap_or(1);
-        let dtype = if (bit_depth, sample_format) == (64, 2) {
-            "int64"
-        } else {
-            dtype_from_tags(bit_depth, sample_format)?.name()
-        };
+        let dtype = select_value!((bit_depth, sample_format) == (64, 2) =>
+            "int64"; otherwise dtype_from_tags(bit_depth, sample_format)?.name());
         dtypes.push(dtype.to_string());
     }
     Ok(dtypes)
 }
 
 fn dtype_from_tags(bits: u16, sample_format: u16) -> GisResult<RasterDType> {
-    match (bits, sample_format) {
-        (8, 1) => Ok(RasterDType::UInt8),
-        (16, 2) => Ok(RasterDType::Int16),
-        (16, 1) => Ok(RasterDType::UInt16),
-        (32, 2) => Ok(RasterDType::Int32),
-        (32, 1) => Ok(RasterDType::UInt32),
-        (32, 3) => Ok(RasterDType::Float32),
-        (64, 3) => Ok(RasterDType::Float64),
-        _ => Err(GisError::UnsupportedDType(format!(
+    RasterDType::from_tiff_tags(bits, sample_format).ok_or_else(|| {
+        GisError::UnsupportedDType(format!(
             "unsupported TIFF dtype bits_per_sample={bits}, sample_format={sample_format}"
-        ))),
-    }
+        ))
+    })
 }
 
 pub(crate) fn nodata_per_band<R: std::io::Read + std::io::Seek>(
@@ -69,9 +57,8 @@ pub(crate) fn nodata_per_band<R: std::io::Read + std::io::Seek>(
         let description = value
             .into_string()
             .map_err(|err| GisError::InvalidRaster(err.to_string()))?;
-        if let Some(values) = parse_forge3d_nodata(&description, band_count)? {
-            return Ok(values);
-        }
+        apply_if!(let Some(values) = parse_forge3d_nodata(&description, band_count)? =>
+            return Ok(values));
     }
 
     match decoder.find_tag(Tag::GdalNodata)? {
@@ -89,59 +76,46 @@ pub(crate) fn nodata_per_band<R: std::io::Read + std::io::Seek>(
 pub(crate) fn signed64_nodata<R: std::io::Read + std::io::Seek>(
     decoder: &mut Decoder<R>,
 ) -> GisResult<Option<i64>> {
-    let Some(value) = decoder.find_tag(Tag::GdalNodata)? else {
-        return Ok(None);
-    };
+    let_or!(Some(value) = decoder.find_tag(Tag::GdalNodata)? => return Ok(None));
     let raw = value.into_string().map_err(|err| GisError::InvalidRaster(err.to_string()))?;
     let marker = raw.trim_matches('\0').trim();
-    if marker.is_empty() {
-        return Ok(None);
-    }
+    return_if!(marker.is_empty() => Ok(None));
     marker.parse().map(Some).map_err(|_| {
         GisError::InvalidRaster(format!("invalid signed 64-bit GDAL_NODATA marker {marker:?}"))
     })
 }
 
 fn parse_forge3d_nodata(raw: &str, band_count: u16) -> GisResult<Option<Vec<Option<f64>>>> {
-    let Some(rest) = raw
-        .trim_matches(char::from(0))
-        .strip_prefix(FORGE3D_NODATA_PREFIX)
-    else {
-        return Ok(None);
-    };
-    let values = rest
-        .split(',')
-        .map(|part| {
-            let part = part.trim();
-            if part.eq_ignore_ascii_case("none") || part.is_empty() {
-                Ok(None)
-            } else if part.eq_ignore_ascii_case("nan") {
-                Ok(Some(f64::NAN))
-            } else {
-                part.parse::<f64>().map(Some).map_err(|_| {
-                    GisError::InvalidRaster(format!(
-                        "invalid forge3d per-band nodata value: {part:?}"
-                    ))
-                })
-            }
-        })
-        .collect::<GisResult<Vec<_>>>()?;
-    if values.len() != band_count as usize {
-        return Err(GisError::InvalidRaster(format!(
+    let_or! {
+        Some(rest) = raw
+            .trim_matches(char::from(0))
+            .strip_prefix(FORGE3D_NODATA_PREFIX) => return Ok(None),
+    }
+    let values = crate::util::map_collect::<_, _, GisResult<Vec<_>>>(rest.split(','), |part| {
+        let part = part.trim();
+        select_value! {
+            part.eq_ignore_ascii_case("none") || part.is_empty() => Ok(None),
+            part.eq_ignore_ascii_case("nan") => Ok(Some(f64::NAN));
+            otherwise part.parse::<f64>().map(Some).map_err(|_| {
+                GisError::InvalidRaster(format!(
+                    "invalid forge3d per-band nodata value: {part:?}"
+                ))
+            }),
+        }
+    })?;
+    reject_if!(values.len() != band_count as usize =>
+        GisError::InvalidRaster(format!(
             "forge3d per-band nodata count {} does not match band count {band_count}",
             values.len()
         )));
-    }
     Ok(Some(values))
 }
 
 fn parse_nodata_string(raw: &str) -> GisResult<Option<f64>> {
     let trimmed = raw.trim_matches(char::from(0)).trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.eq_ignore_ascii_case("nan") {
-        return Ok(Some(f64::NAN));
+    return_if! {
+        trimmed.is_empty() => Ok(None),
+        trimmed.eq_ignore_ascii_case("nan") => Ok(Some(f64::NAN)),
     }
     trimmed
         .parse::<f64>()
@@ -179,7 +153,7 @@ pub(crate) fn registration_from_geokeys(
     directory: &[u16],
 ) -> GisResult<crate::gis::types::PixelRegistration> {
     use crate::gis::types::PixelRegistration;
-    let invalid = || GisError::InvalidCrs("invalid GeoKeyDirectoryTag".to_string());
+    let invalid = || GisError::crs_message("invalid GeoKeyDirectoryTag");
     let count = usize::from(*directory.get(3).ok_or_else(invalid)?);
     let entries = directory.get(4..4 + 4 * count).ok_or_else(invalid)?;
     let mut registration = None;
@@ -189,9 +163,8 @@ pub(crate) fn registration_from_geokeys(
             [1025, 0, 1, 2] => PixelRegistration::Point,
             _ => return Err(GisError::InvalidRaster(format!("invalid GTRasterTypeGeoKey: {entry:?}"))),
         };
-        if registration.replace(value).is_some() {
-            return Err(GisError::InvalidRaster("duplicate GTRasterTypeGeoKey".to_string()));
-        }
+        reject_if!(registration.replace(value).is_some() =>
+            GisError::raster_message("duplicate GTRasterTypeGeoKey"));
     }
     Ok(registration.unwrap_or_default())
 }
@@ -203,29 +176,21 @@ pub(crate) fn read_transform<R: std::io::Read + std::io::Seek>(
         let values = values
             .into_f64_vec()
             .map_err(|err| GisError::InvalidTransform(err.to_string()))?;
-        if values.len() != 16 {
-            return Err(GisError::InvalidTransform(format!(
-                "ModelTransformationTag must contain exactly 16 doubles, found {}",
-                values.len()
-            )));
-        }
-        if values.iter().any(|value| !value.is_finite()) {
-            return Err(GisError::InvalidTransform(
+        reject_if! {
+            via GisError::InvalidTransform;
+            values.len() != 16 =>
+                format!("ModelTransformationTag must contain exactly 16 doubles, found {}", values.len()),
+            values.iter().any(|value| !value.is_finite()) =>
                 "ModelTransformationTag coefficients must be finite".to_string(),
-            ));
-        }
-        if values[2] != 0.0
-            || values[6] != 0.0
-            || values[8] != 0.0
-            || values[9] != 0.0
-            || values[12] != 0.0
-            || values[13] != 0.0
-            || values[14] != 0.0
-            || values[15] != 1.0
-        {
-            return Err(GisError::InvalidTransform(
+            values[2] != 0.0
+                || values[6] != 0.0
+                || values[8] != 0.0
+                || values[9] != 0.0
+                || values[12] != 0.0
+                || values[13] != 0.0
+                || values[14] != 0.0
+                || values[15] != 1.0 =>
                 "ModelTransformationTag is not a finite 2D affine transform".to_string(),
-            ));
         }
         let transform = AffineTransform::new([
             values[0], values[1], values[3], values[4], values[5], values[7],
@@ -235,32 +200,31 @@ pub(crate) fn read_transform<R: std::io::Read + std::io::Seek>(
 
     // Read both tags before deciding absence. A single tag is malformed
     // metadata, not the legacy local-coordinate fallback.
-    let pixel_scale = decoder
-        .find_tag(Tag::ModelPixelScaleTag)?
-        .map(|value| {
-            value
-                .into_f64_vec()
-                .map_err(|err| GisError::InvalidTransform(err.to_string()))
-        })
-        .transpose()?;
-    let tiepoints = decoder
-        .find_tag(Tag::ModelTiepointTag)?
-        .map(|value| {
-            value
-                .into_f64_vec()
-                .map_err(|err| GisError::InvalidTransform(err.to_string()))
-        })
-        .transpose()?;
+    repeat_calls! {
+        bind [method decoder => find_tag;
+            then (
+                ?
+                .map(|value| {
+                    value
+                        .into_f64_vec()
+                        .map_err(|err| GisError::InvalidTransform(err.to_string()))
+                })
+                .transpose()?
+            )
+        ];
+        pixel_scale => (Tag::ModelPixelScaleTag),
+        tiepoints => (Tag::ModelTiepointTag),
+    };
     let (pixel_scale, tiepoints) = match (pixel_scale, tiepoints) {
         (None, None) => return Ok(None),
         (Some(_), None) => {
-            return Err(GisError::InvalidTransform(
-                "ModelPixelScaleTag is present but ModelTiepointTag is missing".to_string(),
+            return Err(GisError::transform_message(
+                "ModelPixelScaleTag is present but ModelTiepointTag is missing",
             ))
         }
         (None, Some(_)) => {
-            return Err(GisError::InvalidTransform(
-                "ModelTiepointTag is present but ModelPixelScaleTag is missing".to_string(),
+            return Err(GisError::transform_message(
+                "ModelTiepointTag is present but ModelPixelScaleTag is missing",
             ))
         }
         (Some(pixel_scale), Some(tiepoints)) => (pixel_scale, tiepoints),
@@ -268,33 +232,24 @@ pub(crate) fn read_transform<R: std::io::Read + std::io::Seek>(
     // The viewer supports exactly one 2D scale/tiepoint transform. Accepting
     // truncated or additional records would silently discard metadata and
     // make the selected placement ambiguous.
-    if pixel_scale.len() != 3 || tiepoints.len() != 6 {
-        return Err(GisError::InvalidTransform(
-            format!(
-                "GeoTIFF pixel scale/tiepoint tags must contain exactly 3 and 6 doubles, found {} and {}",
-                pixel_scale.len(),
-                tiepoints.len()
-            ),
-        ));
-    }
+    reject_if!(pixel_scale.len() != 3 || tiepoints.len() != 6 => GisError::InvalidTransform(format!(
+            "GeoTIFF pixel scale/tiepoint tags must contain exactly 3 and 6 doubles, found {} and {}",
+            pixel_scale.len(),
+            tiepoints.len()
+        )));
     let scale_x = pixel_scale[0];
     let scale_y = pixel_scale[1];
     let raster_i = tiepoints[0];
     let raster_j = tiepoints[1];
     let model_x = tiepoints[3];
     let model_y = tiepoints[4];
-    if pixel_scale.iter().any(|value| !value.is_finite())
-        || tiepoints.iter().any(|value| !value.is_finite())
-    {
-        return Err(GisError::InvalidTransform(
+    reject_if! {
+        via GisError::InvalidTransform;
+        pixel_scale.iter().any(|value| !value.is_finite())
+            || tiepoints.iter().any(|value| !value.is_finite()) =>
             "GeoTIFF pixel scale/tiepoint coefficients must be finite".to_string(),
-        ));
-    }
-    if scale_x <= 0.0 || scale_y <= 0.0 {
-        return Err(GisError::InvalidTransform(
-            "GeoTIFF pixel scales must be positive (no mirrored or south-up transforms)"
-                .to_string(),
-        ));
+        scale_x <= 0.0 || scale_y <= 0.0 =>
+            "GeoTIFF pixel scales must be positive (no mirrored or south-up transforms)".to_string(),
     }
     let transform = AffineTransform::new([
         scale_x,
@@ -327,27 +282,18 @@ pub(crate) fn read_crs<R: std::io::Read + std::io::Seek>(
                 Some(ascii) => {
                     let authority = iau_authority_from_ascii(ascii)?;
                     let wkt = validated_wkt_from_ascii(ascii)?;
-                    if authority.is_some() || wkt.is_some() {
-                        Some((wkt, authority))
-                    } else {
-                        None
-                    }
+                    option_if!(authority.is_some() || wkt.is_some() => (wkt, authority))
                 }
                 None => None,
             })
         }
     };
-    if directory.len() < 4 {
-        return Err(GisError::InvalidCrs(
-            "GeoKeyDirectoryTag is too short".to_string(),
-        ));
-    }
+    reject_if!(
+        directory.len() < 4 => GisError::crs_message("GeoKeyDirectoryTag is too short")
+    );
     let entry_count = directory[3] as usize;
-    if directory.len() < 4 + entry_count * 4 {
-        return Err(GisError::InvalidCrs(
-            "GeoKeyDirectoryTag entry count exceeds tag length".to_string(),
-        ));
-    }
+    reject_if!(directory.len() < 4 + entry_count * 4 =>
+        GisError::crs_message("GeoKeyDirectoryTag entry count exceeds tag length"));
 
     let mut geographic_epsg = None;
     let mut projected_epsg = None;
@@ -366,24 +312,18 @@ pub(crate) fn read_crs<R: std::io::Read + std::io::Seek>(
             if let Some(ascii) = &geo_ascii {
                 if matches!(key, 1026 | 2049 | 3073) {
                     if let Some(value) = extract_ascii_range(ascii, value_offset, count) {
-                        if looks_like_wkt(&value) {
-                            wkt = Some(validate_wkt_literal(&value)?);
-                        }
+                        apply_if!(looks_like_wkt(&value) => wkt = Some(validate_wkt_structure(&value)?));
                         if let Some(authority) = iau_authority_from_ascii(&value)? {
-                            if key == 2049 {
+                            apply_if!(key == 2049 =>
                                 iau_geographic_authority = Some(authority);
-                            } else {
-                                iau_projected_authority = Some(authority);
-                            }
+                                otherwise iau_projected_authority = Some(authority));
                         }
                     }
                 }
             }
             continue;
         }
-        if tag_location != 0 || count != 1 {
-            continue;
-        }
+        continue_if!(tag_location != 0 || count != 1);
         match key {
             2048 if value_offset != 0 && value_offset != 32767 => {
                 geographic_epsg = Some(value_offset)
@@ -400,21 +340,16 @@ pub(crate) fn read_crs<R: std::io::Read + std::io::Seek>(
         // Metadata inspection does not imply reprojection support. Preserve any
         // finite GeoKey authority code verbatim; operations that transform
         // coordinates validate their supported CRS pairs at their own boundary.
-        let mut authority = HashMap::new();
-        authority.insert("name".to_string(), "EPSG".to_string());
-        authority.insert("code".to_string(), code.to_string());
-        return Ok(Some((wkt, Some(authority))));
+        return Ok(Some((wkt, Some(authority_fields("EPSG", code)))));
     }
-    if let Some(authority) = iau_projected_authority.or(iau_geographic_authority) {
-        return Ok(Some((wkt, Some(authority))));
-    }
-    if let Some(authority) = geo_ascii
-        .as_deref()
-        .map(iau_authority_from_ascii)
-        .transpose()?
-        .flatten()
-    {
-        return Ok(Some((wkt, Some(authority))));
+    apply_if! {
+        let Some(authority) = iau_projected_authority.or(iau_geographic_authority) =>
+            return Ok(Some((wkt, Some(authority)))),
+        let Some(authority) = geo_ascii
+            .as_deref()
+            .map(iau_authority_from_ascii)
+            .transpose()?
+            .flatten() => return Ok(Some((wkt, Some(authority)))),
     }
 
     Ok(wkt.map(|wkt| (Some(wkt), None)))
@@ -436,23 +371,17 @@ pub(crate) enum GeoKeyModel {
 pub(crate) fn read_geokey_model<R: std::io::Read + std::io::Seek>(
     decoder: &mut Decoder<R>,
 ) -> GisResult<Option<GeoKeyModel>> {
-    let Some(value) = decoder.find_tag(Tag::GeoKeyDirectoryTag)? else {
-        return Ok(None);
-    };
+    let_or!(Some(value) = decoder.find_tag(Tag::GeoKeyDirectoryTag)? => return Ok(None));
     let directory = value
         .into_u16_vec()
         .map_err(|err| GisError::InvalidCrs(err.to_string()))?;
     let entry_count = directory.get(3).copied().unwrap_or(0) as usize;
-    let Some(entries) = directory.get(4..4 + entry_count * 4) else {
-        return Ok(None);
-    };
+    let_or!(Some(entries) = directory.get(4..4 + entry_count * 4) => return Ok(None));
     let mut model = None;
     let mut projected_key = false;
     let mut geographic_key = false;
     for entry in entries.chunks_exact(4) {
-        if entry[1] != 0 || entry[2] != 1 {
-            continue;
-        }
+        continue_if!(entry[1] != 0 || entry[2] != 1);
         match (entry[0], entry[3]) {
             (1024, 1) => model = Some(GeoKeyModel::Projected),
             (1024, 2) => model = Some(GeoKeyModel::Geographic),
@@ -462,151 +391,75 @@ pub(crate) fn read_geokey_model<R: std::io::Read + std::io::Seek>(
             _ => {}
         }
     }
-    Ok(model.or(if projected_key {
-        Some(GeoKeyModel::Projected)
-    } else if geographic_key {
-        Some(GeoKeyModel::Geographic)
-    } else {
-        None
+    Ok(model.or(select_value! {
+        projected_key => Some(GeoKeyModel::Projected),
+        geographic_key => Some(GeoKeyModel::Geographic);
+        otherwise None,
     }))
 }
 
+fn authority_fields(name: &str, code: impl ToString) -> HashMap<String, String> {
+    HashMap::from([
+        ("name".to_owned(), name.to_owned()),
+        ("code".to_owned(), code.to_string()),
+    ])
+}
+
 fn iau_authority_from_ascii(ascii: &str) -> GisResult<Option<HashMap<String, String>>> {
-    let cleaned = ascii.trim_matches(char::from(0)).trim();
-    let segments = cleaned
+    let segments = ascii
+        .trim_matches(char::from(0))
+        .trim()
         .split('|')
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>();
-    for segment in &segments {
-        if let Some((authority, code)) = segment.split_once(':') {
-            if authority.eq_ignore_ascii_case("IAU")
+        .map(str::trim);
+    for segment in segments.clone() {
+        if let Some((name, code)) = segment.split_once(':') {
+            return_if!(name.eq_ignore_ascii_case("IAU")
                 && !code.is_empty()
-                && code.chars().all(|ch| ch.is_ascii_digit())
-            {
-                let mut result = HashMap::new();
-                result.insert("name".to_string(), "IAU".to_string());
-                result.insert("code".to_string(), code.to_string());
-                return Ok(Some(result));
-            }
+                && code.bytes().all(|ch| ch.is_ascii_digit()) =>
+                Ok(Some(authority_fields("IAU", code))));
         }
     }
-    let prefix = segments
-        .into_iter()
-        .find(|segment| {
-            let upper = segment.to_ascii_uppercase();
-            (upper.contains("MOON (2015)") || upper.contains("MARS (2015)"))
-                && (upper.contains("/ OCENTRIC") || upper.contains("/ OGRAPHIC"))
-        })
-        .unwrap_or_default();
-    let Some((authority, code)) = prefix.split_once(':') else {
-        let upper = prefix.to_ascii_uppercase();
-        let mars = upper.contains("MARS (2015)");
+
+    for segment in segments {
+        let upper = segment.to_ascii_uppercase();
         let moon = upper.contains("MOON (2015)");
-        if !mars && !moon {
-            return Ok(None);
+        let ographic = upper.contains("/ OGRAPHIC");
+        if !(moon || upper.contains("MARS (2015)")) || !(ographic || upper.contains("/ OCENTRIC")) {
+            continue;
         }
-        if upper.contains("/ OGRAPHIC") {
-            let code = if upper.contains("EQUIRECTANGULAR, CLON = 180") {
-                49916
-            } else if upper.contains("EQUIRECTANGULAR") {
-                49911
-            } else if upper.contains("NORTH POLAR") {
-                49931
-            } else if upper.contains("SOUTH POLAR") {
-                49936
-            } else if upper.starts_with("GCS NAME =") {
-                49901
-            } else {
-                return Err(GisError::InvalidCrs(format!(
-                    "unsupported IAU planetary citation {prefix:?}"
-                )));
-            };
-            let mut result = HashMap::new();
-            result.insert("name".to_string(), "IAU".to_string());
-            result.insert("code".to_string(), code.to_string());
-            return Ok(Some(result));
-        }
-        if !upper.contains("/ OCENTRIC") {
-            return Ok(None);
-        }
-        let sphere = upper.contains(" - SPHERE");
-        let code = if moon {
-            if upper.contains("EQUIRECTANGULAR, CLON = 180") {
-                30115
-            } else if upper.contains("EQUIRECTANGULAR") {
-                30110
-            } else if upper.contains("NORTH POLAR") {
-                30130
-            } else if upper.contains("SOUTH POLAR") {
-                30135
-            } else if upper.starts_with("GCS NAME =") {
-                30100
-            } else {
-                return Err(GisError::InvalidCrs(format!(
-                    "unsupported IAU planetary citation {prefix:?}"
-                )));
-            }
-        } else if mars {
-            if upper.contains("EQUIRECTANGULAR, CLON = 180") {
-                if sphere {
-                    49915
-                } else {
-                    49917
-                }
-            } else if upper.contains("EQUIRECTANGULAR") {
-                if sphere {
-                    49910
-                } else {
-                    49912
-                }
-            } else if upper.contains("NORTH POLAR") {
-                if sphere {
-                    49930
-                } else {
-                    49932
-                }
-            } else if upper.contains("SOUTH POLAR") {
-                if sphere {
-                    49935
-                } else {
-                    49937
-                }
-            } else if upper.starts_with("GCS NAME =") {
-                if sphere {
-                    49900
-                } else {
-                    49902
-                }
-            } else {
-                return Err(GisError::InvalidCrs(format!(
-                    "unsupported IAU planetary citation {prefix:?}"
-                )));
-            }
-        } else {
-            return Ok(None);
+        // An explicit numeric IAU citation already took precedence above.
+        return_if!(segment.contains(':') => Ok(None));
+        let (eqc_180, eqc, north, south, geographic) = select_value! {
+            ographic => (49916, 49911, 49931, 49936, 49901),
+            moon => (30115, 30110, 30130, 30135, 30100),
+            upper.contains(" - SPHERE") => (49915, 49910, 49930, 49935, 49900);
+            otherwise (49917, 49912, 49932, 49937, 49902),
         };
-        let mut result = HashMap::new();
-        result.insert("name".to_string(), "IAU".to_string());
-        result.insert("code".to_string(), code.to_string());
-        return Ok(Some(result));
-    };
-    if !authority.eq_ignore_ascii_case("IAU") || !code.chars().all(|ch| ch.is_ascii_digit()) {
-        return Ok(None);
+        let code = if upper.contains("EQUIRECTANGULAR, CLON = 180") {
+            eqc_180
+        } else if upper.contains("EQUIRECTANGULAR") {
+            eqc
+        } else if upper.contains("NORTH POLAR") {
+            north
+        } else if upper.contains("SOUTH POLAR") {
+            south
+        } else if upper.starts_with("GCS NAME =") {
+            geographic
+        } else {
+            return Err(GisError::InvalidCrs(format!(
+                "unsupported IAU planetary citation {segment:?}"
+            )));
+        };
+        return Ok(Some(authority_fields("IAU", code)));
     }
-    let mut result = HashMap::new();
-    result.insert("name".to_string(), "IAU".to_string());
-    result.insert("code".to_string(), code.to_string());
-    Ok(Some(result))
+    Ok(None)
 }
 
 fn extract_ascii_range(ascii: &str, offset: u16, count: u16) -> Option<String> {
     let start = offset as usize;
     let end = start.checked_add(count as usize)?;
     let bytes = ascii.as_bytes();
-    if start >= bytes.len() || end > bytes.len() {
-        return None;
-    }
+    return_if!(start >= bytes.len() || end > bytes.len() => None);
     Some(
         String::from_utf8_lossy(&bytes[start..end])
             .trim_matches(char::from(0))
@@ -626,45 +479,8 @@ fn extract_wkt_from_ascii(ascii: &str) -> Option<String> {
 
 fn validated_wkt_from_ascii(ascii: &str) -> GisResult<Option<String>> {
     extract_wkt_from_ascii(ascii)
-        .map(|wkt| validate_wkt_literal(&wkt))
+        .map(|wkt| validate_wkt_structure(&wkt))
         .transpose()
-}
-
-fn validate_wkt_literal(value: &str) -> GisResult<String> {
-    let trimmed = value.trim();
-    if !looks_like_wkt(trimmed) {
-        return Err(GisError::InvalidCrs(
-            "CRS WKT must start with a supported WKT CRS token".to_string(),
-        ));
-    }
-    let mut depth = 0i32;
-    for ch in trimmed.chars() {
-        match ch {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(GisError::InvalidCrs(
-                        "CRS WKT has unbalanced brackets".to_string(),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return Err(GisError::InvalidCrs(
-            "CRS WKT has unbalanced brackets".to_string(),
-        ));
-    }
-    Ok(trimmed.to_string())
-}
-
-fn looks_like_wkt(value: &str) -> bool {
-    let upper = value.trim_start().to_ascii_uppercase();
-    ["GEOGCRS[", "PROJCRS[", "GEOGCS[", "PROJCS["]
-        .iter()
-        .any(|prefix| upper.starts_with(prefix))
 }
 
 #[cfg(test)]

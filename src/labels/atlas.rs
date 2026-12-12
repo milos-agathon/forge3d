@@ -1,14 +1,11 @@
 //! MSDF font atlas loading and text layout.
 
+use crate::core::{gpu_types::{QueueUpload as _, texture_usage}, text_overlay::TextInstance};
 use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
-use crate::core::text_overlay::TextInstance;
-use crate::labels::positioned::{positioned_glyphs, PositionedGlyph};
-use crate::labels::shape::ShapedText;
+use crate::labels::{positioned::{positioned_glyphs, PositionedGlyph}, shape::ShapedText};
 use crate::labels::types::GlyphPlacement;
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::ops::Range;
-use std::sync::Arc;
+use std::{collections::HashMap, ops::Range, sync::Arc};
 use wgpu::{Device, Queue, TextureView};
 
 /// Metrics for a single glyph in the atlas.
@@ -120,14 +117,14 @@ impl MsdfAtlas {
         atlas_height: u32,
         metrics_json: &str,
     ) -> Result<Self, String> {
+        use crate::core::gpu_types::texture_2d_descriptor;
         let (glyphs, unicode_map, atlas_font_size, line_height, baseline, channels) =
             Self::parse_metrics(metrics_json, atlas_width, atlas_height)?;
         let pixel_count = atlas_width as usize * atlas_height as usize;
         let upload_data = if channels == 3 && atlas_image.len() == pixel_count * 3 {
-            atlas_image
-                .chunks_exact(3)
-                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
-                .collect::<Vec<_>>()
+            crate::util::flat_map_collect::<_, _, Vec<_>>(atlas_image.chunks_exact(3), |pixel| {
+                [pixel[0], pixel[1], pixel[2], 255]
+            })
         } else if atlas_image.len() == pixel_count * 4 {
             atlas_image.to_vec()
         } else {
@@ -142,45 +139,17 @@ impl MsdfAtlas {
         // Allocate the atlas texture through the tracked wrapper.
         let texture = tracked_create_texture(
             device,
-            &wgpu::TextureDescriptor {
-                label: Some("msdf_atlas"),
-                size: wgpu::Extent3d {
-                    width: atlas_width,
-                    height: atlas_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+            &texture_2d_descriptor(
+                "msdf_atlas", atlas_width, atlas_height, wgpu::TextureFormat::Rgba8Unorm,
+                texture_usage::SAMPLED_UPLOAD,
+            ),
         )
         .map_err(|e| e.to_string())?;
 
         // Upload image data
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &upload_data,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * atlas_width),
-                rows_per_image: Some(atlas_height),
-            },
-            wgpu::Extent3d {
-                width: atlas_width,
-                height: atlas_height,
-                depth_or_array_layers: 1,
-            },
-        );
+        queue.write_image_2d(&texture, &upload_data, 4 * atlas_width, atlas_width, atlas_height);
 
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = texture.default_view();
 
         Ok(Self {
             texture: Arc::new(texture),
@@ -216,11 +185,8 @@ impl MsdfAtlas {
             .map_err(|error| format!("Invalid atlas metrics JSON: {error}"))?
             .channels
             .unwrap_or(1);
-        let image_data = if channels == 3 {
-            img.to_rgb8().into_raw()
-        } else {
-            img.to_rgba8().into_raw()
-        };
+        let image_data = select_value!(channels == 3 =>
+            img.to_rgb8().into_raw(); otherwise img.to_rgba8().into_raw());
 
         Self::load(device, queue, &image_data, width, height, &metrics_json)
     }
@@ -253,17 +219,15 @@ impl MsdfAtlas {
     > {
         let parsed: AtlasMetricsJson =
             serde_json::from_str(json).map_err(|e| format!("Invalid atlas metrics JSON: {e}"))?;
-        if parsed.glyphs.is_empty() && parsed.glyphs_by_id.is_empty() {
-            return Err("Atlas metrics must contain at least one glyph".to_string());
-        }
+        reject_if!(parsed.glyphs.is_empty() && parsed.glyphs_by_id.is_empty() =>
+            "Atlas metrics must contain at least one glyph".to_string());
 
         let font_size = parsed.font_size.unwrap_or(32.0);
         let line_height = parsed.line_height.unwrap_or(font_size * 1.25);
         let baseline = parsed.baseline.unwrap_or(font_size);
         let channels = parsed.channels.unwrap_or(1);
-        if channels != 1 && channels != 3 {
-            return Err(format!("Atlas channels must be 1 or 3, got {channels}"));
-        }
+        reject_if!(channels != 1 && channels != 3 =>
+            format!("Atlas channels must be 1 or 3, got {channels}"));
         let parse_key = |value: &str| -> Result<GlyphKey, String> {
             let (font_index, glyph_id) = value
                 .split_once(':')
@@ -281,12 +245,8 @@ impl MsdfAtlas {
                       key: GlyphKey,
                       glyph: &GlyphMetricsJson|
          -> Result<GlyphMetrics, String> {
-            if glyph.w <= 0.0 || glyph.h <= 0.0 {
-                return Err(format!(
-                    "Atlas glyph {}:{} has non-positive dimensions",
-                    key.font_index, key.glyph_id
-                ));
-            }
+            reject_if!(glyph.w <= 0.0 || glyph.h <= 0.0 =>
+                format!("Atlas glyph {}:{} has non-positive dimensions", key.font_index, key.glyph_id));
             Ok(GlyphMetrics {
                 codepoint,
                 font_index: key.font_index,
@@ -309,14 +269,13 @@ impl MsdfAtlas {
 
         for (identity, glyph) in &parsed.glyphs_by_id {
             let key = parse_key(identity)?;
-            if glyph
-                .font_index
-                .is_some_and(|value| value != key.font_index)
-                || glyph.glyph_id.is_some_and(|value| value != key.glyph_id)
-            {
-                return Err(format!(
+            reject_if! {
+                glyph
+                    .font_index
+                    .is_some_and(|value| value != key.font_index)
+                    || glyph.glyph_id.is_some_and(|value| value != key.glyph_id) => format!(
                     "Atlas glyph identity {identity:?} disagrees with its metric fields"
-                ));
+                ),
             }
             glyphs.insert(key, metric(0, key, glyph)?);
         }
@@ -348,16 +307,11 @@ impl MsdfAtlas {
                 .parse::<u32>()
                 .map_err(|_| format!("Atlas unicode_map key is not a codepoint: {codepoint:?}"))?;
             let key = parse_key(identity)?;
-            if !glyphs.contains_key(&key) {
-                return Err(format!(
-                    "Atlas unicode_map U+{codepoint:04X} references missing identity {identity:?}"
-                ));
-            }
+            reject_if!(!glyphs.contains_key(&key) =>
+                format!("Atlas unicode_map U+{codepoint:04X} references missing identity {identity:?}"));
             unicode_aliases.insert(codepoint, key);
             if let Some(glyph) = glyphs.get_mut(&key) {
-                if glyph.codepoint == 0 {
-                    glyph.codepoint = codepoint;
-                }
+                apply_if!(glyph.codepoint == 0 => glyph.codepoint = codepoint)
             }
         }
 
@@ -391,8 +345,7 @@ impl MsdfAtlas {
         line_ranges: &[Range<usize>],
     ) -> Result<Vec<([f32; 4], GlyphMetrics)>, String> {
         let scale = shaped.size / self.atlas_font_size;
-        positioned_glyphs(shaped, line_ranges)
-            .map_err(|error| error.to_string())?
+        positioned_glyphs(shaped, line_ranges).map_err(crate::core::error::error_string)?
             .into_iter()
             .filter(|glyph| glyph.path.is_some())
             .map(|glyph| {
@@ -427,9 +380,7 @@ impl MsdfAtlas {
         line_ranges: &[Range<usize>],
     ) -> Result<(f32, f32), String> {
         let rects = self.shaped_rects(shaped, line_ranges)?;
-        if rects.is_empty() {
-            return Ok((0.0, shaped.size));
-        }
+        return_if!(rects.is_empty() => Ok((0.0, shaped.size)));
         let bounds = rects.iter().fold(
             [
                 f32::INFINITY,
@@ -462,9 +413,7 @@ impl MsdfAtlas {
         halo_width: f32,
     ) -> Result<Vec<TextInstance>, String> {
         let rects = self.shaped_rects(shaped, line_ranges)?;
-        if rects.is_empty() {
-            return Ok(Vec::new());
-        }
+        return_if!(rects.is_empty() => Ok(Vec::new()));
         let bounds = rects.iter().fold(
             [
                 f32::INFINITY,
@@ -484,19 +433,16 @@ impl MsdfAtlas {
             center_pos[0] - (bounds[0] + bounds[2]) * 0.5,
             center_pos[1] - (bounds[1] + bounds[3]) * 0.5,
         ];
-        Ok(rects
-            .into_iter()
-            .map(|(rect, glyph)| {
-                TextInstance::new(
-                    [rect[0] + shift[0], rect[1] + shift[1]],
-                    [rect[2] + shift[0], rect[3] + shift[1]],
-                    [glyph.uv[0], glyph.uv[1]],
-                    [glyph.uv[2], glyph.uv[3]],
-                    color,
-                )
-                .with_halo(halo_color, halo_width)
-            })
-            .collect())
+        Ok(crate::util::map_collect(rects.into_iter(), |(rect, glyph)| {
+            TextInstance::new(
+                [rect[0] + shift[0], rect[1] + shift[1]],
+                [rect[2] + shift[0], rect[3] + shift[1]],
+                [glyph.uv[0], glyph.uv[1]],
+                [glyph.uv[2], glyph.uv[3]],
+                color,
+            )
+            .with_halo(halo_color, halo_width)
+        }))
     }
 
     /// Build rotated GPU quads for a shaped stream already placed along a path.
@@ -514,13 +460,12 @@ impl MsdfAtlas {
     ) -> Result<Vec<TextInstance>, String> {
         let positioned =
             positioned_glyphs(shaped, line_ranges).map_err(|error| error.to_string())?;
-        if positioned.len() != placements.len() {
-            return Err(format!(
+        reject_if!(positioned.len() != placements.len() =>
+            format!(
                 "Shaped glyph/placement count mismatch: {} glyphs, {} placements",
                 positioned.len(),
                 placements.len()
             ));
-        }
         let scale = shaped.size / self.atlas_font_size;
         let mut line_pens = HashMap::<usize, f32>::new();
         positioned
@@ -633,17 +578,16 @@ impl MsdfAtlas {
 
 impl Clone for MsdfAtlas {
     fn clone(&self) -> Self {
-        Self {
-            texture: Arc::clone(&self.texture),
-            view: Arc::clone(&self.view),
-            width: self.width,
-            height: self.height,
-            glyphs: self.glyphs.clone(),
-            unicode_map: self.unicode_map.clone(),
-            atlas_font_size: self.atlas_font_size,
-            line_height: self.line_height,
-            baseline: self.baseline,
-            channels: self.channels,
+        record_fields! { Self;
+            (fields
+                texture: Arc::clone(&self.texture),
+                view: Arc::clone(&self.view),
+                width: self.width,
+                height: self.height,
+                glyphs: self.glyphs.clone(),
+                unicode_map: self.unicode_map.clone(),
+            )
+            (from self; atlas_font_size, line_height, baseline, channels)
         }
     }
 }

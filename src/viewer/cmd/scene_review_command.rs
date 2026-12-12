@@ -1,5 +1,4 @@
-use crate::viewer::viewer_enums::ViewerCmd;
-use crate::viewer::Viewer;
+use crate::viewer::{viewer_enums::ViewerCmd, Viewer};
 
 pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
     match cmd {
@@ -7,29 +6,23 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
             if let Err(err) = viewer.set_scene_review_state(state.clone()) {
                 eprintln!("[scene_review] failed to install review state: {err}");
                 viewer.reject_command(format!("scene_review_transaction_failed: {err}"));
-            }
-            true
+            };
         }
         ViewerCmd::ApplySceneVariant { variant_id } => {
             if let Err(err) = viewer.apply_scene_variant(variant_id) {
-                eprintln!(
-                    "[scene_review] failed to apply variant '{}': {err}",
-                    variant_id
-                );
+                eprintln!("[scene_review] failed to apply variant '{variant_id}': {err}");
                 viewer.reject_command(format!("scene_variant_transaction_failed: {err}"));
-            }
-            true
+            };
         }
         ViewerCmd::SetReviewLayerVisible { layer_id, visible } => {
             if let Err(err) = viewer.set_review_layer_visible(layer_id, *visible) {
                 eprintln!(
-                    "[scene_review] failed to set layer '{}' visible={}: {err}",
-                    layer_id, visible
+                    "[scene_review] failed to set layer '{layer_id}' visible={visible}: {err}"
                 );
                 viewer.reject_command(format!("review_layer_transaction_failed: {err}"));
-            }
-            true
+            };
         }
-        _ => false,
+        _ => return false,
     }
+    true
 }

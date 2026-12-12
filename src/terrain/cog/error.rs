@@ -46,7 +46,6 @@ pub enum CogError {
     UrlError(String),
 }
 
-#[cfg(feature = "cog_streaming")]
 impl From<reqwest::Error> for CogError {
     fn from(e: reqwest::Error) -> Self {
         CogError::HttpError(e.to_string())

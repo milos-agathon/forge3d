@@ -1,6 +1,5 @@
 use crate::core::screen_space_effects::ScreenSpaceEffect as SSE;
-use crate::viewer::viewer_enums::ViewerCmd;
-use crate::viewer::Viewer;
+use crate::viewer::{viewer_enums::ViewerCmd, Viewer};
 
 pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
     match cmd {
@@ -42,8 +41,7 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 );
             } else {
                 println!("GI: <unavailable: GI manager not initialized>");
-            }
-            true
+            };
         }
         ViewerCmd::SetGiSeed(seed) => {
             viewer.gi_seed = Some(*seed);
@@ -55,16 +53,14 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 }
             } else {
                 eprintln!("GI manager not available");
-            }
-            true
+            };
         }
         ViewerCmd::QueryGiSeed => {
             if let Some(seed) = viewer.gi_seed {
                 println!("gi-seed = {}", seed);
             } else {
                 println!("gi-seed = <unset>");
-            }
-            true
+            };
         }
         ViewerCmd::GiToggle(effect, on) => {
             let eff = match *effect {
@@ -94,30 +90,24 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                     println!("Disabled {:?}", eff);
                 }
             }
-            if *effect == "ssr" {
-                viewer.sync_ssr_params_to_gi();
-            }
-            true
+            apply_if!(*effect == "ssr" => viewer.sync_ssr_params_to_gi());
         }
         ViewerCmd::DumpGbuffer => {
             viewer.dump_p5_requested = true;
-            true
         }
         ViewerCmd::SetSsaoSamples(n) => {
             if let Some(ref mut gi) = viewer.gi {
                 gi.update_ssao_settings(&viewer.queue, |s| {
                     s.num_samples = (*n).max(1);
                 });
-            }
-            true
+            };
         }
         ViewerCmd::SetSsaoRadius(r) => {
             if let Some(ref mut gi) = viewer.gi {
                 gi.update_ssao_settings(&viewer.queue, |s| {
                     s.radius = r.max(0.0);
                 });
-            }
-            true
+            };
         }
         ViewerCmd::SetSsaoIntensity(v) => {
             viewer.ssao_composite_mul = v.max(0.0);
@@ -126,14 +116,10 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                     s.intensity = v.max(0.0);
                 });
                 gi.set_ssao_composite_multiplier(&viewer.queue, *v);
-            }
-            true
+            };
         }
         ViewerCmd::SetSsaoBias(b) => {
-            if let Some(ref mut gi) = viewer.gi {
-                gi.set_ssao_bias(&viewer.queue, *b);
-            }
-            true
+            apply_if!(let Some(ref mut gi) = viewer.gi => gi.set_ssao_bias(&viewer.queue, *b));
         }
         ViewerCmd::SetSsaoDirections(dirs) => {
             if let Some(ref mut gi) = viewer.gi {
@@ -141,263 +127,35 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 gi.update_ssao_settings(&viewer.queue, |s| {
                     s.num_samples = ns;
                 });
-            }
-            true
+            };
         }
         ViewerCmd::SetSsaoTemporalAlpha(a) | ViewerCmd::SetAoTemporalAlpha(a) => {
             if let Some(ref mut gi) = viewer.gi {
                 gi.set_ssao_temporal_alpha(&viewer.queue, *a);
-            }
-            true
+            };
         }
         ViewerCmd::SetSsaoTemporalEnabled(on) => {
-            if let Some(ref mut gi) = viewer.gi {
-                gi.set_ssao_temporal(*on);
-            }
-            true
+            apply_if!(let Some(ref mut gi) = viewer.gi => gi.set_ssao_temporal(*on));
         }
         ViewerCmd::SetSsaoTechnique(tech) => {
             if let Some(ref mut gi) = viewer.gi {
                 gi.update_ssao_settings(&viewer.queue, |s| {
                     s.technique = if *tech != 0 { 1 } else { 0 };
                 });
-            }
-            true
+            };
         }
         ViewerCmd::SetAoBlur(on) => {
-            if let Some(ref mut gi) = viewer.gi {
-                gi.set_ssao_blur(*on);
-            }
+            apply_if!(let Some(ref mut gi) = viewer.gi => gi.set_ssao_blur(*on));
             viewer.ssao_blur_enabled = *on;
-            true
         }
         ViewerCmd::SetSsaoComposite(on) => {
             viewer.use_ssao_composite = *on;
-            true
         }
         ViewerCmd::SetSsaoCompositeMul(v) => {
             viewer.ssao_composite_mul = v.max(0.0);
             if let Some(ref mut gi) = viewer.gi {
                 gi.set_ssao_composite_multiplier(&viewer.queue, *v);
-            }
-            true
-        }
-        ViewerCmd::QuerySsaoRadius => {
-            if let Some(ref gi) = viewer.gi {
-                let s = gi.ssao_settings();
-                println!("ssao-radius = {:.6}", s.radius);
-            } else {
-                println!("ssao-radius = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsaoIntensity => {
-            if let Some(ref gi) = viewer.gi {
-                let s = gi.ssao_settings();
-                println!("ssao-intensity = {:.6}", s.intensity);
-            } else {
-                println!("ssao-intensity = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsaoBias => {
-            if let Some(ref gi) = viewer.gi {
-                let s = gi.ssao_settings();
-                println!("ssao-bias = {:.6}", s.bias);
-            } else {
-                println!("ssao-bias = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsaoSamples => {
-            if let Some(ref gi) = viewer.gi {
-                let s = gi.ssao_settings();
-                println!("ssao-samples = {}", s.num_samples);
-            } else {
-                println!("ssao-samples = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsaoDirections => {
-            if let Some(ref gi) = viewer.gi {
-                let s = gi.ssao_settings();
-                let dirs = (s.num_samples / 4).max(1);
-                println!("ssao-directions = {}", dirs);
-            } else {
-                println!("ssao-directions = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsaoTemporalAlpha => {
-            if let Some(ref gi) = viewer.gi {
-                let a = gi.ssao_temporal_alpha();
-                println!("ssao-temporal-alpha = {:.6}", a);
-            } else {
-                println!("ssao-temporal-alpha = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsaoTemporalEnabled => {
-            if let Some(ref gi) = viewer.gi {
-                let on = gi.ssao_temporal_enabled();
-                println!("ssao-temporal = {}", if on { "on" } else { "off" });
-            } else {
-                println!("ssao-temporal = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsaoBlur => {
-            if viewer.gi.is_some() {
-                println!(
-                    "ssao-blur = {}",
-                    if viewer.ssao_blur_enabled {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                );
-            } else {
-                println!("ssao-blur = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsaoComposite => {
-            if viewer.gi.is_some() {
-                println!(
-                    "ssao-composite = {}",
-                    if viewer.use_ssao_composite {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                );
-            } else {
-                println!("ssao-composite = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsaoMul => {
-            if viewer.gi.is_some() {
-                println!("ssao-mul = {:.6}", viewer.ssao_composite_mul);
-            } else {
-                println!("ssao-mul = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsaoTechnique => {
-            if let Some(ref gi) = viewer.gi {
-                let s = gi.ssao_settings();
-                let name = if s.technique != 0 { "gtao" } else { "ssao" };
-                println!("ssao-technique = {}", name);
-            } else {
-                println!("ssao-technique = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsgiSteps => {
-            if let Some(ref gi) = viewer.gi {
-                if let Some(s) = gi.ssgi_settings() {
-                    println!("ssgi-steps = {}", s.num_steps);
-                } else {
-                    println!("ssgi-steps = <unavailable>");
-                }
-            } else {
-                println!("ssgi-steps = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsgiRadius => {
-            if let Some(ref gi) = viewer.gi {
-                if let Some(s) = gi.ssgi_settings() {
-                    println!("ssgi-radius = {:.6}", s.radius);
-                } else {
-                    println!("ssgi-radius = <unavailable>");
-                }
-            } else {
-                println!("ssgi-radius = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsgiHalf => {
-            if let Some(ref gi) = viewer.gi {
-                if let Some(on) = gi.ssgi_half_res() {
-                    println!("ssgi-half = {}", if on { "on" } else { "off" });
-                } else {
-                    println!("ssgi-half = <unavailable>");
-                }
-            } else {
-                println!("ssgi-half = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsgiTemporalAlpha => {
-            if let Some(ref gi) = viewer.gi {
-                if let Some(s) = gi.ssgi_settings() {
-                    println!("ssgi-temporal-alpha = {:.6}", s.temporal_alpha);
-                } else {
-                    println!("ssgi-temporal-alpha = <unavailable>");
-                }
-            } else {
-                println!("ssgi-temporal-alpha = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsgiTemporalEnabled => {
-            if let Some(ref gi) = viewer.gi {
-                if let Some(s) = gi.ssgi_settings() {
-                    println!(
-                        "ssgi-temporal = {}",
-                        if s.temporal_enabled != 0 { "on" } else { "off" }
-                    );
-                } else {
-                    println!("ssgi-temporal = <unavailable>");
-                }
-            } else {
-                println!("ssgi-temporal = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsgiEdges => {
-            if let Some(ref gi) = viewer.gi {
-                if let Some(s) = gi.ssgi_settings() {
-                    println!(
-                        "ssgi-edges = {}",
-                        if s.use_edge_aware != 0 { "on" } else { "off" }
-                    );
-                } else {
-                    println!("ssgi-edges = <unavailable>");
-                }
-            } else {
-                println!("ssgi-edges = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsgiUpsampleSigmaDepth => {
-            if let Some(ref gi) = viewer.gi {
-                if let Some(s) = gi.ssgi_settings() {
-                    println!("ssgi-upsample-sigma-depth = {:.6}", s.upsample_depth_sigma);
-                } else {
-                    println!("ssgi-upsample-sigma-depth = <unavailable>");
-                }
-            } else {
-                println!("ssgi-upsample-sigma-depth = <unavailable: GI manager not initialized>");
-            }
-            true
-        }
-        ViewerCmd::QuerySsgiUpsampleSigmaNormal => {
-            if let Some(ref gi) = viewer.gi {
-                if let Some(s) = gi.ssgi_settings() {
-                    println!(
-                        "ssgi-upsample-sigma-normal = {:.6}",
-                        s.upsample_normal_sigma
-                    );
-                } else {
-                    println!("ssgi-upsample-sigma-normal = <unavailable>");
-                }
-            } else {
-                println!("ssgi-upsample-sigma-normal = <unavailable: GI manager not initialized>");
-            }
-            true
+            };
         }
         ViewerCmd::QuerySsrEnable => {
             println!(
@@ -408,69 +166,56 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                     "off"
                 }
             );
-            true
         }
         ViewerCmd::QuerySsrMaxSteps => {
             println!("ssr-max-steps = {}", viewer.ssr_params.ssr_max_steps);
-            true
         }
         ViewerCmd::QuerySsrThickness => {
             println!("ssr-thickness = {:.6}", viewer.ssr_params.ssr_thickness);
-            true
         }
         ViewerCmd::SetGiAoWeight(w) => {
             viewer.gi_ao_weight = *w;
-            true
         }
         ViewerCmd::SetGiSsgiWeight(w) => {
             viewer.gi_ssgi_weight = *w;
-            true
         }
         ViewerCmd::SetGiSsrWeight(w) => {
             viewer.gi_ssr_weight = *w;
-            true
         }
         ViewerCmd::QueryGiAoWeight => {
             println!("ao-weight = {:.6}", viewer.gi_ao_weight);
-            true
         }
         ViewerCmd::QueryGiSsgiWeight => {
             println!("ssgi-weight = {:.6}", viewer.gi_ssgi_weight);
-            true
         }
         ViewerCmd::QueryGiSsrWeight => {
             println!("ssr-weight = {:.6}", viewer.gi_ssr_weight);
-            true
         }
         ViewerCmd::SetSsgiSteps(n) => {
             if let Some(ref mut gi) = viewer.gi {
                 gi.update_ssgi_settings(&viewer.queue, |s| {
                     s.num_steps = *n;
                 });
-            }
-            true
+            };
         }
         ViewerCmd::SetSsgiRadius(r) => {
             if let Some(ref mut gi) = viewer.gi {
                 gi.update_ssgi_settings(&viewer.queue, |s| {
                     s.radius = r.max(0.0);
                 });
-            }
-            true
+            };
         }
         ViewerCmd::SetSsgiHalf(on) => {
             if let Some(ref mut gi) = viewer.gi {
                 gi.set_ssgi_half_res_with_queue(&viewer.device, &viewer.queue, *on);
-            }
-            true
+            };
         }
         ViewerCmd::SetSsgiTemporalAlpha(a) => {
             if let Some(ref mut gi) = viewer.gi {
                 gi.update_ssgi_settings(&viewer.queue, |s| {
                     s.temporal_alpha = a.clamp(0.0, 1.0);
                 });
-            }
-            true
+            };
         }
         ViewerCmd::SetSsgiTemporalEnabled(on) => {
             if let Some(ref mut gi) = viewer.gi {
@@ -478,38 +223,33 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                     s.temporal_enabled = if *on { 1 } else { 0 };
                 });
                 gi.ssgi_reset_history();
-            }
-            true
+            };
         }
         ViewerCmd::SetSsgiEdges(on) => {
             if let Some(ref mut gi) = viewer.gi {
                 gi.update_ssgi_settings(&viewer.queue, |s| {
                     s.use_edge_aware = if *on { 1 } else { 0 };
                 });
-            }
-            true
+            };
         }
         ViewerCmd::SetSsgiUpsampleSigmaDepth(sig) => {
             if let Some(ref mut gi) = viewer.gi {
                 gi.update_ssgi_settings(&viewer.queue, |s| {
                     s.upsample_depth_sigma = sig.max(1e-4);
                 });
-            }
-            true
+            };
         }
         ViewerCmd::SetSsgiUpsampleSigmaNormal(sig) => {
             if let Some(ref mut gi) = viewer.gi {
                 gi.update_ssgi_settings(&viewer.queue, |s| {
                     s.upsample_normal_sigma = sig.max(1e-4);
                 });
-            }
-            true
+            };
         }
         ViewerCmd::SetSsrMaxSteps(steps) => {
             viewer.ssr_params.set_max_steps(*steps);
             println!("[SSR] max steps set to {}", viewer.ssr_params.ssr_max_steps);
             viewer.sync_ssr_params_to_gi();
-            true
         }
         ViewerCmd::SetSsrThickness(thickness) => {
             viewer.ssr_params.set_thickness(*thickness);
@@ -518,8 +258,108 @@ pub(crate) fn handle_cmd(viewer: &mut Viewer, cmd: &ViewerCmd) -> bool {
                 viewer.ssr_params.ssr_thickness
             );
             viewer.sync_ssr_params_to_gi();
-            true
         }
-        _ => false,
+        _ => return print_gi_query(viewer, cmd),
     }
+    true
+}
+
+fn print_gi_query(viewer: &Viewer, cmd: &ViewerCmd) -> bool {
+    use crate::cli::gi_formatting::format_bool_word as on_off;
+    use ViewerCmd::*;
+
+    const UNAVAILABLE: &str = "<unavailable>";
+    let manager = viewer
+        .gi
+        .as_ref()
+        .ok_or("<unavailable: GI manager not initialized>");
+    let ssao = || manager.map(|gi| gi.ssao_settings());
+    let ssgi = || manager.and_then(|gi| gi.ssgi_settings().ok_or(UNAVAILABLE));
+
+    macro_rules! report {
+        ($name:literal, $format:literal, $result:expr) => {
+            match $result {
+                Ok(value) => println!(concat!($name, " = ", $format), value),
+                Err(message) => println!("{} = {}", $name, message),
+            }
+        };
+    }
+
+    match cmd {
+        QuerySsaoRadius => report!("ssao-radius", "{:.6}", ssao().map(|s| s.radius)),
+        QuerySsaoIntensity => report!("ssao-intensity", "{:.6}", ssao().map(|s| s.intensity)),
+        QuerySsaoBias => report!("ssao-bias", "{:.6}", ssao().map(|s| s.bias)),
+        QuerySsaoSamples => report!("ssao-samples", "{}", ssao().map(|s| s.num_samples)),
+        QuerySsaoDirections => report!(
+            "ssao-directions",
+            "{}",
+            ssao().map(|s| (s.num_samples / 4).max(1))
+        ),
+        QuerySsaoTemporalAlpha => report!(
+            "ssao-temporal-alpha",
+            "{:.6}",
+            manager.map(|gi| gi.ssao_temporal_alpha())
+        ),
+        QuerySsaoTemporalEnabled => report!(
+            "ssao-temporal",
+            "{}",
+            manager.map(|gi| on_off(gi.ssao_temporal_enabled()))
+        ),
+        QuerySsaoBlur => report!(
+            "ssao-blur",
+            "{}",
+            manager.map(|_| on_off(viewer.ssao_blur_enabled))
+        ),
+        QuerySsaoComposite => report!(
+            "ssao-composite",
+            "{}",
+            manager.map(|_| on_off(viewer.use_ssao_composite))
+        ),
+        QuerySsaoMul => report!(
+            "ssao-mul",
+            "{:.6}",
+            manager.map(|_| viewer.ssao_composite_mul)
+        ),
+        QuerySsaoTechnique => report!(
+            "ssao-technique",
+            "{}",
+            ssao().map(|s| if s.technique != 0 { "gtao" } else { "ssao" })
+        ),
+        QuerySsgiSteps => report!("ssgi-steps", "{}", ssgi().map(|s| s.num_steps)),
+        QuerySsgiRadius => report!("ssgi-radius", "{:.6}", ssgi().map(|s| s.radius)),
+        QuerySsgiHalf => report!(
+            "ssgi-half",
+            "{}",
+            manager
+                .and_then(|gi| gi.ssgi_half_res().ok_or(UNAVAILABLE))
+                .map(on_off)
+        ),
+        QuerySsgiTemporalAlpha => report!(
+            "ssgi-temporal-alpha",
+            "{:.6}",
+            ssgi().map(|s| s.temporal_alpha)
+        ),
+        QuerySsgiTemporalEnabled => report!(
+            "ssgi-temporal",
+            "{}",
+            ssgi().map(|s| on_off(s.temporal_enabled != 0))
+        ),
+        QuerySsgiEdges => report!(
+            "ssgi-edges",
+            "{}",
+            ssgi().map(|s| on_off(s.use_edge_aware != 0))
+        ),
+        QuerySsgiUpsampleSigmaDepth => report!(
+            "ssgi-upsample-sigma-depth",
+            "{:.6}",
+            ssgi().map(|s| s.upsample_depth_sigma)
+        ),
+        QuerySsgiUpsampleSigmaNormal => report!(
+            "ssgi-upsample-sigma-normal",
+            "{:.6}",
+            ssgi().map(|s| s.upsample_normal_sigma)
+        ),
+        _ => return false,
+    }
+    true
 }

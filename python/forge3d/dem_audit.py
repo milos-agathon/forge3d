@@ -6,12 +6,18 @@ from dataclasses import dataclass
 import json
 from numbers import Integral, Real
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 import warnings
 
 import numpy as np
 
 from ._raster_sampling import read_band_validity
 from .diagnostics import Diagnostic
+
+if TYPE_CHECKING:
+    from PIL.Image import Image as _HillshadeImage
+else:
+    _HillshadeImage = object
 
 __all__ = [
     "audit",
@@ -27,8 +33,8 @@ __all__ = [
 class AuditParameterError(ValueError):
     """Invalid detector setting with a machine-readable correction."""
 
-    def __init__(self, parameter, requirement):
-        self.diagnostic = Diagnostic(
+    def __init__(self, parameter: str, requirement: str) -> None:
+        self.diagnostic: Diagnostic = Diagnostic(
             "invalid_audit_parameter",
             "error",
             f"Invalid {parameter}.",
@@ -370,11 +376,11 @@ def _quantization(z, fraction, sample_resolution):
 class AuditReport:
     """JSON-compatible evidence plus the annotated inspection sheet as a PIL image."""
 
-    findings: list
-    metadata: dict
-    hillshade: object
+    findings: list[dict[str, Any]]
+    metadata: dict[str, Any]
+    hillshade: _HillshadeImage
 
-    def save(self, stem):
+    def save(self, stem: str | Path) -> None:
         """Write <stem>.json and <stem>.png."""
         path = Path(stem)
         path.with_suffix(".json").write_text(
@@ -385,19 +391,19 @@ class AuditReport:
 
 
 def audit(
-    dem,
-    transform=None,
+    dem: np.ndarray | str | Path,
+    transform: Any=None,
     *,
-    valid_mask=None,
-    nodata=None,
-    band=1,
-    spike_multiple=5.0,
-    seam_multiple=12.0,
-    seam_length=9,
-    stripe_fraction=0.84,
-    quantized_fraction=0.9,
-    flat_cells=16,
-):
+    valid_mask: np.ndarray | None=None,
+    nodata: float | None=None,
+    band: int=1,
+    spike_multiple: float=5.0,
+    seam_multiple: float=12.0,
+    seam_length: int=9,
+    stripe_fraction: float=0.84,
+    quantized_fraction: float=0.9,
+    flat_cells: int=16,
+) -> AuditReport:
     """Inspect a 2D array, masked array, or original GeoTIFF (one-based band).
 
     Supply an Affine or six GDAL-order coefficients. Bounds are half-open,
@@ -525,21 +531,21 @@ def audit(
     return AuditReport(findings, metadata, sheet(z, transform, findings, source))
 
 
-def fill_missing(dem, *, region, method="nearest"):
+def fill_missing(dem: np.ndarray, *, region: Mapping[str, Any], method: str="nearest") -> tuple[np.ma.MaskedArray, dict[str, Any]]:
     """Fill selected invalid cells from their nearest valid donor."""
     from ._dem_repairs import apply_repair
 
     return apply_repair(dem, "fill_missing", region=region, method=method)
 
 
-def remove_spikes(dem, *, region):
+def remove_spikes(dem: np.ndarray, *, region: Mapping[str, Any]) -> tuple[np.ma.MaskedArray, dict[str, Any]]:
     """Replace selected cells with a robust opposing-neighbor interpolation."""
     from ._dem_repairs import apply_repair
 
     return apply_repair(dem, "remove_spikes", region=region)
 
 
-def notch_filter(dem, *, region, frequencies, axis):
+def notch_filter(dem: np.ndarray, *, region: Mapping[str, Any], frequencies: Sequence[float], axis: str) -> tuple[np.ma.MaskedArray, dict[str, Any]]:
     """Remove the specified row or column harmonics within a declared region."""
     from ._dem_repairs import apply_repair
 
@@ -548,7 +554,7 @@ def notch_filter(dem, *, region, frequencies, axis):
     )
 
 
-def dequantize(dem, *, region, step):
+def dequantize(dem: np.ndarray, *, region: Mapping[str, Any], step: float) -> tuple[np.ma.MaskedArray, dict[str, Any]]:
     """Interpolate selected floating heights within their original rounding bins."""
     from ._dem_repairs import apply_repair
 

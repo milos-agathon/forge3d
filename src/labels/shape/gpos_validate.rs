@@ -10,25 +10,16 @@ pub(super) fn validate_lookup_type(
     let list = usize::from(reader.u16(8)?);
     let count = usize::from(reader.u16(list)?);
     reader.slice_at(list + 2, count * 2)?;
-    if usize::from(index) >= count {
-        return Err(TextError::MalformedOpenType("GPOS LookupList"));
-    }
+    reject_if!(usize::from(index) >= count => TextError::MalformedOpenType("GPOS LookupList"));
     let lookup = list
         .checked_add(usize::from(reader.u16(list + 2 + usize::from(index) * 2)?))
         .ok_or(TextError::MalformedOpenType("GPOS LookupList"))?;
     let lookup_type = reader.u16(lookup)?;
-    if !matches!(lookup_type, 1 | 2 | 4 | 5 | 6 | 9) {
-        return Err(TextError::UnsupportedLookup {
-            table: "GPOS",
-            lookup_type,
-            script,
-        });
-    }
+    reject_if!(!matches!(lookup_type, 1 | 2 | 4 | 5 | 6 | 9) =>
+        TextError::UnsupportedLookup { table: "GPOS", lookup_type, script });
     let subtable_count = usize::from(reader.u16(lookup + 4)?);
     reader.slice_at(lookup + 6, subtable_count * 2)?;
-    if reader.u16(lookup + 2)? & 0x0010 != 0 {
-        reader.u16(lookup + 6 + subtable_count * 2)?;
-    }
+    apply_if!(reader.u16(lookup + 2)? & 0x0010 != 0 => reader.u16(lookup + 6 + subtable_count * 2)?);
     for subtable in 0..subtable_count {
         let mut target = lookup
             .checked_add(usize::from(reader.u16(lookup + 6 + subtable * 2)?))
@@ -37,18 +28,11 @@ pub(super) fn validate_lookup_type(
         let mut effective_type = lookup_type;
         if lookup_type == 9 {
             let extension = target;
-            if reader.u16(extension)? != 1 {
-                return Err(TextError::MalformedOpenType("GPOS extension"));
-            }
+            reject_if!(reader.u16(extension)? != 1 => TextError::MalformedOpenType("GPOS extension"));
             let nested = reader.u16(extension + 2)?;
             effective_type = nested;
-            if !matches!(nested, 1 | 2 | 4 | 5 | 6) {
-                return Err(TextError::UnsupportedLookup {
-                    table: "GPOS",
-                    lookup_type: nested,
-                    script,
-                });
-            }
+            reject_if!(!matches!(nested, 1 | 2 | 4 | 5 | 6) =>
+                TextError::UnsupportedLookup { table: "GPOS", lookup_type: nested, script });
             target = extension
                 .checked_add(reader.u32(extension + 4)? as usize)
                 .ok_or(TextError::MalformedOpenType("GPOS extension"))?;
@@ -72,41 +56,37 @@ fn validate_subtable(reader: Reader<'_>, kind: u16, base: usize) -> Result<(), T
 fn validate_pair(reader: Reader<'_>, base: usize) -> Result<(), TextError> {
     let first_format = reader.u16(base + 4)?;
     let second_format = reader.u16(base + 6)?;
-    let record_size = 2 + value_size(first_format) + value_size(second_format);
+    let first_size = value_size(first_format);
+    let value_bytes = first_size + value_size(second_format);
+    let check_records = |origin, offset, count: usize, prefix| {
+        let size = prefix + value_bytes;
+        reader.slice_at(offset, count.checked_mul(size).ok_or(malformed())?)?;
+        for record in 0..count {
+            let at = offset + record * size + prefix;
+            validate_value(reader, origin, at, first_format)?;
+            validate_value(reader, origin, at + first_size, second_format)?;
+        }
+        Ok(())
+    };
     match reader.u16(base)? {
         1 => {
             let count = usize::from(reader.u16(base + 8)?);
             reader.slice_at(base + 10, count * 2)?;
             for index in 0..count {
                 let set = add_offset(reader, base, base + 10 + index * 2)?;
-                let records = usize::from(reader.u16(set)?);
-                reader.slice_at(
-                    set + 2,
-                    records.checked_mul(record_size).ok_or(malformed())?,
-                )?;
-                for record in 0..records {
-                    let at = set + 2 + record * record_size + 2;
-                    validate_value(reader, set, at, first_format)?;
-                    validate_value(reader, set, at + value_size(first_format), second_format)?;
-                }
+                check_records(set, set + 2, usize::from(reader.u16(set)?), 2)?;
             }
+            Ok(())
         }
         2 => {
             reader.slice_at(base, 16)?;
-            let first_count = usize::from(reader.u16(base + 12)?);
-            let second_count = usize::from(reader.u16(base + 14)?);
-            let records = first_count.checked_mul(second_count).ok_or(malformed())?;
-            let size = value_size(first_format) + value_size(second_format);
-            reader.slice_at(base + 16, records.checked_mul(size).ok_or(malformed())?)?;
-            for record in 0..records {
-                let at = base + 16 + record * size;
-                validate_value(reader, base, at, first_format)?;
-                validate_value(reader, base, at + value_size(first_format), second_format)?;
-            }
+            let first = usize::from(reader.u16(base + 12)?);
+            let second = usize::from(reader.u16(base + 14)?);
+            let count = first.checked_mul(second).ok_or(malformed())?;
+            check_records(base, base + 16, count, 0)
         }
-        _ => return Err(malformed()),
+        _ => Err(malformed()),
     }
-    Ok(())
 }
 
 fn validate_single(reader: Reader<'_>, base: usize) -> Result<(), TextError> {
@@ -120,9 +100,8 @@ fn validate_single(reader: Reader<'_>, base: usize) -> Result<(), TextError> {
             let count = usize::from(reader.u16(base + 6)?);
             let size = value_size(value_format);
             reader.slice_at(base + 8, count.checked_mul(size).ok_or(malformed())?)?;
-            for index in 0..count {
-                validate_value(reader, base, base + 8 + index * size, value_format)?;
-            }
+            try_each!(index in 0..count =>
+                validate_value(reader, base, base + 8 + index * size, value_format));
         }
         _ => return Err(malformed()),
     }
@@ -151,18 +130,14 @@ fn validate_value(
 }
 
 fn validate_mark_matrix(reader: Reader<'_>, base: usize) -> Result<(), TextError> {
-    if reader.u16(base)? != 1 {
-        return Err(malformed());
-    }
+    reject_if!(reader.u16(base)? != 1 => malformed());
     let classes = usize::from(reader.u16(base + 6)?);
     validate_mark_array(reader, add_offset(reader, base, base + 8)?)?;
     validate_anchor_matrix(reader, add_offset(reader, base, base + 10)?, classes)
 }
 
 fn validate_mark_ligature(reader: Reader<'_>, base: usize) -> Result<(), TextError> {
-    if reader.u16(base)? != 1 {
-        return Err(malformed());
-    }
+    reject_if!(reader.u16(base)? != 1 => malformed());
     let classes = usize::from(reader.u16(base + 6)?);
     validate_mark_array(reader, add_offset(reader, base, base + 8)?)?;
     let array = add_offset(reader, base, base + 10)?;
@@ -202,16 +177,12 @@ fn validate_anchor_offsets(
     count: usize,
 ) -> Result<(), TextError> {
     reader.slice_at(offsets, count * 2)?;
-    for index in 0..count {
-        validate_anchor(reader, base, reader.u16(offsets + index * 2)?)?;
-    }
+    try_each!(index in 0..count => validate_anchor(reader, base, reader.u16(offsets + index * 2)?));
     Ok(())
 }
 
 fn validate_anchor(reader: Reader<'_>, base: usize, offset: u16) -> Result<(), TextError> {
-    if offset == 0 {
-        return Ok(());
-    }
+    return_if!(offset == 0 => Ok(()));
     let anchor = base.checked_add(usize::from(offset)).ok_or(malformed())?;
     match reader.u16(anchor)? {
         1 => reader.slice_at(anchor, 6).map(|_| ()),
@@ -226,9 +197,7 @@ fn validate_anchor(reader: Reader<'_>, base: usize, offset: u16) -> Result<(), T
 }
 
 fn validate_device(reader: Reader<'_>, base: usize, offset: u16) -> Result<(), TextError> {
-    if offset == 0 {
-        return Ok(());
-    }
+    return_if!(offset == 0 => Ok(()));
     let device = base.checked_add(usize::from(offset)).ok_or(malformed())?;
     reader.slice_at(device, 6)?;
     match reader.u16(device + 4)? {

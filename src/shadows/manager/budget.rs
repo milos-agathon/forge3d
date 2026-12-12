@@ -1,6 +1,5 @@
 use super::types::*;
-use crate::core::error::{RenderError, RenderResult};
-use crate::lighting::types::ShadowTechnique;
+use crate::{core::error::{RenderError, RenderResult}, lighting::types::ShadowTechnique};
 
 pub fn enforce_memory_budget(config: &mut ShadowManagerConfig) -> RenderResult<()> {
     crate::shadows::validate_shadow_dimensions(
@@ -43,16 +42,14 @@ pub fn enforce_memory_budget(config: &mut ShadowManagerConfig) -> RenderResult<(
         }
 
         let next_res = (config.csm.shadow_map_size / 2).max(MIN_SHADOW_RESOLUTION);
-        if next_res == config.csm.shadow_map_size {
-            return Err(RenderError::budget(format!(
-                "shadow atlas exceeds {:.1} MiB budget at minimum resolution ({}px, {:.2} MiB, technique: {:?}, cascades: {})",
-                budget_mib,
-                next_res,
-                usage as f64 / (1024.0 * 1024.0),
-                config.technique.name(),
-                config.csm.cascade_count
-            )));
-        }
+        reject_if!(next_res == config.csm.shadow_map_size => RenderError::budget(format!(
+            "shadow atlas exceeds {:.1} MiB budget at minimum resolution ({}px, {:.2} MiB, technique: {:?}, cascades: {})",
+            budget_mib,
+            next_res,
+            usage as f64 / (1024.0 * 1024.0),
+            config.technique.name(),
+            config.csm.cascade_count
+        )));
 
         // Single downscaling step
         log::debug!(

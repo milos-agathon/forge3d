@@ -5,10 +5,13 @@ import copy
 from functools import wraps
 import hashlib
 import json
+from typing import Callable, ParamSpec, TypeVar
 
 import numpy as np
 
 _ACTIVE = ContextVar("forge3d_material_preparation", default=None)
+_Arguments = ParamSpec("_Arguments")
+_Result = TypeVar("_Result")
 
 
 @contextmanager
@@ -26,9 +29,9 @@ def material_preparation_context():
             reservation.close()
 
 
-def scoped_material_preparation(function):
+def scoped_material_preparation(function: Callable[_Arguments, _Result]) -> Callable[_Arguments, _Result]:
     @wraps(function)
-    def call(*args, **kwargs):
+    def call(*args: _Arguments.args, **kwargs: _Arguments.kwargs) -> _Result:
         with material_preparation_context():
             return function(*args, **kwargs)
     return call

@@ -10,9 +10,8 @@ pub fn parse_initial_commands(cmds: &[String]) -> Result<Vec<ViewerCmd>, String>
     let capabilities = TextCommandCapabilities::startup();
     let mut pending = Vec::new();
     for raw in cmds {
-        if let Some(commands) = translate_text_command(raw, capabilities)? {
-            pending.extend(commands);
-        }
+        apply_if!(let Some(commands) = translate_text_command(raw, capabilities)? =>
+            pending.extend(commands));
     }
     Ok(pending)
 }

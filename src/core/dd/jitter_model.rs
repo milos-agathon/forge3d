@@ -72,17 +72,14 @@ pub(super) fn build_model(frames: u32) -> RenderResult<JitterModel> {
     let camera_values: Vec<DVec3> = (0..frames)
         .map(|frame| base + DVec3::new(0.0, -0.25 + frame as f64 * CAMERA_STEP_METRES, 0.0))
         .collect();
-    let cameras = camera_values
-        .iter()
-        .map(|value| {
-            let camera_dd = DDVec3::from_dvec3(*value);
-            CameraPair {
-                camera_dd,
-                padding: [0.0; 2],
-                raw_f32: [camera_dd.x.hi, camera_dd.y.hi, camera_dd.z.hi, 0.0],
-            }
-        })
-        .collect();
+    let cameras = crate::util::map_collect(camera_values.iter(), |value| {
+        let camera_dd = DDVec3::from_dvec3(*value);
+        CameraPair {
+            camera_dd,
+            padding: [0.0; 2],
+            raw_f32: [camera_dd.x.hi, camera_dd.y.hi, camera_dd.z.hi, 0.0],
+        }
+    });
     Ok(JitterModel {
         original_points,
         points,
@@ -111,17 +108,13 @@ pub(super) fn validate_acceptance(
     frames: u32,
     hashes: (&str, &str),
 ) -> RenderResult<()> {
-    if metrics.dd_max_error_px >= 0.01 || metrics.raw_over_one_px * 10 < frames {
-        return Err(RenderError::render(format!(
+    reject_if! {
+        via RenderError::render;
+        metrics.dd_max_error_px >= 0.01 || metrics.raw_over_one_px * 10 < frames => format!(
             "DD jitter thresholds failed: dd={}px raw_over_one={}/{frames}",
             metrics.dd_max_error_px, metrics.raw_over_one_px
-        )));
-    }
-    if hashes.0 != hashes.1 {
-        return Err(RenderError::render(format!(
-            "DD jitter render hashes differ: {} != {}",
-            hashes.0, hashes.1
-        )));
+        ),
+        hashes.0 != hashes.1 => format!("DD jitter render hashes differ: {} != {}", hashes.0, hashes.1),
     }
     Ok(())
 }
@@ -135,11 +128,8 @@ pub(super) fn reduce_measurements(
     for (frame, values) in measured.iter().enumerate() {
         let local = model.original_points[0] - model.camera_values[frame];
         let reference = (1.0 - 2.0 * local.y) * 0.5 * model.globals.height as f64;
-        if !values[0].is_finite() || !values[1].is_finite() || !reference.is_finite() {
-            return Err(RenderError::render(format!(
-                "non-finite jitter measurement at frame {frame}"
-            )));
-        }
+        reject_if!(!values[0].is_finite() || !values[1].is_finite() || !reference.is_finite() =>
+            RenderError::render(format!("non-finite jitter measurement at frame {frame}")));
         dd_errors_px.push((values[0] as f64 - reference).abs());
         f32_errors_px.push((values[1] as f64 - reference).abs());
     }

@@ -1,3 +1,4 @@
+use crate::core::gpu_types::QueueUpload as _;
 use super::*;
 
 impl PbrPipelineWithShadows {
@@ -7,11 +8,7 @@ impl PbrPipelineWithShadows {
 
     pub fn update_scene_uniforms(&mut self, queue: &Queue, uniforms: &PbrSceneUniforms) {
         self.scene_uniforms = *uniforms;
-        queue.write_buffer(
-            &self.scene_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&self.scene_uniforms),
-        );
+        queue.write_value(&self.scene_uniform_buffer, &self.scene_uniforms);
     }
 
     pub fn update_scene_from_matrices(
@@ -27,11 +24,7 @@ impl PbrPipelineWithShadows {
 
     pub fn update_lighting_uniforms(&mut self, queue: &Queue, lighting: &PbrLighting) {
         self.lighting_uniforms = *lighting;
-        queue.write_buffer(
-            &self.lighting_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&self.lighting_uniforms),
-        );
+        queue.write_value(&self.lighting_uniform_buffer, &self.lighting_uniforms);
     }
 
     pub fn advance_light_frame(&mut self, _device: &Device) {
@@ -70,44 +63,31 @@ impl PbrPipelineWithShadows {
         queue: &Queue,
         sampler: &Sampler,
     ) -> RenderResult<()> {
-        if self.material.bind_group.is_none() {
+        apply_if!(self.material.bind_group.is_none() =>
             self.material.create_bind_group(
                 device,
                 queue,
                 &self.material_bind_group_layout,
                 sampler,
-            )?;
-        }
+            )?);
         Ok(())
     }
 
-    pub fn globals_layout(&self) -> &BindGroupLayout {
-        &self.globals_bind_group_layout
-    }
+    field_getters! {
+        pub fn globals_layout(&self) -> &BindGroupLayout = &globals_bind_group_layout;
 
-    pub fn material_layout(&self) -> &BindGroupLayout {
-        &self.material_bind_group_layout
-    }
+        pub fn material_layout(&self) -> &BindGroupLayout = &material_bind_group_layout;
 
-    pub fn ibl_layout(&self) -> &BindGroupLayout {
-        &self.ibl_bind_group_layout
+        pub fn ibl_layout(&self) -> &BindGroupLayout = &ibl_bind_group_layout;
     }
 
     pub fn set_brdf_index(&mut self, queue: &Queue, brdf_index: u32) {
         self.shading_uniforms.brdf = brdf_index;
-        queue.write_buffer(
-            &self.shading_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&self.shading_uniforms),
-        );
+        queue.write_value(&self.shading_uniform_buffer, &self.shading_uniforms);
     }
 
     pub fn update_shading_uniforms(&mut self, queue: &Queue, shading: &MaterialShading) {
         self.shading_uniforms = *shading;
-        queue.write_buffer(
-            &self.shading_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&self.shading_uniforms),
-        );
+        queue.write_value(&self.shading_uniform_buffer, &self.shading_uniforms);
     }
 }

@@ -1,12 +1,12 @@
 //! Texture-to-host transfers. A mapping callback retains the staging lease so
 //! cleanup can finish even after its future or result receiver is discarded.
 
+use crate::core::{gpu_types::labeled_encoder, error::RenderResult};
 use super::error::RenderError;
-use super::resource_tracker::{tracked_create_buffer, TrackedBuffer};
+use super::resource_tracker::TrackedBuffer;
 use super::texture_layout::TransferLayout;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{mpsc, Arc};
-use wgpu::{Device, Extent3d, Queue, Texture, TextureAspect, TextureFormat};
+use std::sync::{atomic::{AtomicU8, Ordering}, mpsc, Arc};
+use wgpu::{BufferAsyncError, Device, Extent3d, Queue, Texture, TextureAspect, TextureFormat};
 
 // Counts actual texture-to-buffer transfers on this render thread. Nested
 // captures observe the same transfers; a guard restores the scope on errors.
@@ -65,11 +65,8 @@ impl ReadbackRequest {
         height: u32,
         format: TextureFormat,
     ) -> Result<Self, RenderError> {
-        let extent = Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
+        use crate::core::gpu_types::extent_2d;
+        let extent = extent_2d(width, height);
         let layout = TransferLayout::buffer_copy(format, TextureAspect::All, extent)
             .map_err(RenderError::readback)?;
         // The byte-oriented APIs have always copied four-byte texels without
@@ -78,21 +75,14 @@ impl ReadbackRequest {
             || (format == TextureFormat::Rgba8Unorm
                 && texture.format().block_dimensions() == (1, 1)
                 && texture.format().block_copy_size(Some(TextureAspect::All)) == Some(4));
-        if !compatible {
-            return Err(RenderError::readback("Texture readback format mismatch"));
-        }
-        if width > texture.width() || height > texture.height() {
-            return Err(RenderError::readback("Readback exceeds texture dimensions"));
-        }
-        if texture.sample_count() != 1 {
-            return Err(RenderError::readback(
-                "Readback requires a resolved texture",
-            ));
-        }
-        if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
-            return Err(RenderError::readback(
+        reject_if! {
+            via RenderError::readback;
+            !compatible => "Texture readback format mismatch",
+            width > texture.width() || height > texture.height() =>
+                "Readback exceeds texture dimensions",
+            texture.sample_count() != 1 => "Readback requires a resolved texture",
+            !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) =>
                 "Texture requires COPY_SRC for readback",
-            ));
         }
         Ok(Self { layout, extent })
     }
@@ -119,20 +109,9 @@ struct LeaseResources {
 
 impl StagingLease {
     pub fn allocate(device: &Device, size: u64, label: &str) -> Result<Self, RenderError> {
-        if size > device.limits().max_buffer_size {
-            return Err(RenderError::readback(
-                "Readback exceeds device buffer limit",
-            ));
-        }
-        let buffer = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
-        )?;
+        reject_if!(size > device.limits().max_buffer_size =>
+            RenderError::readback("Readback exceeds device buffer limit"));
+        let buffer = crate::core::resource_tracker::tracked_readback_buffer(device, label, size)?;
         Ok(Self {
             resources: Arc::new(LeaseResources {
                 buffer: Arc::new(buffer),
@@ -150,17 +129,10 @@ impl StagingLease {
         texture: &Texture,
         request: ReadbackRequest,
     ) -> TextureReadback {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("texture-readback-copy"),
-        });
+        let mut encoder = labeled_encoder(device, "texture-readback-copy");
         record_image_transfer();
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: TextureAspect::All,
-            },
+            texture.as_image_copy(),
             wgpu::ImageCopyBuffer {
                 buffer: &self.resources.buffer,
                 layout: request.layout.image_data_layout(),
@@ -180,9 +152,8 @@ impl Drop for LeaseResources {
         // wgpu 0.19 rejects unmapping an idle buffer. Pending mappings keep
         // this owner alive in their callback until success/failure is known:
         // even Pending -> Failed can race with unmap on another poll thread.
-        if self.mapping.load(Ordering::Acquire) == MappingState::Mapped as u8 {
-            self.buffer.unmap();
-        }
+        apply_if!(self.mapping.load(Ordering::Acquire) == MappingState::Mapped as u8 =>
+            self.buffer.unmap());
         // A successfully mapped buffer is unmapped before it can be reused;
         // failed and never-requested mappings already have idle buffers.
         #[cfg(feature = "async_readback")]
@@ -209,11 +180,8 @@ impl TextureReadback {
             .buffer
             .slice(..self.layout.transfer_bytes)
             .map_async(wgpu::MapMode::Read, move |result| {
-                let state = if result.is_ok() {
-                    MappingState::Mapped
-                } else {
-                    MappingState::Failed
-                };
+                let state = select_value!(result.is_ok() =>
+                    MappingState::Mapped; otherwise MappingState::Failed);
                 resources.mapping.store(state as u8, Ordering::Release);
                 // Drop callback ownership before waking the reader. If the
                 // transfer was cancelled, this also retires its staging lease.
@@ -226,10 +194,7 @@ impl TextureReadback {
         receiver
     }
 
-    fn mapped_bytes(
-        &self,
-        result: Result<(), wgpu::BufferAsyncError>,
-    ) -> Result<Vec<u8>, RenderError> {
+    fn mapped_bytes(&self, result: Result<(), BufferAsyncError>) -> RenderResult<Vec<u8>> {
         result.map_err(|e| RenderError::readback(format!("Buffer mapping failed: {e:?}")))?;
         let data = self
             .staging
@@ -240,9 +205,8 @@ impl TextureReadback {
         let capacity = usize::try_from(self.layout.payload_bytes)
             .map_err(|_| RenderError::readback("Readback payload exceeds host address space"))?;
         let mut bytes = Vec::with_capacity(capacity);
-        for row in data.chunks_exact(self.layout.bytes_per_row as usize) {
-            bytes.extend_from_slice(&row[..self.layout.row_bytes as usize]);
-        }
+        extend_slices!(bytes, for row in data.chunks_exact(self.layout.bytes_per_row as usize) =>
+            &row[..self.layout.row_bytes as usize]);
         Ok(bytes)
     }
 

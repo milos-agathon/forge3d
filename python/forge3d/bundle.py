@@ -16,11 +16,14 @@ import copy
 import hashlib
 import json
 import shutil
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
-from typing import Any, BinaryIO, Iterable, Mapping
+from typing import Any, BinaryIO, Callable, Iterable, Mapping
 
+from ._checks import reject_if as _reject_if
 from ._license import _check_pro_access
 from .diagnostics import ValidationReport
 
@@ -121,8 +124,7 @@ def _coerce_labels(labels: Iterable[Mapping[str, Any]] | None) -> list[dict[str,
         return []
     result: list[dict[str, Any]] = []
     for label in labels:
-        if not isinstance(label, Mapping):
-            raise TypeError("labels entries must be mappings")
+        _reject_if(not isinstance(label, Mapping), "labels entries must be mappings", TypeError)
         label_dict = dict(_deepcopy_json(dict(label)))
         label_dict["kind"] = _infer_label_kind(label_dict)
         result.append(label_dict)
@@ -153,63 +155,27 @@ def _bundle_rel_to_abs(bundle_path: Path, rel_path: str | None) -> str | None:
     if rel_path is None:
         return None
     candidate = Path(rel_path)
-    if candidate.is_absolute():
-        return str(candidate)
-    return str((bundle_path / candidate).resolve())
+    return str(candidate) if candidate.is_absolute() else str((bundle_path / candidate).resolve())
 
 
-def _rewrite_preset_asset_paths_for_save(
+def _rewrite_preset_paths(
     value: Any,
     *,
-    bundle_path: Path,
-    checksums: dict[str, str],
-    asset_cache: dict[Path, str],
+    is_asset: Callable[[Any], bool],
+    rewrite_path: Callable[[Any], Any],
+    convert_leaf: Callable[[Any], Any],
 ) -> Any:
-    if isinstance(value, list):
-        return [
-            _rewrite_preset_asset_paths_for_save(
-                item,
-                bundle_path=bundle_path,
-                checksums=checksums,
-                asset_cache=asset_cache,
-            )
-            for item in value
-        ]
-    if isinstance(value, dict):
-        rewritten: dict[str, Any] = {}
-        for key, item in value.items():
-            if key in {"hdr", "hdr_path"} and item is not None:
-                rel_path = _copy_asset_into_bundle(
-                    Path(item),
-                    bundle_path=bundle_path,
-                    target_dir=Path("assets") / "hdri",
-                    checksums=checksums,
-                    asset_cache=asset_cache,
-                )
-                rewritten[key] = rel_path
-            else:
-                rewritten[key] = _rewrite_preset_asset_paths_for_save(
-                    item,
-                    bundle_path=bundle_path,
-                    checksums=checksums,
-                    asset_cache=asset_cache,
-                )
-        return rewritten
-    return _json_compatible(value)
+    def rewrite(item: Any) -> Any:
+        if isinstance(item, list):
+            return [rewrite(value) for value in item]
+        if isinstance(item, dict):
+            return {
+                key: rewrite_path(value) if key in {"hdr", "hdr_path"} and is_asset(value) else rewrite(value)
+                for key, value in item.items()
+            }
+        return convert_leaf(item)
 
-
-def _rewrite_preset_asset_paths_for_load(value: Any, *, bundle_path: Path) -> Any:
-    if isinstance(value, list):
-        return [_rewrite_preset_asset_paths_for_load(item, bundle_path=bundle_path) for item in value]
-    if isinstance(value, dict):
-        rewritten: dict[str, Any] = {}
-        for key, item in value.items():
-            if key in {"hdr", "hdr_path"} and isinstance(item, str):
-                rewritten[key] = _bundle_rel_to_abs(bundle_path, item)
-            else:
-                rewritten[key] = _rewrite_preset_asset_paths_for_load(item, bundle_path=bundle_path)
-        return rewritten
-    return value
+    return rewrite(value)
 
 
 def _copy_asset_into_bundle(
@@ -314,11 +280,9 @@ class RasterOverlaySpec:
     z_order: int | None = None
 
     def __post_init__(self) -> None:
-        if not self.name:
-            raise ValueError("RasterOverlaySpec.name must be non-empty")
+        _reject_if(not self.name, "RasterOverlaySpec.name must be non-empty")
         self.path = str(self.path)
-        if not self.path:
-            raise ValueError("RasterOverlaySpec.path must be non-empty")
+        _reject_if(not self.path, "RasterOverlaySpec.path must be non-empty")
         if self.opacity is not None:
             self.opacity = float(self.opacity)
         if self.z_order is not None:
@@ -347,6 +311,32 @@ class RasterOverlaySpec:
         )
 
 
+def _coerce_layer_content(layer: SceneBaseState | ReviewLayer, name: str) -> None:
+    layer.raster_overlays = [
+        overlay if isinstance(overlay, RasterOverlaySpec) else RasterOverlaySpec.from_dict(overlay)
+        for overlay in layer.raster_overlays
+    ]
+    layer.vector_overlays = _coerce_vector_payloads(layer.vector_overlays, name=f"{name}.vector_overlays")
+    layer.labels = _coerce_labels(layer.labels)
+    layer.scatter_batches = _coerce_vector_payloads(layer.scatter_batches, name=f"{name}.scatter_batches")
+
+
+def _encode_layer_content(layer: SceneBaseState | ReviewLayer, data: dict[str, Any]) -> dict[str, Any]:
+    if layer.raster_overlays:
+        data["raster_overlays"] = [overlay.to_dict() for overlay in layer.raster_overlays]
+    if layer.vector_overlays:
+        data["vector_overlays"] = _deepcopy_json(layer.vector_overlays)
+    if layer.labels:
+        data["labels"] = _deepcopy_json(layer.labels)
+    if layer.scatter_batches:
+        data["scatter_batches"] = _deepcopy_json(layer.scatter_batches)
+    return data
+
+
+def _decode_layer_content(data: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: data.get(key, []) for key in ("raster_overlays", "vector_overlays", "labels", "scatter_batches")}
+
+
 @dataclass
 class SceneBaseState:
     """Base review-managed scene state shared by all variants."""
@@ -361,19 +351,7 @@ class SceneBaseState:
     def __post_init__(self) -> None:
         self.preset = _copy_json_mapping(self.preset, name="SceneBaseState.preset")
         self.camera_bookmarks = _coerce_bookmarks(self.camera_bookmarks)
-        self.raster_overlays = [
-            overlay if isinstance(overlay, RasterOverlaySpec) else RasterOverlaySpec.from_dict(overlay)
-            for overlay in self.raster_overlays
-        ]
-        self.vector_overlays = _coerce_vector_payloads(
-            self.vector_overlays,
-            name="SceneBaseState.vector_overlays",
-        )
-        self.labels = _coerce_labels(self.labels)
-        self.scatter_batches = _coerce_vector_payloads(
-            self.scatter_batches,
-            name="SceneBaseState.scatter_batches",
-        )
+        _coerce_layer_content(self, "SceneBaseState")
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {}
@@ -381,15 +359,7 @@ class SceneBaseState:
             data["preset"] = _deepcopy_json(self.preset)
         if self.camera_bookmarks:
             data["camera_bookmarks"] = [bookmark.to_dict() for bookmark in self.camera_bookmarks]
-        if self.raster_overlays:
-            data["raster_overlays"] = [overlay.to_dict() for overlay in self.raster_overlays]
-        if self.vector_overlays:
-            data["vector_overlays"] = _deepcopy_json(self.vector_overlays)
-        if self.labels:
-            data["labels"] = _deepcopy_json(self.labels)
-        if self.scatter_batches:
-            data["scatter_batches"] = _deepcopy_json(self.scatter_batches)
-        return data
+        return _encode_layer_content(self, data)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> "SceneBaseState":
@@ -398,10 +368,7 @@ class SceneBaseState:
         return cls(
             preset=data.get("preset"),
             camera_bookmarks=data.get("camera_bookmarks", []),
-            raster_overlays=data.get("raster_overlays", []),
-            vector_overlays=data.get("vector_overlays", []),
-            labels=data.get("labels", []),
-            scatter_batches=data.get("scatter_batches", []),
+            **_decode_layer_content(data),
         )
 
 
@@ -418,21 +385,8 @@ class ReviewLayer:
     scatter_batches: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        if not self.id:
-            raise ValueError("ReviewLayer.id must be non-empty")
-        self.raster_overlays = [
-            overlay if isinstance(overlay, RasterOverlaySpec) else RasterOverlaySpec.from_dict(overlay)
-            for overlay in self.raster_overlays
-        ]
-        self.vector_overlays = _coerce_vector_payloads(
-            self.vector_overlays,
-            name="ReviewLayer.vector_overlays",
-        )
-        self.labels = _coerce_labels(self.labels)
-        self.scatter_batches = _coerce_vector_payloads(
-            self.scatter_batches,
-            name="ReviewLayer.scatter_batches",
-        )
+        _reject_if(not self.id, "ReviewLayer.id must be non-empty")
+        _coerce_layer_content(self, "ReviewLayer")
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"id": self.id}
@@ -440,15 +394,7 @@ class ReviewLayer:
             data["name"] = self.name
         if self.description is not None:
             data["description"] = self.description
-        if self.raster_overlays:
-            data["raster_overlays"] = [overlay.to_dict() for overlay in self.raster_overlays]
-        if self.vector_overlays:
-            data["vector_overlays"] = _deepcopy_json(self.vector_overlays)
-        if self.labels:
-            data["labels"] = _deepcopy_json(self.labels)
-        if self.scatter_batches:
-            data["scatter_batches"] = _deepcopy_json(self.scatter_batches)
-        return data
+        return _encode_layer_content(self, data)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ReviewLayer":
@@ -456,10 +402,7 @@ class ReviewLayer:
             id=str(data["id"]),
             name=data.get("name"),
             description=data.get("description"),
-            raster_overlays=data.get("raster_overlays", []),
-            vector_overlays=data.get("vector_overlays", []),
-            labels=data.get("labels", []),
-            scatter_batches=data.get("scatter_batches", []),
+            **_decode_layer_content(data),
         )
 
 
@@ -474,8 +417,7 @@ class SceneVariant:
     preset: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        if not self.id:
-            raise ValueError("SceneVariant.id must be non-empty")
+        _reject_if(not self.id, "SceneVariant.id must be non-empty")
         self.active_layer_ids = [str(layer_id) for layer_id in self.active_layer_ids]
         self.preset = _copy_json_mapping(self.preset, name="SceneVariant.preset")
 
@@ -638,15 +580,12 @@ class BundleManifest:
         )
 
     def save(self, path: Path) -> None:
-        with path.open("w", encoding="utf-8") as handle:
-            json.dump(self.to_dict(), handle, indent=2)
+        _write_json_file(path, lambda: self.to_dict())
 
     @classmethod
     def load(cls, path: Path, *, allow_composition: bool = False) -> "BundleManifest":
         """Read manifest metadata; only MapScene opts into composition v4."""
-        with path.open(encoding="utf-8") as handle:
-            data = json.load(handle)
-        manifest = cls.from_dict(data)
+        manifest = cls.from_dict(_read_json_file(path))
         supported_version = COMPOSITION_BUNDLE_VERSION if allow_composition else BUNDLE_VERSION
         if manifest.version > supported_version:
             raise ValueError(
@@ -655,14 +594,32 @@ class BundleManifest:
         return manifest
 
 
+def _write_json_file(
+    path: Path,
+    payload: Callable[[], Any],
+    *,
+    canonical: bool = False,
+) -> None:
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(payload(), handle, indent=2, sort_keys=canonical)
+        if canonical:
+            handle.write("\n")
+
+
+def _read_json_file(path: Path) -> Any:
+    with path.open(encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _read_optional_json_file(path: Path) -> Any:
+    return _read_json_file(path) if path.exists() else None
+
+
 def _compute_sha256(source: Path | BinaryIO) -> str:
     digest = hashlib.sha256()
-    if isinstance(source, Path):
-        with source.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(8192), b""):
-                digest.update(chunk)
-    else:
-        for chunk in iter(lambda: source.read(8192), b""):
+    stream = source.open("rb") if isinstance(source, Path) else nullcontext(source)
+    with stream as handle:
+        for chunk in iter(lambda: handle.read(8192), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -677,51 +634,51 @@ def _clone_scene_state(scene_state: SceneState | Mapping[str, Any] | None) -> Sc
     raise TypeError("scene_state must be a SceneState, mapping, or None")
 
 
-def _rewrite_raster_overlays_for_save(
-    overlays: Iterable[RasterOverlaySpec],
-    *,
-    bundle_path: Path,
-    checksums: dict[str, str],
-    asset_cache: dict[Path, str],
-) -> list[RasterOverlaySpec]:
-    rewritten: list[RasterOverlaySpec] = []
-    for overlay in overlays:
-        rel_path = _copy_asset_into_bundle(
-            Path(overlay.path),
-            bundle_path=bundle_path,
-            target_dir=Path("assets") / "overlays",
-            checksums=checksums,
-            asset_cache=asset_cache,
-        )
-        rewritten.append(
-            RasterOverlaySpec(
-                name=overlay.name,
-                path=rel_path,
-                extent=overlay.extent,
-                opacity=overlay.opacity,
-                z_order=overlay.z_order,
-            )
-        )
-    return rewritten
+def _raster_overlay_with_path(overlay: RasterOverlaySpec, *, name: str, path: str) -> RasterOverlaySpec:
+    return RasterOverlaySpec(
+        name=name,
+        path=path,
+        extent=overlay.extent,
+        opacity=overlay.opacity,
+        z_order=overlay.z_order,
+    )
 
 
-def _rewrite_raster_overlays_for_load(
-    overlays: Iterable[RasterOverlaySpec],
+def _rewrite_scene_assets(
+    scene_state: SceneState,
     *,
-    bundle_path: Path,
-) -> list[RasterOverlaySpec]:
-    rewritten: list[RasterOverlaySpec] = []
-    for overlay in overlays:
-        rewritten.append(
-            RasterOverlaySpec(
-                name=overlay.name,
-                path=_bundle_rel_to_abs(bundle_path, overlay.path) or overlay.path,
-                extent=overlay.extent,
-                opacity=overlay.opacity,
-                z_order=overlay.z_order,
-            )
+    rewrite_preset: Callable[[Any], Any],
+    rewrite_overlays: Callable[[Iterable[RasterOverlaySpec]], list[RasterOverlaySpec]],
+) -> SceneState:
+    base = SceneBaseState(
+        preset=rewrite_preset(scene_state.base.preset)
+        if scene_state.base.preset is not None
+        else None,
+        camera_bookmarks=scene_state.base.camera_bookmarks,
+        raster_overlays=rewrite_overlays(scene_state.base.raster_overlays),
+        vector_overlays=scene_state.base.vector_overlays,
+        labels=scene_state.base.labels,
+        scatter_batches=scene_state.base.scatter_batches,
+    )
+    review_layers = [
+        ReviewLayer(
+            id=layer.id,
+            name=layer.name,
+            description=layer.description,
+            raster_overlays=rewrite_overlays(layer.raster_overlays),
+            vector_overlays=layer.vector_overlays,
+            labels=layer.labels,
+            scatter_batches=layer.scatter_batches,
         )
-    return rewritten
+        for layer in scene_state.review_layers
+    ]
+    return SceneState(
+        base=base,
+        review_layers=review_layers,
+        variants=scene_state.variants,
+        active_variant_id=scene_state.active_variant_id,
+        validation_report=scene_state.validation_report,
+    )
 
 
 def _prepare_scene_state_for_save(
@@ -731,88 +688,53 @@ def _prepare_scene_state_for_save(
     checksums: dict[str, str],
     asset_cache: dict[Path, str],
 ) -> SceneState:
-    base = SceneBaseState(
-        preset=_rewrite_preset_asset_paths_for_save(
-            scene_state.base.preset,
-            bundle_path=bundle_path,
-            checksums=checksums,
-            asset_cache=asset_cache,
-        )
-        if scene_state.base.preset is not None
-        else None,
-        camera_bookmarks=scene_state.base.camera_bookmarks,
-        raster_overlays=_rewrite_raster_overlays_for_save(
-            scene_state.base.raster_overlays,
-            bundle_path=bundle_path,
-            checksums=checksums,
-            asset_cache=asset_cache,
-        ),
-        vector_overlays=scene_state.base.vector_overlays,
-        labels=scene_state.base.labels,
-        scatter_batches=scene_state.base.scatter_batches,
+    copy_asset = partial(
+        _copy_asset_into_bundle, bundle_path=bundle_path, checksums=checksums, asset_cache=asset_cache,
     )
 
-    review_layers = [
-        ReviewLayer(
-            id=layer.id,
-            name=layer.name,
-            description=layer.description,
-            raster_overlays=_rewrite_raster_overlays_for_save(
-                layer.raster_overlays,
-                bundle_path=bundle_path,
-                checksums=checksums,
-                asset_cache=asset_cache,
-            ),
-            vector_overlays=layer.vector_overlays,
-            labels=layer.labels,
-            scatter_batches=layer.scatter_batches,
-        )
-        for layer in scene_state.review_layers
-    ]
-    return SceneState(
-        base=base,
-        review_layers=review_layers,
-        variants=scene_state.variants,
-        active_variant_id=scene_state.active_variant_id,
-        validation_report=scene_state.validation_report,
+    def save_overlays(overlays: Iterable[RasterOverlaySpec]) -> list[RasterOverlaySpec]:
+        rewritten = []
+        for overlay in overlays:
+            path = copy_asset(Path(overlay.path), target_dir=Path("assets") / "overlays")
+            rewritten.append(_raster_overlay_with_path(overlay, name=overlay.name, path=path))
+        return rewritten
+
+    return _rewrite_scene_assets(
+        scene_state,
+        rewrite_preset=partial(
+            _rewrite_preset_paths,
+            is_asset=lambda value: value is not None,
+            rewrite_path=lambda value: copy_asset(Path(value), target_dir=Path("assets") / "hdri"),
+            convert_leaf=_json_compatible,
+        ),
+        rewrite_overlays=save_overlays,
+    )
+
+
+def _rewrite_preset_asset_paths_for_load(value: Any, *, bundle_path: Path) -> Any:
+    return _rewrite_preset_paths(
+        value,
+        is_asset=lambda value: isinstance(value, str),
+        rewrite_path=lambda value: _bundle_rel_to_abs(bundle_path, value),
+        convert_leaf=lambda value: value,
     )
 
 
 def _resolve_scene_state_after_load(scene_state: SceneState, *, bundle_path: Path) -> SceneState:
-    base = SceneBaseState(
-        preset=_rewrite_preset_asset_paths_for_load(scene_state.base.preset, bundle_path=bundle_path)
-        if scene_state.base.preset is not None
-        else None,
-        camera_bookmarks=scene_state.base.camera_bookmarks,
-        raster_overlays=_rewrite_raster_overlays_for_load(
-            scene_state.base.raster_overlays,
-            bundle_path=bundle_path,
-        ),
-        vector_overlays=scene_state.base.vector_overlays,
-        labels=scene_state.base.labels,
-        scatter_batches=scene_state.base.scatter_batches,
-    )
-    review_layers = [
-        ReviewLayer(
-            id=layer.id,
-            name=layer.name,
-            description=layer.description,
-            raster_overlays=_rewrite_raster_overlays_for_load(
-                layer.raster_overlays,
-                bundle_path=bundle_path,
-            ),
-            vector_overlays=layer.vector_overlays,
-            labels=layer.labels,
-            scatter_batches=layer.scatter_batches,
-        )
-        for layer in scene_state.review_layers
-    ]
-    return SceneState(
-        base=base,
-        review_layers=review_layers,
-        variants=scene_state.variants,
-        active_variant_id=scene_state.active_variant_id,
-        validation_report=scene_state.validation_report,
+    def load_overlays(overlays: Iterable[RasterOverlaySpec]) -> list[RasterOverlaySpec]:
+        return [
+            _raster_overlay_with_path(
+                overlay,
+                name=overlay.name,
+                path=_bundle_rel_to_abs(bundle_path, overlay.path) or overlay.path,
+            )
+            for overlay in overlays
+        ]
+
+    return _rewrite_scene_assets(
+        scene_state,
+        rewrite_preset=partial(_rewrite_preset_asset_paths_for_load, bundle_path=bundle_path),
+        rewrite_overlays=load_overlays,
     )
 
 
@@ -1068,36 +990,22 @@ def save_bundle(
         asset_cache={},
     )
 
+    def write_mirror(relative: str, payload: Callable[[], Any]) -> None:
+        file_path = bundle_path / relative
+        _write_json_file(file_path, payload)
+        manifest.checksums[relative] = _compute_sha256(file_path)
+
     if overlays is not None:
-        overlays_path = bundle_path / "overlays" / "vectors.geojson"
-        with overlays_path.open("w", encoding="utf-8") as handle:
-            json.dump(_deepcopy_json(overlays), handle, indent=2)
-        manifest.checksums["overlays/vectors.geojson"] = _compute_sha256(overlays_path)
-
+        write_mirror("overlays/vectors.geojson", lambda: _deepcopy_json(overlays))
     if labels is not None:
-        labels_path = bundle_path / "overlays" / "labels.json"
-        with labels_path.open("w", encoding="utf-8") as handle:
-            json.dump(_deepcopy_json(labels), handle, indent=2)
-        manifest.checksums["overlays/labels.json"] = _compute_sha256(labels_path)
-
+        write_mirror("overlays/labels.json", lambda: _deepcopy_json(labels))
     if state.base.camera_bookmarks:
-        bookmarks_path = bundle_path / "camera" / "bookmarks.json"
-        with bookmarks_path.open("w", encoding="utf-8") as handle:
-            json.dump([bookmark.to_dict() for bookmark in state.base.camera_bookmarks], handle, indent=2)
-        manifest.checksums["camera/bookmarks.json"] = _compute_sha256(bookmarks_path)
+        write_mirror("camera/bookmarks.json", lambda: [bookmark.to_dict() for bookmark in state.base.camera_bookmarks])
     manifest.camera_bookmarks = state.base.camera_bookmarks
-
     if state.base.preset is not None:
-        preset_path = bundle_path / "render" / "preset.json"
-        with preset_path.open("w", encoding="utf-8") as handle:
-            json.dump(_deepcopy_json(state.base.preset), handle, indent=2)
-        manifest.checksums["render/preset.json"] = _compute_sha256(preset_path)
+        write_mirror("render/preset.json", lambda: _deepcopy_json(state.base.preset))
     manifest.preset = state.base.preset
-
-    scene_path = bundle_path / "scene" / "state.json"
-    with scene_path.open("w", encoding="utf-8") as handle:
-        json.dump(state.to_dict(), handle, indent=2)
-    manifest.checksums["scene/state.json"] = _compute_sha256(scene_path)
+    write_mirror("scene/state.json", lambda: state.to_dict())
 
     manifest.save(bundle_path / "manifest.json")
     return bundle_path
@@ -1142,29 +1050,14 @@ def load_bundle(path: str | Path, verify_checksums: bool = True) -> LoadedBundle
         if candidate.exists():
             dem_file = candidate.resolve()
 
-    overlays: list[dict[str, Any]] | None = None
-    overlays_path = bundle_path / "overlays" / "vectors.geojson"
-    if overlays_path.exists():
-        with overlays_path.open(encoding="utf-8") as handle:
-            overlays = json.load(handle)
-
-    labels: list[dict[str, Any]] | None = None
-    labels_path = bundle_path / "overlays" / "labels.json"
-    if labels_path.exists():
-        with labels_path.open(encoding="utf-8") as handle:
-            labels = json.load(handle)
-
-    bookmark_entries: list[dict[str, Any]] | None = None
-    bookmarks_path = bundle_path / "camera" / "bookmarks.json"
-    if bookmarks_path.exists():
-        with bookmarks_path.open(encoding="utf-8") as handle:
-            bookmark_entries = json.load(handle)
+    overlays = _read_optional_json_file(bundle_path / "overlays" / "vectors.geojson")
+    labels = _read_optional_json_file(bundle_path / "overlays" / "labels.json")
+    bookmark_entries = _read_optional_json_file(bundle_path / "camera" / "bookmarks.json")
 
     preset: dict[str, Any] | None = None
     preset_path = bundle_path / "render" / "preset.json"
     if preset_path.exists():
-        with preset_path.open(encoding="utf-8") as handle:
-            preset = json.load(handle)
+        preset = _read_json_file(preset_path)
     elif manifest.preset is not None:
         preset = _deepcopy_json(manifest.preset)
 

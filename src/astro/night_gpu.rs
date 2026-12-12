@@ -1,11 +1,13 @@
-use super::night::{NightInstance, MAX_NIGHT_INSTANCES};
 use crate::core::{
-    error::{RenderError, RenderResult},
-    resource_tracker::{
-        tracked_create_buffer, tracked_create_buffer_init, tracked_create_texture, TrackedBuffer,
-        TrackedTexture,
+    error::{OrError as _, RenderError, RenderResult},
+    gpu_types::{
+        DeviceSetup as _, QueueUpload as _, RenderPassExt as _,
+        color_attachment as gpu_color_attachment, layout as gpu_layout, labeled_encoder,
+        draw_fullscreen,
     },
+    resource_tracker::{tracked_uniform_buffer, TrackedBuffer, TrackedTexture},
 };
+use super::night::{NightInstance, MAX_NIGHT_INSTANCES};
 use std::{num::NonZeroU64, sync::Arc};
 
 const MOON_DATA: &[u8] = include_bytes!("../../assets/astro/moon_albedo.bin");
@@ -23,151 +25,44 @@ pub fn create_resources(
     camera_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
 ) -> RenderResult<NightGpuResources> {
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("astro.night.bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(std::mem::size_of::<NightInstance>() as u64),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    });
-    let shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "astro.night.shader",
-        include_str!("../shaders/stars.wgsl"),
-    );
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("astro.night.pl"),
-        bind_group_layouts: &[&layout, camera_layout],
-        push_constant_ranges: &[],
-    });
+    use crate::core::gpu_types::{descriptor, binding, layout};
+    let layout = device.bind_group_layout("astro.night.bgl", &[
+        gpu_layout::buffer_with_options(
+            0,
+            wgpu::ShaderStages::VERTEX,
+            wgpu::BufferBindingType::Storage { read_only: true },
+            false,
+            NonZeroU64::new(std::mem::size_of::<NightInstance>() as u64),
+        ),
+        layout::filterable_texture_2d(1, wgpu::ShaderStages::FRAGMENT),
+        layout::filtering_sampler(2, wgpu::ShaderStages::FRAGMENT),
+    ]);
+    let shader = device.registered_shader("astro.night.shader", include_str!("../shaders/stars.wgsl"));
+    let pipeline_layout = device.pipeline_layout("astro.night.pl", &[&layout, camera_layout]);
     let pipeline =
         crate::core::shader_registry::with_error_scope(device, "astro.night.pipeline", || {
-            crate::core::shader_registry::create_render_pipeline_scoped(
-                device,
-                &wgpu::RenderPipelineDescriptor {
-                    label: Some("astro.night.pipeline"),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: "vs_night",
-                        buffers: &[],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: "fs_night",
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        ..Default::default()
-                    },
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                },
+            descriptor::fullscreen_pipeline(
+                device, "astro.night.pipeline",
+                Some(&pipeline_layout), &shader,
+                "vs_night", "fs_night",
+                descriptor::blended_color_target(format, wgpu::BlendState::ALPHA_BLENDING),
             )
         });
-    let instances = tracked_create_buffer(
+    let instances = crate::core::resource_tracker::StorageBufferUsage::COPY_DST.allocate(
         device,
-        &wgpu::BufferDescriptor {
-            label: Some("astro.night.instances"),
-            size: (MAX_NIGHT_INSTANCES * std::mem::size_of::<NightInstance>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
+        "astro.night.instances",
+        (MAX_NIGHT_INSTANCES * std::mem::size_of::<NightInstance>()) as u64,
     )?;
     let (moon_pixels, moon_width, moon_height) = moon_texture_data()?;
-    let moon_texture = tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some("astro.night.moon_albedo"),
-            size: wgpu::Extent3d {
-                width: moon_width,
-                height: moon_height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
+    let moon_texture = device.tracked_sampled_upload(
+        "astro.night.moon_albedo", [moon_width, moon_height], wgpu::TextureFormat::R8Unorm,
     )?;
-    queue.write_texture(
-        wgpu::ImageCopyTexture {
-            texture: &moon_texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        moon_pixels,
-        wgpu::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(moon_width),
-            rows_per_image: Some(moon_height),
-        },
-        wgpu::Extent3d {
-            width: moon_width,
-            height: moon_height,
-            depth_or_array_layers: 1,
-        },
+    queue.write_image_2d(&moon_texture, moon_pixels, moon_width, moon_width, moon_height);
+    let moon_view = moon_texture.default_view();
+    let sampler = device.create_sampler(&descriptor::longitude_sampler("astro.night.moon_sampler"));
+    let bind_group = device.bind_group(
+        "astro.night.bg", &layout, &binding::buffer_texture_sampler(&instances, &moon_view, &sampler),
     );
-    let moon_view = moon_texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("astro.night.moon_sampler"),
-        address_mode_u: wgpu::AddressMode::Repeat,
-        address_mode_v: wgpu::AddressMode::ClampToEdge,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("astro.night.bg"),
-        layout: &layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: instances.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&moon_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(&sampler),
-            },
-        ],
-    });
     Ok(NightGpuResources {
         pipeline,
         instances,
@@ -184,41 +79,20 @@ pub fn render_test_frame(
     width: u32,
     height: u32,
 ) -> RenderResult<TrackedTexture> {
-    if width == 0 || height == 0 || width > 4_096 || height > 4_096 {
-        return Err(RenderError::render(
-            "night-sky dimensions must be within 1..=4096",
-        ));
-    }
-    let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("astro.night.test.camera_bgl"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: NonZeroU64::new(288),
-            },
-            count: None,
-        }],
-    });
+    reject_if!(width == 0 || height == 0 || width > 4_096 || height > 4_096 =>
+        RenderError::render("night-sky dimensions must be within 1..=4096"));
+    let camera_layout = device.bind_group_layout("astro.night.test.camera_bgl", &[gpu_layout::buffer_with_options(
+        0,
+        wgpu::ShaderStages::VERTEX,
+        wgpu::BufferBindingType::Uniform,
+        false,
+        NonZeroU64::new(288),
+    )]);
     let camera = fixed_camera(width, height);
-    let camera_buffer = tracked_create_buffer_init(
-        &device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("astro.night.test.camera"),
-            contents: bytemuck::bytes_of(&camera),
-            usage: wgpu::BufferUsages::UNIFORM,
-        },
-    )?;
-    let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("astro.night.test.camera_bg"),
-        layout: &camera_layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: camera_buffer.as_entire_binding(),
-        }],
-    });
+    let camera_buffer =
+        tracked_uniform_buffer(&device, "astro.night.test.camera", bytemuck::bytes_of(&camera))?;
+    let camera_bind_group =
+        device.bind_buffers("astro.night.test.camera_bg", &camera_layout, [(0, &camera_buffer)]);
     let night = create_resources(
         &device,
         &queue,
@@ -227,79 +101,32 @@ pub fn render_test_frame(
     )?;
     let instances = super::night::instances(observation);
     queue.write_buffer(&night.instances, 0, bytemuck::cast_slice(&instances));
-    let hdr_target = tracked_create_texture(
-        &device,
-        &wgpu::TextureDescriptor {
-            label: Some("astro.night.test.hdr_target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
+    let hdr_target = device.tracked_sampled_target(
+        "astro.night.test.hdr_target", [width, height], wgpu::TextureFormat::Rgba16Float,
     )?;
-    let target_view = hdr_target.create_view(&wgpu::TextureViewDescriptor::default());
-    let target = tracked_create_texture(
-        &device,
-        &wgpu::TextureDescriptor {
-            label: Some("astro.night.test.sdr_target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        },
+    let target_view = hdr_target.default_view();
+    let target = device.tracked_readback_target(
+        "astro.night.test.sdr_target", [width, height], wgpu::TextureFormat::Rgba8Unorm,
     )?;
-    let resolved_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let resolved_view = target.default_view();
     let mut timing = night_golden_uses_timestamp_queries(backend)
         .then(|| crate::core::gpu_timing::OneShotTiming::for_device(device.clone(), queue.clone()));
     crate::core::shader_registry::record_shader_use("astro.night.shader");
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("astro.night.test.encoder"),
-    });
+    let mut encoder = labeled_encoder(&device, "astro.night.test.encoder");
     let overlay_scope = timing
         .as_mut()
         .map(|timing| timing.begin(&mut encoder, "astro.night.overlay"));
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("astro.night.test.pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.004,
-                        g: 0.006,
-                        b: 0.018,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            occlusion_query_set: None,
-            timestamp_writes: None,
-        });
+        let mut pass = encoder.color_pass("astro.night.test.pass", &[Some(gpu_color_attachment(
+            &target_view,
+            wgpu::LoadOp::Clear(crate::core::gpu_types::descriptor::rgb(0.004, 0.006, 0.018)),
+        ))]);
         pass.set_pipeline(&night.pipeline);
-        pass.set_bind_group(0, &night.bind_group, &[]);
-        pass.set_bind_group(1, &camera_bind_group, &[]);
+        bind_groups!(pass; 0 => &night.bind_group, 1 => &camera_bind_group);
         pass.draw(0..6, 0..instances.len() as u32);
     }
-    if let Some(timing) = timing.as_mut() {
-        timing.end(&mut encoder, overlay_scope.flatten(), 1);
-    }
+    apply_if!(let Some(timing) = timing.as_mut() =>
+        timing.end(&mut encoder, overlay_scope.flatten(), 1));
     let resolve_scope = timing
         .as_mut()
         .map(|timing| timing.begin(&mut encoder, "astro.night.resolve"));
@@ -390,80 +217,27 @@ fn encode_sdr_resolve(
     hdr_view: &wgpu::TextureView,
     output_view: &wgpu::TextureView,
 ) {
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("astro.night.resolve.bgl"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        }],
-    });
-    let shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "astro.night.resolve.shader",
-        NIGHT_RESOLVE_SHADER,
+    use crate::core::gpu_types::{descriptor, layout, color_attachment};
+    let layout = device.bind_group_layout(
+        "astro.night.resolve.bgl", &[layout::unfilterable_texture_2d(0, wgpu::ShaderStages::FRAGMENT)],
     );
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("astro.night.resolve.pl"),
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
-    });
-    let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-        device,
-        &wgpu::RenderPipelineDescriptor {
-            label: Some("astro.night.resolve.pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_resolve",
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_resolve",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-        },
+    let shader = device.registered_shader("astro.night.resolve.shader", NIGHT_RESOLVE_SHADER);
+    let pipeline_layout = device.pipeline_layout("astro.night.resolve.pl", &[&layout]);
+    let pipeline = descriptor::fullscreen_pipeline(
+        device, "astro.night.resolve.pipeline",
+        Some(&pipeline_layout), &shader,
+        "vs_resolve", "fs_resolve",
+        wgpu::TextureFormat::Rgba8Unorm,
     );
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("astro.night.resolve.bg"),
-        layout: &layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::TextureView(hdr_view),
-        }],
-    });
+    let bind_group = device.bind_group(
+        "astro.night.resolve.bg", &layout, &[crate::core::gpu_types::binding::texture(0, hdr_view)],
+    );
     crate::core::shader_registry::record_shader_use("astro.night.resolve.shader");
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("astro.night.resolve.pass"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: output_view,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-    });
-    pass.set_pipeline(&pipeline);
-    pass.set_bind_group(0, &bind_group, &[]);
-    pass.draw(0..3, 0..1);
+    let mut pass = encoder.color_pass("astro.night.resolve.pass", &[Some(color_attachment(
+        output_view,
+        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+    ))]);
+    draw_fullscreen(&mut pass, &pipeline, &bind_group);
 }
 
 const NIGHT_RESOLVE_SHADER: &str = r#"
@@ -493,23 +267,19 @@ fn fs_resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> 
 "#;
 
 fn moon_texture_data() -> RenderResult<(&'static [u8], u32, u32)> {
-    if MOON_DATA.len() < 16 || &MOON_DATA[..8] != b"F3DMAP01" {
-        return Err(RenderError::render("invalid SIDERA Moon texture header"));
-    }
+    reject_if!(MOON_DATA.len() < 16 || &MOON_DATA[..8] != b"F3DMAP01" =>
+        RenderError::render("invalid SIDERA Moon texture header"));
     let width = u32::from_le_bytes(
         MOON_DATA[8..12]
-            .try_into()
-            .map_err(|_| RenderError::render("invalid SIDERA Moon texture width"))?,
+            .try_into().or_render_error("invalid SIDERA Moon texture width")?,
     );
     let height = u32::from_le_bytes(
         MOON_DATA[12..16]
-            .try_into()
-            .map_err(|_| RenderError::render("invalid SIDERA Moon texture height"))?,
+            .try_into().or_render_error("invalid SIDERA Moon texture height")?,
     );
     let pixels = &MOON_DATA[16..];
-    if pixels.len() != width as usize * height as usize {
-        return Err(RenderError::render("invalid SIDERA Moon texture length"));
-    }
+    reject_if!(pixels.len() != width as usize * height as usize =>
+        RenderError::render("invalid SIDERA Moon texture length"));
     Ok((pixels, width, height))
 }
 

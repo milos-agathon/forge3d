@@ -1,382 +1,83 @@
+use crate::core::gpu_types::{QueueUpload as _, DeviceSetup as _};
 use super::*;
-use crate::core::resource_tracker::tracked_create_buffer;
+use crate::core::resource_tracker::tracked_empty_uniform_buffer;
 
 impl VectorOverlayStack {
     /// Initialize the vector overlay render pipelines
     pub fn init_pipelines(&mut self, surface_format: wgpu::TextureFormat) -> anyhow::Result<()> {
+        use crate::core::gpu_types::{descriptor, layout};
         // Create bind group layout with texture/sampler for shadow integration
-        let bind_group_layout =
-            self.device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("vector_overlay_bind_group_layout"),
-                    entries: &[
-                        // Uniforms
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                        // Sun visibility texture (non-filterable for R32Float compatibility)
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                multisampled: false,
-                            },
-                            count: None,
-                        },
-                        // Sampler (non-filtering for R32Float compatibility)
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                            count: None,
-                        },
-                    ],
-                });
+        let bind_group_layout = self.device.bind_group_layout(
+            "vector_overlay_bind_group_layout",
+            &[
+                // Uniforms
+                layout::uniform(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
+                // Sun visibility texture (non-filterable for R32Float compatibility)
+                layout::unfilterable_texture_2d(1, wgpu::ShaderStages::FRAGMENT),
+                // Sampler (non-filtering for R32Float compatibility)
+                layout::nonfiltering_sampler(2, wgpu::ShaderStages::FRAGMENT),
+            ],
+        );
 
         // Create uniform buffer
-        let uniform_buffer = tracked_create_buffer(
+        let uniform_buffer = tracked_empty_uniform_buffer::<VectorOverlayUniforms>(
             &self.device,
-            &wgpu::BufferDescriptor {
-                label: Some("vector_overlay_uniforms"),
-                size: std::mem::size_of::<VectorOverlayUniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "vector_overlay_uniforms",
         )?;
 
         // Compile shader
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            &self.device,
-            "vector_overlay_shader",
-            VECTOR_OVERLAY_SHADER,
-        );
+        let shader = self.device.registered_shader("vector_overlay_shader", VECTOR_OVERLAY_SHADER);
 
         // Create pipeline layout
-        let pipeline_layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("vector_overlay_pipeline_layout"),
-                bind_group_layouts: &[&bind_group_layout],
-                push_constant_ranges: &[],
-            });
+        let pipeline_layout =
+            self.device.layout_for("vector_overlay_pipeline_layout", &bind_group_layout);
 
-        // Common depth stencil state (depth test, no write for overlays)
-        // Use LessEqual to be more forgiving with depth precision, and aggressive bias
-        // to ensure overlay is clearly in front of terrain
-        let depth_stencil = Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: false, // Read only - don't write to depth
-            depth_compare: wgpu::CompareFunction::LessEqual,
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState {
-                constant: -100, // Strong bias towards camera
-                slope_scale: -10.0,
-                clamp: 0.0,
-            },
-        });
-
-        // Triangle pipeline
-        self.pipeline_triangles =
-            Some(crate::core::shader_registry::create_render_pipeline_scoped(
-                &self.device,
-                &wgpu::RenderPipelineDescriptor {
-                    label: Some("vector_overlay_triangles_pipeline"),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: "vs_main",
-                        buffers: &[VectorVertex::desc()],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: "fs_main",
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: surface_format,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: None, // Draw both sides
-                        polygon_mode: wgpu::PolygonMode::Fill,
-                        unclipped_depth: false,
-                        conservative: false,
-                    },
-                    depth_stencil: depth_stencil.clone(),
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                },
-            ));
-
-        // Lines pipeline
-        self.pipeline_lines = Some(crate::core::shader_registry::create_render_pipeline_scoped(
+        create_overlay_pipelines(
             &self.device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("vector_overlay_lines_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[VectorVertex::desc()],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::LineList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    unclipped_depth: false,
-                    conservative: false,
-                },
-                depth_stencil: depth_stencil.clone(),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            },
-        ));
-
-        // Points pipeline
-        self.pipeline_points = Some(crate::core::shader_registry::create_render_pipeline_scoped(
-            &self.device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("vector_overlay_points_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[VectorVertex::desc()],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::PointList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    unclipped_depth: false,
-                    conservative: false,
-                },
-                depth_stencil,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            },
-        ));
+            &shader,
+            &pipeline_layout,
+            "fs_main",
+            &[Some(descriptor::blended_color_target(
+                surface_format,
+                wgpu::BlendState::ALPHA_BLENDING,
+            ))],
+            [
+                (
+                    &mut self.pipeline_triangles,
+                    "vector_overlay_triangles_pipeline",
+                ),
+                (&mut self.pipeline_lines, "vector_overlay_lines_pipeline"),
+                (&mut self.pipeline_points, "vector_overlay_points_pipeline"),
+            ],
+        );
 
         self.bind_group_layout = Some(bind_group_layout);
         self.uniform_buffer = Some(uniform_buffer);
 
-        // P0.1/M1: Initialize OIT pipelines with WBOIT blend states
-        self.init_oit_pipelines(&shader, &pipeline_layout);
+        create_overlay_pipelines(
+            &self.device,
+            &shader,
+            &pipeline_layout,
+            "fs_main_oit",
+            &crate::vector::oit::get_mrt_color_targets(),
+            [
+                (
+                    &mut self.oit_pipeline_triangles,
+                    "vector_overlay_oit_triangles_pipeline",
+                ),
+                (
+                    &mut self.oit_pipeline_lines,
+                    "vector_overlay_oit_lines_pipeline",
+                ),
+                (
+                    &mut self.oit_pipeline_points,
+                    "vector_overlay_oit_points_pipeline",
+                ),
+            ],
+        );
+        println!("[vector_overlay] OIT pipelines initialized");
         Ok(())
     }
-
-    /// P0.1/M1: Initialize OIT pipelines with WBOIT blend states for transparent rendering
-    fn init_oit_pipelines(
-        &mut self,
-        shader: &wgpu::ShaderModule,
-        pipeline_layout: &wgpu::PipelineLayout,
-    ) {
-        // WBOIT color accumulation blend state (additive)
-        let accum_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-
-        // WBOIT reveal blend state (multiplicative for alpha product)
-        let reveal_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-
-        // Depth stencil for OIT (read only, no write)
-        let depth_stencil = Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::LessEqual,
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState {
-                constant: -100,
-                slope_scale: -10.0,
-                clamp: 0.0,
-            },
-        });
-
-        // OIT Triangle pipeline (MRT: color accum + reveal)
-        self.oit_pipeline_triangles =
-            Some(crate::core::shader_registry::create_render_pipeline_scoped(
-                &self.device,
-                &wgpu::RenderPipelineDescriptor {
-                    label: Some("vector_overlay_oit_triangles_pipeline"),
-                    layout: Some(pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: shader,
-                        entry_point: "vs_main",
-                        buffers: &[VectorVertex::desc()],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: shader,
-                        entry_point: "fs_main_oit",
-                        targets: &[
-                            Some(wgpu::ColorTargetState {
-                                format: wgpu::TextureFormat::Rgba16Float,
-                                blend: Some(accum_blend),
-                                write_mask: wgpu::ColorWrites::ALL,
-                            }),
-                            Some(wgpu::ColorTargetState {
-                                format: wgpu::TextureFormat::R16Float,
-                                blend: Some(reveal_blend),
-                                write_mask: wgpu::ColorWrites::ALL,
-                            }),
-                        ],
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: None,
-                        polygon_mode: wgpu::PolygonMode::Fill,
-                        unclipped_depth: false,
-                        conservative: false,
-                    },
-                    depth_stencil: depth_stencil.clone(),
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                },
-            ));
-
-        // OIT Lines pipeline
-        self.oit_pipeline_lines =
-            Some(crate::core::shader_registry::create_render_pipeline_scoped(
-                &self.device,
-                &wgpu::RenderPipelineDescriptor {
-                    label: Some("vector_overlay_oit_lines_pipeline"),
-                    layout: Some(pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: shader,
-                        entry_point: "vs_main",
-                        buffers: &[VectorVertex::desc()],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: shader,
-                        entry_point: "fs_main_oit",
-                        targets: &[
-                            Some(wgpu::ColorTargetState {
-                                format: wgpu::TextureFormat::Rgba16Float,
-                                blend: Some(accum_blend),
-                                write_mask: wgpu::ColorWrites::ALL,
-                            }),
-                            Some(wgpu::ColorTargetState {
-                                format: wgpu::TextureFormat::R16Float,
-                                blend: Some(reveal_blend),
-                                write_mask: wgpu::ColorWrites::ALL,
-                            }),
-                        ],
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::LineList,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: None,
-                        polygon_mode: wgpu::PolygonMode::Fill,
-                        unclipped_depth: false,
-                        conservative: false,
-                    },
-                    depth_stencil: depth_stencil.clone(),
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                },
-            ));
-
-        // OIT Points pipeline
-        self.oit_pipeline_points =
-            Some(crate::core::shader_registry::create_render_pipeline_scoped(
-                &self.device,
-                &wgpu::RenderPipelineDescriptor {
-                    label: Some("vector_overlay_oit_points_pipeline"),
-                    layout: Some(pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: shader,
-                        entry_point: "vs_main",
-                        buffers: &[VectorVertex::desc()],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: shader,
-                        entry_point: "fs_main_oit",
-                        targets: &[
-                            Some(wgpu::ColorTargetState {
-                                format: wgpu::TextureFormat::Rgba16Float,
-                                blend: Some(accum_blend),
-                                write_mask: wgpu::ColorWrites::ALL,
-                            }),
-                            Some(wgpu::ColorTargetState {
-                                format: wgpu::TextureFormat::R16Float,
-                                blend: Some(reveal_blend),
-                                write_mask: wgpu::ColorWrites::ALL,
-                            }),
-                        ],
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::PointList,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: None,
-                        polygon_mode: wgpu::PolygonMode::Fill,
-                        unclipped_depth: false,
-                        conservative: false,
-                    },
-                    depth_stencil,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                },
-            ));
-
-        println!("[vector_overlay] OIT pipelines initialized");
-    }
-
     /// Check if pipelines are initialized
     pub fn pipelines_ready(&self) -> bool {
         self.pipeline_triangles.is_some() && self.bind_group_layout.is_some()
@@ -394,14 +95,10 @@ impl VectorOverlayStack {
         params: RenderLayerParams,
     ) -> bool {
         let visible_layers: Vec<_> = self.visible_layers().collect();
-        if params.layer_index >= visible_layers.len() {
-            return false;
-        }
+        return_if!(params.layer_index >= visible_layers.len() => false);
 
         let layer = visible_layers[params.layer_index];
-        if layer.index_count == 0 {
-            return false;
-        }
+        return_if!(layer.index_count == 0 => false);
 
         // Update uniforms
         let uniforms = VectorOverlayUniforms {
@@ -415,10 +112,7 @@ impl VectorOverlayStack {
             render_origin_span: params.render_origin_span,
         };
 
-        if let Some(ref buf) = self.uniform_buffer {
-            self.queue
-                .write_buffer(buf, 0, bytemuck::bytes_of(&uniforms));
-        }
+        apply_if!(let Some(ref buf) = self.uniform_buffer => self.queue.write_value(buf, &uniforms));
 
         // Set bind group
         if let Some(ref bg) = self.bind_group {
@@ -452,51 +146,23 @@ impl VectorOverlayStack {
     /// Prepare bind group for rendering (call before render pass)
     /// Creates bind group with sun visibility texture for shadow integration
     pub fn prepare_bind_group(&mut self, sun_vis_view: &wgpu::TextureView) {
-        let bind_group_layout = match &self.bind_group_layout {
-            Some(layout) => layout,
-            None => return,
-        };
+        use crate::core::gpu_types::descriptor;
+        let bind_group_layout = value_or!(&self.bind_group_layout, layout => return);
 
-        let uniform_buffer = match &self.uniform_buffer {
-            Some(buf) => buf,
-            None => return,
-        };
+        let uniform_buffer = value_or!(&self.uniform_buffer, buf => return);
 
         // Create sampler if not already created (non-filtering for R32Float)
         if self.sampler.is_none() {
-            self.sampler = Some(self.device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("vector_overlay_sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Nearest,
-                min_filter: wgpu::FilterMode::Nearest,
-                mipmap_filter: wgpu::FilterMode::Nearest,
-                ..Default::default()
-            }));
+            self.sampler = Some(self.device.create_sampler(&descriptor::labeled_sampler("vector_overlay_sampler")));
         }
 
         let sampler = self.sampler.as_ref().unwrap();
 
         // Create bind group with uniforms, sun visibility texture, and sampler
-        self.bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vector_overlay_bind_group"),
-            layout: bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(sun_vis_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        }));
+        self.bind_group = Some(self.device.bind_buffer_texture(
+            "vector_overlay_bind_group", bind_group_layout,
+            &uniform_buffer, sun_vis_view, sampler,
+        ));
     }
 
     /// Get count of visible layers
@@ -520,25 +186,15 @@ impl VectorOverlayStack {
             highlight_color,
         } = params;
 
-        if !self.enabled {
-            return false;
-        }
+        return_if!(!self.enabled => false);
 
-        let bind_group = match &self.bind_group {
-            Some(bg) => bg,
-            None => return false,
-        };
+        let bind_group = value_or!(&self.bind_group, bg => return false);
 
-        let uniform_buffer = match &self.uniform_buffer {
-            Some(buf) => buf,
-            None => return false,
-        };
+        let uniform_buffer = value_or!(&self.uniform_buffer, buf => return false);
 
         let visible_layers: Vec<_> = self.layers.iter().filter(|l| l.config.visible).collect();
 
-        if layer_index >= visible_layers.len() {
-            return false;
-        }
+        return_if!(layer_index >= visible_layers.len() => false);
 
         let layer = visible_layers[layer_index];
 
@@ -558,8 +214,7 @@ impl VectorOverlayStack {
             render_origin_span,
         };
 
-        self.queue
-            .write_buffer(uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
+        self.queue.write_slice(uniform_buffer, &[uniforms]);
 
         let pipeline = match layer.config.primitive {
             OverlayPrimitive::Triangles | OverlayPrimitive::TriangleStrip => {
@@ -584,5 +239,53 @@ impl VectorOverlayStack {
         } else {
             false
         }
+    }
+}
+
+fn create_overlay_pipelines(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    fragment_entry: &str,
+    targets: &[Option<wgpu::ColorTargetState>],
+    slots: [(&mut Option<wgpu::RenderPipeline>, &str); 3],
+) {
+    use crate::core::gpu_types::descriptor;
+    use wgpu::PrimitiveTopology;
+
+    // Read terrain depth without updating it. Bias the overlays toward the camera.
+    let depth_stencil = wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: false,
+        depth_compare: wgpu::CompareFunction::LessEqual,
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState {
+            constant: -100,
+            slope_scale: -10.0,
+            clamp: 0.0,
+        },
+    };
+    let topologies = [
+        PrimitiveTopology::TriangleList,
+        PrimitiveTopology::LineList,
+        PrimitiveTopology::PointList,
+    ];
+    for ((slot, label), topology) in slots.into_iter().zip(topologies) {
+        *slot = Some(crate::core::shader_registry::create_render_pipeline_scoped(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: descriptor::vertex_stage(shader, "vs_main", &[VectorVertex::desc()]),
+                fragment: Some(descriptor::fragment_stage(shader, fragment_entry, targets)),
+                primitive: wgpu::PrimitiveState {
+                    topology,
+                    ..Default::default()
+                },
+                depth_stencil: Some(depth_stencil.clone()),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+            },
+        ));
     }
 }

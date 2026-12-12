@@ -3,22 +3,22 @@
 //! Supports configurable line caps (butt, round, square) and joins (miter, bevel, round)
 //! with smooth anti-aliasing via shader-based quad expansion.
 
-use crate::core::error::RenderError;
+use crate::core::{gpu_types::DeviceSetup as _, error::{RenderError, RenderResult}};
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, TrackedBuffer,
+    tracked_create_buffer_from_bytes, tracked_empty_uniform_buffer, TrackedBuffer,
 };
-use crate::vector::api::PolylineDef;
-use crate::vector::layer::Layer;
+use crate::vector::{api::PolylineDef, layer::Layer};
 
 // Re-export types from line_types module
 pub use super::line_types::{LineCap, LineInstance, LineJoin, LineUniform};
 
 // Import pipeline creation helpers
 use super::line_pipeline::{
-    create_oit_pipeline, create_pick_bind_group, create_pick_bind_group_layout,
-    create_pick_pipeline, create_pick_uniform_buffer, create_pipeline_layout,
-    create_render_pipeline, create_uniform_bind_group, create_uniform_bind_group_layout,
+    create_line_pipeline, create_pick_bind_group, create_pick_bind_group_layout,
+    create_pick_uniform_buffer, create_pipeline_layout, create_uniform_bind_group,
+    create_uniform_bind_group_layout, StripPass,
 };
+use wgpu::{Device, TextureFormat};
 
 // Re-export helper function
 pub use super::line_helpers::calculate_line_joins;
@@ -42,10 +42,7 @@ pub struct LineRenderer {
 }
 
 impl LineRenderer {
-    pub fn new(
-        device: &wgpu::Device,
-        target_format: wgpu::TextureFormat,
-    ) -> Result<Self, RenderError> {
+    pub fn new(device: &Device, target_format: TextureFormat) -> RenderResult<Self> {
         Self::new_with_sample_count(device, target_format, 1)
     }
 
@@ -57,28 +54,14 @@ impl LineRenderer {
         target_format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Result<Self, RenderError> {
-        if !matches!(sample_count, 1 | 4) {
-            return Err(RenderError::Upload(format!(
-                "LineRenderer sample_count must be 1 or 4, got {sample_count}"
-            )));
-        }
+        reject_if!(!matches!(sample_count, 1 | 4) =>
+            RenderError::Upload(format!("LineRenderer sample_count must be 1 or 4, got {sample_count}")));
         // Load shader
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "line_aa.wgsl",
-            include_str!("../shaders/line_aa.wgsl"),
-        );
+        let shader = device.registered_shader("line_aa.wgsl", include_str!("../shaders/line_aa.wgsl"));
 
         // Create uniform buffer
-        let uniform_buffer = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("vf.Vector.Line.Uniform"),
-                size: std::mem::size_of::<LineUniform>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let uniform_buffer =
+            tracked_empty_uniform_buffer::<LineUniform>(device, "vf.Vector.Line.Uniform")?;
 
         // Create bind group layout and bind group
         let bind_group_layout = create_uniform_bind_group_layout(device);
@@ -86,12 +69,14 @@ impl LineRenderer {
 
         // Create pipeline layout and render pipeline
         let pipeline_layout = create_pipeline_layout(device, &bind_group_layout);
-        let render_pipeline = create_render_pipeline(
+        let render_pipeline = create_line_pipeline(
             device,
             &shader,
             &pipeline_layout,
-            target_format,
-            sample_count,
+            StripPass::Color {
+                target_format,
+                sample_count,
+            },
         );
 
         // H5: Picking resources
@@ -104,11 +89,13 @@ impl LineRenderer {
             &pick_uniform_buffer,
         );
         let pick_pipeline_layout = create_pipeline_layout(device, &pick_bind_group_layout);
-        let pick_pipeline = create_pick_pipeline(device, &shader, &pick_pipeline_layout);
+        let pick_pipeline =
+            create_line_pipeline(device, &shader, &pick_pipeline_layout, StripPass::Pick);
 
         // H4: OIT pipeline
         let oit_pipeline_layout = create_pipeline_layout(device, &bind_group_layout);
-        let oit_pipeline = create_oit_pipeline(device, &shader, &oit_pipeline_layout);
+        let oit_pipeline =
+            create_line_pipeline(device, &shader, &oit_pipeline_layout, StripPass::Oit);
 
         Ok(Self {
             render_pipeline,
@@ -124,20 +111,16 @@ impl LineRenderer {
     }
 
     /// Convert polylines to line instances for GPU expansion
-    pub fn pack_polylines(
-        &self,
-        polylines: &[PolylineDef],
-    ) -> Result<Vec<LineInstance>, RenderError> {
+    pub fn pack_polylines(&self, polylines: &[PolylineDef]) -> RenderResult<Vec<LineInstance>> {
         let mut instances = Vec::new();
 
         for polyline in polylines {
             // Validate path has at least 2 points
-            if polyline.path.len() < 2 {
-                return Err(RenderError::Upload(format!(
+            reject_if!(polyline.path.len() < 2 =>
+                RenderError::Upload(format!(
                     "Polyline must have at least 2 points, got {}",
                     polyline.path.len()
                 )));
-            }
 
             // Create line instances for each segment
             for i in 0..polyline.path.len() - 1 {
@@ -146,9 +129,7 @@ impl LineRenderer {
 
                 // Skip degenerate segments (duplicate consecutive points)
                 let segment_length = (end - start).length();
-                if segment_length < 1e-6 {
-                    continue;
-                }
+                continue_if!(segment_length < 1e-6);
 
                 instances.push(LineInstance {
                     start_pos: [start.x, start.y],
@@ -171,22 +152,18 @@ impl LineRenderer {
         queue: &wgpu::Queue,
         instances: &[LineInstance],
     ) -> Result<(), RenderError> {
-        if instances.is_empty() {
-            return Ok(());
-        }
+        return_if!(instances.is_empty() => Ok(()));
 
         // Reallocate buffer if needed
         if instances.len() > self.vertex_capacity {
             let new_capacity = (instances.len() * 2).max(1024);
             let mut initialized = vec![instances[0]; new_capacity];
             initialized[..instances.len()].copy_from_slice(instances);
-            self.vertex_buffer = Some(tracked_create_buffer_init(
+            self.vertex_buffer = Some(tracked_create_buffer_from_bytes(
                 device,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("vf.Vector.Line.InstanceBuffer"),
-                    contents: bytemuck::cast_slice(&initialized),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                },
+                "vf.Vector.Line.InstanceBuffer",
+                bytemuck::cast_slice(&initialized),
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             )?);
             self.vertex_capacity = new_capacity;
         } else if let Some(vertex_buffer) = &self.vertex_buffer {

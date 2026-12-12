@@ -34,8 +34,10 @@ class MeshBuffers:
         return int(self.indices.size // 3)
 
 
-def _to_float32(array: np.ndarray, expected_cols: int) -> np.ndarray:
+def _to_float32(array: np.ndarray, expected_cols: int, *, allow_empty: bool = False) -> np.ndarray:
     arr = np.asarray(array, dtype=np.float32)
+    if allow_empty and not arr.size:
+        return np.empty((0, expected_cols), dtype=np.float32)
     if arr.ndim != 2 or arr.shape[1] != expected_cols:
         raise ValueError(f"expected array with shape (N, {expected_cols})")
     return np.ascontiguousarray(arr)
@@ -50,13 +52,16 @@ def _to_uint32(array: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(arr)
 
 
+def _tangent_array(values: np.ndarray) -> np.ndarray:
+    tangents = np.asarray(values, dtype=np.float32)
+    if tangents.size and (tangents.ndim != 2 or tangents.shape[1] != 4):
+        raise ValueError("tangents must have shape (N, 4)")
+    return tangents
+
+
 def _mesh_from_py(obj: Dict[str, Any]) -> MeshBuffers:
     tangents = obj.get("tangents")
-    tarr = None
-    if tangents is not None:
-        tarr = np.asarray(tangents, dtype=np.float32)
-        if tarr.size and (tarr.ndim != 2 or tarr.shape[1] != 4):
-            raise ValueError("tangents must have shape (N, 4)")
+    tarr = None if tangents is None else _tangent_array(tangents)
     return MeshBuffers(
         positions=np.asarray(obj["positions"], dtype=np.float32),
         normals=np.asarray(obj["normals"], dtype=np.float32),
@@ -67,38 +72,21 @@ def _mesh_from_py(obj: Dict[str, Any]) -> MeshBuffers:
 
 
 def _mesh_to_py(mesh: MeshBuffers) -> Dict[str, Any]:
-    positions = _to_float32(np.asarray(mesh.positions, dtype=np.float32), 3)
-    normals_arr = np.asarray(mesh.normals, dtype=np.float32)
-    if normals_arr.size:
-        normals = _to_float32(normals_arr, 3)
-    else:
-        normals = np.empty((0, 3), dtype=np.float32)
-
-    uvs_arr = np.asarray(mesh.uvs, dtype=np.float32)
-    if uvs_arr.size:
-        uvs = _to_float32(uvs_arr, 2)
-    else:
-        uvs = np.empty((0, 2), dtype=np.float32)
-
-    indices = _to_uint32(np.asarray(mesh.indices, dtype=np.uint32))
-
-    tangents_arr = None
-    if getattr(mesh, "tangents", None) is not None:
-        t = np.asarray(mesh.tangents, dtype=np.float32)
-        if t.size:
-            if t.ndim != 2 or t.shape[1] != 4:
-                raise ValueError("tangents must have shape (N, 4)")
-            tangents_arr = np.ascontiguousarray(t)
-        else:
-            tangents_arr = np.empty((0, 4), dtype=np.float32)
-
-    return {
-        "positions": positions,
-        "normals": normals,
-        "uvs": uvs,
-        "indices": indices,
-        "tangents": tangents_arr,
+    payload = {
+        "positions": _to_float32(mesh.positions, 3),
+        "normals": _to_float32(mesh.normals, 3, allow_empty=True),
+        "uvs": _to_float32(mesh.uvs, 2, allow_empty=True),
+        "indices": _to_uint32(mesh.indices),
+        "tangents": None,
     }
+    if getattr(mesh, "tangents", None) is not None:
+        tangents = _tangent_array(mesh.tangents)
+        payload["tangents"] = np.ascontiguousarray(tangents) if tangents.size else np.empty((0, 4), dtype=np.float32)
+    return payload
+
+
+def _native_mesh(mesh: MeshBuffers) -> Tuple[Any, Dict[str, Any]]:
+    return _ensure_native(), _mesh_to_py(mesh)
 
 
 def extrude_polygon(polygon: np.ndarray, height: float, cap_uv_scale: float = 1.0) -> MeshBuffers:
@@ -180,8 +168,7 @@ def center_mesh(
     Returns the transformed mesh and the original center.
     """
 
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
+    _forge3d, payload = _native_mesh(mesh)
     target_tuple = None if target is None else (float(target[0]), float(target[1]), float(target[2]))
     transformed_dict, previous_center = _forge3d.geometry_transform_center_py(payload, target_tuple)
     transformed_mesh = _mesh_from_py(transformed_dict)
@@ -198,8 +185,7 @@ def scale_mesh(
     Returns the transformed mesh and whether winding was flipped.
     """
 
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
+    _forge3d, payload = _native_mesh(mesh)
     scale_tuple = (float(scale[0]), float(scale[1]), float(scale[2]))
     pivot_tuple = None if pivot is None else (float(pivot[0]), float(pivot[1]), float(pivot[2]))
     transformed_dict, flipped = _forge3d.geometry_transform_scale_py(payload, scale_tuple, pivot_tuple)
@@ -212,8 +198,7 @@ def flip_mesh_axis(mesh: MeshBuffers, axis: int) -> Tuple[MeshBuffers, bool]:
     Returns the transformed mesh and whether winding was flipped.
     """
 
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
+    _forge3d, payload = _native_mesh(mesh)
     transformed_dict, flipped = _forge3d.geometry_transform_flip_axis_py(payload, int(axis))
     return _mesh_from_py(transformed_dict), bool(flipped)
 
@@ -224,8 +209,7 @@ def swap_mesh_axes(mesh: MeshBuffers, axis_a: int, axis_b: int) -> Tuple[MeshBuf
     Returns the transformed mesh and whether winding was flipped.
     """
 
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
+    _forge3d, payload = _native_mesh(mesh)
     transformed_dict, flipped = _forge3d.geometry_transform_swap_axes_py(
         payload,
         int(axis_a),
@@ -237,8 +221,7 @@ def swap_mesh_axes(mesh: MeshBuffers, axis_a: int, axis_b: int) -> Tuple[MeshBuf
 def mesh_bounds(mesh: MeshBuffers) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """Return the axis-aligned bounding box of the mesh as ``(min, max)`` arrays."""
 
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
+    _forge3d, payload = _native_mesh(mesh)
     bounds = _forge3d.geometry_transform_bounds_py(payload)
     if bounds is None:
         return None
@@ -254,10 +237,16 @@ def unwrap_planar(mesh: MeshBuffers, axis: int = 2) -> MeshBuffers:
 
     Generates UVs in [0,1] based on the mesh AABB projected onto the remaining axes.
     """
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
+    _forge3d, payload = _native_mesh(mesh)
     out = _forge3d.uv_planar_unwrap_py(payload, int(axis))
     return _mesh_from_py(out)  # type: ignore[arg-type]
+
+
+def _instance_transforms(transforms: np.ndarray) -> np.ndarray:
+    arr = np.asarray(transforms, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] != 16:
+        raise ValueError("transforms must have shape (N,16) row-major 4x4")
+    return arr
 
 
 def instance_mesh(mesh: MeshBuffers, transforms: np.ndarray) -> MeshBuffers:
@@ -270,11 +259,8 @@ def instance_mesh(mesh: MeshBuffers, transforms: np.ndarray) -> MeshBuffers:
     transforms: (N,16) float32
         Row-major 4x4 transforms; one per instance.
     """
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
-    arr = np.asarray(transforms, dtype=np.float32)
-    if arr.ndim != 2 or arr.shape[1] != 16:
-        raise ValueError("transforms must have shape (N,16) row-major 4x4")
+    _forge3d, payload = _native_mesh(mesh)
+    arr = _instance_transforms(transforms)
     out = _forge3d.geometry_instance_mesh_py(payload, arr)
     return _mesh_from_py(out)  # type: ignore[arg-type]
 
@@ -343,9 +329,7 @@ def instance_mesh_gpu_render(
         )
     if int(width) <= 0 or int(height) <= 0:
         raise ValueError("width and height must be positive")
-    arr = np.asarray(transforms, dtype=np.float32)
-    if arr.ndim != 2 or arr.shape[1] != 16:
-        raise ValueError("transforms must have shape (N,16) row-major 4x4")
+    arr = _instance_transforms(transforms)
     payload = _mesh_to_py(mesh)
     options = {} if pbr is None else {"pbr": pbr}
     return fn(int(width), int(height), payload, arr, certificate=certificate, **options)
@@ -369,7 +353,7 @@ def generate_thick_polyline(
     width_world ≈ pixel_width * (2*z*tan(fov_y/2) / H)
     """
     _forge3d = _ensure_native()
-    arr = _to_float32(np.asarray(path, dtype=np.float32), 3)
+    arr = _to_float32(path, 3)
     out = _forge3d.geometry_generate_thick_polyline_py(
         arr, float(width_world), float(depth_offset), str(join_style), float(miter_limit)
     )
@@ -381,8 +365,7 @@ def unwrap_spherical(mesh: MeshBuffers) -> MeshBuffers:
 
     Projects vertices onto a sphere and computes UVs from (phi, theta).
     """
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
+    _forge3d, payload = _native_mesh(mesh)
     out = _forge3d.uv_spherical_unwrap_py(payload)
     return _mesh_from_py(out)  # type: ignore[arg-type]
 
@@ -390,6 +373,15 @@ def unwrap_spherical(mesh: MeshBuffers) -> MeshBuffers:
 # -----------------------------
 # Phase 4: Subdivision (F11)
 # -----------------------------
+
+def _crease_edges(creases: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    if creases is None:
+        return None
+    edges = np.asarray(creases, dtype=np.uint32)
+    if edges.ndim != 2 or edges.shape[1] != 2:
+        raise ValueError("creases must have shape (K, 2)")
+    return edges
+
 
 def subdivide_mesh(
     mesh: MeshBuffers,
@@ -406,13 +398,8 @@ def subdivide_mesh(
     - Crease edges (and boundaries if ``preserve_boundary``) keep mid-edge points and edge-aware smoothing.
     - UVs are interpolated with the same weights; normals are recomputed.
     """
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
-    crease_arr = None
-    if creases is not None:
-        crease_arr = np.asarray(creases, dtype=np.uint32)
-        if crease_arr.ndim != 2 or crease_arr.shape[1] != 2:
-            raise ValueError("creases must have shape (K, 2)")
+    _forge3d, payload = _native_mesh(mesh)
+    crease_arr = _crease_edges(creases)
     out = _forge3d.geometry_subdivide_py(payload, int(levels), crease_arr, bool(preserve_boundary))
     return _mesh_from_py(out)  # type: ignore[arg-type]
 
@@ -439,8 +426,7 @@ def displace_heightmap(
     uv_space: bool
         If True, sample the heightmap using vertex UVs; otherwise sample over the mesh XY bounds.
     """
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
+    _forge3d, payload = _native_mesh(mesh)
     from ._raster_sampling import height_array
     hm = height_array(heightmap)
     if hm.ndim != 2:
@@ -459,8 +445,7 @@ def displace_procedural(mesh: MeshBuffers, amplitude: float = 1.0, frequency: fl
     frequency: float
         Frequency in world units.
     """
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
+    _forge3d, payload = _native_mesh(mesh)
     out = _forge3d.geometry_displace_procedural_py(payload, float(amplitude), float(frequency))
     return _mesh_from_py(out)  # type: ignore[arg-type]
 
@@ -488,7 +473,7 @@ def generate_ribbon(
     miter_limit: clamps miter length at sharp angles.
     """
     _forge3d = _ensure_native()
-    arr = _to_float32(np.asarray(path, dtype=np.float32), 3)
+    arr = _to_float32(path, 3)
     js = None
     if join_styles is not None:
         js = np.asarray(join_styles, dtype=np.uint8)
@@ -516,7 +501,7 @@ def generate_tube(
     cap_ends: add end caps if True.
     """
     _forge3d = _ensure_native()
-    arr = _to_float32(np.asarray(path, dtype=np.float32), 3)
+    arr = _to_float32(path, 3)
     out = _forge3d.geometry_generate_tube_py(arr, float(radius_start), float(radius_end), int(radial_segments), bool(cap_ends))
     return _mesh_from_py(out)  # type: ignore[arg-type]
 
@@ -526,15 +511,13 @@ def generate_tangents(mesh: MeshBuffers) -> np.ndarray:
 
     Requires valid UVs and normals for best results. `w` encodes handedness (+1/-1).
     """
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
+    _forge3d, payload = _native_mesh(mesh)
     return _forge3d.geometry_generate_tangents_py(payload)
 
 
 def attach_tangents(mesh: MeshBuffers) -> MeshBuffers:
     """Generate and attach tangents to the mesh, returning a new mesh with `tangents` field set."""
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
+    _forge3d, payload = _native_mesh(mesh)
     out = _forge3d.geometry_attach_tangents_py(payload)
     return _mesh_from_py(out)  # type: ignore[arg-type]
 
@@ -563,13 +546,8 @@ def subdivide_adaptive(
     preserve_boundary: bool
         Treat boundary edges as creases.
     """
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
-    crease_arr = None
-    if creases is not None:
-        crease_arr = np.asarray(creases, dtype=np.uint32)
-        if crease_arr.ndim != 2 or crease_arr.shape[1] != 2:
-            raise ValueError("creases must have shape (K, 2)")
+    _forge3d, payload = _native_mesh(mesh)
+    crease_arr = _crease_edges(creases)
     out = _forge3d.geometry_subdivide_adaptive_py(
         payload,
         None if edge_length_limit is None else float(edge_length_limit),
@@ -586,8 +564,7 @@ def simplify_mesh(mesh: MeshBuffers, target_ratio: float) -> MeshBuffers:
 
     Uses QEM edge-collapse. Normals are recomputed; UVs are best-effort.
     """
-    _forge3d = _ensure_native()
-    payload = _mesh_to_py(mesh)
+    _forge3d, payload = _native_mesh(mesh)
     result = _forge3d.geometry_simplify_mesh_py(payload, float(target_ratio))
     return _mesh_from_py(result)
 

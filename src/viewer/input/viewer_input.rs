@@ -5,11 +5,10 @@
 use winit::event::*;
 use winit::keyboard::{KeyCode, PhysicalKey};
 
-use crate::picking::unproject_cursor;
-use crate::picking::{PickEvent, PickEventType};
-use crate::viewer::camera_controller::CameraMode;
-use crate::viewer::event_loop::get_pick_events;
-use crate::viewer::Viewer;
+use crate::{
+    picking::{unproject_cursor, PickEvent, PickEventType},
+    viewer::{camera_controller::CameraMode, event_loop::get_pick_events, Viewer},
+};
 
 impl Viewer {
     /// Execute the same frozen-frame screen-space pick used by mouse input.
@@ -44,9 +43,7 @@ impl Viewer {
         if let Some(first_result) = event.results.first() {
             self.selected_feature_id = first_result.feature_id;
             self.selected_layer_name = first_result.layer_name.clone();
-            if let Ok(mut queue) = get_pick_events().lock() {
-                queue.push(event);
-            }
+            apply_if!(let Ok(mut queue) = get_pick_events().lock() => queue.push(event));
         } else {
             self.selected_feature_id = 0;
             self.selected_layer_name.clear();
@@ -63,16 +60,13 @@ impl Viewer {
                     let pressed = key_event.state == ElementState::Pressed;
 
                     // Track shift
-                    if matches!(keycode, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
-                        self.shift_pressed = pressed;
-                    }
+                    apply_if!(matches!(keycode, KeyCode::ShiftLeft | KeyCode::ShiftRight) =>
+                        self.shift_pressed = pressed);
 
                     // Track WASD, Q, E for FPS mode
-                    if pressed {
+                    apply_if!(pressed =>
                         self.keys_pressed.insert(keycode);
-                    } else {
-                        self.keys_pressed.remove(&keycode);
-                    }
+                        otherwise self.keys_pressed.remove(&keycode));
 
                     // Toggle camera mode with Tab
                     if pressed && keycode == KeyCode::Tab {
@@ -195,31 +189,17 @@ impl Viewer {
 
         let speed_mult = if self.shift_pressed { 2.0 } else { 1.0 };
 
-        if self.keys_pressed.contains(&KeyCode::KeyW)
-            || self.keys_pressed.contains(&KeyCode::ArrowUp)
-        {
-            forward += speed_mult;
-        }
-        if self.keys_pressed.contains(&KeyCode::KeyS)
-            || self.keys_pressed.contains(&KeyCode::ArrowDown)
-        {
-            forward -= speed_mult;
-        }
-        if self.keys_pressed.contains(&KeyCode::KeyD)
-            || self.keys_pressed.contains(&KeyCode::ArrowRight)
-        {
-            right += speed_mult;
-        }
-        if self.keys_pressed.contains(&KeyCode::KeyA)
-            || self.keys_pressed.contains(&KeyCode::ArrowLeft)
-        {
-            right -= speed_mult;
-        }
-        if self.keys_pressed.contains(&KeyCode::KeyE) {
-            up += speed_mult;
-        }
-        if self.keys_pressed.contains(&KeyCode::KeyQ) {
-            up -= speed_mult;
+        apply_if! {
+            self.keys_pressed.contains(&KeyCode::KeyW)
+                || self.keys_pressed.contains(&KeyCode::ArrowUp) => forward += speed_mult,
+            self.keys_pressed.contains(&KeyCode::KeyS)
+                || self.keys_pressed.contains(&KeyCode::ArrowDown) => forward -= speed_mult,
+            self.keys_pressed.contains(&KeyCode::KeyD)
+                || self.keys_pressed.contains(&KeyCode::ArrowRight) => right += speed_mult,
+            self.keys_pressed.contains(&KeyCode::KeyA)
+                || self.keys_pressed.contains(&KeyCode::ArrowLeft) => right -= speed_mult,
+            self.keys_pressed.contains(&KeyCode::KeyE) => up += speed_mult,
+            self.keys_pressed.contains(&KeyCode::KeyQ) => up -= speed_mult,
         }
 
         // If terrain viewer is active, route input to terrain camera

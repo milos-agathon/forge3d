@@ -1,14 +1,13 @@
 // src/viewer/init/lit_init.rs
 // Lit compute pipeline initialization for the Viewer
 
+use crate::core::gpu_types::{DeviceSetup as _, descriptor::cube_view_descriptor};
 use crate::viewer::render_targets::{Target, TargetKind};
 use std::sync::Arc;
 use wgpu::{BindGroupLayout, ComputePipeline, Device, Sampler, TextureView};
 
 use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{
-    tracked_create_buffer_init, tracked_create_texture, TrackedBuffer, TrackedTexture,
-};
+use crate::core::resource_tracker::{tracked_updatable_uniform_buffer, TrackedBuffer};
 
 use super::super::viewer_constants::LIT_WGSL_VERSION;
 
@@ -107,13 +106,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// Resources created during lit pipeline initialization
 pub struct LitResources {
-    pub lit_bind_group_layout: BindGroupLayout,
-    pub lit_pipeline: ComputePipeline,
-    pub lit_uniform: TrackedBuffer,
-    pub lit_output: TrackedTexture,
-    pub lit_output_view: TextureView,
-    pub dummy_env_view: TextureView,
-    pub dummy_env_sampler: Sampler,
+    pub layout: BindGroupLayout,
+    pub pipeline: ComputePipeline,
+    pub uniform: TrackedBuffer,
+    pub output: Target,
 }
 
 /// Create lit compute pipeline and resources
@@ -121,171 +117,61 @@ pub fn create_lit_resources(
     device: &Arc<Device>,
     width: u32,
     height: u32,
-) -> RenderResult<LitResources> {
-    let lit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("viewer.lit.bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::Cube,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-        ],
-    });
+) -> RenderResult<(LitResources, (TextureView, Sampler))> {
+    use crate::core::gpu_types::{descriptor, layout};
+    let lit_bgl = device.bind_group_layout("viewer.lit.bgl", &[
+        layout::compute::unfilterable_texture_2d(0),
+        layout::compute::unfilterable_texture_2d(1),
+        layout::compute::unfilterable_texture_2d(2),
+        layout::compute::write_only_texture_2d(3, wgpu::TextureFormat::Rgba8Unorm),
+        layout::filterable_cubemap(4, wgpu::ShaderStages::COMPUTE),
+        layout::filtering_sampler(5, wgpu::ShaderStages::COMPUTE),
+        layout::compute::uniform(6),
+    ]);
 
-    let lit_shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "viewer.lit.compute.shader",
-        LIT_SHADER,
-    );
+    let lit_shader = device.registered_shader("viewer.lit.compute.shader", LIT_SHADER);
 
-    let lit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("viewer.lit.pl"),
-        bind_group_layouts: &[&lit_bgl],
-        push_constant_ranges: &[],
-    });
+    let lit_pl =
+        device.create_pipeline_layout(&descriptor::pipeline_layout("viewer.lit.pl", &[&lit_bgl]));
 
     let lit_pipeline =
         crate::core::shader_registry::with_error_scope(device, "viewer.lit.pipeline", || {
-            crate::core::shader_registry::create_compute_pipeline_scoped(
-                device,
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("viewer.lit.pipeline"),
-                    layout: Some(&lit_pl),
-                    module: &lit_shader,
-                    entry_point: "cs_main",
-                },
-            )
+            device.compute_entry("viewer.lit.pipeline", &lit_pl, &lit_shader, "cs_main")
         });
 
-    println!(
-        "[viewer] lit compute WGSL version {} compiled",
-        LIT_WGSL_VERSION
-    );
+    println!("[viewer] lit compute WGSL version {LIT_WGSL_VERSION} compiled");
 
     let lit_params: [f32; 12] = [
         0.3, 0.6, -1.0, 1.0, // sun_dir_vs.xyz, sun_intensity
         0.6, 1.0, 4.0, 0.0, // ibl_intensity, use_ibl, brdf, pad
         0.5, 0.0, 0.0, 0.0, // roughness, debug_mode, pad, pad
     ];
-    let lit_uniform = tracked_create_buffer_init(
+    let lit_uniform = tracked_updatable_uniform_buffer(
         device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("viewer.lit.uniform"),
-            contents: bytemuck::cast_slice(&lit_params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        },
+        "viewer.lit.uniform",
+        bytemuck::cast_slice(&lit_params),
     )?;
 
     // Dummy IBL cube (1x1x6) and sampler
-    let dummy_env = tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some("viewer.lit.dummy.env"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 6,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
+    let dummy_env = device.tracked_sampled_texture(
+        "viewer.lit.dummy.env",
+        (crate::core::texture_layout::extent_3d(1, 1, 6), wgpu::TextureDimension::D2),
+        wgpu::TextureFormat::Rgba8Unorm,
     )?;
-    let dummy_env_view = dummy_env.create_view(&wgpu::TextureViewDescriptor {
-        label: Some("viewer.lit.dummy.env.view"),
-        format: Some(wgpu::TextureFormat::Rgba8Unorm),
-        dimension: Some(wgpu::TextureViewDimension::Cube),
-        aspect: wgpu::TextureAspect::All,
-        base_mip_level: 0,
-        mip_level_count: None,
-        base_array_layer: 0,
-        array_layer_count: Some(6),
-    });
-    let dummy_env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("viewer.lit.dummy.env.sampler"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
+    let dummy_env_view = dummy_env.create_view(&cube_view_descriptor(
+        "viewer.lit.dummy.env.view",
+        wgpu::TextureFormat::Rgba8Unorm,
+        None,
+    ));
+    let dummy_env_sampler =
+        device.linear_sampler("viewer.lit.dummy.env.sampler", wgpu::FilterMode::Linear);
 
-    let Target {
-        texture: lit_output,
-        view: lit_output_view,
-    } = TargetKind::Lit.create(device, width, height)?;
-
-    Ok(LitResources {
-        lit_bind_group_layout: lit_bgl,
-        lit_pipeline,
-        lit_uniform,
-        lit_output,
-        lit_output_view,
-        dummy_env_view,
-        dummy_env_sampler,
-    })
+    let output = TargetKind::Lit.create(device, width, height)?;
+    let lit = LitResources {
+        layout: lit_bgl,
+        pipeline: lit_pipeline,
+        uniform: lit_uniform,
+        output,
+    };
+    Ok((lit, (dummy_env_view, dummy_env_sampler)))
 }

@@ -9,19 +9,12 @@ use glam::Vec3;
 
 use super::MeshBuffers;
 
-/// Options controlling the mesh weld process.
-#[derive(Debug, Clone, Copy)]
-pub struct WeldOptions {
-    pub position_epsilon: f32,
-    pub uv_epsilon: f32,
-}
-
-impl Default for WeldOptions {
-    fn default() -> Self {
-        Self {
-            position_epsilon: 1e-5,
-            uv_epsilon: 1e-4,
-        }
+settings_with_defaults! {
+    /// Options controlling the mesh weld process.
+    #[derive(Debug, Clone, Copy)]
+    pub struct WeldOptions {
+        pub position_epsilon: f32 = 1e-5,
+        pub uv_epsilon: f32 = 1e-4,
     }
 }
 
@@ -35,13 +28,8 @@ pub struct WeldResult {
 
 /// Weld a mesh based on positional tolerance and recompute vertex normals.
 pub fn weld_mesh(mesh: &MeshBuffers, options: WeldOptions) -> WeldResult {
-    if mesh.positions.is_empty() {
-        return WeldResult {
-            mesh: MeshBuffers::default(),
-            remap: Vec::new(),
-            collapsed: 0,
-        };
-    }
+    return_if!(mesh.positions.is_empty() =>
+        WeldResult { mesh: MeshBuffers::default(), remap: Vec::new(), collapsed: 0 });
 
     let vertex_count = mesh.vertex_count();
     let has_uvs = mesh.uvs.len() == vertex_count;
@@ -101,39 +89,28 @@ pub fn weld_mesh(mesh: &MeshBuffers, options: WeldOptions) -> WeldResult {
 
     for (i, uv) in new_mesh.uvs.iter_mut().enumerate() {
         let count = counts[i];
-        if count > 0.0 {
-            uv[0] = accum_uv[i][0] / count;
-            uv[1] = accum_uv[i][1] / count;
-        }
+        apply_if!(all count > 0.0; uv[0] = accum_uv[i][0] / count, uv[1] = accum_uv[i][1] / count);
     }
 
     let mut remapped_indices = Vec::with_capacity(mesh.indices.len());
     for tri in mesh.indices.chunks(3) {
-        if tri.len() < 3 {
-            continue;
-        }
+        continue_if!(tri.len() < 3);
         let a = remap[tri[0] as usize];
         let b = remap[tri[1] as usize];
         let c = remap[tri[2] as usize];
-        if a == b || b == c || a == c {
-            continue;
-        }
+        continue_if!(a == b || b == c || a == c);
         remapped_indices.extend_from_slice(&[a, b, c]);
     }
     new_mesh.indices = remapped_indices;
 
     new_mesh.normals = vec![[0.0, 0.0, 0.0]; new_mesh.positions.len()];
     for tri in new_mesh.indices.chunks_exact(3) {
-        let i0 = tri[0] as usize;
-        let i1 = tri[1] as usize;
-        let i2 = tri[2] as usize;
+        let [i0, i1, i2] = [0, 1, 2].map(|i| tri[i] as usize);
         let p0 = Vec3::from(new_mesh.positions[i0]);
         let p1 = Vec3::from(new_mesh.positions[i1]);
         let p2 = Vec3::from(new_mesh.positions[i2]);
         let normal = (p1 - p0).cross(p2 - p0);
-        if normal.length_squared() <= 1e-12 {
-            continue;
-        }
+        continue_if!(normal.length_squared() <= 1e-12);
         let normal = normal.normalize();
         accumulate_normal(&mut new_mesh.normals[i0], normal);
         accumulate_normal(&mut new_mesh.normals[i1], normal);

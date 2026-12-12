@@ -30,9 +30,7 @@ impl GpuFixture {
 impl Drop for GpuFixture {
     fn drop(&mut self) {
         self.device.poll(wgpu::Maintain::Wait);
-        if !std::thread::panicking() {
-            self.assert_clean();
-        }
+        apply_if!(!std::thread::panicking() => self.assert_clean())
     }
 }
 

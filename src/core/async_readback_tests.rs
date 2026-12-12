@@ -1,6 +1,22 @@
 use super::*;
 use crate::core::resource_tracker::ledger_snapshot;
-use crate::core::texture_readback::tests::{abort_next_mapping, gpu, pause_next_mapping, upload};
+use crate::core::texture_readback::tests::{
+    abort_next_mapping, gpu, pause_next_mapping, upload, GpuFixture,
+};
+
+fn upload_fixture(
+    context: &GpuFixture,
+    pixels: &[u8],
+) -> crate::core::resource_tracker::TrackedTexture {
+    upload(
+        &context.device,
+        &context.queue,
+        7,
+        3,
+        wgpu::TextureFormat::Rgba8Unorm,
+        pixels,
+    )
+}
 
 #[tokio::test]
 async fn test_async_readback_config() {
@@ -51,14 +67,7 @@ async fn consecutive_and_overlapping_readbacks_reuse_exclusive_leases() {
     let mut pending = Vec::new();
     for index in 0..limit {
         let expected = vec![(index + 1) as u8; 7 * 3 * 4];
-        let texture = upload(
-            &context.device,
-            &context.queue,
-            7,
-            3,
-            wgpu::TextureFormat::Rgba8Unorm,
-            &expected,
-        );
+        let texture = upload_fixture(&context, &expected);
         let mut handle = manager
             .readback_texture_async(&texture, 7, 3)
             .await
@@ -71,14 +80,7 @@ async fn consecutive_and_overlapping_readbacks_reuse_exclusive_leases() {
     assert_eq!(stats.pending_operations, limit);
     assert_eq!(stats.in_use_buffers, limit);
     assert_eq!(stats.available_buffers, 0);
-    let texture = upload(
-        &context.device,
-        &context.queue,
-        7,
-        3,
-        wgpu::TextureFormat::Rgba8Unorm,
-        &[91; 84],
-    );
+    let texture = upload_fixture(&context, &[91; 84]);
     assert!(manager
         .readback_texture_async(&texture, 7, 3)
         .await
@@ -133,14 +135,7 @@ async fn consecutive_and_overlapping_readbacks_reuse_exclusive_leases() {
 #[tokio::test]
 async fn dropped_handles_queue_failure_and_shutdown_release_operations() {
     let Some(context) = gpu() else { return };
-    let texture = upload(
-        &context.device,
-        &context.queue,
-        7,
-        3,
-        wgpu::TextureFormat::Rgba8Unorm,
-        &[23; 84],
-    );
+    let texture = upload_fixture(&context, &[23; 84]);
     let mut manager = AsyncReadbackManager::new(
         context.device.clone(),
         context.queue.clone(),
@@ -216,14 +211,7 @@ async fn temporary_buffers_and_discarded_worker_tasks_release_leases() {
     };
     let mut manager =
         AsyncReadbackManager::new(context.device.clone(), context.queue.clone(), config).unwrap();
-    let texture = upload(
-        &context.device,
-        &context.queue,
-        7,
-        3,
-        wgpu::TextureFormat::Rgba8Unorm,
-        &[17; 84],
-    );
+    let texture = upload_fixture(&context, &[17; 84]);
     let first = manager
         .readback_texture_async(&texture, 7, 3)
         .await
@@ -271,14 +259,7 @@ fn manager_sync_readback_does_not_enter_a_runtime() {
         )
         .unwrap()
     });
-    let texture = upload(
-        &context.device,
-        &context.queue,
-        7,
-        3,
-        wgpu::TextureFormat::Rgba8Unorm,
-        &[41; 84],
-    );
+    let texture = upload_fixture(&context, &[41; 84]);
     assert_eq!(
         manager.readback_texture_sync(&texture, 7, 3).unwrap(),
         vec![41; 84]
@@ -289,14 +270,7 @@ fn manager_sync_readback_does_not_enter_a_runtime() {
 #[tokio::test]
 async fn worker_reports_real_mapping_failure_without_gpu_errors_and_remains_usable() {
     let Some(context) = gpu() else { return };
-    let texture = upload(
-        &context.device,
-        &context.queue,
-        7,
-        3,
-        wgpu::TextureFormat::Rgba8Unorm,
-        &[67; 84],
-    );
+    let texture = upload_fixture(&context, &[67; 84]);
     let manager = AsyncReadbackManager::new(
         context.device.clone(),
         context.queue.clone(),
@@ -338,14 +312,7 @@ async fn worker_reports_real_mapping_failure_without_gpu_errors_and_remains_usab
 #[test]
 fn actual_runtime_shutdown_during_mapping_releases_resources_without_gpu_errors() {
     let Some(context) = gpu() else { return };
-    let texture = upload(
-        &context.device,
-        &context.queue,
-        7,
-        3,
-        wgpu::TextureFormat::Rgba8Unorm,
-        &[73; 84],
-    );
+    let texture = upload_fixture(&context, &[73; 84]);
     let before = ledger_snapshot().by_label.get("async-readback-0").copied();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()

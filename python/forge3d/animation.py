@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, Optional, Tuple
 
 from ._native import get_native_module
 
@@ -38,8 +38,73 @@ def _coerce_target(
     return (float(target[0]), float(target[1]), float(target[2]))
 
 
+if TYPE_CHECKING:
+    # The native classes and Python fallback expose the same camera records.
+    class _CameraPose:
+        @property
+        def phi_deg(self) -> float: ...
+        @property
+        def theta_deg(self) -> float: ...
+        @property
+        def radius(self) -> float: ...
+        @property
+        def fov_deg(self) -> float: ...
+        @property
+        def target(self) -> Optional[Tuple[float, float, float]]: ...
+
+
+    class CameraKeyframe(_CameraPose):
+        @property
+        def time(self) -> float: ...
+        def __init__(
+            self,
+            time: float,
+            phi: float,
+            theta: float,
+            radius: float,
+            fov: float,
+            target: Optional[Tuple[float, float, float]] = ...,
+        ) -> None: ...
+        def __repr__(self) -> str: ...
+
+
+    class CameraState(_CameraPose):
+        def __repr__(self) -> str: ...
+
+
+    class CameraAnimation:
+        @property
+        def duration(self) -> float: ...
+        @property
+        def keyframe_count(self) -> int: ...
+        def __init__(self) -> None: ...
+        def add_keyframe(
+            self,
+            time: float,
+            phi: float,
+            theta: float,
+            radius: float,
+            fov: float,
+            target: Optional[Tuple[float, float, float]] = ...,
+        ) -> None: ...
+        def add_keyframe_py(
+            self,
+            time: float,
+            phi: float,
+            theta: float,
+            radius: float,
+            fov: float,
+            target: Optional[Tuple[float, float, float]] = ...,
+        ) -> None: ...
+        def get_keyframes(self) -> list[CameraKeyframe]: ...
+        def replace_keyframes(self, keyframes: Iterable[CameraKeyframe]) -> None: ...
+        def clear_keyframes(self) -> None: ...
+        def get_frame_count(self, fps: int) -> int: ...
+        def evaluate(self, time: float) -> Optional[CameraState]: ...
+        def evaluate_py(self, time: float) -> Optional[CameraState]: ...
+        def __repr__(self) -> str: ...
 # Re-export native classes if available
-if _NATIVE is not None and all(
+elif _NATIVE is not None and all(
     hasattr(_NATIVE, name)
     for name in ("CameraAnimation", "CameraKeyframe", "CameraState")
 ):
@@ -152,9 +217,7 @@ else:
         @property
         def duration(self) -> float:
             """Get animation duration in seconds."""
-            if not self._keyframes:
-                return 0.0
-            return self._keyframes[-1].time
+            return 0.0 if not self._keyframes else self._keyframes[-1].time
 
         @property
         def keyframe_count(self) -> int:
@@ -274,7 +337,7 @@ class RenderConfig:
         height: int = 1080,
         filename_prefix: str = "frame",
         frame_digits: int = 4,
-    ):
+    ) -> None:
         self.output_dir = Path(output_dir)
         self.fps = fps
         self.width = width
@@ -295,7 +358,7 @@ class RenderConfig:
 class RenderProgress:
     """Progress information for render callbacks."""
 
-    def __init__(self, frame: int, total_frames: int, time: float, output_path: Path):
+    def __init__(self, frame: int, total_frames: int, time: float, output_path: Path) -> None:
         self.frame = frame
         self.total_frames = total_frames
         self.time = time
@@ -304,9 +367,7 @@ class RenderProgress:
     @property
     def percent(self) -> float:
         """Get progress as percentage (0.0 to 1.0)."""
-        if self.total_frames == 0:
-            return 0.0
-        return self.frame / self.total_frames
+        return 0.0 if self.total_frames == 0 else self.frame / self.total_frames
 
     def __repr__(self) -> str:
         return f"RenderProgress({self.frame}/{self.total_frames}, {self.percent*100:.1f}%)"

@@ -3,36 +3,22 @@
 // Generates a parametric UV-sphere with normals, tangents, and texture coordinates
 // RELEVANT FILES: src/mesh/vertex.rs, src/offscreen/brdf_tile.rs
 
+use crate::math::cross;
 use bytemuck::{Pod, Zeroable};
 
-/// Vertex with full TBN (Tangent, Bitangent, Normal) attributes for PBR rendering
-/// Matches the layout in src/mesh/vertex.rs::TbnVertex
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Zeroable, Pod)]
-pub struct TbnVertex {
-    pub position: [f32; 3],
-    pub uv: [f32; 2],
-    pub normal: [f32; 3],
-    pub tangent: [f32; 3],
-    pub bitangent: [f32; 3],
-}
-
-impl TbnVertex {
-    pub fn new(
-        position: [f32; 3],
-        uv: [f32; 2],
-        normal: [f32; 3],
-        tangent: [f32; 3],
-        bitangent: [f32; 3],
-    ) -> Self {
-        Self {
-            position,
-            uv,
-            normal,
-            tangent,
-            bitangent,
-        }
+crate::core::record_with_constructor! {
+    /// Vertex with full TBN (Tangent, Bitangent, Normal) attributes for PBR rendering
+    /// Matches the layout in src/mesh/vertex.rs::TbnVertex
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Zeroable, Pod)]
+    pub struct TbnVertex {
+        pub position: [f32; 3],
+        pub uv: [f32; 2],
+        pub normal: [f32; 3],
+        pub tangent: [f32; 3],
+        pub bitangent: [f32; 3],
     }
+    pub fn new(fields);
 }
 
 /// Generate a UV-sphere mesh with TBN (tangent-bitangent-normal) attributes.
@@ -133,25 +119,11 @@ pub fn generate_uv_sphere(sectors: u32, stacks: u32, radius: f32) -> (Vec<TbnVer
     (vertices, indices)
 }
 
-/// Compute cross product of two 3D vectors
-#[inline]
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
 /// Normalize a 3D vector
 #[inline]
 fn normalize(v: [f32; 3]) -> [f32; 3] {
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len > 0.0 {
-        [v[0] / len, v[1] / len, v[2] / len]
-    } else {
-        [0.0, 0.0, 0.0]
-    }
+    select_value!(len > 0.0 => [v[0] / len, v[1] / len, v[2] / len]; otherwise [0.0, 0.0, 0.0])
 }
 
 #[cfg(test)]

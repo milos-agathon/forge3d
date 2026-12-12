@@ -13,10 +13,6 @@ pub struct CacheReport {
 impl CacheReport {
     pub fn hit_rate(&self) -> f64 {
         let total = self.hits.len() + self.misses.len();
-        if total == 0 {
-            0.0
-        } else {
-            self.hits.len() as f64 / total as f64
-        }
+        select_value!(total == 0 => 0.0; otherwise self.hits.len() as f64 / total as f64)
     }
 }

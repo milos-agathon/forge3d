@@ -1,5 +1,4 @@
 use super::*;
-use crate::vector::api::VectorStyle;
 
 #[test]
 fn test_pack_simple_points() {
@@ -8,31 +7,7 @@ fn test_pack_simple_points() {
     };
     let renderer = PointRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
 
-    let points = vec![
-        PointDef {
-            position: Vec2::new(0.0, 0.0),
-            style: VectorStyle {
-                point_size: 4.0,
-                fill_color: [1.0, 0.0, 0.0, 1.0],
-                ..Default::default()
-            },
-        },
-        PointDef {
-            position: Vec2::new(1.0, 1.0),
-            style: VectorStyle {
-                point_size: 6.0,
-                fill_color: [0.0, 1.0, 0.0, 1.0],
-                ..Default::default()
-            },
-        },
-    ];
-
-    let instances = renderer.pack_points(&points).unwrap();
-    assert_eq!(instances.len(), 2);
-    assert_eq!(instances[0].size, 4.0);
-    assert_eq!(instances[0].color, [1.0, 0.0, 0.0, 1.0]);
-    assert_eq!(instances[1].size, 6.0);
-    assert_eq!(instances[1].color, [0.0, 1.0, 0.0, 1.0]);
+    super::super::test_cases::pack_simple_points(|points| renderer.pack_points(points));
 }
 
 #[test]
@@ -42,20 +17,7 @@ fn test_reject_invalid_point_size() {
     };
     let renderer = PointRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
 
-    let invalid_point = PointDef {
-        position: Vec2::new(0.0, 0.0),
-        style: VectorStyle {
-            point_size: -1.0,
-            ..Default::default()
-        },
-    };
-
-    let result = renderer.pack_points(&[invalid_point]);
-    assert!(result.is_err());
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("positive and finite"));
+    super::super::test_cases::reject_invalid_point_size(|points| renderer.pack_points(points));
 }
 
 #[test]
@@ -65,43 +27,15 @@ fn test_reject_non_finite_coordinates() {
     };
     let renderer = PointRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
 
-    let invalid_point = PointDef {
-        position: Vec2::new(f32::NAN, 0.0),
-        style: VectorStyle::default(),
-    };
-
-    let result = renderer.pack_points(&[invalid_point]);
-    assert!(result.is_err());
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("non-finite coordinates"));
+    super::super::test_cases::reject_non_finite_coordinates(|points| renderer.pack_points(points));
 }
 
 #[test]
 fn test_point_clustering() {
-    let points = vec![
-        Vec2::new(0.0, 0.0),
-        Vec2::new(0.1, 0.1),
-        Vec2::new(5.0, 5.0),
-        Vec2::new(5.1, 5.1),
-    ];
-
-    let clusters = cluster_points(&points, 1.0);
-    assert_eq!(clusters.len(), 2);
-    assert_eq!(clusters[0].1, 2);
-    assert_eq!(clusters[1].1, 2);
+    super::super::test_cases::point_clustering(cluster_points);
 }
 
 #[test]
 fn test_no_clustering_when_all_far_apart() {
-    let points = vec![
-        Vec2::new(0.0, 0.0),
-        Vec2::new(10.0, 10.0),
-        Vec2::new(20.0, 20.0),
-    ];
-
-    let clusters = cluster_points(&points, 1.0);
-    assert_eq!(clusters.len(), 3);
-    assert!(clusters.iter().all(|(_, count)| *count == 1));
+    super::super::test_cases::no_clustering_when_all_far_apart(cluster_points);
 }

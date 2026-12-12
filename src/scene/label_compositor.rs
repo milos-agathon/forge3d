@@ -1,7 +1,7 @@
 //! Private GPU compositor for cached raster frames and native label quads.
 //! It uses the same input conversion and shaders as Scene, without allocating
 //! terrain, SSAO, reflection, or 3D text resources that composition never uses.
-use crate::core::resource_tracker::{tracked_create_texture, AllocationOwner, TrackedTexture};
+use crate::core::{gpu_types::DeviceSetup as _, resource_tracker::{AllocationOwner, TrackedTexture}};
 use pyo3::prelude::*;
 
 mod py_api;
@@ -27,36 +27,14 @@ pub(crate) struct LabelCompositor {
 
 impl LabelCompositor {
     pub(crate) fn new(width: u32, height: u32, linear_light: bool) -> PyResult<Self> {
-        if width == 0 || height == 0 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "label compositor dimensions must be non-zero",
-            ));
-        }
+        reject_if!(width == 0 || height == 0 =>
+            pyo3::exceptions::PyValueError::new_err("label compositor dimensions must be non-zero"));
         let allocation_owner = AllocationOwner::new();
         let _allocation_scope = allocation_owner.activate();
         let g = crate::core::gpu::try_ctx_generation()?;
-        let format = if linear_light {
-            wgpu::TextureFormat::Rgba16Float
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
-        };
-        let color = tracked_create_texture(
-            &g.device,
-            &wgpu::TextureDescriptor {
-                label: Some("label-compositor-color"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
-        )?;
+        let format = crate::core::color_composite::rgba_output_format(linear_light);
+        let color =
+            g.device.tracked_readback_target("label-compositor-color", [width, height], format)?;
         let color_view = color.create_view(&Default::default());
         let filterable = g
             .device

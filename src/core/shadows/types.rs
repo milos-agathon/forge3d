@@ -19,39 +19,26 @@ pub fn parse_shadow_debug_env() -> u32 {
     }
 }
 
-/// Configuration for cascaded shadow maps
-#[derive(Debug, Clone)]
-pub struct CsmConfig {
-    /// Number of cascade levels (typically 2-4)
-    pub cascade_count: u32,
-    /// Shadow map resolution per cascade
-    pub shadow_map_size: u32,
-    /// Far plane distance for camera
-    pub camera_far: f32,
-    /// Near plane distance for camera  
-    pub camera_near: f32,
-    /// Lambda factor for cascade split scheme (0.0 = uniform, 1.0 = logarithmic)
-    pub lambda: f32,
-    /// Bias to prevent shadow acne
-    pub depth_bias: f32,
-    /// Slope-scaled bias for angled surfaces
-    pub slope_bias: f32,
-    /// PCF filter kernel size (1, 3, 5, or 7)
-    pub pcf_kernel_size: u32,
-}
-
-impl Default for CsmConfig {
-    fn default() -> Self {
-        Self {
-            cascade_count: 4,
-            shadow_map_size: 2048,
-            camera_far: 1000.0,
-            camera_near: 0.1,
-            lambda: 0.5,
-            depth_bias: 0.0001,
-            slope_bias: 0.001,
-            pcf_kernel_size: 3,
-        }
+settings_with_defaults! {
+    /// Configuration for cascaded shadow maps
+    #[derive(Debug, Clone)]
+    pub struct CsmConfig {
+        /// Number of cascade levels (typically 2-4)
+        pub cascade_count: u32 = 4,
+        /// Shadow map resolution per cascade
+        pub shadow_map_size: u32 = 2048,
+        /// Far plane distance for camera
+        pub camera_far: f32 = 1000.0,
+        #[doc = " Near plane distance for camera  "]
+        pub camera_near: f32 = 0.1,
+        /// Lambda factor for cascade split scheme (0.0 = uniform, 1.0 = logarithmic)
+        pub lambda: f32 = 0.5,
+        /// Bias to prevent shadow acne
+        pub depth_bias: f32 = 0.0001,
+        /// Slope-scaled bias for angled surfaces
+        pub slope_bias: f32 = 0.001,
+        /// PCF filter kernel size (1, 3, 5, or 7)
+        pub pcf_kernel_size: u32 = 3,
     }
 }
 
@@ -212,27 +199,18 @@ mod fog_layout_lock_tests {
     }
 }
 
-/// Directional light configuration for shadow casting
-#[derive(Debug, Clone)]
-pub struct DirectionalLight {
-    /// Light direction (normalized, pointing towards light source)
-    pub direction: Vec3,
-    /// Light color and intensity
-    pub color: Vec3,
-    /// Light intensity multiplier
-    pub intensity: f32,
-    /// Enable shadow casting
-    pub cast_shadows: bool,
-}
-
-impl Default for DirectionalLight {
-    fn default() -> Self {
-        Self {
-            direction: Vec3::new(0.0, -1.0, 0.3).normalize(),
-            color: Vec3::new(1.0, 1.0, 1.0),
-            intensity: 3.0,
-            cast_shadows: true,
-        }
+settings_with_defaults! {
+    /// Directional light configuration for shadow casting
+    #[derive(Debug, Clone)]
+    pub struct DirectionalLight {
+        /// Light direction (normalized, pointing towards light source)
+        pub direction: Vec3 = Vec3::new(0.0, -1.0, 0.3).normalize(),
+        /// Light color and intensity
+        pub color: Vec3 = Vec3::new(1.0, 1.0, 1.0),
+        /// Light intensity multiplier
+        pub intensity: f32 = 3.0,
+        /// Enable shadow casting
+        pub cast_shadows: bool = true,
     }
 }
 

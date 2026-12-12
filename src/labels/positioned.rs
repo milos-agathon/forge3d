@@ -1,10 +1,9 @@
+use crate::labels::font::outline::{command_points, GlyphTransform};
 use crate::labels::shape::bidi::{resolve_bidi, visual_order_groups, BidiError};
 use crate::labels::shape::{Direction, ShapedGlyph, ShapedText, TextError};
 use crate::labels::unicode::{bidi_class, line_break_class, BidiClass, LineBreakClass};
-use lyon_path::{math::point, Event, Path};
-use std::collections::HashMap;
-use std::fmt;
-use std::ops::Range;
+use lyon_path::{iterator::PathIterator, math::point, Event, Path};
+use std::{collections::HashMap, fmt, ops::Range};
 use ttf_parser::GlyphId;
 
 #[derive(Debug)]
@@ -69,30 +68,12 @@ pub struct PositionedGlyph {
 }
 
 fn transformed(path: &Path, scale: f32, x: f32, y: f32) -> Path {
-    let transform = |p: lyon_path::math::Point| point(x + p.x * scale, y + p.y * scale);
-    let mut builder = Path::builder();
-    for event in path.iter() {
-        match event {
-            Event::Begin { at } => {
-                builder.begin(transform(at));
-            }
-            Event::Line { to, .. } => {
-                builder.line_to(transform(to));
-            }
-            Event::Quadratic { ctrl, to, .. } => {
-                builder.quadratic_bezier_to(transform(ctrl), transform(to));
-            }
-            Event::Cubic {
-                ctrl1, ctrl2, to, ..
-            } => {
-                builder.cubic_bezier_to(transform(ctrl1), transform(ctrl2), transform(to));
-            }
-            Event::End { close, .. } => {
-                builder.end(close);
-            }
-        }
-    }
-    builder.build()
+    path.iter()
+        .transformed(&GlyphTransform {
+            scale,
+            offset: point(x, y),
+        })
+        .collect()
 }
 
 struct GlyphGroup<'a> {
@@ -110,12 +91,8 @@ struct GroupGlyph<'a> {
 fn attachment_root(glyphs: &[ShapedGlyph], index: usize) -> usize {
     let mut current = index;
     for _ in 0..glyphs.len() {
-        let Some(parent) = glyphs[current].attached_to else {
-            return current;
-        };
-        if parent >= glyphs.len() || parent == current {
-            return index;
-        }
+        let_or!(Some(parent) = glyphs[current].attached_to => return current);
+        return_if!(parent >= glyphs.len() || parent == current => index);
         current = parent;
     }
     index
@@ -132,12 +109,10 @@ fn is_logical_mark(character: char) -> bool {
 /// the source characters. The GPOS attachment graph refines explicit mark placement,
 /// but unattached Unicode marks still group with their preceding logical base.
 fn glyph_groups(shaped: &ShapedText) -> Vec<GlyphGroup<'_>> {
-    let byte_to_character: HashMap<usize, usize> = shaped
-        .text
-        .char_indices()
-        .enumerate()
-        .map(|(character, (byte, _))| (byte, character))
-        .collect();
+    let byte_to_character: HashMap<usize, usize> = crate::util::map_collect(
+        shaped.text.char_indices().enumerate(),
+        |(character, (byte, _))| (byte, character),
+    );
     let characters = shaped.text.chars().collect::<Vec<_>>();
     let mut groups = Vec::new();
     for run in &shaped.runs {
@@ -145,9 +120,7 @@ fn glyph_groups(shaped: &ShapedText) -> Vec<GlyphGroup<'_>> {
         let mut roots = Vec::new();
         for index in 0..run.glyphs.len() {
             let root = attachment_root(&run.glyphs, index);
-            if !roots.contains(&root) {
-                roots.push(root);
-            }
+            apply_if!(!roots.contains(&root) => roots.push(root))
         }
         for root in roots {
             let root_glyph = &run.glyphs[root];
@@ -196,44 +169,33 @@ pub fn positioned_glyphs(
     line_ranges: &[Range<usize>],
 ) -> Result<Vec<PositionedGlyph>, PositionedError> {
     let character_count = shaped.text.chars().count();
-    if let Some(range) = line_ranges
+    apply_if!(let Some(range) = line_ranges
         .iter()
-        .find(|range| range.start > range.end || range.end > character_count)
-    {
-        return Err(PositionedError::InvalidLineRange(range.clone()));
-    }
+        .find(|range| range.start > range.end || range.end > character_count) =>
+        return Err(PositionedError::InvalidLineRange(range.clone())));
     let mut paragraph = resolve_bidi(&shaped.text, None)?;
     paragraph.levels.clone_from(&shaped.levels);
     // UAX #9 L3: construct attachment groups before applying L2 so the base
     // and all attached marks are one indivisible visual-reordering unit.
     let groups = glyph_groups(shaped);
-    let logical_characters = groups
-        .iter()
-        .map(|group| group.logical_character)
-        .collect::<Vec<_>>();
+    let logical_characters = crate::util::map_vec(groups.iter(), |group| group.logical_character);
     let visual_groups = visual_order_groups(&paragraph, line_ranges, &logical_characters)?;
-    let line_for_character: Vec<_> = (0..character_count)
-        .map(|character| {
-            line_ranges
-                .iter()
-                .position(|range| range.contains(&character))
-        })
-        .collect();
+    let line_for_character: Vec<_> = crate::util::map_collect(0..character_count, |character| {
+        line_ranges
+            .iter()
+            .position(|range| range.contains(&character))
+    });
     let mut cursors = vec![[0.0f32, 0.0f32]; line_ranges.len()];
     let mut output = Vec::new();
 
     for group_index in visual_groups {
         let group = &groups[group_index];
         let character = group.logical_character;
-        let Some(line_index) = line_for_character[character] else {
-            continue;
-        };
+        let_or!(Some(line_index) = line_for_character[character] => continue);
         let mut mirror_pending = true;
         let mut attachment_origin = cursors[line_index];
         for group_glyph in &group.glyphs {
-            if group_glyph.starts_attachment_group {
-                attachment_origin = cursors[line_index];
-            }
+            apply_if!(group_glyph.starts_attachment_group => attachment_origin = cursors[line_index]);
             let glyph = group_glyph.glyph;
             let mirrored = if mirror_pending {
                 paragraph.mirrored[character]
@@ -250,11 +212,8 @@ pub fn positioned_glyphs(
             let line_origin_y = line_index as f32 * shaped.size * 1.2;
             // Backward GPOS resolves attached offsets against the attachment root's
             // pre-advance pen. Unattached and LTR glyphs retain the stream cursor.
-            let origin = if group_glyph.right_to_left && group_glyph.attached {
-                attachment_origin
-            } else {
-                cursors[line_index]
-            };
+            let origin = select_value!(group_glyph.right_to_left && group_glyph.attached =>
+                attachment_origin; otherwise cursors[line_index]);
             let x = origin[0] + glyph.x_offset as f32 * shaped.size / 64.0;
             let y = line_origin_y + origin[1] - glyph.y_offset as f32 * shaped.size / 64.0;
             let advance = [
@@ -286,71 +245,45 @@ pub fn positioned_outlines(
     shaped: &ShapedText,
     line_ranges: &[Range<usize>],
 ) -> Result<Vec<PositionedOutline>, PositionedError> {
-    Ok(positioned_glyphs(shaped, line_ranges)?
-        .into_iter()
-        .filter_map(|glyph| {
-            glyph.path.map(|path| PositionedOutline {
-                glyph_id: glyph.glyph_id,
-                font_index: glyph.font_index,
-                cluster: glyph.cluster,
-                line_index: glyph.line_index,
+    Ok(crate::util::filter_map_collect(positioned_glyphs(shaped, line_ranges)?.into_iter(), |glyph| {
+        glyph.path.map(|path| record_fields! { PositionedOutline;
+            (from glyph; glyph_id, font_index, cluster, line_index)
+            (fields
                 path,
-            })
+            )
         })
-        .collect())
+    }))
 }
 
 fn coordinate(value: f32, precision: usize) -> String {
     let mut result = format!("{value:.precision$}");
-    if result.contains('.') {
-        result = result
+    apply_if! {
+        result.contains('.') => result = result
             .trim_end_matches('0')
             .trim_end_matches('.')
-            .to_owned();
-    }
-    if result == "-0" {
-        result = "0".to_owned();
+            .to_owned(),
+        result == "-0" => result = "0".to_owned(),
     }
     result
 }
 
 pub fn svg_path_data(outlines: &[PositionedOutline], precision: u8) -> String {
-    let precision = precision as usize;
     let mut output = String::new();
-    for outline in outlines {
-        for event in outline.path.iter() {
-            match event {
-                Event::Begin { at } => output.push_str(&format!(
-                    "M{} {}",
-                    coordinate(at.x, precision),
-                    coordinate(at.y, precision)
-                )),
-                Event::Line { to, .. } => output.push_str(&format!(
-                    "L{} {}",
-                    coordinate(to.x, precision),
-                    coordinate(to.y, precision)
-                )),
-                Event::Quadratic { ctrl, to, .. } => output.push_str(&format!(
-                    "Q{} {} {} {}",
-                    coordinate(ctrl.x, precision),
-                    coordinate(ctrl.y, precision),
-                    coordinate(to.x, precision),
-                    coordinate(to.y, precision)
-                )),
-                Event::Cubic {
-                    ctrl1, ctrl2, to, ..
-                } => output.push_str(&format!(
-                    "C{} {} {} {} {} {}",
-                    coordinate(ctrl1.x, precision),
-                    coordinate(ctrl1.y, precision),
-                    coordinate(ctrl2.x, precision),
-                    coordinate(ctrl2.y, precision),
-                    coordinate(to.x, precision),
-                    coordinate(to.y, precision)
-                )),
-                Event::End { close: true, .. } => output.push('Z'),
-                Event::End { close: false, .. } => {}
-            }
+    for event in outlines.iter().flat_map(|outline| outline.path.iter()) {
+        let command = match event {
+            Event::Begin { .. } => 'M',
+            Event::Line { .. } => 'L',
+            Event::Quadratic { .. } => 'Q',
+            Event::Cubic { .. } => 'C',
+            Event::End { close: true, .. } => 'Z',
+            Event::End { close: false, .. } => continue,
+        };
+        output.push(command);
+        for (index, point) in command_points(event).enumerate() {
+            apply_if!(index != 0 => output.push(' '));
+            output.push_str(&coordinate(point.x, precision as usize));
+            output.push(' ');
+            output.push_str(&coordinate(point.y, precision as usize));
         }
     }
     output
@@ -363,34 +296,19 @@ pub fn outline_bounds(outlines: &[PositionedOutline]) -> Option<[f32; 4]> {
         f32::NEG_INFINITY,
         f32::NEG_INFINITY,
     ];
-    let mut saw_point = false;
-    let mut include = |point: lyon_path::math::Point| {
-        saw_point = true;
+    let mut points = outlines
+        .iter()
+        .flat_map(|outline| outline.path.iter())
+        .flat_map(command_points)
+        .peekable();
+    points.peek()?;
+    for point in points {
         bounds[0] = bounds[0].min(point.x);
         bounds[1] = bounds[1].min(point.y);
         bounds[2] = bounds[2].max(point.x);
         bounds[3] = bounds[3].max(point.y);
-    };
-    for outline in outlines {
-        for event in outline.path.iter() {
-            match event {
-                Event::Begin { at } | Event::Line { to: at, .. } => include(at),
-                Event::Quadratic { ctrl, to, .. } => {
-                    include(ctrl);
-                    include(to);
-                }
-                Event::Cubic {
-                    ctrl1, ctrl2, to, ..
-                } => {
-                    include(ctrl1);
-                    include(ctrl2);
-                    include(to);
-                }
-                Event::End { .. } => {}
-            }
-        }
     }
-    saw_point.then_some(bounds)
+    Some(bounds)
 }
 
 #[cfg(test)]
@@ -401,14 +319,62 @@ mod tests {
     use std::sync::Arc;
     use ttf_parser::Tag;
 
+    fn test_fonts(name: &str, data: &[u8]) -> Arc<FontCollection> {
+        Arc::new(FontCollection::load(&[FontRequest::from_bytes(name, data.to_vec())]).unwrap())
+    }
+
+    fn test_glyph(
+        glyph_id: u16,
+        cluster: u32,
+        [x_advance, y_advance]: [i32; 2],
+        [x_offset, y_offset]: [i32; 2],
+        attached_to: Option<usize>,
+    ) -> ShapedGlyph {
+        ShapedGlyph {
+            glyph_id,
+            font_index: 0,
+            cluster,
+            x_advance,
+            y_advance,
+            x_offset,
+            y_offset,
+            attached_to,
+        }
+    }
+
+    fn shaped_test_line(
+        text: &str,
+        fonts: Arc<FontCollection>,
+        direction: Direction,
+        script: Tag,
+        level: u8,
+        glyphs: Vec<ShapedGlyph>,
+    ) -> ShapedText {
+        let levels = vec![level; glyphs.len()];
+        let legal_breaks = vec![0, glyphs.len()];
+        ShapedText {
+            text: text.to_owned(),
+            runs: vec![ShapedRun {
+                text_range: 0..text.len(),
+                glyphs,
+                bidi_levels: levels.clone(),
+                direction,
+                script,
+                language: None,
+            }],
+            levels,
+            legal_breaks,
+            face_descriptors: fonts.descriptors(),
+            fonts,
+            size: 16.0,
+        }
+    }
+
     #[test]
     fn supplied_line_partition_changes_positioned_outline_geometry() {
-        let fonts = Arc::new(
-            FontCollection::load(&[FontRequest::from_bytes(
-                "NotoSansLatin-subset.ttf",
-                include_bytes!("../../assets/fonts/NotoSansLatin-subset.ttf").to_vec(),
-            )])
-            .unwrap(),
+        let fonts = test_fonts(
+            "NotoSansLatin-subset.ttf",
+            include_bytes!("../../assets/fonts/NotoSansLatin-subset.ttf"),
         );
         let shaped = shape::shape("AB", fonts, 16.0, None, None, &[]).unwrap();
         let one_line_range = 0..2;
@@ -447,74 +413,27 @@ mod tests {
 
     #[test]
     fn rtl_attached_mark_stays_after_its_base_per_uax9_l3() {
-        let fonts = Arc::new(
-            FontCollection::load(&[FontRequest::from_bytes(
-                "NotoSansHebrew-subset.ttf",
-                include_bytes!("../../assets/fonts/NotoSansHebrew-subset.ttf").to_vec(),
-            )])
-            .unwrap(),
+        let fonts = test_fonts(
+            "NotoSansHebrew-subset.ttf",
+            include_bytes!("../../assets/fonts/NotoSansHebrew-subset.ttf"),
         );
         let base = fonts.glyph_for('ב').unwrap().glyph_id.0;
         let first_mark = fonts.glyph_for('י').unwrap().glyph_id.0;
         let second_mark = fonts.glyph_for('ו').unwrap().glyph_id.0;
         let trailing = fonts.glyph_for('ד').unwrap().glyph_id.0;
-        let shaped = ShapedText {
-            text: "בְֱד".to_owned(),
-            runs: vec![ShapedRun {
-                text_range: 0..8,
-                glyphs: vec![
-                    ShapedGlyph {
-                        glyph_id: base,
-                        font_index: 0,
-                        cluster: 0,
-                        x_advance: 64,
-                        y_advance: 0,
-                        x_offset: 0,
-                        y_offset: 0,
-                        attached_to: None,
-                    },
-                    ShapedGlyph {
-                        glyph_id: first_mark,
-                        font_index: 0,
-                        cluster: 2,
-                        x_advance: 0,
-                        y_advance: 0,
-                        x_offset: 16,
-                        y_offset: 24,
-                        attached_to: Some(0),
-                    },
-                    ShapedGlyph {
-                        glyph_id: second_mark,
-                        font_index: 0,
-                        cluster: 4,
-                        x_advance: 0,
-                        y_advance: 0,
-                        x_offset: 32,
-                        y_offset: 32,
-                        attached_to: Some(0),
-                    },
-                    ShapedGlyph {
-                        glyph_id: trailing,
-                        font_index: 0,
-                        cluster: 6,
-                        x_advance: 64,
-                        y_advance: 0,
-                        x_offset: 0,
-                        y_offset: 0,
-                        attached_to: None,
-                    },
-                ],
-                bidi_levels: vec![1, 1, 1, 1],
-                direction: Direction::RightToLeft,
-                script: Tag::from_bytes(b"hebr"),
-                language: None,
-            }],
-            levels: vec![1, 1, 1, 1],
-            legal_breaks: vec![0, 4],
-            face_descriptors: fonts.descriptors(),
+        let shaped = shaped_test_line(
+            "בְֱד",
             fonts,
-            size: 16.0,
-        };
+            Direction::RightToLeft,
+            Tag::from_bytes(b"hebr"),
+            1,
+            vec![
+                test_glyph(base, 0, [64, 0], [0, 0], None),
+                test_glyph(first_mark, 2, [0, 0], [16, 24], Some(0)),
+                test_glyph(second_mark, 4, [0, 0], [32, 32], Some(0)),
+                test_glyph(trailing, 6, [64, 0], [0, 0], None),
+            ],
+        );
 
         let line = 0..4;
         let positioned = positioned_glyphs(&shaped, std::slice::from_ref(&line)).unwrap();
@@ -561,62 +480,24 @@ mod tests {
 
     #[test]
     fn rtl_unattached_combining_mark_stays_after_logical_base_per_uax9_l3() {
-        let fonts = Arc::new(
-            FontCollection::load(&[FontRequest::from_bytes(
-                "NotoSansArabic-subset.ttf",
-                include_bytes!("../../assets/fonts/NotoSansArabic-subset.ttf").to_vec(),
-            )])
-            .unwrap(),
+        let fonts = test_fonts(
+            "NotoSansArabic-subset.ttf",
+            include_bytes!("../../assets/fonts/NotoSansArabic-subset.ttf"),
         );
         let base = fonts.glyph_for('ب').unwrap().glyph_id.0;
         let trailing = fonts.glyph_for('ت').unwrap().glyph_id.0;
-        let shaped = ShapedText {
-            text: "ب\u{064E}ت".to_owned(),
-            runs: vec![ShapedRun {
-                text_range: 0..6,
-                glyphs: vec![
-                    ShapedGlyph {
-                        glyph_id: base,
-                        font_index: 0,
-                        cluster: 0,
-                        x_advance: 64,
-                        y_advance: 0,
-                        x_offset: 0,
-                        y_offset: 0,
-                        attached_to: None,
-                    },
-                    ShapedGlyph {
-                        glyph_id: base,
-                        font_index: 0,
-                        cluster: 2,
-                        x_advance: 0,
-                        y_advance: 0,
-                        x_offset: 0,
-                        y_offset: 0,
-                        attached_to: None,
-                    },
-                    ShapedGlyph {
-                        glyph_id: trailing,
-                        font_index: 0,
-                        cluster: 4,
-                        x_advance: 64,
-                        y_advance: 0,
-                        x_offset: 0,
-                        y_offset: 0,
-                        attached_to: None,
-                    },
-                ],
-                bidi_levels: vec![1, 1, 1],
-                direction: Direction::RightToLeft,
-                script: Tag::from_bytes(b"arab"),
-                language: None,
-            }],
-            levels: vec![1, 1, 1],
-            legal_breaks: vec![0, 3],
-            face_descriptors: fonts.descriptors(),
+        let shaped = shaped_test_line(
+            "ب\u{064E}ت",
             fonts,
-            size: 16.0,
-        };
+            Direction::RightToLeft,
+            Tag::from_bytes(b"arab"),
+            1,
+            vec![
+                test_glyph(base, 0, [64, 0], [0, 0], None),
+                test_glyph(base, 2, [0, 0], [0, 0], None),
+                test_glyph(trailing, 4, [64, 0], [0, 0], None),
+            ],
+        );
 
         let line = 0..3;
         let positioned = positioned_glyphs(&shaped, std::slice::from_ref(&line)).unwrap();
@@ -627,52 +508,23 @@ mod tests {
 
     #[test]
     fn positioned_cursor_applies_x_and_y_advance_once() {
-        let fonts = Arc::new(
-            FontCollection::load(&[FontRequest::from_bytes(
-                "NotoSansLatin-subset.ttf",
-                include_bytes!("../../assets/fonts/NotoSansLatin-subset.ttf").to_vec(),
-            )])
-            .unwrap(),
+        let fonts = test_fonts(
+            "NotoSansLatin-subset.ttf",
+            include_bytes!("../../assets/fonts/NotoSansLatin-subset.ttf"),
         );
         let a = fonts.glyph_for('A').unwrap().glyph_id.0;
         let b = fonts.glyph_for('B').unwrap().glyph_id.0;
-        let shaped = ShapedText {
-            text: "AB".to_owned(),
-            runs: vec![ShapedRun {
-                text_range: 0..2,
-                glyphs: vec![
-                    ShapedGlyph {
-                        glyph_id: a,
-                        font_index: 0,
-                        cluster: 0,
-                        x_advance: 64,
-                        y_advance: 32,
-                        x_offset: 16,
-                        y_offset: 8,
-                        attached_to: None,
-                    },
-                    ShapedGlyph {
-                        glyph_id: b,
-                        font_index: 0,
-                        cluster: 1,
-                        x_advance: 64,
-                        y_advance: 0,
-                        x_offset: 0,
-                        y_offset: 0,
-                        attached_to: None,
-                    },
-                ],
-                bidi_levels: vec![0, 0],
-                direction: Direction::LeftToRight,
-                script: Tag::from_bytes(b"latn"),
-                language: None,
-            }],
-            levels: vec![0, 0],
-            legal_breaks: vec![0, 2],
-            face_descriptors: fonts.descriptors(),
+        let shaped = shaped_test_line(
+            "AB",
             fonts,
-            size: 16.0,
-        };
+            Direction::LeftToRight,
+            Tag::from_bytes(b"latn"),
+            0,
+            vec![
+                test_glyph(a, 0, [64, 32], [16, 8], None),
+                test_glyph(b, 1, [64, 0], [0, 0], None),
+            ],
+        );
 
         let ranges: Vec<std::ops::Range<usize>> = std::iter::once(0..2).collect();
         let positioned = positioned_glyphs(&shaped, &ranges).unwrap();

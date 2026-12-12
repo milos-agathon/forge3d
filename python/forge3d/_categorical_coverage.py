@@ -180,20 +180,33 @@ def _twice_area(polygon):
     return abs(sum(x * q - y * p for (x, y), (p, q) in zip(polygon, polygon[1:] + polygon[:1])))
 
 
-def _footprint_coverage(indices, footprint):
-    height, width = indices.shape
-    first_row = max(0, floor(min(y for _, y in footprint)))
-    last_row = min(height, ceil(max(y for _, y in footprint)))
-    coverage = defaultdict(int)
-    for row in range(first_row, last_row):
-        strip = _clip(_clip(footprint, 1, row, 1), 1, row + 1, -1)
-        if not strip:
-            continue
-        start = max(0, floor(min(x for x, _ in strip)))
-        stop = min(width, ceil(max(x for x, _ in strip)))
-        if start >= stop:
-            continue
+def _raster_strips(shape, polygon):
+    height, width = shape
+    first = max(0, floor(min(y for _, y in polygon)))
+    stop = min(height, ceil(max(y for _, y in polygon)))
+    yield from _clipped_strips(polygon, width, ((row, row, row + 1) for row in range(first, stop)))
 
+
+def _clipped_strips(polygon, width, rows):
+    for row, lower, upper in rows:
+        strip = _clip(_clip(polygon, 1, lower, 1), 1, upper, -1)
+        if strip:
+            left = max(0, floor(min(x for x, _ in strip)))
+            right = min(width, ceil(max(x for x, _ in strip)))
+            if left < right:
+                yield row, strip, left, right
+
+
+def _clipped_classes(indices, row, strip, start, stop):
+    for col in range(start, stop):
+        index = int(indices[row, col])
+        if index:
+            yield col, index, _clip(_clip(strip, 0, col, 1), 0, col + 1, -1)
+
+
+def _footprint_coverage(indices, footprint):
+    coverage = defaultdict(int)
+    for row, strip, start, stop in _raster_strips(indices.shape, footprint):
         # Convexity gives a run of whole cells from the intervals at the
         # two strip edges. Only the remaining cells need polygon clipping.
         top = [x for x, y in strip if y == row]
@@ -208,13 +221,9 @@ def _footprint_coverage(indices, footprint):
                     coverage[int(class_index)] += 2 * int(count)
 
         for left, right in ((start, whole_start), (whole_stop, stop)):
-            for column in range(left, right):
-                class_index = int(indices[row, column])
-                if class_index:
-                    cell = _clip(_clip(strip, 0, column, 1), 0, column + 1, -1)
-                    area = _twice_area(cell)
-                    if area:
-                        coverage[class_index] += area
+            for _, index, cell in _clipped_classes(indices, row, strip, left, right):
+                if area := _twice_area(cell):
+                    coverage[index] += area
     return coverage
 
 
@@ -223,6 +232,16 @@ def _level_grids(shape, start=0):
     for level in range(start, (max(shape) - 1).bit_length() + 1):
         block = 1 << level
         yield block, np.zeros(((height + block - 1) // block, (width + block - 1) // block), dtype=np.uint32)
+
+
+def _classify_footprints(shape, classify):
+    height, width = shape
+    for step, result in _level_grids(shape):
+        for row, col in np.ndindex(result.shape):
+            left, top = col * step, row * step
+            right, bottom = min(left + step, width), min(top + step, height)
+            result[row, col] = classify(((left, top), (right, top), (right, bottom), (left, bottom)))
+        yield result
 
 
 def aligned_priority_levels(indices, priority, minimum):
@@ -296,16 +315,11 @@ def affine_categorical_levels(indices, shape, transform, priority=(), minimum=No
     def source_corner(x, y):
         return a * x + b * y + c, d * x + e * y + f
 
-    height, width = shape
-    for block, result in _level_grids(shape):
-        for row, column in np.ndindex(result.shape):
-            left, top = column * block, row * block
-            right, bottom = min(left + block, width), min(top + block, height)
-            footprint = [source_corner(x, y) for x, y in
-                         ((left, top), (right, top), (right, bottom), (left, bottom))]
-            coverage = _footprint_coverage(indices, footprint)
-            result[row, column] = _coverage_winner(coverage, priority, minimum)
-        yield result
+    def classify(corners):
+        footprint = [source_corner(x, y) for x, y in corners]
+        return _coverage_winner(_footprint_coverage(indices, footprint), priority, minimum)
+
+    yield from _classify_footprints(shape, classify)
 
 
 def _web_mercator_polygon_area(polygon, nodes, weights, max_span):
@@ -359,35 +373,22 @@ def rotated_web_mercator_categorical_levels(indices, shape, source, terrain, pri
     # 4*sqrt(2)*exp(1.5*radius)*(h/radius)**15. Keep it below f64 epsilon.
     max_span = 2 * disk_radius * (np.finfo(float).eps / (4 * sqrt(2) * exp(1.5 * disk_radius))) ** (1 / 15)
 
-    def levels():
-        for step, result in _level_grids(shape):
-            for row, column in np.ndindex(result.shape):
-                left, top = column * step, row * step
-                right, bottom = min(left + step, shape[1]), min(top + step, shape[0])
-                corners = [terrain * corner for corner in ((left, top), (right, top), (right, bottom), (left, bottom))]
-                footprint = [((x - x_origin) / x_unit, y / radius) for x, y in corners]
-                first = max(0, y_edges.searchsorted(min(y for _, y in footprint), side="right") - 1)
-                stop = min(height, y_edges.searchsorted(max(y for _, y in footprint), side="left"))
-                areas = defaultdict(list)
-                for j in range(first, stop):
-                    strip = _clip(_clip(footprint, 1, y_edges[j], 1), 1, y_edges[j + 1], -1)
-                    if not strip:
-                        continue
-                    i = height - 1 - j if descending_latitude else j
-                    start = max(0, floor(min(x for x, _ in strip)))
-                    end = min(width, ceil(max(x for x, _ in strip)))
-                    for k in range(start, end):
-                        index = int(indices[i, k])
-                        if index:
-                            cell = _clip(_clip(strip, 0, k, 1), 0, k + 1, -1)
-                            area = _web_mercator_polygon_area(cell, nodes, weights, max_span)
-                            if area:
-                                areas[index].append(area)
-                coverage = {index: fsum(parts) for index, parts in areas.items()}
-                result[row, column] = _coverage_winner(coverage, priority, minimum)
-            yield result
+    def classify(lattice):
+        corners = [terrain * corner for corner in lattice]
+        footprint = [((x - x_origin) / x_unit, y / radius) for x, y in corners]
+        first = max(0, y_edges.searchsorted(min(y for _, y in footprint), side="right") - 1)
+        stop = min(height, y_edges.searchsorted(max(y for _, y in footprint), side="left"))
+        areas = defaultdict(list)
+        latitude_strips = ((j, y_edges[j], y_edges[j + 1]) for j in range(first, stop))
+        for j, strip, start, end in _clipped_strips(footprint, width, latitude_strips):
+            i = height - 1 - j if descending_latitude else j
+            for _, index, cell in _clipped_classes(indices, i, strip, start, end):
+                if area := _web_mercator_polygon_area(cell, nodes, weights, max_span):
+                    areas[index].append(area)
+        coverage = {index: fsum(parts) for index, parts in areas.items()}
+        return _coverage_winner(coverage, priority, minimum)
 
-    return levels()
+    return _classify_footprints(shape, classify)
 
 
 class DiscontinuousFootprint(ValueError):
@@ -396,26 +397,15 @@ class DiscontinuousFootprint(ValueError):
 
 def _signed_polygon_coverage(indices, polygon):
     """Clip a source outline to the original cells and retain its orientation."""
-    height, width = indices.shape
-    first = max(0, floor(min(y for _, y in polygon)))
-    stop = min(height, ceil(max(y for _, y in polygon)))
     areas = defaultdict(list)
-    for row in range(first, stop):
-        strip = _clip(_clip(polygon, 1, row, 1), 1, row + 1, -1)
-        if not strip:
-            continue
-        start = max(0, floor(min(x for x, _ in strip)))
-        end = min(width, ceil(max(x for x, _ in strip)))
-        for col in range(start, end):
-            index = int(indices[row, col])
-            if index:
-                cell = _clip(_clip(strip, 0, col, 1), 0, col + 1, -1)
-                # Translate before taking the determinant to avoid losing
-                # small overlaps far from the raster origin.
-                local = [(x - col, y - row) for x, y in cell]
-                area = fsum(x * q - y * p for (x, y), (p, q) in zip(local, local[1:] + local[:1])) / 2
-                if area:
-                    areas[index].append(area)
+    for row, strip, start, end in _raster_strips(indices.shape, polygon):
+        for col, index, cell in _clipped_classes(indices, row, strip, start, end):
+            # Translate before taking the determinant to avoid losing
+            # small overlaps far from the raster origin.
+            local = [(x - col, y - row) for x, y in cell]
+            area = fsum(x * q - y * p for (x, y), (p, q) in zip(local, local[1:] + local[:1])) / 2
+            if area:
+                areas[index].append(area)
     return {index: fsum(parts) for index, parts in areas.items()}
 
 
@@ -1110,7 +1100,9 @@ def _outline_touching_pole(lattice, terrain, pole_cell, pole):
     return np.asarray(corners)
 
 
-def _source_pixel_outline(x, y, inverse):
+def _source_pixel_outline(x, y, inverse, projection=None):
+    if projection is not None:
+        x, y = projection[1](x, y)
     pixels = np.column_stack(inverse * (x, y))
     if not np.isfinite(pixels).all():
         raise DiscontinuousFootprint("categorical footprint exceeds the source coordinate range")
@@ -1258,22 +1250,15 @@ def _azimuthal_levels(shape, source, terrain, chart, reduce, source_projection=N
 
     def project(points, sign, projection=source_projection):
         x, y = _azimuthal_source_coordinates(points, chart, poles, sign)
-        if projection is not None:
-            x, y = projection[1](x, y)
-        pixels, spacing = _source_pixel_outline(x, y, inverse)
+        pixels, spacing = _source_pixel_outline(x, y, inverse, projection)
         return pixels, None, spacing, period_step if projection is source_projection else None
 
-    height, width = shape
-    for step, result in _level_grids(shape):
-        for row, col in np.ndindex(result.shape):
-            left, top = col * step, row * step
-            right, bottom = min(left + step, width), min(top + step, height)
-            corners = np.array([terrain * corner for corner in ((left, top), (right, top),
-                                                                 (right, bottom), (left, bottom))])
-            pieces = list(_azimuthal_half_outlines(corners, chart, poles))
-            if pieces:
-                result[row, col] = reduce(pieces, project)
-        yield result
+    def classify(lattice):
+        corners = np.array([terrain * corner for corner in lattice])
+        pieces = list(_azimuthal_half_outlines(corners, chart, poles))
+        return reduce(pieces, project) if pieces else 0
+
+    yield from _classify_footprints(shape, classify)
 
 
 def _geographic_source_region(source, transform, shape):
@@ -1479,11 +1464,7 @@ def _invert_fixed_datum(operation, x, y):
         precision = np.spacing(np.abs(expected)) + np.spacing(np.abs(result))
         return np.maximum(np.abs(expected - result) - precision, 0).sum(axis=1)
 
-    error = distance(predicted)
-    while True:
-        if not np.any(error > 0):
-            return tuple(source.T)
-        trial = source + (expected - predicted)
+    def accept_improvement(trial):
         forward = np.column_stack(operation.transform(*trial.T))
         candidate_error = distance(forward)
         improved = candidate_error < error
@@ -1491,6 +1472,14 @@ def _invert_fixed_datum(operation, x, y):
             source[improved], predicted[improved], error[improved] = (
                 trial[improved], forward[improved], candidate_error[improved],
             )
+            return True
+        return False
+
+    error = distance(predicted)
+    while True:
+        if not np.any(error > 0):
+            return tuple(source.T)
+        if accept_improvement(source + (expected - predicted)):
             continue
 
         # The joint correction can skip a closer representable input.
@@ -1499,13 +1488,7 @@ def _invert_fixed_datum(operation, x, y):
         found = False
         for lon, lat in product(neighbours, repeat=2):
             trial = np.column_stack((lon[:, 0], lat[:, 1]))
-            forward = np.column_stack(operation.transform(*trial.T))
-            candidate_error = distance(forward)
-            improved = candidate_error < error
-            if np.any(improved):
-                source[improved], predicted[improved], error[improved] = (
-                    trial[improved], forward[improved], candidate_error[improved],
-                )
+            if accept_improvement(trial):
                 found = True
         if not found:
             raise DiscontinuousFootprint("categorical datum inverse did not converge at coordinate precision")
@@ -1679,11 +1662,6 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
             raise DiscontinuousFootprint("categorical footprint leaves the projection domain")
         return x, y
 
-    def outline_in_source(x, y, projection):
-        if projection is not None:
-            x, y = projection[1](x, y)
-        return _source_pixel_outline(x, y, inverse)
-
     def project(points, boundary_pole, projection=orthographic_source):
         nonlocal terrain_poles
         x, y = transform_coordinates(points)
@@ -1725,53 +1703,50 @@ def nonlinear_categorical_levels(indices, shape, source, terrain, source_crs, te
                 # Close along the enclosed latitude pole. Each shifted copy
                 # then contributes only the piece inside the source raster.
                 end_x, end_y = np.array([x_end, x_end, x[0]]), np.array([y[0], pole, pole])
-                closure, closure_spacing = outline_in_source(end_x, end_y, projection)
-        pixels, spacing = outline_in_source(x, y, projection)
+                closure, closure_spacing = _source_pixel_outline(end_x, end_y, inverse, projection)
+        pixels, spacing = _source_pixel_outline(x, y, inverse, projection)
         step = period_step if projection is orthographic_source else None
         return pixels, closure, max(spacing, closure_spacing), step
 
-    height, width = shape
-    for step, result in _level_grids(shape):
-        for row, col in np.ndindex(result.shape):
-            top, left = row * step, col * step
-            bottom, right = min(top + step, height), min(left + step, width)
-            lattice = ((left, top), (right, top), (right, bottom), (left, bottom))
-            boundary_pole = None
-            for (px, py), pole, latitude in boundary_poles:
-                if (left <= px <= right and top <= py <= bottom
-                        and (px in (left, right) or py in (top, bottom))):
-                    corners = _outline_touching_pole(lattice, terrain, (px, py), pole)
-                    centre = terrain * ((left + right) / 2, (top + bottom) / 2)
-                    if orthographic is not None:
-                        interior_longitude = _orthographic_pole_longitudes(np.asarray(centre) - pole, orthographic)
-                    else:
-                        interior_longitude, _ = operation.transform(*centre)
-                    boundary_pole = pole, latitude, interior_longitude
-                    break
-            if boundary_pole is None:
-                corners = np.array([terrain * corner for corner in lattice])
-            if equidistant_bound is not None:
-                origin, radii = equidistant_bound
-                lower, upper = (corners.min(axis=0) - origin) / radii, (corners.max(axis=0) - origin) / radii
-                nearest = np.maximum(np.maximum(lower, -upper), 0)
-                if np.hypot(*nearest) > 1:
-                    continue
-            if orthographic is not None:
-                pole = boundary_pole[0] if boundary_pole is not None else None
-                corners = _orthographic_footprint(corners, orthographic, pole)
-                if corners is None:
-                    continue
-            if latitude_support is not None and np.max(np.abs(corners[:, 1])) > latitude_limit:
-                # Clip the valid part in the authored geographic chart
-                # before transforming vertices outside the projection domain.
-                south, north = latitude_support
-                polygon = _clip(_clip(list(map(tuple, corners)), 1, south, 1), 1, north, -1)
-                if len(polygon) < 3:
-                    continue
-                corners = np.asarray(polygon)
-                corners[:, 1] = np.clip(corners[:, 1], south, north)
-            if terrain_period is not None and np.ptp(corners[:, 0]) >= terrain_period / 2:
-                transform_coordinates(corners)
-                corners = _split_geographic_edges(corners, terrain_period)
-            result[row, col] = reduce([(corners, boundary_pole)], project)
-        yield result
+    def classify(lattice):
+        (left, top), _, (right, bottom), _ = lattice
+        boundary_pole = None
+        for (px, py), pole, latitude in boundary_poles:
+            if (left <= px <= right and top <= py <= bottom
+                    and (px in (left, right) or py in (top, bottom))):
+                corners = _outline_touching_pole(lattice, terrain, (px, py), pole)
+                centre = terrain * ((left + right) / 2, (top + bottom) / 2)
+                if orthographic is not None:
+                    interior_longitude = _orthographic_pole_longitudes(np.asarray(centre) - pole, orthographic)
+                else:
+                    interior_longitude, _ = operation.transform(*centre)
+                boundary_pole = pole, latitude, interior_longitude
+                break
+        if boundary_pole is None:
+            corners = np.array([terrain * corner for corner in lattice])
+        if equidistant_bound is not None:
+            origin, radii = equidistant_bound
+            lower, upper = (corners.min(axis=0) - origin) / radii, (corners.max(axis=0) - origin) / radii
+            nearest = np.maximum(np.maximum(lower, -upper), 0)
+            if np.hypot(*nearest) > 1:
+                return 0
+        if orthographic is not None:
+            pole = boundary_pole[0] if boundary_pole is not None else None
+            corners = _orthographic_footprint(corners, orthographic, pole)
+            if corners is None:
+                return 0
+        if latitude_support is not None and np.max(np.abs(corners[:, 1])) > latitude_limit:
+            # Clip the valid part in the authored geographic chart
+            # before transforming vertices outside the projection domain.
+            south, north = latitude_support
+            polygon = _clip(_clip(list(map(tuple, corners)), 1, south, 1), 1, north, -1)
+            if len(polygon) < 3:
+                return 0
+            corners = np.asarray(polygon)
+            corners[:, 1] = np.clip(corners[:, 1], south, north)
+        if terrain_period is not None and np.ptp(corners[:, 0]) >= terrain_period / 2:
+            transform_coordinates(corners)
+            corners = _split_geographic_edges(corners, terrain_period)
+        return reduce([(corners, boundary_pole)], project)
+
+    yield from _classify_footprints(shape, classify)

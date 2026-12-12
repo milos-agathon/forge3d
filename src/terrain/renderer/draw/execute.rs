@@ -1,4 +1,10 @@
+use crate::core::{error::OrError as _, capabilities::IndirectDrawMode, gpu_types::draw_fullscreen};
+use crate::core::gpu_types::{
+    DeviceSetup as _, texture_usage, QueueUpload as _, RenderPassExt as _,
+    color_attachment as gpu_color_attachment, depth_attachment as gpu_depth_attachment,
+};
 use super::setup::RenderTargets;
+use crate::terrain::renderer::bind_groups::TerrainDrawBindings;
 use super::*;
 use crate::core::resource_tracker::TrackedTexture;
 
@@ -19,6 +25,29 @@ struct MediaTonemapUniforms {
     _pad1: f32,
 }
 
+impl RenderTargets {
+    pub(in crate::terrain::renderer) fn encode_background_blit(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        bind_group: &wgpu::BindGroup,
+        pass_label: &str,
+        shader_label: &str,
+        color_load: wgpu::LoadOp<wgpu::Color>,
+    ) {
+        use crate::core::gpu_types::depth_attachment;
+        let mut pass = encoder.render_pass(
+            pass_label,
+            &[Some(self.color_attachment(color_load))],
+            Some(depth_attachment(&self.depth_view, wgpu::LoadOp::Clear(1.0))),
+        );
+        crate::core::shader_registry::record_shader_use(shader_label);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
 fn parse_cube_lut(path: &str) -> Result<(String, u32, Vec<u8>)> {
     use std::hash::{Hash, Hasher};
     let source = std::fs::read_to_string(path)
@@ -31,9 +60,7 @@ fn parse_cube_lut(path: &str) -> Result<(String, u32, Vec<u8>)> {
     let mut values = Vec::new();
     for (line_number, raw) in source.lines().enumerate() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("TITLE") {
-            continue;
-        }
+        continue_if!(line.is_empty() || line.starts_with('#') || line.starts_with("TITLE"));
         if let Some(value) = line.strip_prefix("LUT_3D_SIZE") {
             size = Some(
                 value
@@ -43,29 +70,22 @@ fn parse_cube_lut(path: &str) -> Result<(String, u32, Vec<u8>)> {
             );
             continue;
         }
-        if line.starts_with("DOMAIN_MIN 0 0 0") || line.starts_with("DOMAIN_MAX 1 1 1") {
-            continue;
-        }
-        if line.starts_with("DOMAIN_") {
-            return Err(anyhow!(
+        continue_if!(line.starts_with("DOMAIN_MIN 0 0 0") || line.starts_with("DOMAIN_MAX 1 1 1"));
+        reject_if!(line.starts_with("DOMAIN_") =>
+            anyhow!(
                 "terrain tonemap LUT requires the canonical [0,1] domain: {path}:{}",
                 line_number + 1
             ));
-        }
-        let components = line
-            .split_whitespace()
-            .map(str::parse::<f32>)
-            .collect::<Result<Vec<_>, _>>()
+        let components = crate::util::try_map_vec(line.split_whitespace(), str::parse::<f32>)
             .map_err(|_| anyhow!("invalid LUT sample at {path}:{}", line_number + 1))?;
-        if components.len() != 3
-            || components
-                .iter()
-                .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
-        {
-            return Err(anyhow!(
+        reject_if! {
+            components.len() != 3
+                || components
+                    .iter()
+                    .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) => anyhow!(
                 "LUT sample must contain three finite [0,1] values at {path}:{}",
                 line_number + 1
-            ));
+            ),
         }
         values.extend(
             components
@@ -76,13 +96,9 @@ fn parse_cube_lut(path: &str) -> Result<(String, u32, Vec<u8>)> {
     }
     let size = size.ok_or_else(|| anyhow!("terrain tonemap LUT {path:?} has no LUT_3D_SIZE"))?;
     let expected = usize::try_from(u64::from(size).pow(3) * 4)
-        .map_err(|_| anyhow!("terrain tonemap LUT size exceeds usize"))?;
-    if values.len() != expected {
-        return Err(anyhow!(
-            "terrain tonemap LUT {path:?} has {} bytes; expected {expected}",
-            values.len()
-        ));
-    }
+        .or_failure("terrain tonemap LUT size exceeds usize")?;
+    reject_if!(values.len() != expected =>
+        anyhow!("terrain tonemap LUT {path:?} has {} bytes; expected {expected}", values.len()));
     Ok((key, size, values))
 }
 
@@ -101,11 +117,8 @@ impl TerrainScene {
         decoded: &crate::terrain::render_params::DecodedTerrainSettings,
         render_targets: &RenderTargets,
     ) -> Result<(Arc<TrackedTexture>, u32, u32)> {
-        if !render_targets.linear_hdr {
-            return Err(anyhow!(
-                "realtime media presentation requires a floating-point linear-HDR target"
-            ));
-        }
+        reject_if!(!render_targets.linear_hdr =>
+            anyhow!("realtime media presentation requires a floating-point linear-HDR target"));
         let composite = self.realtime_media_composite_view()?;
         self.resolve_realtime_media_output_from_view(
             encoder,
@@ -124,58 +137,26 @@ impl TerrainScene {
         render_targets: &RenderTargets,
         composite: &wgpu::TextureView,
     ) -> Result<(Arc<TrackedTexture>, u32, u32)> {
-        if !render_targets.linear_hdr {
-            return Err(anyhow!(
-                "realtime media presentation requires a floating-point linear-HDR target"
-            ));
-        }
-        let mut lut_guard = self
-            .media_tonemap_lut
-            .lock()
-            .map_err(|_| anyhow!("terrain media tonemap LUT mutex poisoned"))?;
+        use crate::core::gpu_types::binding;
+        reject_if!(!render_targets.linear_hdr =>
+            anyhow!("realtime media presentation requires a floating-point linear-HDR target"));
+        let mut lut_guard = self.media_tonemap_lut.lock()
+            .or_failure("terrain media tonemap LUT mutex poisoned")?;
         if decoded.tonemap.lut_enabled {
-            let path = decoded.tonemap.lut_path.as_deref().ok_or_else(|| {
-                anyhow!("terrain media tonemap LUT is enabled without a LUT path")
-            })?;
+            let path = decoded.tonemap.lut_path.as_deref()
+                .or_failure("terrain media tonemap LUT is enabled without a LUT path")?;
             let (key, size, data) = parse_cube_lut(path)?;
             if lut_guard.as_ref().is_none_or(|lut| lut.key != key) {
-                let texture = crate::core::resource_tracker::tracked_create_texture(
-                    self.device.as_ref(),
-                    &wgpu::TextureDescriptor {
-                        label: Some("nephele.media.tonemap.lut"),
-                        size: wgpu::Extent3d {
-                            width: size,
-                            height: size,
-                            depth_or_array_layers: size,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D3,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    },
+                let texture = crate::core::resource_tracker::tracked_single_level_texture(
+                    self.device.as_ref(), "nephele.media.tonemap.lut",
+                    crate::core::texture_layout::extent_3d(size, size, size), wgpu::TextureDimension::D3,
+                    wgpu::TextureFormat::Rgba8Unorm, texture_usage::SAMPLED_UPLOAD,
                 )?;
-                self.queue.write_texture(
-                    wgpu::ImageCopyTexture {
-                        texture: &texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &data,
-                    wgpu::ImageDataLayout {
-                        offset: 0,
-                        bytes_per_row: Some(size * 4),
-                        rows_per_image: Some(size),
-                    },
-                    wgpu::Extent3d {
-                        width: size,
-                        height: size,
-                        depth_or_array_layers: size,
-                    },
+                self.queue.write_image(
+                    &texture, &data,
+                    size * 4, crate::core::texture_layout::extent_3d(size, size, size),
                 );
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let view = texture.default_view();
                 *lut_guard = Some(super::super::core::MediaTonemapLut {
                     key,
                     _texture: texture,
@@ -203,58 +184,22 @@ impl TerrainScene {
             output_gamma_enabled: 1.0,
             _pad1: 0.0,
         };
-        let uniform_buffer = crate::core::resource_tracker::tracked_create_buffer_init(
-            self.device.as_ref(),
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("nephele.media.tonemap.uniforms"),
-                contents: bytemuck::bytes_of(&uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nephele.media.tonemap.bind_group"),
-            layout: &self.media_tonemap_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(composite),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.media_tonemap_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(lut_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.media_tonemap_lut_sampler),
-                },
-            ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("nephele.media.tonemap.pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &render_targets.resolved_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let uniform_buffer =
+            self.device.as_ref().tracked_uniform("nephele.media.tonemap.uniforms", &uniforms)?;
+        let bind_group = binding::group!(
+            self.device, "nephele.media.tonemap.bind_group", &self.media_tonemap_bind_group_layout;
+            texture 0 => composite,
+            sampler 1 => &self.media_tonemap_sampler,
+            buffer 2 => uniform_buffer,
+            texture 3 => lut_view,
+            sampler 4 => &self.media_tonemap_lut_sampler,
+        );
+        let mut pass = encoder.single_color_pass(
+            "nephele.media.tonemap.pass", &render_targets.resolved_view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        );
         crate::core::shader_registry::record_shader_use("nephele.media.tonemap.shader");
-        pass.set_pipeline(&self.media_tonemap_pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        draw_fullscreen(&mut pass, &self.media_tonemap_pipeline, &bind_group);
         drop(pass);
         Ok((
             render_targets.resolved_texture.clone(),
@@ -305,11 +250,8 @@ impl TerrainScene {
             } else {
                 Self::build_camera_matrices(params)
             };
-        let camera_height = if is_zup_camera_mode(&params.camera_mode) {
-            camera_eye.z
-        } else {
-            camera_eye.y
-        };
+        let camera_height = select_value!(is_zup_camera_mode(&params.camera_mode) =>
+            camera_eye.z; otherwise camera_eye.y);
         let sky_scope = ts_begin(timing, encoder, "terrain.sky");
         let sky_texture = self.render_sky_texture(
             encoder,
@@ -321,50 +263,26 @@ impl TerrainScene {
             render_targets.internal_height,
         )?;
         ts_end(timing, encoder, sky_scope, 0);
-        let sky_view = sky_texture
-            .as_ref()
-            .map(|sky| &sky.view)
-            .unwrap_or(&self.sky_fallback_view);
-        let atmosphere_scattering_view = sky_texture
-            .as_ref()
-            .and_then(|sky| sky.scattering_view.as_ref())
-            .unwrap_or(&self.atmosphere_scattering_fallback_view);
-        if !self.realtime_media_directional_enabled()? {
-        self.prepare_realtime_media_radiance_provider(
-            encoder,
-            sky_texture.as_ref(),
-            decoded,
-            media_environment,
-            media_environment_intensity,
-            media_environment_radiance,
-        )?;
-        }
+        apply_if!(!self.realtime_media_directional_enabled()? =>
+            self.prepare_realtime_media_radiance_provider(
+                encoder,
+                sky_texture.as_ref(),
+                decoded,
+                media_environment,
+                media_environment_intensity,
+                media_environment_radiance,
+            )?);
         let pass_bind_groups = self.create_terrain_pass_bind_groups(
             uniform_buffer,
-            &height_inputs.heightmap_view,
+            height_inputs,
             &params.camera_mode,
-            materials.material_view(),
-            materials.material_sampler(),
-            materials.material_normal_view(),
-            materials.material_roughness_view(),
-            materials.material_mask_view(),
-            materials.material_albedo_view(),
-            materials.material_map_sampler(),
-            &materials.shading_buffer,
-            materials.colormap_view(),
-            materials.colormap_sampler(),
-            materials.categorical_view(),
-            &materials.overlay_buffer,
-            materials.detail_normal_view.as_ref(),
+            materials,
             height_curve_view,
-            height_inputs.water_mask_view_uploaded.as_ref(),
-            sky_view,
-            atmosphere_scattering_view,
+            sky_texture.as_ref(),
             height_ao_computed,
             sun_vis_computed,
             decoded,
-            shadow_setup.height_min,
-            shadow_setup.height_exag,
+            shadow_setup,
             camera_height,
             material_vt_ready,
         )?;
@@ -372,29 +290,18 @@ impl TerrainScene {
             encoder,
             params,
             decoded,
-            render_targets.internal_width,
-            render_targets.internal_height,
+            render_targets,
             camera_eye,
             camera_view,
             camera_proj,
-            &height_inputs.heightmap_view,
-            (height_inputs.width, height_inputs.height),
-            materials.material_view(),
-            materials.material_sampler(),
-            &materials.shading_buffer,
-            materials.colormap_view(),
-            materials.colormap_sampler(),
-            materials.categorical_view(),
-            &materials.overlay_buffer,
-            materials.detail_normal_view.as_ref(),
+            height_inputs,
+            materials,
             height_curve_view,
-            height_inputs.water_mask_view_uploaded.as_ref(),
             height_ao_computed,
             sun_vis_computed,
             ibl_bind_group,
             shadow_bind_group,
-            &pass_bind_groups.fog,
-            &pass_bind_groups.material_layer,
+            &pass_bind_groups,
         )?;
         if let Some(sky) = sky_texture.as_ref() {
             let scope = ts_begin(timing, encoder, "terrain.background");
@@ -424,12 +331,11 @@ impl TerrainScene {
             params,
             decoded,
             render_targets,
-            &pass_bind_groups.main,
-            ibl_bind_group,
-            shadow_bind_group,
-            &pass_bind_groups.fog,
-            &water_reflection_bind_group,
-            &pass_bind_groups.material_layer,
+            &pass_bind_groups.draw_bindings(
+                ibl_bind_group,
+                shadow_bind_group,
+                &water_reflection_bind_group,
+            ),
             sky_texture.is_some() || globe_background || uniform_environment_background,
             staged_lod_selection,
         )?;
@@ -437,33 +343,27 @@ impl TerrainScene {
 
         #[cfg(feature = "enable-globe")]
         if let Some(request) = self.orbis_capture_request.take() {
-            if render_targets.sample_count != 1 {
-                return Err(anyhow!(
-                    "ORBIS physical depth capture requires msaa_samples=1"
-                ));
-            }
+            reject_if!(render_targets.sample_count != 1 =>
+                anyhow!("ORBIS physical depth capture requires msaa_samples=1"));
             let pending = self.encode_orbis_capture(
                 encoder,
                 &render_targets._depth_texture,
-                render_targets
-                    .orbis_coverage_texture
-                    .as_deref()
-                    .ok_or_else(|| anyhow!("ORBIS coverage texture was not allocated"))?,
+                render_targets.orbis_coverage_texture.as_deref()
+                    .or_failure("ORBIS coverage texture was not allocated")?,
                 render_targets.internal_width,
                 render_targets.internal_height,
                 params,
                 request,
                 &pass_bind_groups.main,
-                staged_lod_selection.as_ref().copied().ok_or_else(|| {
-                    anyhow!("ORBIS capture requires an exact submitted indirect LOD selection")
-                })?,
+                staged_lod_selection.as_ref().copied().or_failure(
+                    "ORBIS capture requires an exact submitted indirect LOD selection",
+                )?,
             )?;
             self.orbis_pending_capture = Some(pending);
         }
 
-        if let Some(terrain_visibility) = terrain_visibility {
-            *terrain_visibility = Some(self.capture_visibility_depth(encoder, render_targets)?);
-        }
+        apply_if!(let Some(terrain_visibility) = terrain_visibility =>
+            *terrain_visibility = Some(self.capture_visibility_depth(encoder, render_targets)?));
 
         #[cfg(feature = "enable-gpu-instancing")]
         {
@@ -472,21 +372,12 @@ impl TerrainScene {
                 decoded,
                 height_inputs.width,
                 height_inputs.height,
-                if render_targets.concordia.is_some() {
-                    camera_view
-                } else {
-                    shadow_setup.view_matrix
-                },
-                if render_targets.concordia.is_some() {
-                    camera_proj
-                } else {
-                    shadow_setup.proj_matrix
-                },
-                if render_targets.concordia.is_some() {
-                    camera_eye
-                } else {
-                    shadow_setup.eye
-                },
+                select_value!(render_targets.concordia.is_some() =>
+                    camera_view; otherwise shadow_setup.view_matrix),
+                select_value!(render_targets.concordia.is_some() =>
+                    camera_proj; otherwise shadow_setup.proj_matrix),
+                select_value!(render_targets.concordia.is_some() =>
+                    camera_eye; otherwise shadow_setup.eye),
                 time_seconds,
             );
             self.render_scatter_pass(
@@ -500,13 +391,9 @@ impl TerrainScene {
         }
         #[cfg(not(feature = "enable-gpu-instancing"))]
         let _ = time_seconds;
-        if let Some(frame) = render_targets.concordia.as_ref() {
-            *frame
-                .atmosphere_group
-                .lock()
-                .map_err(|_| anyhow!("CONCORDIA atmosphere mutex poisoned"))? =
-                Some(pass_bind_groups.fog);
-        }
+        apply_if!(let Some(frame) = render_targets.concordia.as_ref() =>
+            *frame.atmosphere_group.lock().or_failure("CONCORDIA atmosphere mutex poisoned")? =
+            Some(pass_bind_groups.fog));
         Ok(())
     }
 
@@ -518,6 +405,7 @@ impl TerrainScene {
         media_environment: Option<&crate::formats::hdr::HdrImage>,
         media_environment_radiance: [f32; 3],
     ) -> bool {
+        use crate::core::gpu_types::depth_attachment;
         // A uniform authored HDR environment is also the camera-visible
         // boundary radiance. Keep it linear here; the common presentation
         // resolve applies exposure and the colour pipeline exactly once.
@@ -528,32 +416,20 @@ impl TerrainScene {
                     && image.data.chunks_exact(3).all(|rgb| rgb == &image.data[..3])
             });
         if uniform_environment_background {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terrain.uniform_environment.background"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: render_targets.msaa_view.as_ref().unwrap_or(&render_targets.internal_view),
-                    resolve_target: render_targets.msaa_view.as_ref().map(|_| &render_targets.internal_view),
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: f64::from(media_environment_radiance[0]),
-                            g: f64::from(media_environment_radiance[1]),
-                            b: f64::from(media_environment_radiance[2]),
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &render_targets.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let _pass = encoder.render_pass(
+                "terrain.uniform_environment.background",
+                &[Some(render_targets.color_attachment(wgpu::LoadOp::Clear(
+                    crate::core::gpu_types::descriptor::rgb(
+                        f64::from(media_environment_radiance[0]),
+                        f64::from(media_environment_radiance[1]),
+                        f64::from(media_environment_radiance[2]),
+                    ),
+                )))],
+                Some(depth_attachment(
+                    &render_targets.depth_view,
+                    wgpu::LoadOp::Clear(1.0),
+                )),
+            );
         }
         uniform_environment_background
     }
@@ -565,33 +441,10 @@ impl TerrainScene {
         source_view: &wgpu::TextureView,
         linear_hdr: bool,
     ) -> Result<()> {
-        let blit_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.background.blit.bind_group"),
-            layout: &self.blit_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(source_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler_linear),
-                },
-            ],
-        });
-
-        let color_view = render_targets
-            .msaa_view
-            .as_ref()
-            .unwrap_or(&render_targets.internal_view);
-        let resolve_target = if render_targets.msaa_view.is_some() {
-            Some(&render_targets.internal_view)
-        } else {
-            None
-        };
-
-        let msaa_pipeline = if render_targets.sample_count > 1 {
-            Some(if linear_hdr {
+        let blit_bind_group =
+            self.create_background_blit_bind_group(source_view, "terrain.background.blit.bind_group");
+        let msaa_pipeline = option_if!(
+            render_targets.sample_count > 1 => if linear_hdr {
                 Self::create_aether_depth_blit_pipeline(
                     self.device.as_ref(),
                     &self.blit_bind_group_layout,
@@ -605,17 +458,12 @@ impl TerrainScene {
                     self.color_format,
                     render_targets.sample_count,
                 )
-            })
-        } else {
-            None
-        };
+            },
+        );
         let blit_pipeline = msaa_pipeline.as_ref().unwrap_or(
             if let Some(frame) = render_targets.concordia.as_ref() {
-                if linear_hdr {
-                    &frame.background_hdr_pipeline
-                } else {
-                    &frame.background_pipeline
-                }
+                select_value!(linear_hdr =>
+                    &frame.background_hdr_pipeline; otherwise &frame.background_pipeline)
             } else if linear_hdr {
                 &self.aether_background_blit_pipeline
             } else {
@@ -623,47 +471,32 @@ impl TerrainScene {
             },
         );
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terrain.background.blit_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_view,
-                    resolve_target,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.1,
-                            g: 0.1,
-                            b: 0.15,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &render_targets.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
-            crate::core::shader_registry::record_shader_use(if linear_hdr {
-                "terrain.aether.blit.shader"
-            } else if render_targets.sample_count > 1 {
-                "terrain.blit.depth.shader"
-            } else {
-                "terrain.blit.shader"
-            });
-            pass.set_pipeline(blit_pipeline);
-            pass.set_bind_group(0, &blit_bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-
+        let shader_label = select_value! {
+            linear_hdr => "terrain.aether.blit.shader",
+            render_targets.sample_count > 1 => "terrain.blit.depth.shader";
+            otherwise "terrain.blit.shader",
+        };
+        render_targets.encode_background_blit(
+            encoder,
+            blit_pipeline,
+            &blit_bind_group,
+            "terrain.background.blit_pass",
+            shader_label,
+            wgpu::LoadOp::Clear(RenderTargets::BACKGROUND_COLOR),
+        );
         Ok(())
+    }
+
+    pub(in crate::terrain::renderer) fn create_background_blit_bind_group(
+        &self,
+        source_view: &wgpu::TextureView,
+        label: &str,
+    ) -> wgpu::BindGroup {
+        use crate::core::gpu_types::binding;
+        self.device.bind_group(
+            label, &self.blit_bind_group_layout,
+            &binding::texture_sampler(source_view, &self.sampler_linear),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -673,12 +506,7 @@ impl TerrainScene {
         params: &crate::terrain::render_params::TerrainRenderParams,
         decoded: &crate::terrain::render_params::DecodedTerrainSettings,
         render_targets: &RenderTargets,
-        bind_group: &wgpu::BindGroup,
-        ibl_bind_group: &wgpu::BindGroup,
-        shadow_bind_group: &wgpu::BindGroup,
-        fog_bind_group: &wgpu::BindGroup,
-        water_reflection_bind_group: &wgpu::BindGroup,
-        material_layer_bind_group: &wgpu::BindGroup,
+        bindings: &TerrainDrawBindings,
         preserve_background: bool,
         staged_lod_selection: &mut Option<super::super::geometry::StagedLodSelection>,
     ) -> Result<u32> {
@@ -687,9 +515,7 @@ impl TerrainScene {
         // `core::capabilities` so the fallback it implies is named in one place
         // and recorded from inside the render capture (see below).
         let granted = self.device.features();
-        let draw_mode = crate::core::capabilities::IndirectDrawMode::negotiate(granted);
-        let first_instance = draw_mode.first_instance;
-        let multi_draw_count = draw_mode.multi_draw_count;
+        let draw_mode = IndirectDrawMode::negotiate(granted);
         let half_height = (decoded.clamp.height_range.1 - decoded.clamp.height_range.0).abs()
             * params.z_scale.abs()
             * 0.5;
@@ -719,12 +545,10 @@ impl TerrainScene {
                 encoder,
                 params,
                 (-half_height - skirt, half_height),
-                first_instance,
+                draw_mode.first_instance,
             )?
         };
-        if let Some(encoded) = encoded_lod {
-            *staged_lod_selection = Some(encoded.selection);
-        }
+        apply_if!(let Some(encoded) = encoded_lod => *staged_lod_selection = Some(encoded.selection));
         let indirect = encoded_lod.map(|encoded| encoded.resources);
         // Only a frame that actually issues indirect draws may claim the CPU
         // draw-loop fallback: `culling="none"` and non-clipmap Grid geometry both
@@ -739,23 +563,21 @@ impl TerrainScene {
             && render_targets.sample_count == 1
             && indirect.is_some()
             && self.two_phase_culler.is_some();
-        if hzb_requested && !hzb_enabled {
+        apply_if!(hzb_requested && !hzb_enabled =>
             crate::core::degradation::record_degradation(
                 "rendering_fallback",
                 "terrain_hzb_two_phase",
                 "requires single-sample clipmap geometry; using frustum-only indirect draws",
-            );
-        }
+            ));
         let visibility_requested = params.shading == "visibility";
         let visibility_enabled =
             visibility_requested && geometry.is_clipmap() && render_targets.sample_count == 1;
-        if visibility_requested && !visibility_enabled {
+        apply_if!(visibility_requested && !visibility_enabled =>
             crate::core::degradation::record_degradation(
                 "rendering_fallback",
                 "terrain_visibility_buffer",
                 "requires single-sample clipmap geometry; using forward material shading",
-            );
-        }
+            ));
         if visibility_enabled {
             self.ensure_visibility_buffer(
                 render_targets.internal_width,
@@ -783,119 +605,51 @@ impl TerrainScene {
                 encoder,
                 view_proj,
                 (-half_height - skirt, half_height),
-                first_instance,
+                draw_mode.first_instance,
             );
             let phase1_source = TerrainDrawSource::Culled(culler.phase1_resources());
-            let phase1_visibility_calls = if visibility_enabled {
-                self.encode_visibility_draw_pass(
-                    encoder,
-                    render_targets,
-                    bind_group,
-                    preserve_background,
-                    false,
-                    phase1_source,
-                    multi_draw_count,
-                    first_instance,
-                )?
-            } else {
-                0
-            };
-            let phase1_calls = if visibility_enabled {
-                phase1_visibility_calls
-            } else {
-                self.encode_terrain_draw_pass(
-                    encoder,
-                    render_targets,
-                    bind_group,
-                    ibl_bind_group,
-                    shadow_bind_group,
-                    fog_bind_group,
-                    water_reflection_bind_group,
-                    material_layer_bind_group,
-                    preserve_background,
-                    false,
-                    false,
-                    phase1_source,
-                    multi_draw_count,
-                    first_instance,
-                )?
-            };
+            let phase1_calls = self.encode_terrain_draw_pass(
+                encoder,
+                render_targets,
+                bindings,
+                preserve_background,
+                false,
+                visibility_enabled,
+                phase1_source,
+                draw_mode,
+            )?;
             culler.build_phase2_hzb(self.device.as_ref(), encoder, &render_targets.depth_view)?;
             culler.phase2(
                 self.queue.as_ref(),
                 encoder,
                 view_proj,
                 (-half_height - skirt, half_height),
-                first_instance,
+                draw_mode.first_instance,
             );
             let phase2_source = TerrainDrawSource::Culled(culler.phase2_resources());
-            let phase2_visibility_calls = if visibility_enabled {
-                self.encode_visibility_draw_pass(
-                    encoder,
-                    render_targets,
-                    bind_group,
-                    true,
-                    true,
-                    phase2_source,
-                    multi_draw_count,
-                    first_instance,
-                )?
-            } else {
-                0
-            };
-            let phase2_calls = if visibility_enabled {
-                phase2_visibility_calls
-            } else {
-                self.encode_terrain_draw_pass(
-                    encoder,
-                    render_targets,
-                    bind_group,
-                    ibl_bind_group,
-                    shadow_bind_group,
-                    fog_bind_group,
-                    water_reflection_bind_group,
-                    material_layer_bind_group,
-                    true,
-                    true,
-                    false,
-                    phase2_source,
-                    multi_draw_count,
-                    first_instance,
-                )?
-            };
+            let phase2_calls = self.encode_terrain_draw_pass(
+                encoder,
+                render_targets,
+                bindings,
+                true,
+                true,
+                visibility_enabled,
+                phase2_source,
+                draw_mode,
+            )?;
             if visibility_enabled {
-                self.encode_visibility_resolve_pass(
-                    encoder,
-                    render_targets,
-                    bind_group,
-                    ibl_bind_group,
-                    shadow_bind_group,
-                    fog_bind_group,
-                    water_reflection_bind_group,
-                    material_layer_bind_group,
-                    preserve_background,
-                    phase1_source,
-                    multi_draw_count,
-                    first_instance,
-                )?;
-                self.encode_visibility_resolve_pass(
-                    encoder,
-                    render_targets,
-                    bind_group,
-                    ibl_bind_group,
-                    shadow_bind_group,
-                    fog_bind_group,
-                    water_reflection_bind_group,
-                    material_layer_bind_group,
-                    true,
-                    phase2_source,
-                    multi_draw_count,
-                    first_instance,
-                )?;
+                repeat_calls! {
+                    run [method self => encode_visibility_resolve_pass;
+                        before (encoder, render_targets, bindings)
+                        after (draw_mode)
+                        then (?)
+                    ];
+                    (preserve_background, phase1_source),
+                    (true, phase2_source),
+                };
             }
-            if self.runtime_visibility_stats_enabled() {
-                self.stage_visibility_stats(encoder)?;
-            }
+            apply_if!(self.runtime_visibility_stats_enabled() =>
+                self.stage_visibility_stats(encoder)?);
             // No second pyramid build here: `build_phase2_hzb` above already
             // produced the max-reduced pyramid, and `finish_frame`'s index flip
             // hands that same pyramid to the next frame's phase 1. See
@@ -906,62 +660,32 @@ impl TerrainScene {
         let draw_source = indirect
             .map(TerrainDrawSource::Lod)
             .unwrap_or(TerrainDrawSource::Direct);
-        let visibility_calls = if visibility_enabled {
-            self.encode_visibility_draw_pass(
-                encoder,
-                render_targets,
-                bind_group,
-                preserve_background,
-                false,
-                draw_source,
-                multi_draw_count,
-                first_instance,
-            )?
-        } else {
-            0
-        };
-        let draw_calls = if visibility_enabled {
-            visibility_calls
-        } else {
-            self.encode_terrain_draw_pass(
-                encoder,
-                render_targets,
-                bind_group,
-                ibl_bind_group,
-                shadow_bind_group,
-                fog_bind_group,
-                water_reflection_bind_group,
-                material_layer_bind_group,
-                preserve_background,
-                false,
-                false,
-                draw_source,
-                multi_draw_count,
-                first_instance,
-            )?
-        };
+        let draw_calls = self.encode_terrain_draw_pass(
+            encoder,
+            render_targets,
+            bindings,
+            preserve_background,
+            false,
+            visibility_enabled,
+            draw_source,
+            draw_mode,
+        )?;
         if visibility_enabled {
             self.encode_visibility_resolve_pass(
                 encoder,
                 render_targets,
-                bind_group,
-                ibl_bind_group,
-                shadow_bind_group,
-                fog_bind_group,
-                water_reflection_bind_group,
-                material_layer_bind_group,
+                bindings,
                 preserve_background,
                 draw_source,
-                multi_draw_count,
-                first_instance,
+                draw_mode,
             )?;
-            if self.runtime_visibility_stats_enabled() {
-                self.stage_visibility_stats(encoder)?;
-            }
-        } else if geometry.is_clipmap() && render_targets.sample_count == 1 {
-            if self.runtime_visibility_stats_enabled() {
-                self.stage_visibility_stats(encoder)?;
-            }
+            apply_if!(self.runtime_visibility_stats_enabled() =>
+                self.stage_visibility_stats(encoder)?);
+        } else if geometry.is_clipmap()
+            && render_targets.sample_count == 1
+            && self.runtime_visibility_stats_enabled()
+        {
+            self.stage_visibility_stats(encoder)?;
         }
         Ok(draw_calls)
     }
@@ -975,162 +699,66 @@ impl TerrainScene {
         load_depth: bool,
         load_visibility: bool,
         draw_source: TerrainDrawSource<'_>,
-        multi_draw_count: bool,
-        first_instance: bool,
+        draw_mode: IndirectDrawMode,
     ) -> Result<u32> {
         let geometry = self.geometry_provider()?;
-        let pipeline_cache = self
-            .pipeline
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer pipeline mutex poisoned"))?;
-        let pipeline = pipeline_cache
-            .visibility_write_pipeline
-            .as_ref()
-            .ok_or_else(|| anyhow!("visibility write pipeline not initialized"))?;
-        let visibility = self
-            .visibility_buffer
-            .lock()
-            .map_err(|_| anyhow!("terrain visibility buffer mutex poisoned"))?;
-        let visibility = visibility
-            .as_ref()
-            .ok_or_else(|| anyhow!("terrain visibility buffer not initialized"))?;
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("terrain.visibility.write_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: visibility.view(),
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: if load_visibility {
-                        wgpu::LoadOp::Load
-                    } else {
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                    },
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &render_targets.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: if load_depth {
-                        wgpu::LoadOp::Load
-                    } else {
-                        wgpu::LoadOp::Clear(1.0)
-                    },
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let pipeline_cache = lock_scene_resource!(self, pipeline)?;
+        let pipeline = pipeline_cache.visibility_write_pipeline.as_ref()
+            .or_failure("visibility write pipeline not initialized")?;
+        let visibility = self.lock_visibility_buffer()?;
+        let visibility = visibility.as_ref()
+            .or_failure("terrain visibility buffer not initialized")?;
+        let mut pass = encoder.render_pass(
+            "terrain.visibility.write_pass",
+            &[Some(gpu_color_attachment(
+                visibility.view(),
+                select_value!(load_visibility =>
+                    wgpu::LoadOp::Load; otherwise wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+            ))],
+            Some(gpu_depth_attachment(
+                &render_targets.depth_view,
+                select_value!(load_depth => wgpu::LoadOp::Load; otherwise wgpu::LoadOp::Clear(1.0)),
+            )),
+        );
         crate::core::shader_registry::record_shader_use("terrain_visbuffer_write.shader");
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        let draw_calls = match draw_source {
-            TerrainDrawSource::Direct => {
-                geometry.draw(&mut pass);
-                1
-            }
-            TerrainDrawSource::Lod(resources) => {
-                geometry.draw_indirect(&mut pass, resources, multi_draw_count, first_instance)
-            }
-            TerrainDrawSource::Culled(resources) => {
-                geometry.draw_culled(&mut pass, resources, multi_draw_count, first_instance)
-            }
-        };
+        let draw_calls = draw_source.draw(geometry, &mut pass, draw_mode);
         Ok(draw_calls)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn encode_visibility_resolve_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         render_targets: &RenderTargets,
-        bind_group: &wgpu::BindGroup,
-        ibl_bind_group: &wgpu::BindGroup,
-        shadow_bind_group: &wgpu::BindGroup,
-        fog_bind_group: &wgpu::BindGroup,
-        water_reflection_bind_group: &wgpu::BindGroup,
-        material_layer_bind_group: &wgpu::BindGroup,
+        bindings: &TerrainDrawBindings,
         preserve_color: bool,
         draw_source: TerrainDrawSource<'_>,
-        multi_draw_count: bool,
-        first_instance: bool,
+        draw_mode: IndirectDrawMode,
     ) -> Result<()> {
+        use crate::core::gpu_types::depth_attachment;
         let resolve_bind_group = self.visibility_resolve_bind_group()?;
-        let pipeline_cache = self
-            .pipeline
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer pipeline mutex poisoned"))?;
-        let pipeline = pipeline_cache
-            .visibility_resolve_pipeline
-            .as_ref()
-            .ok_or_else(|| anyhow!("visibility resolve pipeline not initialized"))?;
-        let light_buffer_guard = self
-            .light_buffer
-            .lock()
-            .map_err(|_| anyhow!("Light buffer mutex poisoned"))?;
+        let pipeline_cache = lock_scene_resource!(self, pipeline)?;
+        let pipeline = pipeline_cache.visibility_resolve_pipeline.as_ref()
+            .or_failure("visibility resolve pipeline not initialized")?;
+        let light_buffer_guard = self.lock_light_buffer()?;
         let light_bind_group = light_buffer_guard
             .bind_group()
             .expect("LightBuffer should always provide a bind group");
-        let color_view = render_targets
-            .msaa_view
-            .as_ref()
-            .unwrap_or(&render_targets.internal_view);
-        let resolve_target = render_targets
-            .msaa_view
-            .as_ref()
-            .map(|_| &render_targets.internal_view);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("terrain.visibility.geometry_resolve"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: if preserve_color {
-                        wgpu::LoadOp::Load
-                    } else {
-                        wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.1,
-                            g: 0.1,
-                            b: 0.15,
-                            a: 1.0,
-                        })
-                    },
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &render_targets.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let mut pass = encoder.render_pass(
+            "terrain.visibility.geometry_resolve",
+            &[Some(render_targets.terrain_color_attachment(preserve_color))],
+            Some(depth_attachment(
+                &render_targets.depth_view,
+                wgpu::LoadOp::Load,
+            )),
+        );
         crate::core::shader_registry::record_shader_use("terrain_visbuffer_resolve.shader");
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.set_bind_group(1, light_bind_group, &[]);
-        pass.set_bind_group(2, ibl_bind_group, &[]);
-        pass.set_bind_group(3, shadow_bind_group, &[]);
-        pass.set_bind_group(4, fog_bind_group, &[]);
-        pass.set_bind_group(5, water_reflection_bind_group, &[]);
-        pass.set_bind_group(6, material_layer_bind_group, &[]);
+        bindings.bind(&mut pass, light_bind_group);
         pass.set_bind_group(7, &resolve_bind_group, &[]);
         let geometry = self.geometry_provider()?;
-        match draw_source {
-            TerrainDrawSource::Direct => geometry.draw(&mut pass),
-            TerrainDrawSource::Lod(resources) => {
-                geometry.draw_indirect(&mut pass, resources, multi_draw_count, first_instance);
-            }
-            TerrainDrawSource::Culled(resources) => {
-                geometry.draw_culled(&mut pass, resources, multi_draw_count, first_instance);
-            }
-        }
+        draw_source.draw(geometry, &mut pass, draw_mode);
         Ok(())
     }
 
@@ -1139,195 +767,110 @@ impl TerrainScene {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         render_targets: &RenderTargets,
-        bind_group: &wgpu::BindGroup,
-        ibl_bind_group: &wgpu::BindGroup,
-        shadow_bind_group: &wgpu::BindGroup,
-        fog_bind_group: &wgpu::BindGroup,
-        water_reflection_bind_group: &wgpu::BindGroup,
-        material_layer_bind_group: &wgpu::BindGroup,
+        bindings: &TerrainDrawBindings,
         preserve_color: bool,
         load_depth: bool,
-        visibility_resolve: bool,
+        visibility_enabled: bool,
         draw_source: TerrainDrawSource<'_>,
-        multi_draw_count: bool,
-        first_instance: bool,
+        draw_mode: IndirectDrawMode,
     ) -> Result<u32> {
+        if visibility_enabled {
+            // The first visibility draw may load background depth, but its IDs
+            // are only loaded when continuing the second HZB draw.
+            return self.encode_visibility_draw_pass(
+                encoder,
+                render_targets,
+                bindings.main,
+                preserve_color,
+                load_depth,
+                draw_source,
+                draw_mode,
+            );
+        }
         let geometry = self.geometry_provider()?;
-        let pipeline_cache = self
-            .pipeline
-            .lock()
-            .map_err(|_| anyhow!("TerrainRenderer pipeline mutex poisoned"))?;
+        let pipeline_cache = lock_scene_resource!(self, pipeline)?;
 
-        let color_view = render_targets
-            .msaa_view
-            .as_ref()
-            .unwrap_or(&render_targets.internal_view);
-        let resolve_target = if render_targets.msaa_view.is_some() {
-            Some(&render_targets.internal_view)
-        } else {
-            None
-        };
 
-        let light_buffer_guard = self
-            .light_buffer
-            .lock()
-            .map_err(|_| anyhow!("Light buffer mutex poisoned"))?;
+        let light_buffer_guard = self.lock_light_buffer()?;
         let light_bind_group = light_buffer_guard
             .bind_group()
             .expect("LightBuffer should always provide a bind group");
 
         #[cfg(feature = "enable-globe")]
-        let orbis_pipeline_guard = self
-            .orbis_coverage_pipeline
-            .lock()
-            .map_err(|_| anyhow!("ORBIS coverage pipeline mutex poisoned"))?;
+        let orbis_pipeline_guard = lock_scene_resource!(self, orbis_coverage_pipeline)?;
         #[cfg(feature = "enable-globe")]
         let orbis_capture = geometry.is_clipmap()
             && render_targets.orbis_coverage_view.is_some()
             && self.orbis_capture_request.is_some();
 
-        let color_attachments = vec![Some(wgpu::RenderPassColorAttachment {
-            view: color_view,
-            resolve_target,
-            ops: wgpu::Operations {
-                load: if preserve_color {
-                    wgpu::LoadOp::Load
-                } else {
-                    wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.1,
-                        g: 0.1,
-                        b: 0.15,
-                        a: 1.0,
-                    })
-                },
-                store: wgpu::StoreOp::Store,
-            },
-        })];
-        let mut color_attachments = color_attachments;
-        if let Some(frame) = render_targets.concordia.as_ref() {
-            let color_load = if preserve_color {
-                wgpu::LoadOp::Load
-            } else {
-                wgpu::LoadOp::Clear(wgpu::Color {
-                    r: 0.1,
-                    g: 0.1,
-                    b: 0.15,
-                    a: 1.0,
-                })
-            };
-            color_attachments = frame
+        let terrain_color = render_targets.terrain_color_attachment(preserve_color);
+        let color_attachments = if let Some(frame) = render_targets.concordia.as_ref() {
+            frame
                 .gbuffer()
-                .geometry_attachments(color_view, color_load, true, &frame.surface_kind_view)
-                .to_vec();
-        }
+                .geometry_attachments(
+                    terrain_color.view,
+                    terrain_color.ops.load,
+                    true,
+                    &frame.surface_kind_view,
+                )
+                .to_vec()
+        } else {
+            vec![Some(terrain_color)]
+        };
+        #[cfg(feature = "enable-globe")]
+        let mut color_attachments = color_attachments;
         #[cfg(feature = "enable-globe")]
         if orbis_capture {
             color_attachments.extend([None, None, None, None]);
-            color_attachments.push(Some(wgpu::RenderPassColorAttachment {
-                view: render_targets
-                    .orbis_coverage_view
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("ORBIS capture requires a coverage render target"))?,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: if load_depth {
-                        wgpu::LoadOp::Load
-                    } else {
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                    },
-                    store: wgpu::StoreOp::Store,
-                },
-            }));
+            color_attachments.push(Some(gpu_color_attachment(
+                render_targets.orbis_coverage_view.as_ref()
+                    .or_failure("ORBIS capture requires a coverage render target")?,
+                select_value!(load_depth =>
+                    wgpu::LoadOp::Load; otherwise wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+            )));
         }
 
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terrain.render_pass"),
-                color_attachments: &color_attachments,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &render_targets.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: if load_depth {
-                            wgpu::LoadOp::Load
-                        } else {
-                            wgpu::LoadOp::Clear(1.0)
-                        },
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
-            crate::core::shader_registry::record_shader_use(
-                if render_targets.concordia.is_some() {
-                    "concordia.geometry.shader"
-                } else if visibility_resolve {
-                    "terrain_visbuffer_resolve.shader"
-                } else if geometry.is_clipmap() {
-                    "terrain_pbr_pom.clipmap.shader"
-                } else {
-                    pipeline_cache.forward_shader.label()
-                },
+            let mut pass = encoder.render_pass(
+                "terrain.render_pass",
+                &color_attachments,
+                Some(gpu_depth_attachment(
+                    &render_targets.depth_view,
+                    select_value!(load_depth =>
+                        wgpu::LoadOp::Load; otherwise wgpu::LoadOp::Clear(1.0)),
+                )),
             );
+
+            crate::core::shader_registry::record_shader_use(select_value! {
+                render_targets.concordia.is_some() => "concordia.geometry.shader",
+                geometry.is_clipmap() => "terrain_pbr_pom.clipmap.shader";
+                otherwise pipeline_cache.forward_shader.label(),
+            });
             pass.set_pipeline(if let Some(frame) = render_targets.concordia.as_ref() {
                 &frame.geometry_pipeline
             } else if geometry.is_clipmap() {
+                let clipmap_pipeline = || {
+                    pipeline_cache.clipmap_pipeline.as_ref()
+                        .or_failure("clipmap pipeline not initialized for clipmap geometry")
+                };
                 #[cfg(feature = "enable-globe")]
-                if orbis_capture {
-                    orbis_pipeline_guard
-                        .as_ref()
-                        .ok_or_else(|| anyhow!("ORBIS coverage pipeline not initialized"))?
-                } else if visibility_resolve {
-                    pipeline_cache
-                        .visibility_resolve_pipeline
-                        .as_ref()
-                        .ok_or_else(|| anyhow!("visibility resolve pipeline not initialized"))?
-                } else {
-                    pipeline_cache.clipmap_pipeline.as_ref().ok_or_else(|| {
-                        anyhow!("clipmap pipeline not initialized for clipmap geometry")
-                    })?
+                {
+                    if orbis_capture {
+                        orbis_pipeline_guard.as_ref()
+                            .or_failure("ORBIS coverage pipeline not initialized")?
+                    } else {
+                        clipmap_pipeline()?
+                    }
                 }
                 #[cfg(not(feature = "enable-globe"))]
-                if visibility_resolve {
-                    pipeline_cache
-                        .visibility_resolve_pipeline
-                        .as_ref()
-                        .ok_or_else(|| anyhow!("visibility resolve pipeline not initialized"))?
-                } else {
-                    pipeline_cache.clipmap_pipeline.as_ref().ok_or_else(|| {
-                        anyhow!("clipmap pipeline not initialized for clipmap geometry")
-                    })?
-                }
+                clipmap_pipeline()?
             } else {
-                pipeline_cache
-                    .pipeline
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("terrain forward pipeline is missing"))?
+                pipeline_cache.pipeline.as_ref().or_failure("terrain forward pipeline is missing")?
             });
-            pass.set_bind_group(0, bind_group, &[]);
-            pass.set_bind_group(1, light_bind_group, &[]);
-            pass.set_bind_group(2, ibl_bind_group, &[]);
-            pass.set_bind_group(3, shadow_bind_group, &[]);
-            pass.set_bind_group(4, fog_bind_group, &[]);
-            pass.set_bind_group(5, water_reflection_bind_group, &[]);
-            pass.set_bind_group(6, material_layer_bind_group, &[]);
-            if let Some(frame) = render_targets.concordia.as_ref() {
-                pass.set_bind_group(7, &frame.frame_bind_group, &[]);
-            }
-            let draw_calls = match draw_source {
-                TerrainDrawSource::Direct => {
-                    geometry.draw(&mut pass);
-                    1
-                }
-                TerrainDrawSource::Lod(resources) => {
-                    geometry.draw_indirect(&mut pass, resources, multi_draw_count, first_instance)
-                }
-                TerrainDrawSource::Culled(resources) => {
-                    geometry.draw_culled(&mut pass, resources, multi_draw_count, first_instance)
-                }
-            };
+            bindings.bind(&mut pass, light_bind_group);
+            apply_if!(let Some(frame) = render_targets.concordia.as_ref() =>
+                pass.set_bind_group(7, &frame.frame_bind_group, &[]));
+            let draw_calls = draw_source.draw(geometry, &mut pass, draw_mode);
             return Ok(draw_calls);
         }
     }
@@ -1339,71 +882,28 @@ impl TerrainScene {
         decoded: &crate::terrain::render_params::DecodedTerrainSettings,
         render_targets: &RenderTargets,
     ) -> Result<(Arc<TrackedTexture>, u32, u32)> {
-        if !render_targets.needs_scaling {
-            return Ok((
+        use crate::core::gpu_types::binding;
+        return_if!(!render_targets.needs_scaling =>
+            Ok((
                 render_targets.resolved_texture.clone(),
                 render_targets.out_width,
                 render_targets.out_height,
-            ));
-        }
+            )));
         let sampling = &decoded.sampling;
-        let blit_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terrain.blit.sampler"),
-            // Framebuffer edges cannot wrap like repeating material textures.
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: crate::core::gpu::deterministic_filter_mode(Self::map_filter_mode(
-                sampling.mag_filter,
-            )),
-            min_filter: crate::core::gpu::deterministic_filter_mode(Self::map_filter_mode(
-                sampling.min_filter,
-            )),
-            mipmap_filter: crate::core::gpu::deterministic_filter_mode(Self::map_filter_mode(
-                sampling.mip_filter,
-            )),
-            anisotropy_clamp: if crate::core::gpu::deterministic_mode() {
-                1
-            } else {
-                sampling.anisotropy as u16
-            },
-            ..Default::default()
-        });
-        let blit_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.blit.bind_group"),
-            layout: &self.blit_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&render_targets.internal_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&blit_sampler),
-                },
-            ],
-        });
+        let blit_sampler = self.blit_sampler(sampling, "terrain.blit.sampler");
+        let blit_bind_group = self.device.bind_group(
+            "terrain.blit.bind_group", &self.blit_bind_group_layout,
+            &binding::texture_sampler(&render_targets.internal_view, &blit_sampler),
+        );
 
         {
-            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("terrain.blit_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &render_targets.resolved_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let mut blit_pass = encoder.single_color_pass(
+                "terrain.blit_pass", &render_targets.resolved_view,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            );
 
             crate::core::shader_registry::record_shader_use("terrain.blit.shader");
-            blit_pass.set_pipeline(&self.blit_pipeline);
-            blit_pass.set_bind_group(0, &blit_bind_group, &[]);
-            blit_pass.draw(0..3, 0..1);
+            draw_fullscreen(&mut blit_pass, &self.blit_pipeline, &blit_bind_group);
         }
 
         let _ = params;
@@ -1412,6 +912,28 @@ impl TerrainScene {
             render_targets.out_width,
             render_targets.out_height,
         ))
+    }
+}
+
+impl TerrainDrawSource<'_> {
+    fn draw<'pass>(
+        &'pass self,
+        geometry: &'pass TerrainGeometryProvider,
+        pass: &mut wgpu::RenderPass<'pass>,
+        mode: IndirectDrawMode,
+    ) -> u32 {
+        match self {
+            Self::Direct => {
+                geometry.draw(pass);
+                1
+            }
+            Self::Lod(resources) => {
+                geometry.draw_indirect(pass, resources, mode.multi_draw_count, mode.first_instance)
+            }
+            Self::Culled(resources) => {
+                geometry.draw_culled(pass, resources, mode.multi_draw_count, mode.first_instance)
+            }
+        }
     }
 }
 

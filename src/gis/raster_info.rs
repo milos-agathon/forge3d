@@ -4,24 +4,19 @@
 //! pixel-value utilities in `raster_values`; the moved items are re-exported
 //! here so `raster_info::` remains the stable crate-internal path.
 
-use std::collections::HashSet;
-use std::fs::File;
-use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::{collections::HashSet, fs::File, io::BufReader, path::{Path, PathBuf}};
 
 use tiff::decoder::{ChunkType, Decoder};
 
-use crate::gis::affine::PixelWindow;
-use crate::gis::error::{GisError, GisResult};
+use crate::gis::{affine::PixelWindow, error::{GisError, GisResult}, raster_write::RasterArray};
 use crate::gis::raster_tags::{
-    compression_name, dtype_per_band, nodata_per_band, read_crs, read_geokey_model,
-    read_transform, sample_count,
+    compression_name, dtype_per_band, nodata_per_band, read_crs, read_geokey_model, read_transform,
+    sample_count,
 };
-use crate::gis::raster_write::RasterArray;
+use crate::gis::raster_values::nodata_values_differ;
 use crate::gis::types::{
     AffineTransform, RasterInfo, RasterWarning, WARNING_METADATA_UNAVAILABLE, WARNING_MISSING_CRS,
     WARNING_MISSING_TRANSFORM, WARNING_NOT_GEOREFERENCED, WARNING_PER_BAND_NODATA_MISMATCH,
-    WARNING_ROTATED_OR_SHEARED,
 };
 
 pub(crate) use crate::gis::raster_read::read_raster_data;
@@ -50,24 +45,23 @@ impl LoadedRaster {
         window: Option<PixelWindow>,
     ) -> Vec<bool> {
         let (left, top) = window.map_or((0, 0), |w| (w.col_off, w.row_off));
-        let width = self.array.width;
-        let height = self.array.height;
-        if self.explicit_mask.is_none() && left >= 0 && top >= 0
-            && left <= width as i64 - array.width as i64
-            && top <= height as i64 - array.height as i64
-        {
-            return valid_mask(array, nodata, None);
+        bind_fields!(self.array; width, height);
+        return_if! {
+            self.explicit_mask.is_none()
+                && left >= 0
+                && top >= 0
+                && left <= width as i64 - array.width as i64
+                && top <= height as i64 - array.height as i64 => valid_mask(array, nodata, None),
         }
         let plane = width * height;
         super::raster_values::valid_mask_where(array, nodata, |band, pixel| {
             let x = left.saturating_add((pixel % array.width) as i64);
             let y = top.saturating_add((pixel / array.width) as i64);
-            if x < 0 || y < 0 || x >= width as i64 || y >= height as i64 {
-                return false;
-            }
+            return_if!(x < 0 || y < 0 || x >= width as i64 || y >= height as i64 => false);
             self.explicit_mask.as_ref().is_none_or(|mask| {
                 let source_band = bands.map_or(band, |selected| usize::from(selected[band]) - 1);
-                super::raster_values::mask_plane(mask, source_band, plane)[y as usize * width + x as usize]
+                super::raster_values::mask_plane(mask, source_band, plane)
+                    [y as usize * width + x as usize]
             })
         })
     }
@@ -87,19 +81,19 @@ pub struct RasterReadResult {
 
 pub fn read_raster_info(path: impl AsRef<Path>) -> GisResult<RasterInfo> {
     let path = path.as_ref();
-    if !path.exists() {
-        return Err(GisError::NotFound(path.to_path_buf()));
-    }
+    reject_if!(!path.exists() => GisError::NotFound(path.to_path_buf()));
     validate_tiff_path(path)?;
     let file = File::open(path)?;
     let mut decoder = Decoder::new(BufReader::new(file))?;
-    raster_info_from_decoder(&mut decoder, normalized_path(path))
+    raster_info_from_decoder(&mut decoder, path.to_path_buf())
 }
 
 /// Horizontal coordinate model declared by a local GeoTIFF's GeoKeys; see
 /// [`read_geokey_model`]. `RasterInfo` keeps only the CRS authority code, which
 /// does not say whether coordinates are degrees or projected map units.
-pub(crate) fn read_geokey_model_from_path(path: impl AsRef<Path>) -> GisResult<Option<GeoKeyModel>> {
+pub(crate) fn read_geokey_model_from_path(
+    path: impl AsRef<Path>,
+) -> GisResult<Option<GeoKeyModel>> {
     let path = path.as_ref();
     validate_tiff_path(path)?;
     let file = File::open(path)?;
@@ -162,16 +156,7 @@ pub(crate) fn raster_info_from_decoder<R: std::io::Read + std::io::Seek>(
     info.registration = crate::gis::raster_tags::read_registration(decoder)?;
     if let Some(transform) = read_transform(decoder)? {
         let transform = info.registration.shift_origin(transform, -1.0)?;
-        if transform.is_rotated_or_sheared() {
-            info.warnings.push(RasterWarning::new(
-                WARNING_ROTATED_OR_SHEARED,
-                "transform contains rotation or shear terms",
-                Some("transform"),
-            ));
-        }
-        info.transform = Some(transform.tuple());
-        info.bounds = Some(transform.bounds(width, height).tuple());
-        info.resolution = Some(transform.resolution());
+        info.set_transform_metadata(transform);
     } else {
         info.warnings.push(RasterWarning::new(
             WARNING_MISSING_TRANSFORM,
@@ -194,30 +179,20 @@ pub(crate) fn raster_info_from_decoder<R: std::io::Read + std::io::Seek>(
         ));
     }
     let has_crs = info.crs_wkt.is_some() || info.crs_authority.is_some();
-    if !has_crs {
-        info.warnings.push(RasterWarning::new(
-            WARNING_MISSING_CRS,
-            "raster has no CRS metadata",
-            Some("crs_wkt"),
-        ));
-    }
-
-    if nodata_values_differ(&info.nodata_per_band) {
-        info.warnings.push(RasterWarning::new(
-            WARNING_PER_BAND_NODATA_MISMATCH,
-            "bands advertise different nodata values",
-            Some("nodata_per_band"),
-        ));
-    }
+    apply_if!(!has_crs => info.warnings.push(RasterWarning::new(
+        WARNING_MISSING_CRS,
+        "raster has no CRS metadata",
+        Some("crs_wkt"),
+    )));
+    info.warn_for_mixed_nodata();
 
     info.is_georeferenced = has_crs && info.transform.is_some();
-    if !info.is_georeferenced {
+    apply_if!(!info.is_georeferenced =>
         info.warnings.push(RasterWarning::new(
             WARNING_NOT_GEOREFERENCED,
             "raster is not fully georeferenced",
             None,
-        ));
-    }
+        )));
 
     Ok(info)
 }
@@ -239,65 +214,38 @@ pub fn read_raster(
     };
     let array = select_bands(&windowed, &selected_bands)?;
     let nodata_per_band = select_band_metadata(&loaded.info.nodata_per_band, &selected_bands);
-    let window_transform = match window {
-        Some(window) if loaded.info.transform.is_some() => {
-            Some(crate::gis::affine::window_transform(&loaded.info, window)?)
-        }
-        _ => None,
-    };
-    let info = read_result_info(
-        &loaded.info,
-        &array,
-        &selected_bands,
-        window,
-        window_transform,
-        nodata_per_band.clone(),
-    );
-    let mut warnings = info.warnings.clone();
-    let mask = if masked {
-        let mask = loaded.selected_validity(&array, &nodata_per_band, Some(&selected_bands), window);
-        if mask.iter().all(|valid| !*valid) {
+    let mut result =
+        raster_read_result(&loaded.info, array, selected_bands, window, nodata_per_band)?;
+    if masked {
+        let mask = loaded.selected_validity(
+            &result.array,
+            &result.nodata_per_band,
+            Some(&result.bands),
+            window,
+        );
+        apply_if!(mask.iter().all(|valid| !*valid) =>
             push_warning_if_absent(
-                &mut warnings,
+                &mut result.warnings,
                 "empty_raster",
                 "nodata and masks leave no valid pixels",
                 None,
-            );
-        }
-        Some(mask)
-    } else {
-        None
-    };
-    Ok(RasterReadResult {
-        array,
-        info,
-        bands: selected_bands,
-        window,
-        window_transform,
-        mask,
-        nodata_per_band,
-        warnings,
-    })
+            ));
+        result.mask = Some(mask);
+    }
+    Ok(result)
 }
 
 fn validate_bands(bands: Option<Vec<u16>>, band_count: u16) -> GisResult<Vec<u16>> {
     let bands = bands.unwrap_or_else(|| (1..=band_count).collect());
-    if bands.is_empty() {
-        return Err(GisError::InvalidArgument(
-            "bands must not be empty".to_string(),
-        ));
-    }
+    reject_if!(bands.is_empty() => GisError::argument_message("bands must not be empty"));
     let mut seen = HashSet::with_capacity(bands.len());
     for band in &bands {
-        if *band == 0 || *band > band_count {
-            return Err(GisError::InvalidArgument(format!(
+        reject_if! {
+            via GisError::InvalidArgument;
+            *band == 0 || *band > band_count => format!(
                 "band {band} is out of range; bands are 1-based and raster has {band_count} bands"
-            )));
-        }
-        if !seen.insert(*band) {
-            return Err(GisError::InvalidArgument(
-                "duplicate band selections are not supported".to_string(),
-            ));
+            ),
+            !seen.insert(*band) => "duplicate band selections are not supported".to_string(),
         }
     }
     Ok(bands)
@@ -308,32 +256,27 @@ pub(crate) fn validate_read_window(
     source_width: u32,
     source_height: u32,
 ) -> GisResult<PixelWindow> {
-    if window.width == 0 || window.height == 0 {
-        return Err(GisError::InvalidArgument(
-            "window width and height must be positive".to_string(),
-        ));
-    }
-    if window.col_off < 0
-        || window.row_off < 0
-        || window.col_off + window.width as i64 > source_width as i64
-        || window.row_off + window.height as i64 > source_height as i64
-    {
-        return Err(GisError::InvalidArgument(
-            "window must be inside raster extent; read_raster does not support boundless windows"
-                .to_string(),
-        ));
+    reject_if! {
+        window.width == 0 || window.height == 0 =>
+            GisError::argument_message("window width and height must be positive"),
+        window.col_off < 0
+            || window.row_off < 0
+            || window.col_off + window.width as i64 > source_width as i64
+            || window.row_off + window.height as i64 > source_height as i64 =>
+            GisError::argument_message(
+                "window must be inside raster extent; read_raster does not support boundless windows",
+            ),
     }
     Ok(window)
 }
 
 fn select_bands(source: &RasterArray, bands: &[u16]) -> GisResult<RasterArray> {
-    if bands.len() == source.bands
-        && bands
-            .iter()
-            .enumerate()
-            .all(|(i, band)| *band as usize == i + 1)
-    {
-        return Ok(source.clone());
+    return_if! {
+        bands.len() == source.bands
+            && bands
+                .iter()
+                .enumerate()
+                .all(|(i, band)| *band as usize == i + 1) => Ok(source.clone()),
     }
     let source_values = raster_to_f64(source);
     let pixels = source.height * source.width;
@@ -353,105 +296,111 @@ fn select_bands(source: &RasterArray, bands: &[u16]) -> GisResult<RasterArray> {
 }
 
 fn select_band_metadata<T: Clone>(values: &[T], bands: &[u16]) -> Vec<T> {
-    bands
-        .iter()
-        .filter_map(|band| values.get((*band as usize).saturating_sub(1)).cloned())
-        .collect()
+    crate::util::filter_map_collect(bands.iter(), |band| {
+        values.get((*band as usize).saturating_sub(1)).cloned()
+    })
 }
 
-pub(crate) fn read_result_info(
+pub(super) fn raster_read_result(
     source: &RasterInfo,
-    array: &RasterArray,
-    bands: &[u16],
+    array: RasterArray,
+    bands: Vec<u16>,
     window: Option<PixelWindow>,
-    window_transform: Option<AffineTransform>,
     nodata_per_band: Vec<Option<f64>>,
-) -> RasterInfo {
+) -> GisResult<RasterReadResult> {
+    let window_transform = match window {
+        Some(window) if source.transform.is_some() => {
+            Some(crate::gis::affine::window_transform(source, window)?)
+        }
+        _ => None,
+    };
     let mut info = source.clone();
     if let Some(window) = window {
-        info.width = window.width;
-        info.height = window.height;
+        assign_fields!(info; from window => width, height);
         if let Some(transform) = window_transform {
             info.transform = Some(transform.tuple());
             info.bounds = Some(transform.bounds(window.width, window.height).tuple());
             info.resolution = Some(transform.resolution());
         } else {
-            info.transform = None;
-            info.bounds = None;
-            info.resolution = None;
+            assign_fields!(info; value None => transform, bounds, resolution);
         }
     }
     info.band_count = array.bands as u16;
-    info.dtype_per_band = select_band_metadata(&source.dtype_per_band, bands);
-    if info.dtype_per_band.len() != array.bands {
-        info.dtype_per_band = vec![array.dtype().name().to_string(); array.bands];
-    }
-    info.nodata_per_band = nodata_per_band;
+    info.dtype_per_band = select_band_metadata(&source.dtype_per_band, &bands);
+    apply_if!(info.dtype_per_band.len() != array.bands =>
+        info.dtype_per_band = vec![array.dtype().name().to_string(); array.bands]);
+    info.nodata_per_band = nodata_per_band.clone();
     info.block_size = source
         .block_size
         .as_ref()
-        .map(|values| select_band_metadata(values, bands));
+        .map(|values| select_band_metadata(values, &bands));
     info.warnings
         .retain(|warning| warning.code != WARNING_PER_BAND_NODATA_MISMATCH);
-    if nodata_values_differ(&info.nodata_per_band) {
-        push_warning_if_absent(
-            &mut info.warnings,
-            WARNING_PER_BAND_NODATA_MISMATCH,
-            "bands advertise different nodata values",
-            Some("nodata_per_band"),
-        );
+    info.warn_for_mixed_nodata();
+    set_georeference_warnings(
+        &mut info,
+        "crs_wkt",
+        "raster has no GeoTIFF transform metadata",
+    );
+    let warnings = info.warnings.clone();
+    Ok(RasterReadResult {
+        array,
+        info,
+        bands,
+        window,
+        window_transform,
+        mask: None,
+        nodata_per_band,
+        warnings,
+    })
+}
+
+impl RasterInfo {
+    pub(super) fn set_transform_metadata(&mut self, transform: AffineTransform) {
+        apply_if!(transform.is_rotated_or_sheared() =>
+            self.warnings.push(RasterWarning::rotated_or_sheared()));
+        self.transform = Some(transform.tuple());
+        self.bounds = Some(transform.bounds(self.width, self.height).tuple());
+        self.resolution = Some(transform.resolution());
     }
+
+    pub(super) fn warn_for_mixed_nodata(&mut self) {
+        apply_if!(nodata_values_differ(&self.nodata_per_band) =>
+            self.warnings.push(RasterWarning::new(
+                WARNING_PER_BAND_NODATA_MISMATCH,
+                "bands advertise different nodata values",
+                Some("nodata_per_band"),
+            )));
+    }
+}
+
+pub(super) fn set_georeference_warnings(
+    info: &mut RasterInfo,
+    crs_field: &'static str,
+    missing_transform_message: &'static str,
+) {
     let has_crs = info.crs_wkt.is_some() || info.crs_authority.is_some();
     info.is_georeferenced = has_crs && info.transform.is_some();
-    if !has_crs {
-        push_warning_if_absent(
+    apply_if! {
+        !has_crs => push_warning_if_absent(
             &mut info.warnings,
             WARNING_MISSING_CRS,
             "raster has no CRS metadata",
-            Some("crs_wkt"),
-        );
-    }
-    if info.transform.is_none() {
-        push_warning_if_absent(
+            Some(crs_field),
+        ),
+        info.transform.is_none() => push_warning_if_absent(
             &mut info.warnings,
             WARNING_MISSING_TRANSFORM,
-            "raster has no GeoTIFF transform metadata",
+            missing_transform_message,
             Some("transform"),
-        );
-    }
-    if !info.is_georeferenced {
-        push_warning_if_absent(
+        ),
+        !info.is_georeferenced => push_warning_if_absent(
             &mut info.warnings,
             WARNING_NOT_GEOREFERENCED,
             "raster is not fully georeferenced",
             None,
-        );
+        ),
     }
-    info
-}
-
-fn nodata_values_differ(values: &[Option<f64>]) -> bool {
-    let Some(first) = values.first() else {
-        return false;
-    };
-    for value in values.iter().skip(1) {
-        if !nodata_option_eq(*first, *value) {
-            return true;
-        }
-    }
-    false
-}
-
-fn nodata_option_eq(left: Option<f64>, right: Option<f64>) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => float_eq(left, right),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-fn float_eq(a: f64, b: f64) -> bool {
-    (a.is_nan() && b.is_nan()) || (a == b)
 }
 
 fn push_warning_if_absent(
@@ -460,14 +409,8 @@ fn push_warning_if_absent(
     message: impl Into<String>,
     field: Option<&'static str>,
 ) {
-    if warnings.iter().any(|warning| warning.code == code) {
-        return;
-    }
+    return_if!(warnings.iter().any(|warning| warning.code == code));
     warnings.push(RasterWarning::new(code, message, field));
-}
-
-fn normalized_path(path: &Path) -> PathBuf {
-    path.to_path_buf()
 }
 
 fn validate_tiff_path(path: &Path) -> GisResult<()> {

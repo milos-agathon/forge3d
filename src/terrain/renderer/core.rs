@@ -49,9 +49,6 @@ pub struct TerrainScene {
     pub(super) height_curve_identity_view: wgpu::TextureView,
     pub(super) _water_mask_fallback_texture: TrackedTexture,
     pub(super) water_mask_fallback_view: wgpu::TextureView,
-    pub(super) _ao_debug_fallback_texture: TrackedTexture,
-    pub(super) ao_debug_fallback_view: wgpu::TextureView,
-    pub(super) ao_debug_sampler: wgpu::Sampler,
     pub(super) ao_debug_view: Option<wgpu::TextureView>,
     pub(super) coarse_ao_texture: Option<TrackedTexture>,
     pub(super) coarse_ao_view: Option<wgpu::TextureView>,
@@ -59,24 +56,9 @@ pub struct TerrainScene {
     pub(super) _categorical_fallback_texture: TrackedTexture,
     pub(super) categorical_fallback_view: wgpu::TextureView,
     pub(super) detail_normal_sampler: wgpu::Sampler,
-    pub(super) height_ao_fallback_view: wgpu::TextureView,
-    pub(super) height_ao_sampler: wgpu::Sampler,
-    pub(super) sun_vis_fallback_view: wgpu::TextureView,
-    pub(super) sun_vis_sampler: wgpu::Sampler,
-    pub(super) height_ao_compute_pipeline: wgpu::ComputePipeline,
-    pub(super) height_ao_bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) height_ao_uniform_buffer: TrackedBuffer,
-    pub(super) height_ao_texture: Mutex<Option<TrackedTexture>>,
-    pub(super) height_ao_storage_view: Mutex<Option<wgpu::TextureView>>,
-    pub(super) height_ao_sample_view: Mutex<Option<wgpu::TextureView>>,
-    pub(super) height_ao_size: Mutex<(u32, u32)>,
-    pub(super) sun_vis_compute_pipeline: wgpu::ComputePipeline,
-    pub(super) sun_vis_bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) sun_vis_uniform_buffer: TrackedBuffer,
-    pub(super) sun_vis_texture: Mutex<Option<TrackedTexture>>,
-    pub(super) sun_vis_storage_view: Mutex<Option<wgpu::TextureView>>,
-    pub(super) sun_vis_sample_view: Mutex<Option<wgpu::TextureView>>,
-    pub(super) sun_vis_size: Mutex<(u32, u32)>,
+    pub(super) heightfield_resources: super::height_ao::HeightfieldResources,
+    pub(super) height_ao_output: super::height_ao::HeightfieldOutput,
+    pub(super) sun_vis_output: super::height_ao::HeightfieldOutput,
     pub(super) height_curve_lut_sampler: wgpu::Sampler,
     pub(super) color_format: wgpu::TextureFormat,
     pub(super) light_buffer: Arc<Mutex<LightBuffer>>,
@@ -143,20 +125,7 @@ pub struct TerrainScene {
     pub(super) reflection_probe_count: u32,
     pub(super) reflection_probe_resolution: u32,
     pub(super) reflection_probe_mip_levels: u32,
-    pub(super) aov_pipeline: Mutex<Option<wgpu::RenderPipeline>>,
-    pub(super) aov_pipeline_sample_count: Mutex<u32>,
-    pub(super) aov_pipeline_color_format: Mutex<wgpu::TextureFormat>,
-    /// Bitmask of the albedo/normal/depth color targets carried by the cached
-    /// one-shot AOV pipeline. Depth-only evidence must not pay for two unused
-    /// RGBA16F attachments on every frame.
-    pub(super) aov_pipeline_output_mask: Mutex<u8>,
-    /// VERITAS: whether the cached AOV pipeline carries the 5th R32Uint
-    /// source-id target (rebuilt when this toggles, like sample count).
-    pub(super) aov_pipeline_source_id: Mutex<bool>,
-    pub(super) aov_pipeline_categorical_history: Mutex<bool>,
-    /// BOP-P2-02: whether the cached AOV pipeline consumes the indexed
-    /// clipmap vertex stream (rebuilt when this toggles, like sample count).
-    pub(super) aov_pipeline_clipmap: Mutex<bool>,
+    pub(super) aov_pipeline: Mutex<Option<super::aov::CachedAovPipeline>>,
     #[cfg(feature = "enable-globe")]
     pub(super) orbis_coverage_pipeline: Mutex<Option<wgpu::RenderPipeline>>,
     #[cfg(feature = "enable-globe")]
@@ -299,19 +268,19 @@ pub(super) struct OfflineAccumulationState {
     pub(super) prev_tile_size: u32,
 }
 
+pub(super) struct OfflineComputePass {
+    pub(super) layout: wgpu::BindGroupLayout,
+    pub(super) pipeline: wgpu::ComputePipeline,
+    pub(super) labels: [&'static str; 4],
+}
+
 pub(super) struct OfflineComputeResources {
-    pub(super) accumulate_bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) accumulate_pipeline: wgpu::ComputePipeline,
-    pub(super) resolve_bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) resolve_pipeline: wgpu::ComputePipeline,
-    pub(super) depth_extract_bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) depth_extract_pipeline: wgpu::ComputePipeline,
-    pub(super) depth_expand_bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) depth_expand_pipeline: wgpu::ComputePipeline,
-    pub(super) luminance_bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) luminance_pipeline: wgpu::ComputePipeline,
-    pub(super) tonemap_bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) tonemap_pipeline: wgpu::ComputePipeline,
+    pub(super) accumulate: OfflineComputePass,
+    pub(super) resolve: OfflineComputePass,
+    pub(super) depth_extract: OfflineComputePass,
+    pub(super) depth_expand: OfflineComputePass,
+    pub(super) luminance: OfflineComputePass,
+    pub(super) tonemap: OfflineComputePass,
 }
 
 pub(super) struct NoopShadow {
@@ -363,9 +332,7 @@ pub(super) fn is_dem_mesh_camera_mode(camera_mode: &str) -> bool {
 /// Grid vertices along each axis. A quad needs at least two vertices per axis;
 /// singleton DEM axes repeat their sole sample. Legacy grids stay square.
 pub(super) fn terrain_grid_size(camera_mode: &str, height_dims: (u32, u32)) -> (u32, u32) {
-    if is_dem_mesh_camera_mode(camera_mode) {
-        return (height_dims.0.max(2), height_dims.1.max(2));
-    }
+    return_if!(is_dem_mesh_camera_mode(camera_mode) => (height_dims.0.max(2), height_dims.1.max(2)));
     let size = clipmap_camera_config(camera_mode)
         .map(|config| config.ring_resolution)
         .unwrap_or(512);
@@ -401,9 +368,7 @@ pub(crate) use crate::terrain::is_yup_camera_mode;
 pub(super) fn clipmap_camera_config(
     camera_mode: &str,
 ) -> Option<crate::terrain::clipmap::ClipmapConfig> {
-    if !is_clipmap_camera_mode(camera_mode) {
-        return None;
-    }
+    return_if!(!is_clipmap_camera_mode(camera_mode) => None);
     let mut parts = camera_mode.split(':').skip(1);
     let ring_count = parts
         .next()
@@ -440,6 +405,10 @@ pub(super) fn clipmap_camera_config(
 }
 
 impl TerrainScene {
+    pub(super) fn lock_light_buffer(&self) -> Result<std::sync::MutexGuard<'_, LightBuffer>> {
+        lock_resource(&self.light_buffer, "Light buffer mutex poisoned")
+    }
+
     pub(super) fn begin_certificate_capture(
         &self,
         entry_point: &str,
@@ -452,9 +421,8 @@ impl TerrainScene {
             entry_point,
             &[self.allocation_owner.id()],
         );
-        if let Some(streaming) = &self.height_streaming {
-            streaming.mosaic.record_certificate_usage();
-        }
+        apply_if!(let Some(streaming) = &self.height_streaming =>
+            streaming.mosaic.record_certificate_usage());
         (render_capture, allocation_scope)
     }
 
@@ -512,9 +480,8 @@ pub(super) fn ts_end(
     scope: Option<crate::core::gpu_timing::TimingScopeId>,
     draw_calls: u32,
 ) {
-    if let (Some(t), Some(id)) = (timing.as_mut(), scope) {
-        t.end_scope_with_draws(encoder, id, draw_calls);
-    }
+    apply_if!(let (Some(t), Some(id)) = (timing.as_mut(), scope) =>
+        t.end_scope_with_draws(encoder, id, draw_calls));
 }
 
 impl TerrainScene {
@@ -529,12 +496,11 @@ impl TerrainScene {
         }
         let mut guard = self.gpu_timing.lock().ok()?;
         if guard.is_none() {
-            if !self
-                .device
-                .features()
-                .contains(wgpu::Features::TIMESTAMP_QUERY)
-            {
-                return None;
+            return_if! {
+                !self
+                    .device
+                    .features()
+                    .contains(wgpu::Features::TIMESTAMP_QUERY) => None,
             }
             // Timestamps only: this path never issues pipeline-statistics
             // queries, so enabling that query set would make `resolve_queries`
@@ -568,9 +534,7 @@ impl TerrainScene {
         manager: Option<crate::core::gpu_timing::GpuTimingManager>,
     ) {
         if let Some(manager) = manager {
-            if let Ok(mut guard) = self.gpu_timing.lock() {
-                *guard = Some(manager);
-            }
+            apply_if!(let Ok(mut guard) = self.gpu_timing.lock() => *guard = Some(manager))
         }
     }
 
@@ -614,14 +578,13 @@ pub(super) struct IblUniforms {
 impl Drop for TerrainScene {
     fn drop(&mut self) {
         let tracker = crate::core::memory_tracker::global_tracker();
-        if self.probe_grid_uniform_alloc_bytes > 0 {
-            tracker.free_buffer_allocation(self.probe_grid_uniform_alloc_bytes, false);
-        }
-        if self.probe_ssbo_alloc_bytes > 0 {
-            tracker.free_buffer_allocation(self.probe_ssbo_alloc_bytes, false);
-        }
-        if self.reflection_probe_grid_uniform_alloc_bytes > 0 {
-            tracker.free_buffer_allocation(self.reflection_probe_grid_uniform_alloc_bytes, false);
+        apply_if! {
+            self.probe_grid_uniform_alloc_bytes > 0 =>
+                tracker.free_buffer_allocation(self.probe_grid_uniform_alloc_bytes, false),
+            self.probe_ssbo_alloc_bytes > 0 =>
+                tracker.free_buffer_allocation(self.probe_ssbo_alloc_bytes, false),
+            self.reflection_probe_grid_uniform_alloc_bytes > 0 =>
+                tracker.free_buffer_allocation(self.reflection_probe_grid_uniform_alloc_bytes, false),
         }
     }
 }

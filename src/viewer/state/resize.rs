@@ -1,13 +1,9 @@
-use crate::core::error::RenderResult;
-use crate::viewer::render_targets::PreparedViewportTargets;
-use crate::viewer::Viewer;
+use crate::{core::error::RenderResult, viewer::{render_targets::PreparedViewportTargets, Viewer}};
 use winit::dpi::PhysicalSize;
 
 impl Viewer {
     pub fn resize(&mut self, new_size: PhysicalSize<u32>) {
-        if new_size.width == 0 || new_size.height == 0 {
-            return;
-        }
+        return_if!(new_size.width == 0 || new_size.height == 0);
         self.failed_window_resize = None;
         if !self.render_targets_match(new_size.width, new_size.height) {
             if let Err(error) = self.resize_render_targets(new_size.width, new_size.height) {
@@ -16,16 +12,13 @@ impl Viewer {
                 return;
             }
         }
-        self.config.width = new_size.width;
-        self.config.height = new_size.height;
+        assign_fields!(self.config; from new_size => width, height);
         self.surface.configure(&self.device, &self.config);
     }
 
     /// Surface loss never retries a failed allocation or resets temporal history.
     pub(crate) fn recover_surface(&mut self) -> bool {
-        if !self.window_can_render() {
-            return false;
-        }
+        return_if!(!self.window_can_render() => false);
         self.surface.configure(&self.device, &self.config);
         true
     }

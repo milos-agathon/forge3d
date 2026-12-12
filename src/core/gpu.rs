@@ -4,8 +4,7 @@
 // RELEVANT FILES: src/vector/polygon.rs, src/vector/point.rs, src/vector/line.rs, src/vector/gpu_extrusion.rs
 use crate::core::error::{RenderError, RenderResult};
 use once_cell::sync::OnceCell;
-use std::ops::Deref;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{ops::Deref, sync::{Arc, Mutex, MutexGuard}};
 
 pub struct GpuContext {
     pub instance: Arc<wgpu::Instance>,
@@ -97,12 +96,11 @@ impl GpuHandleGeneration {
 }
 
 fn check_gpu_handle(number: u64, loss: &OnceCell<DeviceLoss>) -> RenderResult<()> {
-    if loss.get().is_some() {
-        return Err(RenderError::device_coded(
+    reject_if!(loss.get().is_some() =>
+        RenderError::device_coded(
             "stale_device_generation",
             format!("the handle belongs to lost GPU generation {number}"),
         ));
-    }
     Ok(())
 }
 
@@ -139,15 +137,14 @@ impl GpuGeneration {
     }
 
     pub(crate) fn check_live(&self) -> RenderResult<()> {
-        if let Some(loss) = self.loss() {
+        apply_if!(let Some(loss) = self.loss() =>
             return Err(RenderError::device_coded(
                 "device_lost",
                 format!(
                     "generation {} ({}): {}",
                     self.number, loss.reason, loss.detail
                 ),
-            ));
-        }
+            )));
         Ok(())
     }
 
@@ -166,22 +163,16 @@ impl GpuGeneration {
     }
 
     pub(crate) fn reserve_recovery(&self) -> bool {
-        if self.recovery.is_none() {
-            return false;
-        }
+        return_if!(self.recovery.is_none() => false);
         let mut record = self.recovery_record.lock().unwrap_or_else(|e| e.into_inner());
-        if *record != RecoveryRecord::Available {
-            return false;
-        }
+        return_if!(*record != RecoveryRecord::Available => false);
         *record = RecoveryRecord::Reserved;
         true
     }
 
     pub(crate) fn release_recovery(&self) {
         let mut record = self.recovery_record.lock().unwrap_or_else(|e| e.into_inner());
-        if *record == RecoveryRecord::Reserved {
-            *record = RecoveryRecord::Available;
-        }
+        apply_if!(*record == RecoveryRecord::Reserved => *record = RecoveryRecord::Available)
     }
 
     pub(crate) fn publish_recovery(
@@ -191,9 +182,7 @@ impl GpuGeneration {
     ) -> Option<(u64, &DeviceLoss, String)> {
         let (previous, loss) = self.recovery.as_ref()?;
         let mut record = self.recovery_record.lock().unwrap_or_else(|e| e.into_inner());
-        if !reserved && !observed_transition && *record != RecoveryRecord::Available {
-            return None;
-        }
+        return_if!(!reserved && !observed_transition && *record != RecoveryRecord::Available => None);
         *record = RecoveryRecord::Reported;
         drop(record);
         Some((*previous, loss, self.recovery_detail()))
@@ -217,9 +206,8 @@ impl GpuGeneration {
         render: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
         self.check_live()?;
-        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(render)) {
-            Ok(result) => result,
-            Err(panic) => {
+        let result = value_or!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(render)), result, panic => {
                 let message = panic.downcast_ref::<String>().map(String::as_str);
                 if let Some(message) = message.filter(|message| {
                     message.starts_with("Error in Queue::submit:")
@@ -232,8 +220,8 @@ impl GpuGeneration {
                     self.check_live()?;
                 }
                 std::panic::resume_unwind(panic);
-            }
-        };
+            },
+        );
         self.check_live()?;
         result
     }
@@ -274,6 +262,48 @@ pub fn ctx_if_initialized() -> Option<&'static GpuContext> {
     (borrowed.number == current.number && borrowed.loss().is_none()).then_some(&borrowed.context)
 }
 
+/// Register a read mapping and deliver the GPU result to a blocking receiver.
+pub(crate) fn map_read_channel(
+    slice: &wgpu::BufferSlice<'_>,
+) -> std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+/// Register a read mapping whose result can be awaited by the caller.
+pub(crate) fn map_read_oneshot(
+    slice: &wgpu::BufferSlice<'_>,
+) -> futures_intrusive::channel::shared::OneshotReceiver<Result<(), wgpu::BufferAsyncError>> {
+    let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+/// Decode a completed read mapping, releasing its view before unmapping its buffer.
+pub(crate) fn read_mapped<T>(
+    buffer: &wgpu::Buffer,
+    slice: &wgpu::BufferSlice<'_>,
+    decode: impl FnOnce(&[u8]) -> T,
+) -> T {
+    let data = slice.get_mapped_range();
+    let result = decode(&data);
+    drop(data);
+    buffer.unmap();
+    result
+}
+
+pub(crate) fn read_mapped_vec<T: bytemuck::Pod>(
+    buffer: &wgpu::Buffer,
+    slice: &wgpu::BufferSlice<'_>,
+) -> Vec<T> {
+    read_mapped(buffer, slice, |data| bytemuck::cast_slice(data).to_vec())
+}
+
 /// Block until every submission on `device` has actually completed.
 ///
 /// Use this instead of `device.poll(wgpu::Maintain::Wait)`. wgpu-core 0.19
@@ -293,10 +323,7 @@ pub fn ctx_if_initialized() -> Option<&'static GpuContext> {
 /// commands to the driver at submit time and defers deletion of objects still
 /// in use, so the 5 s early retirement does not free memory the GPU is reading.
 pub fn wait_for_device_idle(device: &wgpu::Device) {
-    if device_is_gl(device) {
-        device.poll(wgpu::Maintain::Wait);
-        return;
-    }
+    exit_if!(device_is_gl(device) => device.poll(wgpu::Maintain::Wait); return);
     while !device.poll(wgpu::Maintain::Poll).is_queue_empty() {
         std::thread::yield_now();
     }
@@ -398,11 +425,7 @@ pub fn deterministic_allow_software() -> bool {
 /// is covered by the runtime canaries and cross-vendor hash matrix. Normal
 /// (non-deterministic) renders keep the requested mode unchanged.
 pub fn deterministic_filter_mode(requested: wgpu::FilterMode) -> wgpu::FilterMode {
-    if deterministic_mode() {
-        wgpu::FilterMode::Nearest
-    } else {
-        requested
-    }
+    select_value!(deterministic_mode() => wgpu::FilterMode::Nearest; otherwise requested)
 }
 
 fn is_virtualized_adapter_name(name: &str) -> bool {
@@ -433,10 +456,9 @@ pub(crate) fn is_physical_proof_adapter(
 pub(crate) fn requested_backend_from_env(
 ) -> RenderResult<Option<(String, wgpu::Backends, wgpu::Backend)>> {
     use std::env;
-    let s = match env::var("WGPU_BACKENDS").or_else(|_| env::var("WGPU_BACKEND")) {
-        Ok(s) => s,
-        Err(_) => return Ok(None),
-    };
+    let s = value_or!(
+        env::var("WGPU_BACKENDS").or_else(|_| env::var("WGPU_BACKEND")), s, _ => return Ok(None),
+    );
     parse_backend_request(s).map(Some)
 }
 
@@ -485,16 +507,68 @@ fn parse_backend_request(raw: String) -> RenderResult<(String, wgpu::Backends, w
 /// instance would reintroduce the Vulkan validation-layer crash.
 pub(crate) fn instance_flags(backends: wgpu::Backends) -> wgpu::InstanceFlags {
     let mut flags = (wgpu::InstanceFlags::default() - wgpu::InstanceFlags::DEBUG).with_env();
-    if deterministic_mode() && backends == wgpu::Backends::DX12 {
-        flags |= wgpu::InstanceFlags::DEBUG;
-    }
+    apply_if!(deterministic_mode() && backends == wgpu::Backends::DX12 =>
+        flags |= wgpu::InstanceFlags::DEBUG);
     flags
 }
 
-fn backends_from_env() -> RenderResult<wgpu::Backends> {
-    if let Some((_, mask, _)) = requested_backend_from_env()? {
-        return Ok(mask);
+#[cfg(test)]
+pub(crate) async fn request_test_device(
+    instance: &wgpu::Instance,
+    options: &wgpu::RequestAdapterOptions<'_, '_>,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+    missing_adapter: Option<&str>,
+    device_failure: Option<&str>,
+) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    let Some(adapter) = instance.request_adapter(options).await else {
+        apply_if!(let Some(message) = missing_adapter => eprintln!("{message}"));
+        return None;
+    };
+    match adapter.request_device(descriptor, None).await {
+        Ok((device, queue)) => Some((adapter, device, queue)),
+        Err(_) => {
+            apply_if!(let Some(message) = device_failure => eprintln!("{message}"));
+            None
+        }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn default_test_device(
+    instance: &wgpu::Instance,
+    missing_adapter: Option<&str>,
+    device_failure: Option<&str>,
+) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    pollster::block_on(request_test_device(
+        instance,
+        &wgpu::RequestAdapterOptions::default(),
+        &wgpu::DeviceDescriptor::default(),
+        missing_adapter,
+        device_failure,
+    ))
+}
+
+#[cfg(all(test, feature = "enable-staging-rings"))]
+pub(crate) async fn staging_test_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+    let backends = wgpu::Backends::all();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        flags: instance_flags(backends),
+        ..Default::default()
+    });
+    let (_adapter, device, queue) = request_test_device(
+        &instance,
+        &wgpu::RequestAdapterOptions::default(),
+        &wgpu::DeviceDescriptor::default(),
+        None,
+        None,
+    )
+    .await?;
+    Some((Arc::new(device), Arc::new(queue)))
+}
+
+fn backends_from_env() -> RenderResult<wgpu::Backends> {
+    apply_if!(let Some((_, mask, _)) = requested_backend_from_env()? => return Ok(mask));
     if deterministic_mode() {
         return Err(RenderError::device(
             "FORGE3D_DETERMINISTIC is set but WGPU_BACKENDS/WGPU_BACKEND does not name a \
@@ -535,27 +609,22 @@ pub fn try_ctx() -> RenderResult<GpuContextLease> {
 /// Only this holder recreates devices. Loss callbacks use their own cell and
 /// never lock the holder, including when a canary polls the new device.
 pub(crate) fn try_ctx_generation() -> RenderResult<Arc<GpuGeneration>> {
-    if let Some(reason) = POISONED.get() {
-        return Err(RenderError::device(format!(
-            "GPU context poisoned: {reason}"
-        )));
-    }
+    apply_if!(let Some(reason) = POISONED.get() =>
+        return Err(RenderError::device(format!("GPU context poisoned: {reason}"))));
     let mut current = lock_generation();
-    if let Some(live) = current.as_ref().filter(|ctx| ctx.loss().is_none()) {
-        return Ok(live.capture_lease());
-    }
+    apply_if!(let Some(live) = current.as_ref().filter(|ctx| ctx.loss().is_none()) =>
+        return Ok(live.capture_lease()));
 
     let next = build_generation(current.as_deref())?;
     next.check_live()?;
     let next = Arc::new(next);
     *current = Some(Arc::clone(&next));
-    if next.recovery.is_some() {
+    apply_if!(next.recovery.is_some() =>
         crate::core::degradation::record_process_degradation(
             "device_recovered",
             &next.number.to_string(),
             &next.recovery_detail(),
-        );
-    }
+        ));
     Ok(next.capture_lease())
 }
 
@@ -592,9 +661,7 @@ pub(crate) fn vulkan_device_identity(adapter: &wgpu::Adapter) -> Option<([u8; 16
             let raw = raw?;
             let instance = raw.shared_instance();
             const VK_API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
-            if instance.instance_api_version() < VK_API_VERSION_1_1 {
-                return None;
-            }
+            return_if!(instance.instance_api_version() < VK_API_VERSION_1_1 => None);
             let query = instance
                 .raw_instance()
                 .fp_v1_1()
@@ -631,9 +698,7 @@ fn create_instance(backends: wgpu::Backends, dx12_compiler: &str) -> Arc<wgpu::I
         flags: instance_flags(backends),
         ..Default::default()
     };
-    if dx12_compiler == "fxc" {
-        desc.dx12_shader_compiler = wgpu::Dx12Compiler::Fxc;
-    }
+    apply_if!(dx12_compiler == "fxc" => desc.dx12_shader_compiler = wgpu::Dx12Compiler::Fxc);
     Arc::new(wgpu::Instance::new(desc))
 }
 
@@ -658,9 +723,7 @@ fn physical_adapter_identity(adapter: &wgpu::Adapter) -> Option<PhysicalAdapterI
                 adapter.as_hal::<wgpu::hal::api::Dx12, _, _>(|adapter| {
                     let raw = adapter?.raw_adapter().as_adapter2()?;
                     let mut desc = std::mem::zeroed();
-                    if raw.GetDesc2(&mut desc) < 0 {
-                        return None;
-                    }
+                    return_if!(raw.GetDesc2(&mut desc) < 0 => None);
                     let luid = desc.AdapterLuid;
                     Some(PhysicalAdapterIdentity::Dx12(luid.LowPart, luid.HighPart))
                 })
@@ -709,15 +772,14 @@ fn build_generation(previous: Option<&GpuGeneration>) -> RenderResult<GpuGenerat
         let requested = requested_backend_from_env()?;
         let active = previous.adapter.get_info().backend;
         if let Some((requested, _, _)) = requested.filter(|request| request.2 != active) {
-            if !allow_adapter_change {
-                return Err(RenderError::device_coded(
+            reject_if!(!allow_adapter_change =>
+                RenderError::device_coded(
                     "device_recovery_adapter_changed",
                     format!(
                         "lost generation {} used {active:?}; requested {requested}",
                         previous.number
                     ),
                 ));
-            }
             None
         } else {
             match reopen_adapter(previous) {
@@ -755,11 +817,10 @@ fn build_generation(previous: Option<&GpuGeneration>) -> RenderResult<GpuGenerat
                     wgpu::DeviceType::Cpu => 4,
                 }
             }
-            let mut candidates: Vec<(wgpu::AdapterInfo, wgpu::Adapter)> = instance
-                .enumerate_adapters(backends)
-                .into_iter()
-                .map(|a| (a.get_info(), a))
-                .collect();
+            let mut candidates: Vec<(wgpu::AdapterInfo, wgpu::Adapter)> = crate::util::map_collect(
+                instance.enumerate_adapters(backends).into_iter(),
+                |a| (a.get_info(), a),
+            );
             candidates.sort_by(|(a, _), (b, _)| {
                 (
                     device_type_rank(a.device_type),
@@ -818,9 +879,7 @@ fn build_generation(previous: Option<&GpuGeneration>) -> RenderResult<GpuGenerat
     };
 
     let adapter_info = adapter.get_info();
-    if adapter_info.device_type == wgpu::DeviceType::Cpu {
-        software_fallback = true;
-    }
+    apply_if!(adapter_info.device_type == wgpu::DeviceType::Cpu => software_fallback = true);
     if software_fallback {
         log::warn!(
             "forge3d: no hardware GPU adapter found; using software fallback adapter \
@@ -842,11 +901,8 @@ fn build_generation(previous: Option<&GpuGeneration>) -> RenderResult<GpuGenerat
             if !is_physical_proof_adapter(&adapter_info, software_fallback)
                 && !deterministic_allow_software()
             {
-                let kind = if software_fallback {
-                    "software rasterizer"
-                } else {
-                    "hypervisor-virtualized GPU"
-                };
+                let kind = select_value!(software_fallback =>
+                    "software rasterizer"; otherwise "hypervisor-virtualized GPU");
                 return Err(RenderError::device(format!(
                     "FORGE3D_DETERMINISTIC: only a {kind} adapter is available \
                      ('{}', {:?} backend). Such an adapter is a different \"vendor\" and \
@@ -951,15 +1007,11 @@ fn build_generation(previous: Option<&GpuGeneration>) -> RenderResult<GpuGenerat
     let callback_loss = Arc::clone(&loss);
     device.set_device_lost_callback(move |reason, msg| {
         // wgpu-core 0.19 can report ordinary Device::drop as Unknown.
-        if matches!(reason, wgpu::DeviceLostReason::Unknown) && msg == "Device dropped." {
-            return;
-        }
-        if matches!(
+        return_if!(matches!(reason, wgpu::DeviceLostReason::Unknown) && msg == "Device dropped.");
+        apply_if!(matches!(
             reason,
             wgpu::DeviceLostReason::Unknown | wgpu::DeviceLostReason::Destroyed
-        ) {
-            record_loss(&callback_loss, generation, &format!("{reason:?}"), &msg);
-        }
+        ) => record_loss(&callback_loss, generation, &format!("{reason:?}"), &msg));
     });
 
     let check_determinism = deterministic_mode() && !deterministic_allow_software();

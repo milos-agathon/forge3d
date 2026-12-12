@@ -3,12 +3,13 @@
 // Exists to bridge Python IBL configuration with GPU resource generation
 // RELEVANT FILES: src/core/ibl.rs, src/terrain_renderer.rs, python/forge3d/terrain_params.py, src/shaders/terrain_pbr_pom.wgsl
 
+use crate::core::error::OrError as _;
+use crate::core::{gpu_types::{DeviceSetup as _, descriptor::cube_view_descriptor}, ibl::IBLQuality};
 use anyhow::{anyhow, Result};
 use log::warn;
 use pyo3::prelude::*;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use wgpu::{SamplerDescriptor, TextureAspect, TextureViewDescriptor, TextureViewDimension};
+use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use wgpu::{TextureViewDescriptor};
 
 use crate::util::memory_budget;
 
@@ -64,28 +65,21 @@ impl IBL {
     #[pyo3(signature = (path, intensity=1.0, rotate_deg=0.0, quality="auto"))]
     pub fn from_hdr(path: &str, intensity: f32, rotate_deg: f32, quality: &str) -> PyResult<Self> {
         // Validate inputs
-        if intensity < 0.0 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "intensity must be >= 0",
-            ));
-        }
+        reject_if!(intensity < 0.0 => pyo3::exceptions::PyValueError::new_err("intensity must be >= 0"));
 
         let quality_str = quality.to_lowercase();
         let use_auto_quality = quality_str == "auto";
 
         // Parse quality level (or use default for auto)
-        let quality_level = match quality_str.as_str() {
-            "auto" => crate::core::ibl::IBLQuality::Medium, // Auto defaults to Medium until selection is implemented.
-            "low" => crate::core::ibl::IBLQuality::Low,
-            "medium" => crate::core::ibl::IBLQuality::Medium,
-            "high" => crate::core::ibl::IBLQuality::High,
-            "ultra" => crate::core::ibl::IBLQuality::Ultra,
-            _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+        let quality_level = if use_auto_quality {
+            IBLQuality::Medium
+        } else {
+            IBLQuality::from_name(&quality_str).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
                     "Invalid quality level: '{}'. Must be 'low', 'medium', 'high', 'ultra', or 'auto'",
                     quality
-                )));
-            }
+                ))
+            })?
         };
 
         let ext = Path::new(path)
@@ -103,12 +97,10 @@ impl IBL {
                 )));
             }
         }
-        .map_err(|e| {
-            pyo3::exceptions::PyIOError::new_err(format!(
-                "Failed to load HDR file '{}': {}",
-                path, e
-            ))
-        })?;
+        .map_err(format_error!(block py e => pyo3::exceptions::PyIOError;
+            "Failed to load HDR file '{}': {}",
+            path, e
+        ))?;
 
         // Validate HDR dimensions
         if hdr_image.width == 0 || hdr_image.height == 0 {
@@ -154,11 +146,7 @@ impl IBL {
     /// Set light intensity
     #[setter]
     pub fn set_intensity(&mut self, value: f32) -> PyResult<()> {
-        if value < 0.0 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "intensity must be >= 0",
-            ));
-        }
+        reject_if!(value < 0.0 => pyo3::exceptions::PyValueError::new_err("intensity must be >= 0"));
         self.intensity = value;
         Ok(())
     }
@@ -178,12 +166,7 @@ impl IBL {
     /// Get quality level as string
     #[getter]
     pub fn quality(&self) -> String {
-        match self.quality {
-            crate::core::ibl::IBLQuality::Low => "low".to_string(),
-            crate::core::ibl::IBLQuality::Medium => "medium".to_string(),
-            crate::core::ibl::IBLQuality::High => "high".to_string(),
-            crate::core::ibl::IBLQuality::Ultra => "ultra".to_string(),
-        }
+        self.quality.name().to_string()
     }
 
     /// Get HDR image dimensions
@@ -207,9 +190,7 @@ impl IBL {
     pub fn set_base_resolution(&mut self, resolution: u32) -> PyResult<()> {
         let clamped = resolution.max(16);
         self.base_resolution = clamped;
-        if let Ok(mut guard) = self.gpu_state.lock() {
-            *guard = None;
-        }
+        apply_if!(let Ok(mut guard) = self.gpu_state.lock() => *guard = None);
         Ok(())
     }
 
@@ -222,9 +203,7 @@ impl IBL {
     #[pyo3(text_signature = "($self, path=None)")]
     pub fn set_cache_dir(&mut self, path: Option<&str>) -> PyResult<()> {
         self.cache_dir = path.map(PathBuf::from);
-        if let Ok(mut guard) = self.gpu_state.lock() {
-            *guard = None;
-        }
+        apply_if!(let Ok(mut guard) = self.gpu_state.lock() => *guard = None);
         Ok(())
     }
 
@@ -243,24 +222,15 @@ impl IBL {
     #[pyo3(text_signature = "($self, quality)")]
     pub fn configure_quality(&mut self, quality: &str) -> PyResult<()> {
         let quality_str = quality.to_lowercase();
-        let quality_level = match quality_str.as_str() {
-            "low" => crate::core::ibl::IBLQuality::Low,
-            "medium" => crate::core::ibl::IBLQuality::Medium,
-            "high" => crate::core::ibl::IBLQuality::High,
-            "ultra" => crate::core::ibl::IBLQuality::Ultra,
-            _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "Invalid quality level: '{}'. Must be 'low', 'medium', 'high', or 'ultra'",
-                    quality
-                )));
-            }
-        };
+        let quality_level = IBLQuality::from_name(&quality_str).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "Invalid quality level: '{quality}'. Must be 'low', 'medium', 'high', or 'ultra'"
+            ))
+        })?;
         self.quality = quality_level;
         self.use_auto_quality = false;
         self.base_resolution = quality_level.base_environment_size();
-        if let Ok(mut guard) = self.gpu_state.lock() {
-            *guard = None;
-        }
+        apply_if!(let Ok(mut guard) = self.gpu_state.lock() => *guard = None);
         Ok(())
     }
 }
@@ -277,9 +247,7 @@ impl IBL {
         for y in 0..height {
             let t = y as f32 / (height - 1) as f32;
             let value = 0.08 + 0.22 * (1.0 - t);
-            for _ in 0..width {
-                data.extend_from_slice(&[value, value * 1.02, value * 1.08]);
-            }
+            extend_slices!(data, for _ in 0..width => &[value, value * 1.02, value * 1.08]);
         }
         let quality = crate::core::ibl::IBLQuality::Low;
         Self {
@@ -316,18 +284,14 @@ impl IBL {
 
     /// Exact decoded environment-map state uploaded by the terrain renderer.
     pub(crate) fn anamnesis_bytes(&self) -> Result<Vec<u8>> {
-        let image = self
-            .hdr_image
-            .as_ref()
-            .ok_or_else(|| anyhow!("HDR image data missing for ANAMNESIS identity"))?;
+        let image = self.hdr_image.as_ref()
+            .or_failure("HDR image data missing for ANAMNESIS identity")?;
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"forge3d.terrain.ibl/v1\0");
-        bytes.extend_from_slice(&image.width.to_le_bytes());
-        bytes.extend_from_slice(&image.height.to_le_bytes());
-        bytes.extend_from_slice(bytemuck::cast_slice(&image.data));
-        bytes.extend_from_slice(&self.intensity.to_bits().to_le_bytes());
-        bytes.extend_from_slice(&self.rotation_deg.to_bits().to_le_bytes());
-        bytes.extend_from_slice(format!("{:?}", self.quality).as_bytes());
+        extend_slices!(bytes;
+            b"forge3d.terrain.ibl/v1\0", &image.width.to_le_bytes(), &image.height.to_le_bytes(),
+            bytemuck::cast_slice(&image.data), &self.intensity.to_bits().to_le_bytes(),
+            &self.rotation_deg.to_bits().to_le_bytes(), format!("{:?}", self.quality).as_bytes(),
+        );
         bytes.push(u8::from(self.use_auto_quality));
         bytes.extend_from_slice(&self.base_resolution.to_le_bytes());
         Ok(bytes)
@@ -339,22 +303,14 @@ impl IBL {
         queue: &Arc<wgpu::Queue>,
         adapter: &wgpu::Adapter,
     ) -> Result<Arc<IblGpuResources>> {
-        let mut state_guard = self
-            .gpu_state
-            .lock()
-            .map_err(|_| anyhow!("GPU state mutex poisoned"))?;
+        let mut state_guard = self.gpu_state.lock().or_failure("GPU state mutex poisoned")?;
 
-        let hdr_image = self
-            .hdr_image
-            .as_ref()
-            .ok_or_else(|| anyhow!("HDR image data missing for IBL resource upload"))?;
+        let hdr_image = self.hdr_image.as_ref()
+            .or_failure("HDR image data missing for IBL resource upload")?;
 
         let adapter_info = adapter.get_info();
-        let mut quality_to_use = if self.use_auto_quality {
-            memory_budget::auto_select_ibl_quality(&adapter_info)
-        } else {
-            self.quality
-        };
+        let mut quality_to_use = select_value!(self.use_auto_quality =>
+            memory_budget::auto_select_ibl_quality(&adapter_info); otherwise self.quality);
         let requested_quality = quality_to_use;
         let mut usage_report = memory_budget::MemoryUsageReport::default();
 
@@ -403,9 +359,8 @@ impl IBL {
         }
 
         if let Some(state) = state_guard.as_ref() {
-            if Arc::ptr_eq(&state.device, device) && state.quality == quality_to_use {
-                return Ok(state.shared.clone());
-            }
+            return_if!(Arc::ptr_eq(&state.device, device) && state.quality == quality_to_use =>
+                Ok(state.shared.clone()));
         }
 
         // M7: Enforce IBL VRAM cap with degrade order
@@ -454,11 +409,10 @@ impl IBL {
         renderer.override_specular_mip_levels(spec_mips);
         renderer.override_irradiance_size(irr_face);
         renderer.override_brdf_size(brdf_size);
-        if let Some(cache_dir) = self.cache_dir.as_ref() {
+        apply_if!(let Some(cache_dir) = self.cache_dir.as_ref() =>
             renderer
-                .configure_cache(cache_dir, Path::new(&self.environment_path))
-                .map_err(|e| anyhow!("Failed to configure IBL cache: {}", e))?;
-        }
+            .configure_cache(cache_dir, Path::new(&self.environment_path))
+            .map_err(|e| anyhow!("Failed to configure IBL cache: {}", e))?);
 
         renderer
             .load_environment_map(
@@ -475,47 +429,28 @@ impl IBL {
             .map_err(|e| anyhow!("Failed to build IBL resources: {}", e))?;
 
         let (irr_tex_opt, spec_tex_opt, brdf_tex_opt) = renderer.textures();
-        let irr_tex = irr_tex_opt.ok_or_else(|| anyhow!("Irradiance texture missing"))?;
-        let spec_tex = spec_tex_opt.ok_or_else(|| anyhow!("Specular texture missing"))?;
-        let brdf_tex = brdf_tex_opt.ok_or_else(|| anyhow!("BRDF LUT texture missing"))?;
+        let irr_tex = irr_tex_opt.or_failure("Irradiance texture missing")?;
+        let spec_tex = spec_tex_opt.or_failure("Specular texture missing")?;
+        let brdf_tex = brdf_tex_opt.or_failure("BRDF LUT texture missing")?;
 
-        let irradiance_view = Arc::new(irr_tex.create_view(&TextureViewDescriptor {
-            label: Some("ibl.irradiance.shared"),
-            format: Some(wgpu::TextureFormat::Rgba16Float),
-            dimension: Some(TextureViewDimension::Cube),
-            aspect: TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: None,
-            base_array_layer: 0,
-            array_layer_count: Some(6),
-        }));
+        let irradiance_view = Arc::new(irr_tex.create_view(&cube_view_descriptor(
+            "ibl.irradiance.shared",
+            wgpu::TextureFormat::Rgba16Float,
+            None,
+        )));
 
-        let specular_view = Arc::new(spec_tex.create_view(&TextureViewDescriptor {
-            label: Some("ibl.specular.shared"),
-            format: Some(wgpu::TextureFormat::Rgba16Float),
-            dimension: Some(TextureViewDimension::Cube),
-            aspect: TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: None,
-            base_array_layer: 0,
-            array_layer_count: Some(6),
-        }));
+        let specular_view = Arc::new(spec_tex.create_view(&cube_view_descriptor(
+            "ibl.specular.shared",
+            wgpu::TextureFormat::Rgba16Float,
+            None,
+        )));
 
         let brdf_view = Arc::new(brdf_tex.create_view(&TextureViewDescriptor {
             label: Some("ibl.brdf_lut.shared"),
             ..TextureViewDescriptor::default()
         }));
 
-        let sampler = Arc::new(device.create_sampler(&SamplerDescriptor {
-            label: Some("ibl.env.sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        }));
+        let sampler = Arc::new(device.linear_sampler("ibl.env.sampler", wgpu::FilterMode::Linear));
 
         let shared = Arc::new(IblGpuResources {
             irradiance_view,
@@ -566,16 +501,12 @@ impl IBL {
         device: &wgpu::Device,
         effects: &mut crate::core::screen_space_effects::ScreenSpaceEffectsManager,
     ) -> Result<()> {
-        let guard = self
-            .gpu_state
-            .lock()
-            .map_err(|_| anyhow!("IBL GPU state mutex poisoned"))?;
-        let state = guard
-            .as_ref()
-            .ok_or_else(|| anyhow!("IBL resources must be prepared before CONCORDIA effects"))?;
+        let guard = self.gpu_state.lock().or_failure("IBL GPU state mutex poisoned")?;
+        let state = guard.as_ref()
+            .or_failure("IBL resources must be prepared before CONCORDIA effects")?;
         let (_, environment, _) = state._renderer.textures();
         let environment =
-            environment.ok_or_else(|| anyhow!("IBL specular environment is unavailable"))?;
+            environment.or_failure("IBL specular environment is unavailable")?;
         effects.set_environment_texture(device, environment);
         Ok(())
     }

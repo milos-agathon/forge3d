@@ -2,21 +2,20 @@
 // Cascaded Shadow Maps renderer implementation
 // RELEVANT FILES: shaders/shadows.wgsl, python/forge3d/lighting.py, tests/test_b4_csm.py
 
+use crate::core::{gpu_types::{descriptor, DeviceSetup as _}, error::RenderResult};
 use super::cascade_math::{
     calculate_cascade_splits, calculate_frustum_corners, calculate_light_space_bounds,
     snap_bounds_to_texel_grid,
 };
 use super::csm_types::{CascadeStatistics, CsmConfig, CsmUniforms, ShadowCascade};
-use crate::core::error::RenderResult;
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
+    tracked_empty_uniform_buffer, tracked_single_level_texture, TrackedBuffer, TrackedTexture,
 };
 use glam::{Mat4, Vec3, Vec4};
 use std::sync::Arc;
 use wgpu::{
-    AddressMode, BindGroup, BufferDescriptor, BufferUsages, CompareFunction, Device, Extent3d,
-    FilterMode, Queue, Sampler, SamplerDescriptor, Texture, TextureDescriptor, TextureDimension,
-    TextureFormat, TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
+    BindGroup, Device, Extent3d, Queue, Sampler, Texture, TextureDimension, TextureFormat,
+    TextureUsages, TextureView,
 };
 
 /// Cascaded Shadow Maps renderer
@@ -44,15 +43,7 @@ impl CsmRenderer {
             config.cascade_count,
             config.enable_evsm,
         )?;
-        let uniform_buffer = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("csm_uniforms"),
-                size: std::mem::size_of::<CsmUniforms>() as u64,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let uniform_buffer = tracked_empty_uniform_buffer::<CsmUniforms>(device, "csm_uniforms")?;
 
         let shadow_maps = Arc::new(create_shadow_map_texture(device, &config)?);
         let shadow_map_views = create_shadow_map_views(&shadow_maps, &config);
@@ -105,11 +96,7 @@ impl CsmRenderer {
             self.config.cascade_splits.clone()
         };
 
-        let light_up = if light_direction.y.abs() > 0.99 {
-            Vec3::X
-        } else {
-            Vec3::Y
-        };
+        let light_up = select_value!(light_direction.y.abs() > 0.99 => Vec3::X; otherwise Vec3::Y);
         let light_view = Mat4::look_to_rh(Vec3::ZERO, light_direction, light_up);
 
         self.set_light_direction(light_direction, light_view);
@@ -125,10 +112,9 @@ impl CsmRenderer {
     }
 
     fn sync_config_to_uniforms(&mut self) {
-        self.uniforms.cascade_count = self.config.cascade_count;
-        self.uniforms.pcf_kernel_size = self.config.pcf_kernel_size;
-        self.uniforms.depth_bias = self.config.depth_bias;
-        self.uniforms.slope_bias = self.config.slope_bias;
+        assign_fields!(self.uniforms; from self.config =>
+            cascade_count, pcf_kernel_size, depth_bias, slope_bias,
+        );
         self.uniforms.shadow_map_size = self.config.shadow_map_size as f32;
         self.uniforms.debug_mode = self.config.debug_mode;
         // Must match the clamp applied by MomentGenerationPass::execute, or the
@@ -168,10 +154,9 @@ impl CsmRenderer {
         let world_units_per_texel =
             (max_bounds.x - min_bounds.x) / self.config.shadow_map_size as f32;
 
-        if self.config.stabilize_cascades {
+        apply_if!(self.config.stabilize_cascades =>
             (min_bounds, max_bounds) =
-                snap_bounds_to_texel_grid(min_bounds, max_bounds, self.config.shadow_map_size);
-        }
+            snap_bounds_to_texel_grid(min_bounds, max_bounds, self.config.shadow_map_size));
 
         // Expand bounds significantly to include shadow casters behind the camera frustum
         // For terrain, objects far from the camera can still cast shadows into the visible area
@@ -200,40 +185,24 @@ impl CsmRenderer {
 
     /// Upload uniform data to GPU
     pub fn upload_uniforms(&self, queue: &Queue) {
-        queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[self.uniforms]),
-        );
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
     }
 
     /// Get the full shadow texture view for binding
     pub fn shadow_texture_view(&self) -> TextureView {
-        self.shadow_maps.create_view(&TextureViewDescriptor {
-            label: Some("csm_full_shadow_view"),
-            format: Some(TextureFormat::Depth32Float),
-            dimension: Some(TextureViewDimension::D2Array),
-            aspect: wgpu::TextureAspect::DepthOnly,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(self.allocation_layers),
-        })
+        self.shadow_maps.create_view(&descriptor::depth_array(
+            "csm_full_shadow_view", self.allocation_layers,
+        ))
     }
 
     /// Get optional view into the EVSM/VSM moment texture array
     pub fn moment_texture_view(&self) -> Option<TextureView> {
         self.evsm_maps.as_ref().map(|texture| {
-            texture.create_view(&TextureViewDescriptor {
-                label: Some("csm_moment_texture_view"),
-                format: Some(TextureFormat::Rgba16Float),
-                dimension: Some(TextureViewDimension::D2Array),
-                aspect: wgpu::TextureAspect::All,
-                base_mip_level: 0,
-                mip_level_count: Some(1),
-                base_array_layer: 0,
-                array_layer_count: Some(self.allocation_layers),
-            })
+            texture.create_view(&descriptor::single_mip_array_view(
+                "csm_moment_texture_view",
+                TextureFormat::Rgba16Float,
+                self.allocation_layers,
+            ))
         })
     }
 
@@ -243,16 +212,11 @@ impl CsmRenderer {
     /// that is never sampled by their shader branches.
     pub fn moment_binding_view(&self) -> TextureView {
         self.moment_texture_view().unwrap_or_else(|| {
-            self.moment_fallback.create_view(&TextureViewDescriptor {
-                label: Some("csm_moment_fallback_view"),
-                format: Some(TextureFormat::Rgba16Float),
-                dimension: Some(TextureViewDimension::D2Array),
-                aspect: wgpu::TextureAspect::All,
-                base_mip_level: 0,
-                mip_level_count: Some(1),
-                base_array_layer: 0,
-                array_layer_count: Some(self.moment_fallback.depth_or_array_layers()),
-            })
+            self.moment_fallback.create_view(&descriptor::single_mip_array_view(
+                "csm_moment_fallback_view",
+                TextureFormat::Rgba16Float,
+                self.moment_fallback.depth_or_array_layers(),
+            ))
         })
     }
 
@@ -286,11 +250,7 @@ impl CsmRenderer {
     pub fn get_cascade_info(&self, cascade_idx: usize) -> Option<(f32, f32, f32)> {
         if cascade_idx < self.config.cascade_count as usize {
             let cascade = &self.uniforms.cascades[cascade_idx];
-            Some((
-                cascade.near_distance,
-                cascade.far_distance,
-                cascade.texel_size,
-            ))
+            Some(field_values!(tuple cascade; near_distance, far_distance, texel_size))
         } else {
             None
         }
@@ -314,9 +274,7 @@ impl CsmRenderer {
 
             if i + 1 < self.config.cascade_count as usize {
                 let next_cascade = &self.uniforms.cascades[i + 1];
-                if cascade.far_distance > next_cascade.near_distance {
-                    cascade_overlaps += 1;
-                }
+                apply_if!(cascade.far_distance > next_cascade.near_distance => cascade_overlaps += 1);
             }
         }
 
@@ -334,106 +292,45 @@ impl CsmRenderer {
 
 // GPU resource creation helpers
 
+fn cascade_extent(config: &CsmConfig) -> Extent3d {
+    Extent3d {
+        width: config.shadow_map_size,
+        height: config.shadow_map_size,
+        depth_or_array_layers: config.cascade_count,
+    }
+}
+
 fn create_shadow_map_texture(device: &Device, config: &CsmConfig) -> RenderResult<TrackedTexture> {
-    tracked_create_texture(
-        device,
-        &TextureDescriptor {
-            label: Some("csm_shadow_maps"),
-            size: Extent3d {
-                width: config.shadow_map_size,
-                height: config.shadow_map_size,
-                depth_or_array_layers: config.cascade_count,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::Depth32Float,
-            usage: TextureUsages::RENDER_ATTACHMENT
-                | TextureUsages::TEXTURE_BINDING
-                | TextureUsages::COPY_SRC
-                | TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
+    device.tracked_sampled_target_transfer(
+        "csm_shadow_maps",
+        (cascade_extent(config), TextureDimension::D2), TextureFormat::Depth32Float,
     )
 }
 
 fn create_shadow_map_views(shadow_maps: &Texture, config: &CsmConfig) -> Vec<TextureView> {
-    (0..config.cascade_count)
-        .map(|i| {
-            shadow_maps.create_view(&TextureViewDescriptor {
-                label: Some(&format!("csm_shadow_map_view_{}", i)),
-                format: Some(TextureFormat::Depth32Float),
-                dimension: Some(TextureViewDimension::D2),
-                aspect: wgpu::TextureAspect::DepthOnly,
-                base_mip_level: 0,
-                mip_level_count: Some(1),
-                base_array_layer: i,
-                array_layer_count: Some(1),
-            })
-        })
-        .collect()
+    descriptor::cascade_views(shadow_maps, config.cascade_count, "csm_shadow_map_view_")
 }
 
 fn create_shadow_sampler(device: &Device) -> Sampler {
-    device.create_sampler(&SamplerDescriptor {
-        label: Some("csm_shadow_sampler"),
-        address_mode_u: AddressMode::ClampToEdge,
-        address_mode_v: AddressMode::ClampToEdge,
-        address_mode_w: AddressMode::ClampToEdge,
-        mag_filter: crate::core::gpu::deterministic_filter_mode(FilterMode::Linear),
-        min_filter: crate::core::gpu::deterministic_filter_mode(FilterMode::Linear),
-        mipmap_filter: crate::core::gpu::deterministic_filter_mode(FilterMode::Nearest),
-        compare: Some(CompareFunction::LessEqual),
-        ..Default::default()
-    })
+    device.create_sampler(&descriptor::shadow_sampler("csm_shadow_sampler"))
 }
 
 fn create_evsm_maps(device: &Device, config: &CsmConfig) -> RenderResult<Option<TrackedTexture>> {
-    if config.enable_evsm {
-        let texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("csm_evsm_maps"),
-                size: Extent3d {
-                    width: config.shadow_map_size,
-                    height: config.shadow_map_size,
-                    depth_or_array_layers: config.cascade_count,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                // Use Rgba16Float for moment maps (VSM/EVSM/MSM)
-                format: TextureFormat::Rgba16Float,
-                usage: TextureUsages::RENDER_ATTACHMENT
-                    | TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::STORAGE_BINDING
-                    | TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
-        )?;
-        Ok(Some(texture))
-    } else {
-        Ok(None)
-    }
+    return_if!(!config.enable_evsm => Ok(None));
+    // Use Rgba16Float for moment maps (VSM/EVSM/MSM)
+    device.tracked_storage_target_readback(
+        "csm_evsm_maps", (cascade_extent(config), TextureDimension::D2), TextureFormat::Rgba16Float,
+    ).map(Some)
 }
 
 fn create_moment_fallback(device: &Device) -> RenderResult<TrackedTexture> {
-    tracked_create_texture(
+    tracked_single_level_texture(
         device,
-        &TextureDescriptor {
-            label: Some("csm_moment_fallback"),
-            size: Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: super::MAX_SHADOW_CASCADES,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::Rgba16Float,
-            usage: TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
+        "csm_moment_fallback",
+        crate::core::texture_layout::extent_3d(1, 1, super::MAX_SHADOW_CASCADES),
+        TextureDimension::D2,
+        TextureFormat::Rgba16Float,
+        TextureUsages::TEXTURE_BINDING,
     )
 }
 

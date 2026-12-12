@@ -12,11 +12,9 @@
 //! (which excludes `extension-module`). [`create_labeled_shader_module`] registers
 //! then builds the wgpu module.
 
-use crate::core::degradation::record_degradation;
-use crate::core::provenance::{sha256, to_hex};
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use crate::core::{degradation::record_degradation, provenance::{sha256, to_hex}};
+use std::{cell::RefCell, collections::BTreeMap, sync::Mutex};
+use wgpu::{Device, ShaderModule};
 
 /// Global label -> hex-sha256(preprocessed WGSL) registry.
 static REGISTRY: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
@@ -53,9 +51,7 @@ pub fn abort_shader_render_capture() {
 /// Record one shader module actually used by the active render.
 pub fn record_shader_use(label: &str) {
     let active = RENDER_CAPTURE.with(|capture| capture.borrow().is_some());
-    if !active {
-        return;
-    }
+    return_if!(!active);
     let hash = REGISTRY
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -63,9 +59,8 @@ pub fn record_shader_use(label: &str) {
         .cloned();
     if let Some(hash) = hash {
         RENDER_CAPTURE.with(|capture| {
-            if let Some(captured) = capture.borrow_mut().as_mut() {
-                captured.insert(label.to_string(), hash);
-            }
+            apply_if!(let Some(captured) = capture.borrow_mut().as_mut() =>
+                captured.insert(label.to_string(), hash));
         });
     } else {
         record_degradation(
@@ -121,24 +116,19 @@ pub fn register_shader_source(label: &str, source: &str) -> String {
         let mut registry = REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
         insert_shader_hash(&mut registry, label, &hash)
     };
-    if collided {
+    apply_if!(collided =>
         record_degradation(
             "duplicate_shader_label",
             label,
             "two distinct WGSL sources share a label; certificate keys may be ambiguous",
-        );
-    }
+        ));
     final_label
 }
 
 /// Records sha256 of the exact (preprocessed) WGSL handed to naga, keyed by
 /// label, then creates the module. The certificate's wgsl_module_hashes reads
 /// this registry.
-pub fn create_labeled_shader_module(
-    device: &wgpu::Device,
-    label: &str,
-    source: &str,
-) -> wgpu::ShaderModule {
+pub fn create_labeled_shader_module(device: &Device, label: &str, source: &str) -> ShaderModule {
     // Normalize line endings BEFORE hashing and compiling: `include_str!`
     // embeds whatever the checkout produced, so a CRLF (Windows autocrlf)
     // build and an LF (CI) build of the byte-identical repository otherwise
@@ -200,6 +190,19 @@ pub fn create_compute_pipeline_scoped(
     with_error_scope(device, label, || device.create_compute_pipeline(descriptor))
 }
 
+pub(crate) fn create_compute_pipeline_for_entry(
+    device: &wgpu::Device,
+    label: &str,
+    layout: Option<&wgpu::PipelineLayout>,
+    module: &wgpu::ShaderModule,
+    entry_point: &str,
+) -> wgpu::ComputePipeline {
+    create_compute_pipeline_scoped(
+        device,
+        &super::gpu_types::descriptor::compute_pipeline(label, layout, module, entry_point),
+    )
+}
+
 /// Return a compiler failure before a terrain draw can use an invalid pipeline.
 pub fn try_create_render_pipeline_scoped(
     device: &wgpu::Device,
@@ -222,6 +225,19 @@ pub fn try_create_compute_pipeline_scoped(
         .label
         .expect("compute pipelines require a stable label");
     try_create_pipeline(device, label, || device.create_compute_pipeline(descriptor))
+}
+
+pub(crate) fn try_create_compute_pipeline_for_entry(
+    device: &wgpu::Device,
+    label: &str,
+    layout: Option<&wgpu::PipelineLayout>,
+    module: &wgpu::ShaderModule,
+    entry_point: &str,
+) -> Result<wgpu::ComputePipeline, String> {
+    try_create_compute_pipeline_scoped(
+        device,
+        &super::gpu_types::descriptor::compute_pipeline(label, layout, module, entry_point),
+    )
 }
 
 fn try_create_pipeline<T>(

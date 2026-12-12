@@ -1,8 +1,7 @@
 use super::gsub::GlyphFilter;
 use super::TextError;
-use ttf_parser::gdef::GlyphClass;
+use ttf_parser::{gdef::GlyphClass, Face, Tag};
 use ttf_parser::gpos::{PairAdjustment, PositioningSubtable, SingleAdjustment};
-use ttf_parser::{Face, Tag};
 
 #[path = "gpos_attach.rs"]
 mod attach;
@@ -26,6 +25,14 @@ pub(super) struct PositionMode {
     backward: bool,
 }
 
+fn overflow() -> TextError {
+    TextError::MalformedOpenType("GPOS positioning overflow")
+}
+
+fn add_position(value: i32, delta: i32) -> Result<i32, TextError> {
+    value.checked_add(delta).ok_or_else(overflow)
+}
+
 impl PositionMode {
     const DESIGN_UNITS: Self = Self {
         units_per_em: None,
@@ -42,20 +49,8 @@ impl PositionMode {
     fn scale(self, value: i32) -> Result<i32, TextError> {
         match self.units_per_em {
             Some(0) => Err(TextError::MalformedOpenType("head unitsPerEm")),
-            Some(units_per_em) => {
-                let overflow = || TextError::MalformedOpenType("GPOS positioning overflow");
-                let numerator = i64::from(value).checked_mul(64).ok_or_else(overflow)?;
-                let denominator = i64::from(units_per_em);
-                let quotient = numerator / denominator;
-                let remainder = numerator % denominator;
-                let adjustment = if remainder.abs() * 2 >= denominator {
-                    numerator.signum()
-                } else {
-                    0
-                };
-                let rounded = quotient.checked_add(adjustment).ok_or_else(overflow)?;
-                i32::try_from(rounded).map_err(|_| overflow())
-            }
+            Some(units_per_em) => i32::try_from(crate::labels::font::rounded_q26_6(value, units_per_em))
+                .map_err(|_| overflow()),
             None => Ok(value),
         }
     }
@@ -131,25 +126,21 @@ fn apply_gpos_with_mode(
             .subtables
             .into_iter::<PositioningSubtable<'_>>()
             .collect();
-        if declared_subtables.is_some_and(|count| count != subtables.len()) {
-            return Err(TextError::MalformedOpenType("GPOS subtable"));
-        }
-        if subtables.is_empty() {
-            return Err(TextError::UnsupportedLookup {
+        reject_if! {
+            declared_subtables.is_some_and(|count| count != subtables.len()) =>
+                TextError::MalformedOpenType("GPOS subtable"),
+            subtables.is_empty() => TextError::UnsupportedLookup {
                 table: "GPOS",
                 lookup_type: 0,
                 script,
-            });
+            },
         }
         let filter = GlyphFilter::new(face, lookup);
         let mut claimed = vec![false; buffer.len()];
-        for subtable in subtables {
-            apply_subtable(face, subtable, buffer, &mut claimed, filter, script, mode)?;
-        }
+        try_each!(subtable in subtables =>
+            apply_subtable(face, subtable, buffer, &mut claimed, filter, script, mode));
     }
-    if mode.backward {
-        finish_backward_attachments(buffer)?;
-    }
+    apply_if!(mode.backward => finish_backward_attachments(buffer)?);
     Ok(())
 }
 
@@ -165,9 +156,7 @@ fn apply_subtable(
     match subtable {
         PositioningSubtable::Single(single) => {
             for (index, glyph) in buffer.iter_mut().enumerate() {
-                if claimed[index] || filter.ignored_id(glyph.id) {
-                    continue;
-                }
+                continue_if!(claimed[index] || filter.ignored_id(glyph.id));
                 let value = match single {
                     SingleAdjustment::Format1 { coverage, value } => {
                         coverage.contains(glyph.id).then_some(value)
@@ -184,14 +173,11 @@ fn apply_subtable(
         }
         PositioningSubtable::Pair(pair) => {
             for index in 0..buffer.len().saturating_sub(1) {
-                if claimed[index] || filter.ignored_id(buffer[index].id) {
-                    continue;
+                continue_if!(claimed[index] || filter.ignored_id(buffer[index].id));
+                let_or! {
+                    Some(next) = (index + 1..buffer.len()).find(|&next| !filter.ignored_id(buffer[next].id)) =>
+                        continue,
                 }
-                let Some(next) =
-                    (index + 1..buffer.len()).find(|&next| !filter.ignored_id(buffer[next].id))
-                else {
-                    continue;
-                };
                 let values = match pair {
                     PairAdjustment::Format1 { coverage, sets } => coverage
                         .get(buffer[index].id)
@@ -220,34 +206,24 @@ fn apply_subtable(
         }
         PositioningSubtable::MarkToBase(mark) => {
             for index in 1..buffer.len() {
-                if claimed[index] || filter.ignored_id(buffer[index].id) {
-                    continue;
+                continue_if!(claimed[index] || filter.ignored_id(buffer[index].id));
+                let_or! {
+                    Some(mark_index) = mark.mark_coverage.get(buffer[index].id) => continue,
+                    Some(parent) = (0..index).rev().find(|&parent| {
+                        !matches!(
+                            face.tables()
+                                .gdef
+                                .and_then(|gdef| gdef.glyph_class(buffer[parent].id)),
+                            Some(GlyphClass::Mark)
+                        )
+                    }) => continue,
                 }
-                let Some(mark_index) = mark.mark_coverage.get(buffer[index].id) else {
-                    continue;
-                };
-                let Some(parent) = (0..index).rev().find(|&parent| {
-                    !matches!(
-                        face.tables()
-                            .gdef
-                            .and_then(|gdef| gdef.glyph_class(buffer[parent].id)),
-                        Some(GlyphClass::Mark)
-                    )
-                }) else {
-                    continue;
-                };
-                if !mark.base_coverage.contains(buffer[parent].id) {
-                    continue;
+                continue_if!(!mark.base_coverage.contains(buffer[parent].id));
+                let_or! {
+                    Some(base_index) = mark.base_coverage.get(buffer[parent].id) => continue,
+                    Some((class, mark_anchor)) = mark.marks.get(mark_index) => continue,
+                    Some(parent_anchor) = mark.anchors.get(base_index, class) => continue,
                 }
-                let Some(base_index) = mark.base_coverage.get(buffer[parent].id) else {
-                    continue;
-                };
-                let Some((class, mark_anchor)) = mark.marks.get(mark_index) else {
-                    continue;
-                };
-                let Some(parent_anchor) = mark.anchors.get(base_index, class) else {
-                    continue;
-                };
                 attach(
                     face,
                     buffer,
@@ -263,27 +239,18 @@ fn apply_subtable(
         }
         PositioningSubtable::MarkToLigature(mark) => {
             for index in 1..buffer.len() {
-                if claimed[index] || filter.ignored_id(buffer[index].id) {
-                    continue;
+                continue_if!(claimed[index] || filter.ignored_id(buffer[index].id));
+                let_or! {
+                    Some(mark_index) = mark.mark_coverage.get(buffer[index].id) => continue,
+                    Some(parent) = (0..index)
+                        .rev()
+                        .find(|&parent| !filter.ignored_id(buffer[parent].id)) => continue,
                 }
-                let Some(mark_index) = mark.mark_coverage.get(buffer[index].id) else {
-                    continue;
-                };
-                let Some(parent) = (0..index)
-                    .rev()
-                    .find(|&parent| !filter.ignored_id(buffer[parent].id))
-                else {
-                    continue;
-                };
-                if !mark.ligature_coverage.contains(buffer[parent].id) {
-                    continue;
+                continue_if!(!mark.ligature_coverage.contains(buffer[parent].id));
+                let_or! {
+                    Some(ligature_index) = mark.ligature_coverage.get(buffer[parent].id) => continue,
+                    Some(matrix) = mark.ligature_array.get(ligature_index) => continue,
                 }
-                let Some(ligature_index) = mark.ligature_coverage.get(buffer[parent].id) else {
-                    continue;
-                };
-                let Some(matrix) = mark.ligature_array.get(ligature_index) else {
-                    continue;
-                };
                 let component = buffer[index]
                     .ligature_component
                     .or_else(|| {
@@ -295,12 +262,10 @@ fn apply_subtable(
                     })
                     .unwrap_or(0)
                     .min(matrix.rows.saturating_sub(1));
-                let Some((class, mark_anchor)) = mark.marks.get(mark_index) else {
-                    continue;
-                };
-                let Some(parent_anchor) = matrix.get(component, class) else {
-                    continue;
-                };
+                let_or! {
+                    Some((class, mark_anchor)) = mark.marks.get(mark_index) => continue,
+                    Some(parent_anchor) = matrix.get(component, class) => continue,
+                }
                 attach(
                     face,
                     buffer,
@@ -316,30 +281,19 @@ fn apply_subtable(
         }
         PositioningSubtable::MarkToMark(mark) => {
             for index in 1..buffer.len() {
-                if claimed[index] || filter.ignored_id(buffer[index].id) {
-                    continue;
+                continue_if!(claimed[index] || filter.ignored_id(buffer[index].id));
+                let_or! {
+                    Some(mark_index) = mark.mark1_coverage.get(buffer[index].id) => continue,
+                    Some(parent) = (0..index)
+                        .rev()
+                        .find(|&parent| !filter.ignored_id(buffer[parent].id)) => continue,
                 }
-                let Some(mark_index) = mark.mark1_coverage.get(buffer[index].id) else {
-                    continue;
-                };
-                let Some(parent) = (0..index)
-                    .rev()
-                    .find(|&parent| !filter.ignored_id(buffer[parent].id))
-                else {
-                    continue;
-                };
-                if !mark.mark2_coverage.contains(buffer[parent].id) {
-                    continue;
+                continue_if!(!mark.mark2_coverage.contains(buffer[parent].id));
+                let_or! {
+                    Some(parent_index) = mark.mark2_coverage.get(buffer[parent].id) => continue,
+                    Some((class, mark_anchor)) = mark.marks.get(mark_index) => continue,
+                    Some(parent_anchor) = mark.mark2_matrix.get(parent_index, class) => continue,
                 }
-                let Some(parent_index) = mark.mark2_coverage.get(buffer[parent].id) else {
-                    continue;
-                };
-                let Some((class, mark_anchor)) = mark.marks.get(mark_index) else {
-                    continue;
-                };
-                let Some(parent_anchor) = mark.mark2_matrix.get(parent_index, class) else {
-                    continue;
-                };
                 attach(
                     face,
                     buffer,
@@ -371,57 +325,27 @@ fn apply_subtable(
 
 fn finish_backward_attachments(buffer: &mut [PositioningGlyph]) -> Result<(), TextError> {
     fn apply_parent_offset(buffer: &mut [PositioningGlyph], index: usize) -> Result<(), TextError> {
-        let Some(parent) = buffer[index].attached_to else {
-            return Ok(());
+        let_or!(Some(parent) = buffer[index].attached_to => return Ok(()));
+        let first = index.min(parent);
+        let last = index.max(parent);
+        let (x_advance, y_advance) = buffer[first + 1..=last]
+            .iter()
+            .try_fold((0, 0), |(x, y), glyph| {
+                Ok::<_, TextError>((
+                    add_position(x, glyph.x_advance)?,
+                    add_position(y, glyph.y_advance)?,
+                ))
+            })?;
+        let offset = |value, parent_offset, advance| {
+            let value = add_position(value, parent_offset)?;
+            if parent < index {
+                add_position(value, advance)
+            } else {
+                value.checked_sub(advance).ok_or_else(overflow)
+            }
         };
-        let overflow = || TextError::MalformedOpenType("GPOS positioning overflow");
-        let (x_advance, y_advance, subtract) = if parent < index {
-            let advances =
-                buffer[parent + 1..=index]
-                    .iter()
-                    .try_fold((0i32, 0i32), |(x, y), glyph| {
-                        Ok::<_, TextError>((
-                            x.checked_add(glyph.x_advance).ok_or_else(overflow)?,
-                            y.checked_add(glyph.y_advance).ok_or_else(overflow)?,
-                        ))
-                    })?;
-            (advances.0, advances.1, false)
-        } else {
-            let advances =
-                buffer[index + 1..=parent]
-                    .iter()
-                    .try_fold((0i32, 0i32), |(x, y), glyph| {
-                        Ok::<_, TextError>((
-                            x.checked_add(glyph.x_advance).ok_or_else(overflow)?,
-                            y.checked_add(glyph.y_advance).ok_or_else(overflow)?,
-                        ))
-                    })?;
-            (advances.0, advances.1, true)
-        };
-        let parent_x = buffer[parent].x_offset;
-        let parent_y = buffer[parent].y_offset;
-        buffer[index].x_offset = buffer[index]
-            .x_offset
-            .checked_add(parent_x)
-            .and_then(|value| {
-                if subtract {
-                    value.checked_sub(x_advance)
-                } else {
-                    value.checked_add(x_advance)
-                }
-            })
-            .ok_or_else(overflow)?;
-        buffer[index].y_offset = buffer[index]
-            .y_offset
-            .checked_add(parent_y)
-            .and_then(|value| {
-                if subtract {
-                    value.checked_sub(y_advance)
-                } else {
-                    value.checked_add(y_advance)
-                }
-            })
-            .ok_or_else(overflow)?;
+        buffer[index].x_offset = offset(buffer[index].x_offset, buffer[parent].x_offset, x_advance)?;
+        buffer[index].y_offset = offset(buffer[index].y_offset, buffer[parent].y_offset, y_advance)?;
         Ok(())
     }
 
@@ -429,9 +353,7 @@ fn finish_backward_attachments(buffer: &mut [PositioningGlyph]) -> Result<(), Te
     const RESOLVED: u8 = 2;
     let mut state = vec![0u8; buffer.len()];
     for start in 0..buffer.len() {
-        if state[start] == RESOLVED {
-            continue;
-        }
+        continue_if!(state[start] == RESOLVED);
         let mut path = Vec::new();
         let mut index = start;
         loop {
@@ -444,12 +366,8 @@ fn finish_backward_attachments(buffer: &mut [PositioningGlyph]) -> Result<(), Te
             }
             state[index] = VISITING;
             path.push(index);
-            let Some(parent) = buffer[index].attached_to else {
-                break;
-            };
-            if parent >= buffer.len() {
-                return Err(TextError::MalformedOpenType("GPOS attachment parent"));
-            }
+            let_or!(Some(parent) = buffer[index].attached_to => break);
+            reject_if!(parent >= buffer.len() => TextError::MalformedOpenType("GPOS attachment parent"));
             index = parent;
         }
         for index in path.into_iter().rev() {

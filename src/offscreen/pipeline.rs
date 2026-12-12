@@ -3,8 +3,10 @@
 // Simple pipeline with BRDF dispatch and NDF-only debug mode
 // RELEVANT FILES: src/offscreen/brdf_tile.rs, src/shaders/brdf_tile.wgsl
 
+use crate::core::gpu_types::DeviceSetup as _;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
+use wgpu::{Device, TextureFormat};
 
 /// Uniforms for camera and transform matrices
 #[repr(C)]
@@ -105,10 +107,8 @@ impl BrdfTilePipeline {
     /// Common formats:
     /// - Rgba8Unorm: linear 8-bit per channel (shader can apply sRGB)
     /// - Rgba16Float: linear 16-bit float per channel (HDR)
-    pub fn new_with_format(
-        device: &wgpu::Device,
-        color_format: wgpu::TextureFormat,
-    ) -> Result<Self> {
+    pub fn new_with_format(device: &Device, color_format: TextureFormat) -> Result<Self> {
+        use crate::core::gpu_types::layout;
         // Load standalone shader (no includes needed - all BRDF code is inline)
         let shader_src = include_str!("../shaders/brdf_tile.wgsl");
 
@@ -119,81 +119,27 @@ impl BrdfTilePipeline {
             .find(|l| l.contains("BRDF_SHADER_VERSION"))
             .and_then(|l| l.split('=').nth(1))
             .map(|rhs| {
-                rhs.chars()
-                    .filter(|c| c.is_ascii_digit())
-                    .collect::<String>()
+                crate::util::filter_collect::<_, String>(rhs.chars(), |c| c.is_ascii_digit())
             })
             .filter(|digits| !digits.is_empty())
             .unwrap_or_else(|| "unknown".to_string());
         log::info!("BRDF_SHADER_VERSION = {}", shader_version);
 
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "brdf_tile.shader",
-            shader_src,
-        );
+        let shader = device.registered_shader("brdf_tile.shader", shader_src);
 
         // Create bind group layout
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("brdf_tile.bind_group_layout"),
-            entries: &[
-                // @binding(0): Uniforms
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // @binding(1): BrdfTileParams
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // @binding(2): ShadingParamsGPU
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // @binding(3): M1 Debug buffer for min/max N·L, N·V
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // @binding(7): WI-3 debug selector
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        let bind_group_layout = device.bind_group_layout("brdf_tile.bind_group_layout", &[
+            // @binding(0): Uniforms
+            layout::uniform(0, wgpu::ShaderStages::VERTEX),
+            // @binding(1): BrdfTileParams
+            layout::uniform(1, wgpu::ShaderStages::FRAGMENT),
+            // @binding(2): ShadingParamsGPU
+            layout::uniform(2, wgpu::ShaderStages::FRAGMENT),
+            // @binding(3): M1 Debug buffer for min/max N·L, N·V
+            layout::writable_storage(3, wgpu::ShaderStages::FRAGMENT),
+            // @binding(7): WI-3 debug selector
+            layout::uniform(7, wgpu::ShaderStages::FRAGMENT),
+        ]);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("brdf_tile.pipeline_layout"),
@@ -216,71 +162,21 @@ impl BrdfTilePipeline {
                             array_stride: std::mem::size_of::<crate::offscreen::sphere::TbnVertex>()
                                 as wgpu::BufferAddress,
                             step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &[
-                                // position
-                                wgpu::VertexAttribute {
-                                    offset: 0,
-                                    shader_location: 0,
-                                    format: wgpu::VertexFormat::Float32x3,
-                                },
-                                // uv
-                                wgpu::VertexAttribute {
-                                    offset: 12,
-                                    shader_location: 1,
-                                    format: wgpu::VertexFormat::Float32x2,
-                                },
-                                // normal
-                                wgpu::VertexAttribute {
-                                    offset: 20,
-                                    shader_location: 2,
-                                    format: wgpu::VertexFormat::Float32x3,
-                                },
-                                // tangent
-                                wgpu::VertexAttribute {
-                                    offset: 32,
-                                    shader_location: 3,
-                                    format: wgpu::VertexFormat::Float32x3,
-                                },
-                                // bitangent
-                                wgpu::VertexAttribute {
-                                    offset: 44,
-                                    shader_location: 4,
-                                    format: wgpu::VertexFormat::Float32x3,
-                                },
-                            ],
+                            attributes: &crate::mesh::TBN_VERTEX_ATTRIBUTES,
                         },
                     ],
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
+                fragment: Some(crate::core::gpu_types::descriptor::fragment_stage(
+                    &shader, "fs_main", &[Some(wgpu::ColorTargetState::from(color_format))],
+                )),
                 primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
                     cull_mode: Some(wgpu::Face::Back),
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
+                    ..Default::default()
                 },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth24Plus,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: 1,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
+                depth_stencil: Some(crate::core::gpu_types::descriptor::depth_test(
+                    wgpu::TextureFormat::Depth24Plus, true, wgpu::CompareFunction::Less,
+                )),
+                multisample: wgpu::MultisampleState::default(),
                 multiview: None,
             },
         );
@@ -301,32 +197,13 @@ impl BrdfTilePipeline {
         debug_buffer: &wgpu::Buffer,
         debug_push_buffer: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("brdf_tile.bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: params_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: shading_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: debug_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: debug_push_buffer.as_entire_binding(),
-                },
-            ],
-        })
+        device.bind_buffers("brdf_tile.bind_group", &self.bind_group_layout, [
+            (0, uniforms_buffer),
+            (1, params_buffer),
+            (2, shading_buffer),
+            (3, debug_buffer),
+            (7, debug_push_buffer),
+        ])
     }
 
     pub fn pipeline(&self) -> &wgpu::RenderPipeline {

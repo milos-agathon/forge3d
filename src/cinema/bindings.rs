@@ -18,43 +18,40 @@ fn checked_shot(text: &str) -> Result<Shot, String> {
         f.fov_deg,
         f.aspect,
     ];
-    if scalars.iter().any(|v| !v.is_finite() || *v <= 0.0)
-        || f.fov_deg >= 180.0
-        || !["reveal", "orbit", "flyover", "dolly"].contains(&s.kind.as_str())
-        || f.region
-            .iter()
-            .chain(f.size_frac_band.iter())
-            .chain(s.transition.iter())
-            .any(|v| !v.is_finite())
-        || f.region[0] < 0.0
-        || f.region[1] < 0.0
-        || f.region[2] > 1.0
-        || f.region[3] > 1.0
-        || f.region[0] >= f.region[2]
-        || f.region[1] >= f.region[3]
-        || f.size_frac_band[0] <= 0.0
-        || f.size_frac_band[1] > 1.0
-        || f.size_frac_band[0] >= f.size_frac_band[1]
-        || !f.headroom.is_finite()
-        || f.headroom < 0.0
-        || f.headroom >= 1.0
-        || s.transition.iter().any(|v| *v < 0.0)
-        || s.transition.iter().sum::<f64>() > s.duration_s
-        || s.subject
-            .bounds
-            .iter()
-            .flatten()
-            .chain(s.start_eye.iter().flatten())
-            .chain(s.end_eye.iter().flatten())
-            .chain(s.bearing_deg.iter())
-            .chain(s.elevation_deg.iter())
-            .any(|v| !v.is_finite())
-        || (0..3).any(|i| s.subject.bounds[1][i] <= s.subject.bounds[0][i])
-    {
-        return Err(binding(
-            "spec",
-            "invalid shot geometry, framing, transition or motion budget",
-        ));
+    reject_if! {
+        scalars.iter().any(|v| !v.is_finite() || *v <= 0.0)
+            || f.fov_deg >= 180.0
+            || !["reveal", "orbit", "flyover", "dolly"].contains(&s.kind.as_str())
+            || f.region
+                .iter()
+                .chain(f.size_frac_band.iter())
+                .chain(s.transition.iter())
+                .any(|v| !v.is_finite())
+            || f.region[0] < 0.0
+            || f.region[1] < 0.0
+            || f.region[2] > 1.0
+            || f.region[3] > 1.0
+            || f.region[0] >= f.region[2]
+            || f.region[1] >= f.region[3]
+            || f.size_frac_band[0] <= 0.0
+            || f.size_frac_band[1] > 1.0
+            || f.size_frac_band[0] >= f.size_frac_band[1]
+            || !f.headroom.is_finite()
+            || f.headroom < 0.0
+            || f.headroom >= 1.0
+            || s.transition.iter().any(|v| *v < 0.0)
+            || s.transition.iter().sum::<f64>() > s.duration_s
+            || s.subject
+                .bounds
+                .iter()
+                .flatten()
+                .chain(s.start_eye.iter().flatten())
+                .chain(s.end_eye.iter().flatten())
+                .chain(s.bearing_deg.iter())
+                .chain(s.elevation_deg.iter())
+                .any(|v| !v.is_finite())
+            || (0..3).any(|i| s.subject.bounds[1][i] <= s.subject.bounds[0][i]) =>
+            binding("spec", "invalid shot geometry, framing, transition or motion budget"),
     }
     Ok(s)
 }
@@ -73,9 +70,7 @@ struct Planned {
 }
 
 fn orbit_adjustments(shot: &Shot, solution: &Solution) -> Option<serde_json::Value> {
-    if shot.kind != "orbit" {
-        return None;
-    }
+    return_if!(shot.kind != "orbit" => None);
     let start = glam::DVec3::from(solution.segments[0].eye0);
     let end = glam::DVec3::from(solution.segments.last().unwrap().eye1);
     let center = shot.subject.center();
@@ -118,12 +113,8 @@ pub fn cinema_solve(
     for pass in 0..=shot.max_refine_passes {
         let keys = validate::resample(&solution, &shot, panels).map_err(py_error)?;
         if validate::approximation(&shot, &solution, &keys, 0.0).map_err(py_error)? >= 0.001 {
-            if pass == shot.max_refine_passes {
-                return Err(py_error(binding(
-                    "consumer_resampling",
-                    "declared refinement passes exhausted",
-                )));
-            }
+            reject_if!(pass == shot.max_refine_passes =>
+                py_error(binding("consumer_resampling", "declared refinement passes exhausted",)));
             panels = panels.checked_mul(2).ok_or_else(|| {
                 py_error(binding("consumer_precision", "keyframe count overflow"))
             })?;
@@ -155,16 +146,13 @@ pub fn cinema_solve(
                 })?;
                 continue;
             }
-            if pass == shot.max_refine_passes
+            reject_if!(pass == shot.max_refine_passes
                 || shot.kind == "dolly"
                 || validation.repair_times.is_empty()
                 || !matches!(
                     validate::failure(&shot, &validation),
                     Some("clearance" | "framing" | "occlusion")
-                )
-            {
-                return Err(py_error(diagnostic));
-            }
+                ) => py_error(diagnostic));
             solution = solver::repair(
                 &shot,
                 &terrain,

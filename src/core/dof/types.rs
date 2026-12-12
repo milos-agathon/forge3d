@@ -2,63 +2,40 @@
 
 use bytemuck::{Pod, Zeroable};
 
-/// DOF parameters matching WGSL DofUniforms structure.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct DofUniforms {
-    // Camera parameters
-    pub aperture: f32,
-    pub focus_distance: f32,
-    pub focal_length: f32,
-    pub sensor_size: f32,
+settings_with_defaults! {
+    /// DOF parameters matching WGSL DofUniforms structure.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+    pub struct DofUniforms {
+        // Camera parameters
+        pub aperture: f32 = 0.1,
+        pub focus_distance: f32 = 10.0,
+        pub focal_length: f32 = 50.0,
+        pub sensor_size: f32 = 36.0,
 
-    // Quality and performance settings
-    pub blur_radius_scale: f32,
-    pub max_blur_radius: f32,
-    pub sample_count: u32,
-    pub quality_level: u32,
+        // Quality and performance settings
+        pub blur_radius_scale: f32 = 1.0,
+        pub max_blur_radius: f32 = 16.0,
+        pub sample_count: u32 = 16,
+        pub quality_level: u32 = 1,
 
-    // Near and far field settings
-    pub near_transition_range: f32,
-    pub far_transition_range: f32,
-    pub coc_bias: f32,
-    pub bokeh_rotation: f32,
+        // Near and far field settings
+        pub near_transition_range: f32 = 2.0,
+        pub far_transition_range: f32 = 5.0,
+        pub coc_bias: f32 = 0.0,
+        pub bokeh_rotation: f32 = 0.0,
 
-    // Screen space parameters
-    pub screen_size: [f32; 2],
-    pub inv_screen_size: [f32; 2],
+        // Screen space parameters
+        pub screen_size: [f32; 2] = [1920.0, 1080.0],
+        pub inv_screen_size: [f32; 2] = [1.0 / 1920.0, 1.0 / 1080.0],
 
-    // Debug and visualization
-    pub debug_mode: u32,
-    pub show_coc: u32,
+        // Debug and visualization
+        pub debug_mode: u32 = 0,
+        pub show_coc: u32 = 0,
 
-    // M3: Tilt-shift parameters for Scheimpflug effect
-    pub tilt_pitch: f32, // Tilt around horizontal axis (radians)
-    pub tilt_yaw: f32,   // Tilt around vertical axis (radians)
-}
-
-impl Default for DofUniforms {
-    fn default() -> Self {
-        Self {
-            aperture: 0.1,
-            focus_distance: 10.0,
-            focal_length: 50.0,
-            sensor_size: 36.0,
-            blur_radius_scale: 1.0,
-            max_blur_radius: 16.0,
-            sample_count: 16,
-            quality_level: 1,
-            near_transition_range: 2.0,
-            far_transition_range: 5.0,
-            coc_bias: 0.0,
-            bokeh_rotation: 0.0,
-            screen_size: [1920.0, 1080.0],
-            inv_screen_size: [1.0 / 1920.0, 1.0 / 1080.0],
-            debug_mode: 0,
-            show_coc: 0,
-            tilt_pitch: 0.0,
-            tilt_yaw: 0.0,
-        }
+        // M3: Tilt-shift parameters for Scheimpflug effect
+        pub tilt_pitch: f32 = 0.0, // Tilt around horizontal axis (radians)
+        pub tilt_yaw: f32 = 0.0,   // Tilt around vertical axis (radians)
     }
 }
 
@@ -76,34 +53,14 @@ pub enum DofQuality {
 }
 
 impl DofQuality {
-    /// Get sample count for this quality setting.
-    pub fn sample_count(self) -> u32 {
-        match self {
-            DofQuality::Low => 8,
-            DofQuality::Medium => 16,
-            DofQuality::High => 24,
-            DofQuality::Ultra => 32,
-        }
-    }
-
-    /// Get quality level index.
-    pub fn level(self) -> u32 {
-        match self {
-            DofQuality::Low => 0,
-            DofQuality::Medium => 1,
-            DofQuality::High => 2,
-            DofQuality::Ultra => 3,
-        }
-    }
-
-    /// Get max blur radius for this quality.
-    pub fn max_blur_radius(self) -> f32 {
-        match self {
-            DofQuality::Low => 8.0,
-            DofQuality::Medium => 12.0,
-            DofQuality::High => 16.0,
-            DofQuality::Ultra => 20.0,
-        }
+    enum_properties! {
+        [Low, Medium, High, Ultra];
+        /// Get sample count for this quality setting.
+        pub fn sample_count(self) -> u32 = [8, 16, 24, 32];
+        /// Get quality level index.
+        pub fn level(self) -> u32 = [0, 1, 2, 3];
+        /// Get max blur radius for this quality.
+        pub fn max_blur_radius(self) -> f32 = [8.0, 12.0, 16.0, 20.0];
     }
 }
 
@@ -116,25 +73,15 @@ pub enum DofMethod {
     Separable,
 }
 
-/// Camera DOF parameters.
-#[derive(Debug, Clone, Copy)]
-pub struct CameraDofParams {
-    pub aperture: f32,
-    pub focus_distance: f32,
-    pub focal_length: f32,
-    pub auto_focus: bool,
-    pub auto_focus_speed: f32,
-}
-
-impl Default for CameraDofParams {
-    fn default() -> Self {
-        Self {
-            aperture: 0.1,
-            focus_distance: 10.0,
-            focal_length: 50.0,
-            auto_focus: false,
-            auto_focus_speed: 2.0,
-        }
+settings_with_defaults! {
+    /// Camera DOF parameters.
+    #[derive(Debug, Clone, Copy)]
+    pub struct CameraDofParams {
+        pub aperture: f32 = 0.1,
+        pub focus_distance: f32 = 10.0,
+        pub focal_length: f32 = 50.0,
+        pub auto_focus: bool = false,
+        pub auto_focus_speed: f32 = 2.0,
     }
 }
 
@@ -164,11 +111,8 @@ pub mod utils {
     ) -> (f32, f32) {
         let h = hyperfocal_distance(focal_length, f_stop, coc);
         let near = (h * focus_distance) / (h + focus_distance - focal_length);
-        let far = if focus_distance < (h - focal_length) {
-            (h * focus_distance) / (h - focus_distance + focal_length)
-        } else {
-            f32::INFINITY
-        };
+        let far = select_value!(focus_distance < (h - focal_length) =>
+            (h * focus_distance) / (h - focus_distance + focal_length); otherwise f32::INFINITY);
         (near, far)
     }
 }

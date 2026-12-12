@@ -6,57 +6,46 @@
 // RELEVANT FILES: src/path_tracing/hybrid_compute/render_terrain.rs,
 //                 python/forge3d/path_tracing.py
 
+use super::{terrain_camera_vectors, terrain_environment};
 use super::super::super::*;
 use pyo3::types::PyMapping;
 
-#[cfg(feature = "extension-module")]
 type CategoricalTerrainInput = (
     Py<numpy::PyArray2<u32>>, Vec<[u8; 4]>, Vec<i64>, Vec<i64>, Option<f64>, bool,
 );
 
-#[cfg(feature = "extension-module")]
 fn extract_sun_color(obj: &Bound<'_, PyAny>) -> PyResult<[f32; 3]> {
     let reject =
         || PyValueError::new_err("sun_color must be exactly three finite, non-negative numbers");
-    if obj.is_instance_of::<PyString>()
-        || obj.is_instance_of::<PyBytes>()
-        || obj.is_instance_of::<PyByteArray>()
-        || obj.is_instance_of::<PyMemoryView>()
-    {
-        return Err(reject());
+    reject_if! {
+        obj.is_instance_of::<PyString>()
+            || obj.is_instance_of::<PyBytes>()
+            || obj.is_instance_of::<PyByteArray>()
+            || obj.is_instance_of::<PyMemoryView>() => reject(),
     }
 
     let mut out = [0.0f32; 3];
     let mut count = 0usize;
     for item in obj.iter().map_err(|_| reject())? {
         let item = item.map_err(|_| reject())?;
-        if count == 3
-            || item.is_instance_of::<PyString>()
-            || item.is_instance_of::<PyBytes>()
-            || item.is_instance_of::<PyByteArray>()
-            || item.is_instance_of::<PyMemoryView>()
-        {
-            return Err(reject());
+        reject_if! {
+            count == 3
+                || item.is_instance_of::<PyString>()
+                || item.is_instance_of::<PyBytes>()
+                || item.is_instance_of::<PyByteArray>()
+                || item.is_instance_of::<PyMemoryView>() => reject(),
         }
         out[count] = item.extract::<f32>().map_err(|_| reject())?;
         count += 1;
     }
-    if count != 3 || out.iter().any(|c| !c.is_finite() || *c < 0.0) {
-        return Err(reject());
-    }
+    reject_if!(count != 3 || out.iter().any(|c| !c.is_finite() || *c < 0.0) => reject());
     Ok(out)
 }
 
-#[cfg(feature = "extension-module")]
 fn extract_atmosphere_lut_handle(
     obj: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Option<crate::core::atmosphere::AtmosphereLutHandle>> {
-    let Some(obj) = obj else {
-        return Ok(None);
-    };
-    if obj.is_none() {
-        return Ok(None);
-    }
+    let_or!(Some(obj) = obj.filter(|v| !v.is_none()) => return Ok(None));
 
     let extract_handle = |value: &Bound<'_, PyAny>| {
         value
@@ -68,9 +57,8 @@ fn extract_atmosphere_lut_handle(
                 )
             })
     };
-    if let Ok(handle) = obj.extract::<PyRef<'_, crate::py_types::PyAtmosphereLutHandle>>() {
-        return Ok(Some(handle.core_handle().clone()));
-    }
+    apply_if!(let Ok(handle) = obj.extract::<PyRef<'_, crate::py_types::PyAtmosphereLutHandle>>() =>
+        return Ok(Some(handle.core_handle().clone())));
 
     let mapping = obj.downcast::<PyMapping>().ok();
     let is_mapping = mapping.is_some();
@@ -89,12 +77,11 @@ fn extract_atmosphere_lut_handle(
             let key = key.extract::<String>().map_err(|_| {
                 pyo3::exceptions::PyTypeError::new_err("atmosphere mapping keys must be strings")
             })?;
-            if !ALLOWED_KEYS.contains(&key.as_str()) {
-                return Err(PyValueError::new_err(format!(
+            reject_if!(!ALLOWED_KEYS.contains(&key.as_str()) =>
+                PyValueError::new_err(format!(
                     "unknown atmosphere setting {key:?}; expected one of {}",
                     ALLOWED_KEYS.join(", ")
                 )));
-            }
         }
     }
     let item = |name: &str| -> PyResult<Option<Bound<'_, PyAny>>> {
@@ -125,29 +112,27 @@ fn extract_atmosphere_lut_handle(
     let mie_g_value = item("mie_g")?;
     let ground_albedo_value = item("ground_albedo")?;
     let scattering_orders_value = item("scattering_orders")?;
-    if !is_mapping
-        && [
-            enabled_value.as_ref(),
-            lut_handle_value.as_ref(),
-            turbidity_value.as_ref(),
-            ozone_du_value.as_ref(),
-            mie_g_value.as_ref(),
-            ground_albedo_value.as_ref(),
-            scattering_orders_value.as_ref(),
-        ]
-        .iter()
-        .all(|value| value.is_none())
-    {
-        return Err(pyo3::exceptions::PyTypeError::new_err(
+    reject_if! {
+        !is_mapping
+            && [
+                enabled_value.as_ref(),
+                lut_handle_value.as_ref(),
+                turbidity_value.as_ref(),
+                ozone_du_value.as_ref(),
+                mie_g_value.as_ref(),
+                ground_albedo_value.as_ref(),
+                scattering_orders_value.as_ref(),
+            ]
+            .iter()
+            .all(|value| value.is_none()) => pyo3::exceptions::PyTypeError::new_err(
             "atmosphere must be an AtmosphereLutHandle, a mapping, or an object with recognized AETHER settings",
-        ));
+        ),
     }
-    if enabled_value
-        .map(|value| value.extract::<bool>())
-        .transpose()?
-        == Some(false)
-    {
-        return Ok(None);
+    return_if! {
+        enabled_value
+            .map(|value| value.extract::<bool>())
+            .transpose()?
+            == Some(false) => Ok(None),
     }
 
     if let Some(value) = lut_handle_value.filter(|value| !value.is_none()) {
@@ -166,60 +151,44 @@ fn extract_atmosphere_lut_handle(
         for (name, value, expected) in float_fields {
             if let Some(value) = value {
                 let supplied = value.extract::<f32>()?;
-                if supplied.to_bits() != expected.to_bits() {
-                    return Err(PyValueError::new_err(format!(
-                        "atmosphere.{name}={supplied} does not match the exact LUT handle value {expected}; refusing to substitute or relabel transport"
-                    )));
-                }
+                reject_if!(supplied.to_bits() != expected.to_bits() => PyValueError::new_err(format!(
+                    "atmosphere.{name}={supplied} does not match the exact LUT handle value {expected}; refusing to substitute or relabel transport"
+                )));
             }
         }
         if let Some(value) = scattering_orders_value {
             let supplied = value.extract::<u32>()?;
-            if supplied != config.scattering_orders {
-                return Err(PyValueError::new_err(format!(
-                    "atmosphere.scattering_orders={supplied} does not match the exact LUT handle value {}; refusing to substitute or relabel transport",
-                    config.scattering_orders
-                )));
-            }
+            reject_if!(supplied != config.scattering_orders => PyValueError::new_err(format!(
+                "atmosphere.scattering_orders={supplied} does not match the exact LUT handle value {}; refusing to substitute or relabel transport",
+                config.scattering_orders
+            )));
         }
         return Ok(Some(handle));
     }
 
     let mut config = crate::core::atmosphere::AtmosphereConfig::default();
-    if let Some(value) = turbidity_value {
-        config.turbidity = value.extract()?;
-    }
-    if let Some(value) = ozone_du_value {
-        config.ozone_du = value.extract()?;
-    }
-    if let Some(value) = mie_g_value {
-        config.mie_g = value.extract()?;
-    }
-    if let Some(value) = ground_albedo_value {
-        config.ground_albedo = value.extract()?;
-    }
-    if let Some(value) = scattering_orders_value {
-        config.scattering_orders = value.extract()?;
+    apply_if! {
+        let Some(value) = turbidity_value => config.turbidity = value.extract()?,
+        let Some(value) = ozone_du_value => config.ozone_du = value.extract()?,
+        let Some(value) = mie_g_value => config.mie_g = value.extract()?,
+        let Some(value) = ground_albedo_value => config.ground_albedo = value.extract()?,
+        let Some(value) = scattering_orders_value => config.scattering_orders = value.extract()?,
     }
     config
         .validate()
         .map_err(|error| PyValueError::new_err(format!("invalid AETHER settings: {error}")))?;
     crate::core::atmosphere::AtmosphereLutHandle::load_shipped(config)
         .map(Some)
-        .map_err(|error| {
-            PyRuntimeError::new_err(format!(
-                "PROMETHEUS AETHER could not resolve the shipped LUT bank: {error}. Custom physical inputs require lut_handle=atmosphere_bake_luts(...) from an atmosphere-bake build; no nearby or default LUT was substituted."
-            ))
-        })
+        .map_err(format_error!(block py error => PyRuntimeError;
+            "PROMETHEUS AETHER could not resolve the shipped LUT bank: {error}. Custom physical inputs require lut_handle=atmosphere_bake_luts(...) from an atmosphere-bake build; no nearby or default LUT was substituted."
+        ))
 }
 
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 pub(crate) fn _terrain_checkpoint_runtime(py: Python) -> PyResult<Py<PyAny>> {
     let identity = PyDict::new_bound(py);
-    for (name, digest) in crate::path_tracing::hybrid_compute::checkpoint_runtime()? {
-        identity.set_item(name, crate::core::provenance::to_hex(&digest))?;
-    }
+    try_each!((name, digest) in crate::path_tracing::hybrid_compute::checkpoint_runtime()? =>
+        identity.set_item(name, crate::core::provenance::to_hex(&digest)));
     Ok(identity.into_py(py))
 }
 
@@ -238,17 +207,16 @@ pub(crate) fn _test_destroy_terrain_device(py: Python<'_>) -> PyResult<Py<PyAny>
     let info = context.adapter.get_info();
     let event = PyDict::new_bound(py);
     event.set_item("generation", context.number)?;
-    event.set_item("reason", &loss.reason)?;
-    event.set_item("detail", &loss.detail)?;
-    event.set_item("adapter", info.name)?;
-    event.set_item("backend", format!("{:?}", info.backend).to_lowercase())?;
-    event.set_item(
-        "deterministic_canaries_passed",
-        context.deterministic_canaries_passed,
-    )?;
+    set_dict_fields!(event, ref loss; reason, detail);
+    set_dict_fields!(event; items
+        "adapter" => info.name,
+        "backend" => format!("{:?}", info.backend).to_lowercase(),
+        "deterministic_canaries_passed" => context.deterministic_canaries_passed,
+    );
     Ok(event.into_py(py))
 }
 
+py_signature! { raw
 /// Render a converged path-traced reference of a real DEM under sun + IBL,
 /// optionally mixed with mesh geometry (terrain stays a first-class primitive
 /// of the shared hybrid traversal).
@@ -265,97 +233,54 @@ pub(crate) fn _test_destroy_terrain_device(py: Python<'_>) -> PyResult<Py<PyAny>
 ///   lanes node_visits/minmax_loads/height_loads/rays), and
 ///   peak_host_visible_bytes / minmax_pyramid_bytes / gpu_resource_bytes
 ///   memory diagnostics.
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (
-    heightmap,
-    width,
-    height,
-    cam,
-    spacing = (1.0, 1.0),
-    exaggeration = 1.0,
-    albedo = (0.6, 0.6, 0.6),
-    albedo_map = None,
-    turbidity = 1.0,
-    sun_azimuth_deg = 315.0,
-    sun_elevation_deg = 45.0,
-    sun_intensity = 2.5,
-    env_map = None,
-    env_intensity = 0.35,
-    mesh_vertices = None,
-    mesh_indices = None,
-    spp = 1u32,
-    max_frames = 512,
-    min_frames = 32,
-    variance_threshold = 1e-3,
-    seed = 7u32,
-    certificate = None,
-    sun_color = None,
-    cache = None,
-    camera_model = None,
-    sensor_rect = None,
-    full_width = None,
-    full_height = None,
-    pixel_offset = None,
-    albedo_sampling = None,
-    observer_latitude_deg = 0.0,
-    observer_longitude_deg = 0.0,
-    earth_model = "ellipsoid",
-    sphere_radius_m = 6371008.8,
-    refraction_model = "bennett",
-    refraction_k = 0.13,
-    pressure_mbar = 1013.25,
-    temperature_c = 15.0,
-    atmosphere = None,
-    sdf_scene = None,
-    *, _on_progress = None, _checkpoint = None, _categorical_albedo = None,
-))]
 pub(crate) fn hybrid_render_terrain_reference(
-    py: Python<'_>,
-    heightmap: numpy::PyReadonlyArray2<'_, f32>,
-    width: u32,
-    height: u32,
-    cam: &Bound<'_, PyDict>,
-    spacing: (f32, f32),
-    exaggeration: f32,
-    albedo: (f32, f32, f32),
-    albedo_map: Option<numpy::PyReadonlyArray3<'_, f32>>,
-    turbidity: f32,
-    sun_azimuth_deg: f32,
-    sun_elevation_deg: f32,
-    sun_intensity: f32,
-    env_map: Option<numpy::PyReadonlyArray3<'_, f32>>,
-    env_intensity: f32,
-    mesh_vertices: Option<numpy::PyReadonlyArray2<'_, f32>>,
-    mesh_indices: Option<numpy::PyReadonlyArray2<'_, u32>>,
-    spp: u32,
-    max_frames: u32,
-    min_frames: u32,
-    variance_threshold: f32,
-    seed: u32,
-    certificate: Option<Bound<'_, PyAny>>,
-    sun_color: Option<Bound<'_, PyAny>>,
-    cache: Option<Bound<'_, PyAny>>,
-    camera_model: Option<String>,
-    sensor_rect: Option<(f32, f32, f32, f32)>,
-    full_width: Option<u32>,
-    full_height: Option<u32>,
-    pixel_offset: Option<(u32, u32)>,
-    albedo_sampling: Option<&str>,
-    observer_latitude_deg: f64,
-    observer_longitude_deg: f64,
-    earth_model: &str,
-    sphere_radius_m: f64,
-    refraction_model: &str,
-    refraction_k: f64,
-    pressure_mbar: f64,
-    temperature_c: f64,
-    atmosphere: Option<Bound<'_, PyAny>>,
-    sdf_scene: Option<PyRef<'_, crate::sdf::py::PySdfScene>>,
-    _on_progress: Option<Bound<PyAny>>,
-    _checkpoint: Option<(std::path::PathBuf, Option<u32>, bool)>,
-    _categorical_albedo: Option<CategoricalTerrainInput>,
+    #[python] py: Python<'_>,
+    heightmap: [numpy::PyReadonlyArray2<'_, f32>],
+    width: [u32],
+    height: [u32],
+    cam: [&Bound<'_, PyDict>],
+    spacing: [(f32, f32)] = [(1.0, 1.0)],
+    exaggeration: [f32] = [1.0],
+    albedo: [(f32, f32, f32)] = [(0.6, 0.6, 0.6)],
+    albedo_map: [Option<numpy::PyReadonlyArray3<'_, f32>>] = [None],
+    turbidity: [f32] = [1.0],
+    sun_azimuth_deg: [f32] = [315.0],
+    sun_elevation_deg: [f32] = [45.0],
+    sun_intensity: [f32] = [2.5],
+    env_map: [Option<numpy::PyReadonlyArray3<'_, f32>>] = [None],
+    env_intensity: [f32] = [0.35],
+    mesh_vertices: [Option<numpy::PyReadonlyArray2<'_, f32>>] = [None],
+    mesh_indices: [Option<numpy::PyReadonlyArray2<'_, u32>>] = [None],
+    spp: [u32] = [1u32],
+    max_frames: [u32] = [512],
+    min_frames: [u32] = [32],
+    variance_threshold: [f32] = [1e-3],
+    seed: [u32] = [7u32],
+    certificate: [Option<Bound<'_, PyAny>>] = [None],
+    sun_color: [Option<Bound<'_, PyAny>>] = [None],
+    cache: [Option<Bound<'_, PyAny>>] = [None],
+    camera_model: [Option<String>] = [None],
+    sensor_rect: [Option<(f32, f32, f32, f32)>] = [None],
+    full_width: [Option<u32>] = [None],
+    full_height: [Option<u32>] = [None],
+    pixel_offset: [Option<(u32, u32)>] = [None],
+    albedo_sampling: [Option<&str>] = [None],
+    observer_latitude_deg: [f64] = [0.0],
+    observer_longitude_deg: [f64] = [0.0],
+    earth_model: [&str] = ["ellipsoid"],
+    sphere_radius_m: [f64] = [6371008.8],
+    refraction_model: [&str] = ["bennett"],
+    refraction_k: [f64] = [0.13],
+    pressure_mbar: [f64] = [1013.25],
+    temperature_c: [f64] = [15.0],
+    atmosphere: [Option<Bound<'_, PyAny>>] = [None],
+    sdf_scene: [Option<PyRef<'_, crate::sdf::py::PySdfScene>>] = [None],
+    *,
+    _on_progress: [Option<Bound<PyAny>>] = [None],
+    _checkpoint: [Option<(std::path::PathBuf, Option<u32>, bool)>] = [None],
+    _categorical_albedo: [Option<CategoricalTerrainInput>] = [None],
 ) -> PyResult<Py<PyAny>> {
     let _ = cache;
     use crate::path_tracing::hybrid_compute::{
@@ -390,15 +315,13 @@ pub(crate) fn hybrid_render_terrain_reference(
     let (dem_h, dem_w) = (dem.shape()[0] as u32, dem.shape()[1] as u32);
     let heights: Vec<f32> = dem.iter().copied().collect();
     let categorical = _categorical_albedo.map(|(indices, palette, source_ids, order, minimum, unlit)| {
-        if albedo_map.is_some() || albedo_sampling.is_some() || _on_progress.is_some() || _checkpoint.is_some()
-            || (unlit && atmosphere.is_some())
-        {
-            return Err(PyValueError::new_err("categorical albedo cannot be combined with RGBA albedo, progress or checkpoints, or with an atmosphere in unlit mode"));
-        }
-        if palette.len().checked_sub(1) != Some(source_ids.len())
-            || source_ids.windows(2).any(|ids| ids[0] >= ids[1])
-        {
-            return Err(PyValueError::new_err("categorical palette requires ascending, unique source IDs"));
+        reject_if! {
+            albedo_map.is_some() || albedo_sampling.is_some() || _on_progress.is_some() || _checkpoint.is_some()
+                || (unlit && atmosphere.is_some()) =>
+                PyValueError::new_err("categorical albedo cannot be combined with RGBA albedo, progress or checkpoints, or with an atmosphere in unlit mode"),
+            palette.len().checked_sub(1) != Some(source_ids.len())
+                || source_ids.windows(2).any(|ids| ids[0] >= ids[1]) =>
+                PyValueError::new_err("categorical palette requires ascending, unique source IDs"),
         }
         let priorities = order.iter().map(|id| {
             let position = source_ids.binary_search(id)
@@ -410,18 +333,7 @@ pub(crate) fn hybrid_render_terrain_reference(
         Ok((inputs, source_ids, order))
     }).transpose()?;
 
-    let get_vec3 = |key: &str, default: [f32; 3]| -> PyResult<[f32; 3]> {
-        match cam.get_item(key)? {
-            Some(v) => {
-                let t: (f32, f32, f32) = v.extract()?;
-                Ok([t.0, t.1, t.2])
-            }
-            None => Ok(default),
-        }
-    };
-    let cam_origin = get_vec3("origin", [0.0, 50.0, 120.0])?;
-    let cam_look_at = get_vec3("look_at", [0.0, 0.0, 0.0])?;
-    let cam_up = get_vec3("up", [0.0, 1.0, 0.0])?;
+    let [cam_origin, cam_look_at, cam_up] = terrain_camera_vectors(cam)?;
     let exposure: f32 = match cam.get_item("exposure")? {
         Some(v) => v.extract()?,
         None => 1.0,
@@ -466,20 +378,18 @@ pub(crate) fn hybrid_render_terrain_reference(
             _ => None,
         },
     };
-    if full_width.is_some() != full_height.is_some() {
-        return Err(PyValueError::new_err(
+    reject_if! {
+        full_width.is_some() != full_height.is_some() => PyValueError::new_err(
             "full_width and full_height must be provided together",
-        ));
-    }
-    if pixel_offset.is_some_and(|offset| offset != (0, 0)) && full_width.is_none() {
-        return Err(PyValueError::new_err(
-            "offset renders require full_width and full_height",
-        ));
-    }
-    if sensor_rect.is_some_and(|rect| rect != (0.0, 0.0, 1.0, 1.0)) && full_width.is_none() {
-        return Err(PyValueError::new_err(
-            "cropped sensor_rect requires full_width and full_height",
-        ));
+        ),
+        pixel_offset.is_some_and(|offset| offset != (0, 0)) && full_width.is_none() =>
+            PyValueError::new_err(
+                "offset renders require full_width and full_height",
+            ),
+        sensor_rect.is_some_and(|rect| rect != (0.0, 0.0, 1.0, 1.0)) && full_width.is_none() =>
+            PyValueError::new_err(
+                "cropped sensor_rect requires full_width and full_height",
+            ),
     }
     let global_camera_contract = full_width.is_some() || full_height.is_some();
     let full_width = full_width.unwrap_or(width);
@@ -524,20 +434,7 @@ pub(crate) fn hybrid_render_terrain_reference(
         )
     });
 
-    let env = match &env_map {
-        Some(arr) => {
-            let a = arr.as_array();
-            if a.shape()[2] != 3 {
-                return Err(PyValueError::new_err("env_map must have shape (H, W, 3)"));
-            }
-            Some((
-                a.iter().copied().collect::<Vec<f32>>(),
-                a.shape()[1] as u32,
-                a.shape()[0] as u32,
-            ))
-        }
-        None => None,
-    };
+    let env = terrain_environment(env_map.as_ref())?;
 
     // albedo_map: (H, W, 4) RGBA on the DEM grid (alpha < 1 falls back to the
     // constant albedo), or (H, W, 3) linear RGB, which is RGBA with alpha 1.
@@ -548,13 +445,12 @@ pub(crate) fn hybrid_render_terrain_reference(
         Some(arr) => {
             let map = arr.as_array();
             let shape = map.shape();
-            if shape[0] != dem_h as usize
-                || shape[1] != dem_w as usize
-                || !(shape[2] == 3 || shape[2] == 4)
-            {
-                return Err(PyValueError::new_err(format!(
+            reject_if! {
+                shape[0] != dem_h as usize
+                    || shape[1] != dem_w as usize
+                    || !(shape[2] == 3 || shape[2] == 4) => PyValueError::new_err(format!(
                     "albedo_map must have shape ({dem_h}, {dem_w}, 4) or ({dem_h}, {dem_w}, 3), got {shape:?}"
-                )));
+                )),
             }
             let rgba: Vec<f32> = if shape[2] == 4 {
                 map.iter().copied().collect()
@@ -586,13 +482,11 @@ pub(crate) fn hybrid_render_terrain_reference(
         (Some(v), Some(i)) => {
             let v = v.as_array();
             let i = i.as_array();
-            if v.shape()[1] != 3 {
-                return Err(PyValueError::new_err(
+            reject_if! {
+                v.shape()[1] != 3 => PyValueError::new_err(
                     "mesh_vertices must have shape (N, 3)",
-                ));
-            }
-            if i.shape()[1] != 3 {
-                return Err(PyValueError::new_err("mesh_indices must have shape (M, 3)"));
+                ),
+                i.shape()[1] != 3 => PyValueError::new_err("mesh_indices must have shape (M, 3)"),
             }
             Some((
                 v.iter().copied().collect::<Vec<f32>>(),
@@ -657,17 +551,18 @@ pub(crate) fn hybrid_render_terrain_reference(
         CameraModel::Orthographic => "orthographic",
         CameraModel::OffAxis => "off_axis",
     };
-    crate::core::certificate::record_input("camera_model", model_name);
-    crate::core::certificate::record_input(
-        "sensor_rect",
-        format!(
-            "{},{},{},{}",
-            sensor_rect.0, sensor_rect.1, sensor_rect.2, sensor_rect.3
+    repeat_calls! { run [function crate::core::certificate::record_input];
+        ("camera_model", model_name),
+        (
+            "sensor_rect",
+            format!(
+                "{},{},{},{}",
+                sensor_rect.0, sensor_rect.1, sensor_rect.2, sensor_rect.3
+            ),
         ),
-    );
-    crate::core::certificate::record_input(
-        "albedo_map_sha256",
-        desc.albedo_map
+        (
+            "albedo_map_sha256",
+            desc.albedo_map
             .as_deref()
             .map(|map| {
                 crate::core::provenance::to_hex(&crate::core::provenance::sha256(
@@ -675,19 +570,17 @@ pub(crate) fn hybrid_render_terrain_reference(
                 ))
             })
             .unwrap_or_else(|| "none".to_string()),
-    );
-    crate::core::certificate::record_input(
-        "albedo_sampling",
-        match (categorical.is_some(), albedo_sampling) {
-            (true, _) => "area_majority",
-            (_, AlbedoSampling::Nearest) => "nearest",
-            (_, AlbedoSampling::Bilinear) => "bilinear",
-        },
-    );
-    crate::core::certificate::record_input(
-        "albedo",
-        format!("{},{},{}", desc.albedo[0], desc.albedo[1], desc.albedo[2]),
-    );
+        ),
+        (
+            "albedo_sampling",
+            match (categorical.is_some(), albedo_sampling) {
+                (true, _) => "area_majority",
+                (_, AlbedoSampling::Nearest) => "nearest",
+                (_, AlbedoSampling::Bilinear) => "bilinear",
+            },
+        ),
+        ("albedo", format!("{},{},{}", desc.albedo[0], desc.albedo[1], desc.albedo[2])),
+    };
 
     let call_progress = _on_progress
         .as_ref()
@@ -744,19 +637,18 @@ pub(crate) fn hybrid_render_terrain_reference(
                     resume_checkpoint |= published;
                     let result = (|| -> PyResult<()> {
                         py.check_signals()?;
-                        if let Some((call, callback)) =
-                            call_progress.as_ref().zip(_on_progress.as_ref())
-                        {
-                            call.call1((
-                                callback,
-                                (
-                                    progress.frames,
-                                    progress.variance_at,
-                                    progress.variance,
-                                    progress.converged,
-                                    published,
-                                ),
-                            ))?;
+                        apply_if! {
+                            let Some((call, callback)) = call_progress.as_ref().zip(_on_progress.as_ref()) =>
+                                call.call1((
+                                    callback,
+                                    (
+                                        progress.frames,
+                                        progress.variance_at,
+                                        progress.variance,
+                                        progress.converged,
+                                        published,
+                                    ),
+                                ))?,
                         }
                         Ok(())
                     })();
@@ -775,9 +667,7 @@ pub(crate) fn hybrid_render_terrain_reference(
             })?;
             Ok::<_, crate::core::error::RenderError>((rendered, owner_capture.finish()))
         });
-        if let Some(error) = callback_error {
-            return Err(error);
-        }
+        apply_if!(let Some(error) = callback_error => return Err(error));
         match attempt {
             Ok((rendered, owner_report)) => break (rendered, owner_report, context),
             Err(_) if context.loss().is_some() => interrupted = true,
@@ -856,24 +746,14 @@ pub(crate) fn hybrid_render_terrain_reference(
     d.set_item("frames", out.frames)?;
     if let Some((resume_frame, frames_dispatched)) = dispatch {
         d.set_item("resumed", resume_frame > 0)?;
-        d.set_item("resume_frame", resume_frame)?;
-        d.set_item("frames_dispatched", frames_dispatched)?;
+        set_dict_fields!(d; resume_frame, frames_dispatched);
     }
-    d.set_item("variance", out.variance)?;
-    d.set_item("converged", out.converged)?;
-    d.set_item(
-        "peak_host_visible_bytes",
-        owner_report.peak_host_visible_bytes,
-    )?;
-    d.set_item(
-        "peak_device_local_bytes",
-        owner_report.peak_device_local_bytes,
-    )?;
-    d.set_item("reservoir_valid_count", out.reservoir_valid_count)?;
-    d.set_item("reservoir_m_min", out.reservoir_m_min)?;
-    d.set_item("reservoir_m_max", out.reservoir_m_max)?;
-    d.set_item("minmax_pyramid_bytes", out.minmax_pyramid_bytes)?;
-    d.set_item("gpu_resource_bytes", out.gpu_resource_bytes)?;
+    set_dict_fields!(d, out; variance, converged);
+    set_dict_fields!(d, owner_report; peak_host_visible_bytes, peak_device_local_bytes);
+    set_dict_fields!(d, out;
+        reservoir_valid_count, reservoir_m_min, reservoir_m_max, minmax_pyramid_bytes,
+        gpu_resource_bytes
+    );
     // This low-level native seam only accepts resolved angles. The public
     // Python SolarTime wrapper replaces this diagnostic after resolution.
     d.set_item("sun_source", "manual_angles")?;
@@ -885,4 +765,5 @@ pub(crate) fn hybrid_render_terrain_reference(
     certificate_capture.finish();
     crate::core::certificate::emit_certificate_for_kwarg(py, certificate.as_ref())?;
     Ok(d.into_py(py))
+}
 }

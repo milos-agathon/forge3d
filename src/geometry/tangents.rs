@@ -27,9 +27,7 @@ pub fn generate_tangents(mesh: &MeshBuffers) -> Vec<[f32; 4]> {
     }
 
     for tri in mesh.indices.chunks_exact(3) {
-        let i0 = tri[0] as usize;
-        let i1 = tri[1] as usize;
-        let i2 = tri[2] as usize;
+        let [i0, i1, i2] = [0, 1, 2].map(|i| tri[i] as usize);
 
         let p0 = mesh.positions[i0];
         let p1 = mesh.positions[i1];
@@ -74,18 +72,14 @@ pub fn generate_tangents(mesh: &MeshBuffers) -> Vec<[f32; 4]> {
     }
 
     let mut out = vec![[1.0, 0.0, 0.0, 1.0]; n_verts];
-    if mesh.normals.len() != n_verts {
-        return out;
-    }
+    return_if!(mesh.normals.len() != n_verts => out);
 
     for i in 0..n_verts {
         let n = mesh.normals[i];
         let t = tan1[i];
         // Gram-Schmidt orthogonalize
         let dot_nt = n[0] * t[0] + n[1] * t[1] + n[2] * t[2];
-        let mut tx = t[0] - n[0] * dot_nt;
-        let mut ty = t[1] - n[1] * dot_nt;
-        let mut tz = t[2] - n[2] * dot_nt;
+        let [mut tx, mut ty, mut tz] = [0, 1, 2].map(|i| t[i] - n[i] * dot_nt);
         let len = (tx * tx + ty * ty + tz * tz).sqrt();
         if len > TANGENT_LENGTH_EPSILON {
             tx /= len;
@@ -103,11 +97,8 @@ pub fn generate_tangents(mesh: &MeshBuffers) -> Vec<[f32; 4]> {
         let cy = n[2] * tx - n[0] * tz; // not exact but we only need sign of dot with bitangent
         let cz = n[0] * ty - n[1] * tx;
         let b = tan2[i];
-        let handed = if (cx * b[0] + cy * b[1] + cz * b[2]) < 0.0 {
-            -1.0
-        } else {
-            1.0
-        };
+        let handed = select_value!((cx * b[0] + cy * b[1] + cz * b[2]) < 0.0 =>
+            -1.0; otherwise 1.0);
         out[i] = [tx, ty, tz, handed];
     }
 

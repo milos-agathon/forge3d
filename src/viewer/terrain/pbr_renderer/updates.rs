@@ -1,7 +1,8 @@
 use super::types::ViewerTerrainPbrConfig;
 use crate::viewer::viewer_enums::{
-    ViewerDenoiseConfig, ViewerHeightAoConfig, ViewerMaterialLayerConfig, ViewerSunVisConfig,
-    ViewerTonemapConfig, ViewerVectorOverlayConfig,
+    ViewerDenoiseConfig, ViewerDofConfig, ViewerHeightAoConfig, ViewerLensEffectsConfig,
+    ViewerMaterialLayerConfig, ViewerMotionBlurConfig, ViewerSunVisConfig, ViewerTonemapConfig,
+    ViewerVectorOverlayConfig, ViewerVolumetricsConfig,
 };
 use std::path::PathBuf;
 
@@ -26,17 +27,11 @@ impl ViewerTerrainPbrConfig {
         denoise: Option<ViewerDenoiseConfig>,
         debug_mode: Option<u32>,
     ) {
-        if let Some(v) = enabled {
-            self.enabled = v;
-        }
-        if let Some(p) = hdr_path {
-            self.hdr_path = Some(PathBuf::from(p));
-        }
-        if let Some(v) = ibl_intensity {
-            self.ibl_intensity = v.max(0.0);
-        }
-        if let Some(v) = hdr_rotate_deg {
-            self.hdr_rotate_deg = v.rem_euclid(360.0);
+        apply_if! {
+            let Some(v) = enabled => self.enabled = v,
+            let Some(p) = hdr_path => self.hdr_path = Some(PathBuf::from(p)),
+            let Some(v) = ibl_intensity => self.ibl_intensity = v.max(0.0),
+            let Some(v) = hdr_rotate_deg => self.hdr_rotate_deg = v.rem_euclid(360.0),
         }
         if let Some(t) = shadow_technique {
             let t_lower = t.to_lowercase();
@@ -44,24 +39,16 @@ impl ViewerTerrainPbrConfig {
                 || crate::lighting::types::ShadowTechnique::from_name(&t_lower).is_some_and(
                     |technique| technique != crate::lighting::types::ShadowTechnique::CSM,
                 );
-            if supported {
-                self.shadow_technique = t_lower;
-            }
+            apply_if!(supported => self.shadow_technique = t_lower)
         }
-        if let Some(r) = shadow_map_res {
-            self.shadow_map_res = r.clamp(512, 8192);
-        }
-        if let Some(e) = exposure {
-            self.exposure = e.max(0.0);
-        }
-        if let Some(m) = msaa {
-            self.msaa = match m {
+        apply_if! {
+            let Some(r) = shadow_map_res => self.shadow_map_res = r.clamp(512, 8192),
+            let Some(e) = exposure => self.exposure = e.max(0.0),
+            let Some(m) = msaa => self.msaa = match m {
                 1 | 4 | 8 => m,
                 _ => 1,
-            };
-        }
-        if let Some(n) = normal_strength {
-            self.normal_strength = n.clamp(0.0, 10.0);
+            },
+            let Some(n) = normal_strength => self.normal_strength = n.clamp(0.0, 10.0),
         }
         if let Some(ao) = height_ao {
             self.height_ao.enabled = ao.enabled;
@@ -73,11 +60,8 @@ impl ViewerTerrainPbrConfig {
         }
         if let Some(sv) = sun_visibility {
             self.sun_visibility.enabled = sv.enabled;
-            self.sun_visibility.mode = if sv.mode == "hard" {
-                "hard".to_string()
-            } else {
-                "soft".to_string()
-            };
+            self.sun_visibility.mode = select_value!(sv.mode == "hard" =>
+                "hard".to_string(); otherwise "soft".to_string());
             self.sun_visibility.samples = sv.samples.clamp(1, 16);
             self.sun_visibility.steps = sv.steps.clamp(8, 64);
             self.sun_visibility.max_distance = sv.max_distance.max(0.0);
@@ -110,116 +94,78 @@ impl ViewerTerrainPbrConfig {
                 "uncharted2",
                 "exposure",
             ];
-            if valid_ops.contains(&tm.operator.to_lowercase().as_str()) {
-                self.tonemap.operator = tm.operator.to_lowercase();
-            }
+            apply_if!(valid_ops.contains(&tm.operator.to_lowercase().as_str()) =>
+                self.tonemap.operator = tm.operator.to_lowercase());
             self.tonemap.white_point = tm.white_point.max(0.1);
             self.tonemap.white_balance_enabled = tm.white_balance_enabled;
             self.tonemap.temperature = tm.temperature.clamp(2000.0, 12000.0);
             self.tonemap.tint = tm.tint.clamp(-1.0, 1.0);
         }
         if let Some(dn) = denoise {
-            self.denoise.enabled = dn.enabled;
-            self.denoise.method = dn.method;
+            assign_fields!(self.denoise; from dn => enabled, method);
             self.denoise.iterations = dn.iterations.clamp(1, 8);
             self.denoise.sigma_color = dn.sigma_color.max(0.1);
         }
-        if let Some(d) = debug_mode {
-            self.debug_mode = d;
-        }
+        apply_if!(let Some(d) = debug_mode => self.debug_mode = d)
     }
 
-    pub fn apply_lens_effects(
-        &mut self,
-        enabled: bool,
-        vignette: f32,
-        radius: f32,
-        softness: f32,
-        distortion: f32,
-        ca: f32,
-    ) {
-        self.lens_effects.enabled = enabled;
-        self.lens_effects.vignette_strength = vignette.clamp(0.0, 1.0);
-        self.lens_effects.vignette_radius = radius.clamp(0.1, 1.0);
-        self.lens_effects.vignette_softness = softness.clamp(0.1, 1.0);
-        self.lens_effects.distortion = distortion.clamp(-0.5, 0.5);
-        self.lens_effects.chromatic_aberration = ca.clamp(0.0, 0.1);
+    pub fn apply_lens_effects(&mut self, config: ViewerLensEffectsConfig) {
+        self.lens_effects.enabled = config.enabled;
+        self.lens_effects.vignette_strength = config.vignette_strength.clamp(0.0, 1.0);
+        self.lens_effects.vignette_radius = config.vignette_radius.clamp(0.1, 1.0);
+        self.lens_effects.vignette_softness = config.vignette_softness.clamp(0.1, 1.0);
+        self.lens_effects.distortion = config.distortion.clamp(-0.5, 0.5);
+        self.lens_effects.chromatic_aberration = config.chromatic_aberration.clamp(0.0, 0.1);
     }
 
-    pub fn apply_dof(
-        &mut self,
-        enabled: bool,
-        f_stop: f32,
-        focus_distance: f32,
-        focal_length: f32,
-        quality: &str,
-        tilt_pitch_deg: f32,
-        tilt_yaw_deg: f32,
-    ) {
-        self.dof.enabled = enabled;
-        let clamped_f_stop = f_stop.clamp(1.4, 22.0);
+    pub fn apply_dof(&mut self, config: ViewerDofConfig) {
+        self.dof.enabled = config.enabled;
+        let clamped_f_stop = config.f_stop.clamp(1.4, 22.0);
         self.dof.f_stop = clamped_f_stop;
-        self.dof.focus_distance = focus_distance.max(1.0);
-        self.dof.focal_length = focal_length.clamp(10.0, 200.0);
-        self.dof.quality = match quality.to_lowercase().as_str() {
+        self.dof.focus_distance = config.focus_distance.max(1.0);
+        self.dof.focal_length = config.focal_length.clamp(10.0, 200.0);
+        self.dof.quality = match config.quality.to_lowercase().as_str() {
             "low" => 4,
             "medium" => 8,
             "high" => 16,
             "ultra" => 32,
             _ => 8,
         };
-        self.dof.tilt_pitch = tilt_pitch_deg.to_radians();
-        self.dof.tilt_yaw = tilt_yaw_deg.to_radians();
+        self.dof.tilt_pitch = config.tilt_pitch.to_radians();
+        self.dof.tilt_yaw = config.tilt_yaw.to_radians();
 
         let base_strength = 50.0;
         let reference_f_stop = 1.4;
         self.dof.blur_strength = base_strength * (reference_f_stop / clamped_f_stop);
     }
 
-    pub fn apply_motion_blur(
-        &mut self,
-        enabled: bool,
-        samples: u32,
-        shutter_open: f32,
-        shutter_close: f32,
-        cam_phi_delta: f32,
-        cam_theta_delta: f32,
-        cam_radius_delta: f32,
-    ) {
-        self.motion_blur.enabled = enabled;
-        self.motion_blur.samples = samples.clamp(1, 64);
-        self.motion_blur.shutter_open = shutter_open.clamp(0.0, 1.0);
-        self.motion_blur.shutter_close = shutter_close.clamp(0.0, 1.0);
-        self.motion_blur.cam_phi_delta = cam_phi_delta;
-        self.motion_blur.cam_theta_delta = cam_theta_delta;
-        self.motion_blur.cam_radius_delta = cam_radius_delta;
+    pub fn apply_motion_blur(&mut self, config: ViewerMotionBlurConfig) {
+        self.motion_blur.enabled = config.enabled;
+        self.motion_blur.samples = config.samples.clamp(1, 64);
+        self.motion_blur.shutter_open = config.shutter_open.clamp(0.0, 1.0);
+        self.motion_blur.shutter_close = config.shutter_close.clamp(0.0, 1.0);
+        self.motion_blur.cam_phi_delta = config.cam_phi_delta;
+        self.motion_blur.cam_theta_delta = config.cam_theta_delta;
+        self.motion_blur.cam_radius_delta = config.cam_radius_delta;
     }
 
-    pub fn apply_volumetrics(
-        &mut self,
-        enabled: bool,
-        mode: &str,
-        density: f32,
-        height_falloff: f32,
-        scattering: f32,
-        absorption: f32,
-        light_shafts: bool,
-        shaft_intensity: f32,
-        steps: u32,
-        half_res: bool,
-        density_volumes: &[super::types::DensityVolumeConfig],
-    ) {
-        self.volumetrics.enabled = enabled;
-        self.volumetrics.mode = mode.to_string();
-        self.volumetrics.density = density.clamp(0.0, 0.5);
-        self.volumetrics.height_falloff = height_falloff.clamp(0.0, 4.0);
-        self.volumetrics.scattering = scattering.clamp(0.0, 1.0);
-        self.volumetrics.absorption = absorption.clamp(0.0, 1.0);
-        self.volumetrics.light_shafts = light_shafts;
-        self.volumetrics.shaft_intensity = shaft_intensity.clamp(0.0, 10.0);
-        self.volumetrics.steps = steps.clamp(8, 128);
-        self.volumetrics.half_res = half_res;
-        self.volumetrics.density_volumes = density_volumes.to_vec();
+    pub fn apply_volumetrics(&mut self, config: ViewerVolumetricsConfig) {
+        assign_fields!(self.volumetrics; from config => enabled, mode);
+        self.volumetrics.density = config.density.clamp(0.0, 0.5);
+        self.volumetrics.height_falloff = config.height_falloff.clamp(0.0, 4.0);
+        self.volumetrics.scattering = config.scattering.clamp(0.0, 1.0);
+        self.volumetrics.absorption = config.absorption.clamp(0.0, 1.0);
+        self.volumetrics.light_shafts = config.light_shafts;
+        self.volumetrics.shaft_intensity = config.shaft_intensity.clamp(0.0, 10.0);
+        self.volumetrics.steps = config.steps.clamp(8, 128);
+        self.volumetrics.half_res = config.half_res;
+        self.volumetrics.density_volumes = crate::util::map_collect(
+            config.density_volumes.into_iter(),
+            |volume| record_fields!(super::types::DensityVolumeConfig; (from volume;
+                preset, center, size, resolution, density_scale, edge_softness, noise_strength,
+                floor_offset, ceiling, plume_spread, wind, seed,
+            )),
+        );
     }
 
     pub fn to_display_string(&self) -> String {
@@ -235,35 +181,28 @@ impl ViewerTerrainPbrConfig {
             ),
             format!("msaa={} normal={:.2}", self.msaa, self.normal_strength),
         ];
-        if self.height_ao.enabled {
-            parts.push(format!(
+        apply_if! {
+            self.height_ao.enabled => parts.push(format!(
                 "height_ao=ON dirs={} steps={}",
                 self.height_ao.directions, self.height_ao.steps
-            ));
-        }
-        if self.sun_visibility.enabled {
-            parts.push(format!(
+            )),
+            self.sun_visibility.enabled => parts.push(format!(
                 "sun_vis={} samples={} steps={}",
                 self.sun_visibility.mode, self.sun_visibility.samples, self.sun_visibility.steps
-            ));
-        }
-        if self.materials.snow_enabled || self.materials.rock_enabled {
-            parts.push(format!(
+            )),
+            self.materials.snow_enabled || self.materials.rock_enabled => parts.push(format!(
                 "materials: snow={} rock={}",
                 self.materials.snow_enabled, self.materials.rock_enabled
-            ));
-        }
-        if self.vector_overlay.depth_test || self.vector_overlay.halo_enabled {
-            parts.push(format!(
-                "overlay: depth={} halo={}",
-                self.vector_overlay.depth_test, self.vector_overlay.halo_enabled
-            ));
-        }
-        if !self.volumetrics.density_volumes.is_empty() {
-            parts.push(format!(
+            )),
+            self.vector_overlay.depth_test || self.vector_overlay.halo_enabled =>
+                parts.push(format!(
+                    "overlay: depth={} halo={}",
+                    self.vector_overlay.depth_test, self.vector_overlay.halo_enabled
+                )),
+            !self.volumetrics.density_volumes.is_empty() => parts.push(format!(
                 "hetero_volumes={}",
                 self.volumetrics.density_volumes.len()
-            ));
+            )),
         }
         parts.push(format!("tonemap={}", self.tonemap.operator));
         parts.join(" | ")

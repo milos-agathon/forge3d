@@ -5,54 +5,40 @@
 
 use glam::{Vec3, Vec4};
 
-/// PBR material properties using metallic-roughness workflow
-///
-/// Memory layout is binary-compatible with WGSL PbrMaterial struct.
-/// See docs/pbr_cpu_gpu_alignment.md for CPU-GPU implementation details.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct PbrMaterial {
-    /// Base color (albedo) - RGB + alpha
-    pub base_color: [f32; 4],
+settings_with_defaults! {
+    /// PBR material properties using metallic-roughness workflow
+    ///
+    /// Memory layout is binary-compatible with WGSL PbrMaterial struct.
+    /// See docs/pbr_cpu_gpu_alignment.md for CPU-GPU implementation details.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct PbrMaterial {
+        /// Base color (albedo) - RGB + alpha
+        pub base_color: [f32; 4] = [1.0, 1.0, 1.0, 1.0],
 
-    /// Metallic factor [0, 1] - 0 = dielectric, 1 = metallic
-    pub metallic: f32,
+        /// Metallic factor [0, 1] - 0 = dielectric, 1 = metallic
+        pub metallic: f32 = 0.0,
 
-    /// Roughness factor [0, 1] - 0 = mirror, 1 = completely rough  
-    pub roughness: f32,
+        #[doc = " Roughness factor [0, 1] - 0 = mirror, 1 = completely rough  "]
+        pub roughness: f32 = 1.0,
 
-    /// Normal map intensity multiplier
-    pub normal_scale: f32,
+        /// Normal map intensity multiplier
+        pub normal_scale: f32 = 1.0,
 
-    /// Occlusion strength [0, 1]
-    pub occlusion_strength: f32,
+        /// Occlusion strength [0, 1]
+        pub occlusion_strength: f32 = 1.0,
 
-    /// Emissive color - RGB
-    pub emissive: [f32; 3],
+        /// Emissive color - RGB
+        pub emissive: [f32; 3] = [0.0, 0.0, 0.0],
 
-    /// Alpha cutoff for alpha testing
-    pub alpha_cutoff: f32,
+        /// Alpha cutoff for alpha testing
+        pub alpha_cutoff: f32 = 0.5,
 
-    /// Texture flags (bitfield for which textures are present)
-    pub texture_flags: u32,
+        /// Texture flags (bitfield for which textures are present)
+        pub texture_flags: u32 = 0,
 
-    /// Padding for alignment
-    pub _padding: [f32; 3],
-}
-
-impl Default for PbrMaterial {
-    fn default() -> Self {
-        Self {
-            base_color: [1.0, 1.0, 1.0, 1.0],
-            metallic: 0.0,
-            roughness: 1.0,
-            normal_scale: 1.0,
-            occlusion_strength: 1.0,
-            emissive: [0.0, 0.0, 0.0],
-            alpha_cutoff: 0.5,
-            texture_flags: 0,
-            _padding: [0.0; 3],
-        }
+        /// Padding for alignment
+        pub _padding: [f32; 3] = [0.0; 3],
     }
 }
 
@@ -68,62 +54,43 @@ pub mod texture_flags {
     pub const GROUND_RADIANCE: u32 = 1 << 5;
 }
 
-/// PBR lighting environment
-///
-/// Memory layout is binary-compatible with WGSL PbrLighting struct.
-/// See docs/pbr_cpu_gpu_alignment.md for CPU-GPU implementation details.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct PbrLighting {
-    /// Directional light direction (world space)
-    pub light_direction: [f32; 3],
-    pub _padding1: f32,
+settings_with_defaults! {
+    /// PBR lighting environment
+    ///
+    /// Memory layout is binary-compatible with WGSL PbrLighting struct.
+    /// See docs/pbr_cpu_gpu_alignment.md for CPU-GPU implementation details.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct PbrLighting {
+        /// Directional light direction (world space)
+        pub light_direction: [f32; 3] = [0.0, -1.0, 0.3],
+        pub _padding1: f32 = 0.0,
 
-    /// Directional light color and intensity
-    pub light_color: [f32; 3],
-    pub light_intensity: f32,
+        /// Directional light color and intensity
+        pub light_color: [f32; 3] = [1.0, 1.0, 1.0],
+        pub light_intensity: f32 = 3.0,
 
-    /// Camera position (world space)
-    pub camera_position: [f32; 3],
-    pub _padding2: f32,
+        /// Camera position (world space)
+        pub camera_position: [f32; 3] = [0.0, 0.0, 5.0],
+        pub _padding2: f32 = 0.0,
 
-    /// IBL parameters
-    pub ibl_intensity: f32,
-    pub ibl_rotation: f32,
-    pub exposure: f32,
-    pub gamma: f32,
+        /// IBL parameters
+        pub ibl_intensity: f32 = 1.0,
+        pub ibl_rotation: f32 = 0.0,
+        pub exposure: f32 = 1.0,
+        pub gamma: f32 = 2.2,
 
-    /// Ground-plane bounce radiance for the instanced path — the exit
-    /// radiance a down-facing hemisphere receives from the ground plane.
-    /// Zero for the general path (no ground GI contribution).
-    pub ground_bounce: [f32; 3],
-    pub _padding3: f32,
-    /// Scene spheres (center.xyz, radius) a down-hemisphere ray can occlude
-    /// before the ground plane, for ground-GI self/neighbor shadowing in the
-    /// instanced path. Zero-radius entries are inert.
-    pub gi_sph: [[f32; 4]; 3],
-    /// Approximate dark-side exit radiance of each `gi_sph` occluder.
-    pub gi_sph_exit: [[f32; 4]; 3],
-}
-
-impl Default for PbrLighting {
-    fn default() -> Self {
-        Self {
-            light_direction: [0.0, -1.0, 0.3],
-            _padding1: 0.0,
-            light_color: [1.0, 1.0, 1.0],
-            light_intensity: 3.0,
-            camera_position: [0.0, 0.0, 5.0],
-            _padding2: 0.0,
-            ibl_intensity: 1.0,
-            ibl_rotation: 0.0,
-            exposure: 1.0,
-            gamma: 2.2,
-            ground_bounce: [0.0; 3],
-            _padding3: 0.0,
-            gi_sph: [[0.0; 4]; 3],
-            gi_sph_exit: [[0.0; 4]; 3],
-        }
+        /// Ground-plane bounce radiance for the instanced path — the exit
+        /// radiance a down-facing hemisphere receives from the ground plane.
+        /// Zero for the general path (no ground GI contribution).
+        pub ground_bounce: [f32; 3] = [0.0; 3],
+        pub _padding3: f32 = 0.0,
+        /// Scene spheres (center.xyz, radius) a down-hemisphere ray can occlude
+        /// before the ground plane, for ground-GI self/neighbor shadowing in the
+        /// instanced path. Zero-radius entries are inert.
+        pub gi_sph: [[f32; 4]; 3] = [[0.0; 4]; 3],
+        /// Approximate dark-side exit radiance of each `gi_sph` occluder.
+        pub gi_sph_exit: [[f32; 4]; 3] = [[0.0; 4]; 3],
     }
 }
 
@@ -273,15 +240,9 @@ pub mod brdf {
         let n_dot_h = normal.dot(h).max(0.0);
         let v_dot_h = view_dir.dot(h).max(0.0);
 
-        if n_dot_l <= 0.0 || n_dot_v <= 0.0 {
-            return Vec3::ZERO;
-        }
+        return_if!(n_dot_l <= 0.0 || n_dot_v <= 0.0 => Vec3::ZERO);
 
-        let base_color = Vec3::from_array([
-            material.base_color[0],
-            material.base_color[1],
-            material.base_color[2],
-        ]);
+        let base_color = Vec3::from_array([0, 1, 2].map(|i| material.base_color[i]));
         let metallic = material.metallic;
         let roughness = material.roughness.max(0.04);
 

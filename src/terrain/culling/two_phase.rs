@@ -1,6 +1,12 @@
-use crate::core::error::{RenderError, RenderResult};
+use crate::core::{gpu_types::DeviceSetup as _, error::{RenderError, RenderResult, OrError as _}};
+use crate::core::gpu_types::layout::compute::{
+    storage as storage_entry, unfilterable_texture_2d as texture_entry, uniform as uniform_entry,
+};
+#[cfg(test)]
+use crate::core::resource_tracker::{tracked_create_buffer, tracked_create_buffer_init};
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_buffer_init, TrackedBuffer,
+    tracked_create_unmapped_buffer, tracked_readback_buffer, tracked_updatable_uniform_buffer,
+    StorageBufferUsage, TrackedBuffer,
 };
 use crate::core::screen_space_effects::HzbPyramid;
 use crate::terrain::clipmap::gpu_lod::{
@@ -9,6 +15,7 @@ use crate::terrain::clipmap::gpu_lod::{
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use std::sync::{Mutex, OnceLock};
+use wgpu::{BindGroupLayout, ComputePipeline, Device};
 
 /// The compute source both the production pipeline and the shader-differential
 /// test compile, so neither can drift away from the other.
@@ -47,11 +54,10 @@ pub struct CullingStats {
 static LAST_STATS: OnceLock<Mutex<CullingStats>> = OnceLock::new();
 
 pub fn publish_stats(stats: CullingStats) {
-    if let Ok(mut current) = LAST_STATS
-        .get_or_init(|| Mutex::new(CullingStats::default()))
-        .lock()
-    {
-        *current = stats;
+    apply_if! {
+        let Ok(mut current) = LAST_STATS
+            .get_or_init(|| Mutex::new(CullingStats::default()))
+            .lock() => *current = stats,
     }
 }
 
@@ -116,91 +122,55 @@ impl TwoPhaseTerrainCuller {
         let layout = create_cull_layout(device);
         let pipeline = create_cull_pipeline(device, &layout);
         let zero_params = CullParams::zeroed();
-        let phase1_params = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.hzb_cull.phase1_params"),
-                contents: bytemuck::bytes_of(&zero_params),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
-        let phase2_params = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.hzb_cull.phase2_params"),
-                contents: bytemuck::bytes_of(&zero_params),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        repeat_calls! {
+            bind [function tracked_updatable_uniform_buffer;
+                before (device)
+                after (bytemuck::bytes_of(&zero_params))
+                then (?)
+            ];
+            phase1_params => ("terrain.hzb_cull.phase1_params"),
+            phase2_params => ("terrain.hzb_cull.phase2_params"),
+        };
         let phase1 = create_draw_resources(device, input.max_draw_count, "phase1")?;
         let phase2 = create_draw_resources(device, input.max_draw_count, "phase2")?;
-        let rejected_indices = tracked_create_buffer(
+        let rejected_indices = StorageBufferUsage::COPY_DST.allocate(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("terrain.hzb_cull.rejected_indices"),
-                size: u64::from(input.max_draw_count) * 4,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "terrain.hzb_cull.rejected_indices",
+            u64::from(input.max_draw_count) * 4,
         )?;
-        let stats_readback = tracked_create_buffer(
-            device,
-            &wgpu::BufferDescriptor {
-                label: Some("terrain.hzb_cull.stats_readback"),
-                size: 48,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
-        )?;
+        let stats_readback =
+            tracked_readback_buffer(device, "terrain.hzb_cull.stats_readback", 48)?;
         let pyramid_views = [pyramids[0].texture_view(), pyramids[1].texture_view()];
-        let phase1_bind_groups = [
-            create_bind_group(
-                device,
-                &layout,
-                &phase1_params,
-                &pyramid_views[0],
-                &input.output_header,
-                input,
-                &phase1,
-                &rejected_indices,
-                "phase1.previous0",
-            ),
-            create_bind_group(
-                device,
-                &layout,
-                &phase1_params,
-                &pyramid_views[1],
-                &input.output_header,
-                input,
-                &phase1,
-                &rejected_indices,
-                "phase1.previous1",
-            ),
-        ];
-        let phase2_bind_groups = [
-            create_bind_group(
-                device,
-                &layout,
-                &phase2_params,
-                &pyramid_views[0],
-                &phase1.header,
-                input,
-                &phase2,
-                &rejected_indices,
-                "phase2.fresh0",
-            ),
-            create_bind_group(
-                device,
-                &layout,
-                &phase2_params,
-                &pyramid_views[1],
-                &phase1.header,
-                input,
-                &phase2,
-                &rejected_indices,
-                "phase2.fresh1",
-            ),
-        ];
+        let phase_bind_groups = |params: &TrackedBuffer,
+                                 header: &TrackedBuffer,
+                                 draw: &CullDrawResources,
+                                 labels: [&str; 2]| {
+            std::array::from_fn(|index| {
+                create_bind_group(
+                    device,
+                    &layout,
+                    params,
+                    &pyramid_views[index],
+                    header,
+                    input,
+                    draw,
+                    &rejected_indices,
+                    labels[index],
+                )
+            })
+        };
+        let phase1_bind_groups = phase_bind_groups(
+            &phase1_params,
+            &input.output_header,
+            &phase1,
+            ["phase1.previous0", "phase1.previous1"],
+        );
+        let phase2_bind_groups = phase_bind_groups(
+            &phase2_params,
+            &phase1.header,
+            &phase2,
+            ["phase2.fresh0", "phase2.fresh1"],
+        );
         Ok(Self {
             pyramids,
             previous_index: 0,
@@ -231,11 +201,8 @@ impl TwoPhaseTerrainCuller {
         height_bounds: (f32, f32),
         first_instance: bool,
     ) -> &CullDrawResources {
-        let view_proj = if self.previous_valid {
-            self.previous_view_proj
-        } else {
-            current_view_proj
-        };
+        let view_proj = select_value!(self.previous_valid =>
+            self.previous_view_proj; otherwise current_view_proj);
         let params = self.params(
             view_proj,
             height_bounds,
@@ -295,13 +262,9 @@ impl TwoPhaseTerrainCuller {
         current_view_proj: Mat4,
     ) -> RenderResult<CullingStats> {
         let slice = self.stats_readback.slice(..);
-        let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).ok();
-        });
+        let receiver = crate::core::gpu::map_read_oneshot(&slice);
         crate::core::gpu::wait_for_device_idle(&device);
-        pollster::block_on(receiver.receive())
-            .ok_or_else(|| RenderError::render("HZB culling stats callback dropped"))?
+        pollster::block_on(receiver.receive()).or_render_error("HZB culling stats callback dropped")?
             .map_err(|error| {
                 RenderError::render(format!("HZB culling stats map failed: {error}"))
             })?;
@@ -327,16 +290,12 @@ impl TwoPhaseTerrainCuller {
         Ok(self.stats)
     }
 
-    pub fn stats(&self) -> CullingStats {
-        self.stats
-    }
+    field_getters! {
+        pub fn stats(&self) -> CullingStats = stats;
 
-    pub fn phase1_resources(&self) -> &CullDrawResources {
-        &self.phase1
-    }
+        pub fn phase1_resources(&self) -> &CullDrawResources = &phase1;
 
-    pub fn phase2_resources(&self) -> &CullDrawResources {
-        &self.phase2
+        pub fn phase2_resources(&self) -> &CullDrawResources = &phase2;
     }
 
     fn params(
@@ -361,11 +320,10 @@ impl TwoPhaseTerrainCuller {
     }
 
     fn dispatch(&self, encoder: &mut wgpu::CommandEncoder, bind_group: &wgpu::BindGroup) {
+        use crate::core::gpu_types::descriptor;
         crate::core::shader_registry::record_shader_use("hzb_cull");
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("terrain.hzb_cull.pass"),
-            timestamp_writes: None,
-        });
+        let mut pass =
+            encoder.begin_compute_pass(&descriptor::compute_pass("terrain.hzb_cull.pass"));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.dispatch_workgroups(self.phase1.max_draw_count.div_ceil(64), 1, 1);
@@ -383,40 +341,30 @@ fn create_draw_resources(
     max_draw_count: u32,
     phase: &str,
 ) -> RenderResult<CullDrawResources> {
-    let indirect_buffer = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some(&format!("terrain.hzb_cull.{phase}.indirect")),
-            size: u64::from(max_draw_count) * std::mem::size_of::<DrawIndexedIndirectArgs>() as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )?;
-    let instance_buffer = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some(&format!("terrain.hzb_cull.{phase}.instances")),
-            size: u64::from(max_draw_count) * std::mem::size_of::<ClipmapDrawInstance>() as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )?;
-    let header = tracked_create_buffer(
-        device,
-        &wgpu::BufferDescriptor {
-            label: Some(&format!("terrain.hzb_cull.{phase}.header")),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        },
-    )?;
+    repeat_calls! { bind [function tracked_create_unmapped_buffer; before (device) then (?)];
+        indirect_buffer => (
+            &format!("terrain.hzb_cull.{phase}.indirect"),
+            u64::from(max_draw_count) * std::mem::size_of::<DrawIndexedIndirectArgs>() as u64,
+            wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::INDIRECT
+            | wgpu::BufferUsages::COPY_DST,
+        ),
+        instance_buffer => (
+            &format!("terrain.hzb_cull.{phase}.instances"),
+            u64::from(max_draw_count) * std::mem::size_of::<ClipmapDrawInstance>() as u64,
+            wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::VERTEX
+            | wgpu::BufferUsages::COPY_DST,
+        ),
+        header => (
+            &format!("terrain.hzb_cull.{phase}.header"),
+            16,
+            wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::INDIRECT
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        ),
+    };
     Ok(CullDrawResources {
         indirect_buffer,
         instance_buffer,
@@ -428,47 +376,26 @@ fn create_draw_resources(
 /// The `hzb_cull.wgsl` bind-group layout. Shared with the shader-differential
 /// test so the test cannot drift away from the production binding contract.
 fn create_cull_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("terrain.hzb_cull.layout"),
-        entries: &[
-            uniform_entry(0),
-            texture_entry(1),
-            storage_entry(2, false),
-            storage_entry(3, true),
-            storage_entry(4, true),
-            storage_entry(5, true),
-            storage_entry(6, false),
-            storage_entry(7, false),
-            storage_entry(8, false),
-            storage_entry(9, false),
-        ],
-    })
+    device.bind_group_layout("terrain.hzb_cull.layout", &[
+        uniform_entry(0),
+        texture_entry(1),
+        storage_entry(2, false),
+        storage_entry(3, true),
+        storage_entry(4, true),
+        storage_entry(5, true),
+        storage_entry(6, false),
+        storage_entry(7, false),
+        storage_entry(8, false),
+        storage_entry(9, false),
+    ])
 }
 
 /// Compile `src/shaders/hzb_cull.wgsl` into the two-phase culling pipeline.
-fn create_cull_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-) -> wgpu::ComputePipeline {
-    let shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "hzb_cull",
-        HZB_CULL_SOURCE,
-    );
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("terrain.hzb_cull.pipeline_layout"),
-        bind_group_layouts: &[layout],
-        push_constant_ranges: &[],
-    });
-    crate::core::shader_registry::create_compute_pipeline_scoped(
-        device,
-        &wgpu::ComputePipelineDescriptor {
-            label: Some("terrain.hzb_cull.pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: "cs_main",
-        },
-    )
+fn create_cull_pipeline(device: &Device, layout: &BindGroupLayout) -> ComputePipeline {
+    let shader = device.registered_shader("hzb_cull", HZB_CULL_SOURCE);
+    let pipeline_layout =
+        device.pipeline_layout("terrain.hzb_cull.pipeline_layout", &[layout]);
+    device.compute_entry("terrain.hzb_cull.pipeline", &pipeline_layout, &shader, "cs_main")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,15 +410,12 @@ fn create_bind_group(
     rejected: &TrackedBuffer,
     label: &str,
 ) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
+    device.bind_group(
+        label,
         layout,
-        entries: &[
+        &[
             entry(0, params),
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(hzb),
-            },
+            crate::core::gpu_types::binding::texture(1, hzb),
             entry(2, input_header),
             entry(3, &input.output_tiles),
             entry(4, &input.indirect_buffer),
@@ -501,53 +425,11 @@ fn create_bind_group(
             entry(8, rejected),
             entry(9, &output.header),
         ],
-    })
+    )
 }
 
 fn entry(binding: u32, buffer: &TrackedBuffer) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: buffer.as_entire_binding(),
-    }
-}
-
-fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
-fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
-fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
+    crate::core::gpu_types::binding::resource(binding, buffer.as_entire_binding())
 }
 
 fn clear_outputs(
@@ -558,9 +440,7 @@ fn clear_outputs(
     encoder.clear_buffer(&output.header, 0, None);
     encoder.clear_buffer(&output.indirect_buffer, 0, None);
     encoder.clear_buffer(&output.instance_buffer, 0, None);
-    if let Some(rejected) = rejected {
-        encoder.clear_buffer(rejected, 0, None);
-    }
+    apply_if!(let Some(rejected) = rejected => encoder.clear_buffer(rejected, 0, None))
 }
 
 #[cfg(test)]
@@ -788,20 +668,13 @@ mod tests {
 
         let hzb = tracked_create_texture(
             device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.hzb_cull.test.hzb"),
-                size: wgpu::Extent3d {
-                    width: HZB_DIM,
-                    height: HZB_DIM,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+            &crate::core::gpu_types::texture_2d_descriptor(
+                "terrain.hzb_cull.test.hzb",
+                HZB_DIM,
+                HZB_DIM,
+                wgpu::TextureFormat::R32Float,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            ),
         )
         .expect("synthetic HZB texture");
         let hzb_texels = synthetic_hzb();
@@ -903,21 +776,20 @@ mod tests {
         let readback_size = 16 + (cases * 4) as u64;
         let readback = tracked_create_buffer(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("terrain.hzb_cull.test.readback"),
-                size: readback_size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
+            &crate::core::gpu_types::unmapped_buffer_descriptor(
+                "terrain.hzb_cull.test.readback",
+                readback_size,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            ),
         )
         .expect("synthetic hzb_cull readback");
 
         let layout = create_cull_layout(device);
         let pipeline = create_cull_pipeline(device, &layout);
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.hzb_cull.test.bind_group"),
-            layout: &layout,
-            entries: &[
+        let bind_group = device.bind_group(
+            "terrain.hzb_cull.test.bind_group",
+            &layout,
+            &[
                 entry(0, &params_buffer),
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -932,16 +804,14 @@ mod tests {
                 entry(8, &rejected),
                 entry(9, &output_header),
             ],
-        });
+        );
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("terrain.hzb_cull.test.encoder"),
-        });
+        let mut encoder =
+            crate::core::gpu_types::labeled_encoder(device, "terrain.hzb_cull.test.encoder");
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("terrain.hzb_cull.test.pass"),
-                timestamp_writes: None,
-            });
+            let mut pass = encoder.begin_compute_pass(
+                &crate::core::gpu_types::descriptor::compute_pass("terrain.hzb_cull.test.pass"),
+            );
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups((cases as u32).div_ceil(64), 1, 1);

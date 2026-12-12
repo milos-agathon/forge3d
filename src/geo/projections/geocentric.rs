@@ -18,11 +18,8 @@ pub fn geodetic_to_ecef(
     h: Height<Ellipsoidal>,
 ) -> ProjResult<DVec3> {
     let h_m = h.metres();
-    if !(-90.0..=90.0).contains(&lat_deg) || !lon_deg.is_finite() || !h_m.is_finite() {
-        return Err(ProjError::Domain(format!(
-            "geodetic input out of range: lon={lon_deg}, lat={lat_deg}, h={h_m}"
-        )));
-    }
+    reject_if!(!(-90.0..=90.0).contains(&lat_deg) || !lon_deg.is_finite() || !h_m.is_finite() =>
+        ProjError::Domain(format!("geodetic input out of range: lon={lon_deg}, lat={lat_deg}, h={h_m}")));
     let lat = lat_deg.to_radians();
     let lon = lon_deg.to_radians();
     let nu = ellipsoid.prime_vertical(lat);
@@ -42,9 +39,7 @@ pub fn ecef_to_geodetic(
     ellipsoid: &Ellipsoid,
     ecef: DVec3,
 ) -> ProjResult<(f64, f64, Height<Ellipsoidal>)> {
-    if !ecef.is_finite() {
-        return Err(ProjError::Domain("ECEF input must be finite".to_string()));
-    }
+    reject_if!(!ecef.is_finite() => ProjError::Domain("ECEF input must be finite".to_string()));
     let e2 = ellipsoid.e2();
     let p = ecef.x.hypot(ecef.y);
     if p == 0.0 {
@@ -74,11 +69,8 @@ pub fn ecef_to_geodetic(
     }
     let nu = ellipsoid.prime_vertical(lat);
     // Height: use the numerically dominant axis to stay stable at the poles.
-    let h = if lat.abs() > core::f64::consts::FRAC_PI_4 {
-        ecef.z / lat.sin() - nu * (1.0 - e2)
-    } else {
-        p / lat.cos() - nu
-    };
+    let h = select_value!(lat.abs() > core::f64::consts::FRAC_PI_4 =>
+        ecef.z / lat.sin() - nu * (1.0 - e2); otherwise p / lat.cos() - nu);
     Ok((lon.to_degrees(), lat.to_degrees(), Height::new(h)))
 }
 
@@ -95,11 +87,10 @@ pub fn planetocentric_to_ecef(
     lat_deg: f64,
     h_m: f64,
 ) -> ProjResult<DVec3> {
-    if !lon_deg.is_finite() || !(-90.0..=90.0).contains(&lat_deg) || !h_m.is_finite() {
-        return Err(ProjError::Domain(format!(
+    reject_if!(!lon_deg.is_finite() || !(-90.0..=90.0).contains(&lat_deg) || !h_m.is_finite() =>
+        ProjError::Domain(format!(
             "planetocentric input out of range: lon={lon_deg}, lat={lat_deg}, h={h_m}"
         )));
-    }
     let lat = lat_deg.to_radians();
     let lon = lon_deg.to_radians();
     let radius = planetocentric_surface_radius(ellipsoid, lat) + h_m;
@@ -114,18 +105,11 @@ pub fn planetocentric_to_ecef(
 
 /// Body-fixed XYZ → planetocentric +East longitude/latitude and radial height.
 pub fn ecef_to_planetocentric(ellipsoid: &Ellipsoid, ecef: DVec3) -> ProjResult<(f64, f64, f64)> {
-    if !ecef.is_finite() || ecef.length_squared() == 0.0 {
-        return Err(ProjError::Domain(
-            "body-fixed input must be finite and non-zero".to_string(),
-        ));
-    }
+    reject_if!(!ecef.is_finite() || ecef.length_squared() == 0.0 =>
+        ProjError::Domain("body-fixed input must be finite and non-zero".to_string()));
     let horizontal = ecef.x.hypot(ecef.y);
     let lat = ecef.z.atan2(horizontal);
-    let lon = if horizontal == 0.0 {
-        0.0
-    } else {
-        ecef.y.atan2(ecef.x).to_degrees()
-    };
+    let lon = select_value!(horizontal == 0.0 => 0.0; otherwise ecef.y.atan2(ecef.x).to_degrees());
     let height = ecef.length() - planetocentric_surface_radius(ellipsoid, lat);
     Ok((lon, lat.to_degrees(), height))
 }

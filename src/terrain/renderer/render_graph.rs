@@ -79,15 +79,12 @@ fn texture_resource(
     is_transient: bool,
     can_alias: bool,
 ) -> ResourceDesc {
+    use crate::core::gpu_types::extent_2d;
     ResourceDesc {
         name: name.into(),
         resource_type,
         format: Some(format),
-        extent: Some(wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        }),
+        extent: Some(extent_2d(width, height)),
         size: None,
         usage: Some(usage),
         can_alias,
@@ -101,8 +98,7 @@ fn pipeline_material(label: &str, color_format: wgpu::TextureFormat, aov: bool) 
     // v3 retires every entry written while shadow depth was restored through
     // a forbidden Depth32Float upload: a forward pass encoded after that
     // failed restore may have read a stale shadow map.
-    bytes.extend_from_slice(b"forge3d.terrain.pipeline-declaration/v3\0");
-    bytes.extend_from_slice(label.as_bytes());
+    extend_slices!(bytes; b"forge3d.terrain.pipeline-declaration/v3\0", label.as_bytes());
     bytes.push(0);
     bytes.extend_from_slice(format!("{color_format:?}").as_bytes());
     bytes.push(u8::from(aov));
@@ -158,9 +154,8 @@ pub(super) fn build_terrain_render_graph(
         true,
         false,
     );
-    if let Some(extent) = shadow_desc.extent.as_mut() {
-        extent.depth_or_array_layers = shadow_layers.max(1);
-    }
+    apply_if!(let Some(extent) = shadow_desc.extent.as_mut() =>
+        extent.depth_or_array_layers = shadow_layers.max(1));
     let shadow = builder.add_resource(shadow_desc);
     let beauty = builder.add_resource(texture_resource(
         "terrain.forward.beauty",
@@ -176,64 +171,52 @@ pub(super) fn build_terrain_render_graph(
         false,
     ));
     let media_handles = media.enabled.then(|| {
-        let scene_depth = builder.add_resource(texture_resource(
+        use wgpu::TextureUsages;
+        let sampled = |name, format, usage| {
+            texture_resource(
+                name,
+                ResourceType::SampledTexture,
+                format,
+                internal_width,
+                internal_height,
+                usage | TextureUsages::TEXTURE_BINDING,
+                false,
+                false,
+            )
+        };
+        let froxel = |name, usage| {
+            let mut resource = texture_resource(
+                name,
+                ResourceType::SampledTexture,
+                wgpu::TextureFormat::Rgba16Float,
+                media.froxel_grid.width,
+                media.froxel_grid.height,
+                usage | TextureUsages::TEXTURE_BINDING,
+                false,
+                false,
+            );
+            resource.extent = Some(media.froxel_grid.extent());
+            resource
+        };
+        let copy = TextureUsages::COPY_SRC | TextureUsages::COPY_DST;
+        let scene_depth = builder.add_resource(sampled(
             "terrain.depth.authoritative",
-            ResourceType::SampledTexture,
             wgpu::TextureFormat::Depth32Float,
-            internal_width,
-            internal_height,
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            false,
-            false,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
         ));
-        let mut ext = texture_resource(
+        let extinction = builder.add_resource(froxel(
             "nephele.media.froxel.extinction",
-            ResourceType::SampledTexture,
-            wgpu::TextureFormat::Rgba16Float,
-            media.froxel_grid.width,
-            media.froxel_grid.height,
-            wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST,
-            false,
-            false,
-        );
-        ext.extent = Some(wgpu::Extent3d {
-            width: media.froxel_grid.width,
-            height: media.froxel_grid.height,
-            depth_or_array_layers: media.froxel_grid.depth,
-        });
-        let extinction = builder.add_resource(ext);
-        let radiance_provider = builder.add_resource(texture_resource(
-            "nephele.media.radiance_provider",
-            ResourceType::SampledTexture,
-            wgpu::TextureFormat::Rgba16Float,
-            internal_width,
-            internal_height,
-            wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
-            false,
-            false,
+            TextureUsages::STORAGE_BINDING | TextureUsages::COPY_DST,
         ));
-        let mut light = texture_resource(
-            "nephele.media.froxel.light_transmittance",
-            ResourceType::SampledTexture,
+        let radiance_provider = builder.add_resource(sampled(
+            "nephele.media.radiance_provider",
             wgpu::TextureFormat::Rgba16Float,
-            media.froxel_grid.width,
-            media.froxel_grid.height,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            false,
-            false,
-        );
-        light.extent = Some(wgpu::Extent3d {
-            width: media.froxel_grid.width,
-            height: media.froxel_grid.height,
-            depth_or_array_layers: media.froxel_grid.depth,
-        });
-        let light_transmittance = builder.add_resource(light);
+            copy,
+        ));
+        let light_transmittance = builder.add_resource(froxel(
+            "nephele.media.froxel.light_transmittance",
+            TextureUsages::COPY_DST,
+        ));
         let world_resource = |name, resource_type| {
             let mut resource = texture_resource(
                 name, resource_type, wgpu::TextureFormat::Rgba16Float,
@@ -250,66 +233,25 @@ pub(super) fn build_terrain_render_graph(
         };
         let world_medium = builder.add_resource(world_resource("nephele.media.world.medium", ResourceType::SampledTexture));
         let world_sun = builder.add_resource(world_resource("nephele.media.world.sun", ResourceType::SampledTexture));
-        let surface_cloudlight = builder.add_resource(texture_resource(
-            "nephele.media.surface.cloudlight", ResourceType::SampledTexture,
-            wgpu::TextureFormat::Rgba16Float, internal_width, internal_height,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-            false, false,
-        ));
-        let mut scatter = texture_resource(
-            "nephele.media.froxel.in_scatter",
-            ResourceType::SampledTexture,
+        let surface_cloudlight = builder.add_resource(sampled(
+            "nephele.media.surface.cloudlight",
             wgpu::TextureFormat::Rgba16Float,
-            media.froxel_grid.width,
-            media.froxel_grid.height,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            false,
-            false,
-        );
-        scatter.extent = Some(wgpu::Extent3d {
-            width: media.froxel_grid.width,
-            height: media.froxel_grid.height,
-            depth_or_array_layers: media.froxel_grid.depth,
-        });
-        let in_scatter = builder.add_resource(scatter);
-        let history_depth_previous = builder.add_resource(texture_resource(
-            "nephele.media.history.previous.depth",
-            ResourceType::SampledTexture,
-            wgpu::TextureFormat::Depth32Float,
-            internal_width,
-            internal_height,
-            wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
-            false,
-            false,
+            copy | TextureUsages::STORAGE_BINDING,
         ));
-        let history_depth_current = builder.add_resource(texture_resource(
-            "nephele.media.history.current.depth",
-            ResourceType::SampledTexture,
-            wgpu::TextureFormat::Depth32Float,
-            internal_width,
-            internal_height,
-            wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
-            false,
-            false,
+        let in_scatter = builder.add_resource(froxel(
+            "nephele.media.froxel.in_scatter",
+            TextureUsages::STORAGE_BINDING,
         ));
-        let mut output = |name: &str| {
-            builder.add_resource(texture_resource(
+        let history_depth = |name| sampled(name, wgpu::TextureFormat::Depth32Float, copy);
+        let history_depth_previous =
+            builder.add_resource(history_depth("nephele.media.history.previous.depth"));
+        let history_depth_current =
+            builder.add_resource(history_depth("nephele.media.history.current.depth"));
+        let mut output = |name| {
+            builder.add_resource(sampled(
                 name,
-                ResourceType::SampledTexture,
                 wgpu::TextureFormat::Rgba16Float,
-                internal_width,
-                internal_height,
-                wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
-                false,
-                false,
+                copy | TextureUsages::STORAGE_BINDING,
             ))
         };
         let integrated = output("nephele.media.aov.in_scatter");
@@ -387,9 +329,8 @@ pub(super) fn build_terrain_render_graph(
             .write(prepared)
             .pipeline_descriptor(pipeline_material("terrain.prepare", color_format, aov))
             .uniform_bytes(declarations.prepare.clone());
-        if !cacheable {
-            pass.disable_cache("native terrain cache declaration is unavailable for this render");
-        }
+        apply_if!(!cacheable =>
+            pass.disable_cache("native terrain cache declaration is unavailable for this render"));
         Ok(())
     })?;
     builder.add_pass("terrain.shadow", PassType::Graphics, |pass| {
@@ -431,11 +372,7 @@ pub(super) fn build_terrain_render_graph(
             Ok(())
         })?;
     }
-    let forward_label = if aov {
-        "terrain.forward_aov"
-    } else {
-        "terrain.forward"
-    };
+    let forward_label = select_value!(aov => "terrain.forward_aov"; otherwise "terrain.forward");
     builder.add_pass(forward_label, PassType::Graphics, |pass| {
         pass.read(height)
             .read(prepared)
@@ -443,12 +380,9 @@ pub(super) fn build_terrain_render_graph(
             .write(beauty)
             .pipeline_descriptor(pipeline_material(forward_label, color_format, aov))
             .uniform_bytes(declarations.forward);
-        if !cacheable {
-            pass.disable_cache("native terrain cache declaration is unavailable for this render");
-        }
-        if let Some(resource) = aov_resource {
-            pass.write(resource);
-        }
+        apply_if!(!cacheable =>
+            pass.disable_cache("native terrain cache declaration is unavailable for this render"));
+        apply_if!(let Some(resource) = aov_resource => pass.write(resource));
         if let Some(m) = media_handles {
             // Terrain direct light samples the complete canonical surface-to-sun
             // segment before view-ray integration. Directional cloudlight already
@@ -530,22 +464,15 @@ pub(super) fn build_terrain_render_graph(
             Ok(())
         })?;
     }
-    let resolve_label = if aov {
-        "terrain.resolve_aov"
-    } else {
-        "terrain.resolve"
-    };
+    let resolve_label = select_value!(aov => "terrain.resolve_aov"; otherwise "terrain.resolve");
     builder.add_pass(resolve_label, PassType::Transfer, |pass| {
         pass.read(media_handles.map_or(beauty, |m| m.composite))
             .write(resolved)
             .pipeline_descriptor(pipeline_material(resolve_label, color_format, aov))
             .uniform_bytes(declarations.resolve);
-        if !cacheable {
-            pass.disable_cache("native terrain cache declaration is unavailable for this render");
-        }
-        if let Some(resource) = aov_resource {
-            pass.read(resource);
-        }
+        apply_if!(!cacheable =>
+            pass.disable_cache("native terrain cache declaration is unavailable for this render"));
+        apply_if!(let Some(resource) = aov_resource => pass.read(resource));
         Ok(())
     })?;
     Ok(TerrainRenderGraph {

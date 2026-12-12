@@ -69,10 +69,7 @@ impl Cubic {
         } else if derivative == 1 && d != 0.0 {
             candidates.push(-c / (3.0 * d));
         }
-        candidates
-            .into_iter()
-            .filter(|u| *u >= 0.0 && *u <= 1.0)
-            .collect()
+        crate::util::filter_collect(candidates.into_iter(), |u| *u >= 0.0 && *u <= 1.0)
     }
     // Exact polynomial extrema, expressed as ordinary derivatives.
     fn bound(self, derivative: usize, h: f64) -> f64 {
@@ -83,26 +80,16 @@ impl Cubic {
             .fold(0.0, f64::max)
     }
     fn trig_bound(self, cosine: bool) -> f64 {
-        let values: Vec<_> = self
-            .extrema(0)
-            .into_iter()
-            .map(|u| self.sample(u, 1.0).0[0])
-            .collect();
+        let values: Vec<_> =
+            crate::util::map_collect(self.extrema(0).into_iter(), |u| self.sample(u, 1.0).0[0]);
         let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
         let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let peak = if cosine {
-            0.0
-        } else {
-            std::f64::consts::FRAC_PI_2
-        };
-        if ((lo - peak) / std::f64::consts::PI).ceil()
-            <= ((hi - peak) / std::f64::consts::PI).floor()
-        {
-            1.0
-        } else if cosine {
-            lo.cos().abs().max(hi.cos().abs())
-        } else {
-            lo.sin().abs().max(hi.sin().abs())
+        let peak = select_value!(cosine => 0.0; otherwise std::f64::consts::FRAC_PI_2);
+        select_value! {
+            ((lo - peak) / std::f64::consts::PI).ceil()
+                <= ((hi - peak) / std::f64::consts::PI).floor() => 1.0,
+            cosine => lo.cos().abs().max(hi.cos().abs());
+            otherwise lo.sin().abs().max(hi.sin().abs()),
         }
     }
 }
@@ -171,19 +158,17 @@ pub struct Consumer {
 impl Consumer {
     pub fn new(keys: &[Keyframe]) -> Result<Self, String> {
         let native: Vec<_> = keys.iter().map(Keyframe::native).collect();
-        if native.iter().any(|k| {
-            !k.time.is_finite()
-                || !k.phi_deg.is_finite()
-                || !k.theta_deg.is_finite()
-                || !k.fov_deg.is_finite()
-                || !k.radius.is_finite()
-                || k.target.is_some_and(|t| t.iter().any(|v| !v.is_finite()))
-        }) {
-            return Err(binding(
-                "consumer_precision",
-                "keyframes exceed native finite precision",
-            ));
-        }
+        reject_if!(
+            native.iter().any(|k| {
+                    !k.time.is_finite()
+                        || !k.phi_deg.is_finite()
+                        || !k.theta_deg.is_finite()
+                        || !k.fov_deg.is_finite()
+                        || !k.radius.is_finite()
+                        || k.target.is_some_and(|t| t.iter().any(|v| !v.is_finite()))
+                }) =>
+                binding("consumer_precision", "keyframes exceed native finite precision"),
+        );
         let mut curves = Vec::new();
         for i in 0..native.len().saturating_sub(1) {
             let controls = [
@@ -196,12 +181,7 @@ impl Consumer {
             let target = target.ok_or_else(|| binding("consumer", "animation lost target"))?;
             let t0 = f64::from(native[i].time);
             let t1 = f64::from(native[i + 1].time);
-            if t1 <= t0 {
-                return Err(binding(
-                    "consumer_precision",
-                    "native keyframe times coalesced",
-                ));
-            }
+            reject_if!(t1 <= t0 => binding("consumer_precision", "native keyframe times coalesced"));
             curves.push(Curve {
                 t0,
                 t1,
@@ -213,9 +193,7 @@ impl Consumer {
                 }),
             });
         }
-        if curves.is_empty() {
-            return Err(binding("consumer", "animation has no intervals"));
-        }
+        reject_if!(curves.is_empty() => binding("consumer", "animation has no intervals"));
         Ok(Self { curves })
     }
     pub fn sample(&self, time: f64) -> ([DVec3; 4], [DVec3; 4]) {

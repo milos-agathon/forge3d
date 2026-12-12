@@ -20,7 +20,7 @@ Example usage:
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -102,9 +102,7 @@ class Building:
     @property
     def vertex_count(self) -> int:
         """Number of vertices."""
-        if self.positions.ndim == 1:
-            return len(self.positions) // 3
-        return len(self.positions)
+        return len(self.positions) // 3 if self.positions.ndim == 1 else len(self.positions)
 
     @property
     def triangle_count(self) -> int:
@@ -155,7 +153,10 @@ class BuildingLayer:
 
     def bounds(self) -> tuple[float, float, float, float, float, float] | None:
         """Get combined bounding box of all buildings."""
-        all_bounds = [b.bounds() for b in self.buildings if b.bounds() is not None]
+        all_bounds = [
+            cast(tuple[float, float, float, float, float, float], b.bounds())
+            for b in self.buildings if b.bounds() is not None
+        ]
         if not all_bounds:
             return None
         min_x = min(b[0] for b in all_bounds)
@@ -217,9 +218,7 @@ def _parse_roof_tag(value: str) -> str:
              "shed", "gambrel", "onion", "skillion"}
     if v in valid:
         return v
-    if v in ("lean_to", "lean-to"):
-        return "shed"
-    return "flat"
+    return "shed" if v in ("lean_to", "lean-to") else "flat"
 
 
 # ============================================================================
@@ -279,6 +278,33 @@ def material_from_name(name: str) -> BuildingMaterial:
 # GeoJSON Loading
 # ============================================================================
 
+def _building_source(path, name, source_format, missing_label):
+    _check_pro_access(f"{source_format} building import")
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"{missing_label} not found: {path}")
+    return path, name or path.stem
+
+
+def _unextruded_building(identifier, height, attributes):
+    return Building(
+        id=identifier, positions=np.zeros((0, 3), dtype=np.float32),
+        indices=np.zeros(0, dtype=np.uint32), height=height,
+        roof_type=infer_roof_type(attributes), material=material_from_tags(attributes),
+        attributes=attributes,
+    )
+
+
+def _building_height(attributes, keys, default=None):
+    for key in keys:
+        if key in attributes:
+            try:
+                return float(attributes[key])
+            except (ValueError, TypeError):
+                pass
+    return default
+
+
 def add_buildings(
     geojson_path: str | Path,
     *,
@@ -302,12 +328,7 @@ def add_buildings(
         layer = add_buildings("buildings.geojson", default_height=12.0)
         print(f"Loaded {layer.building_count} buildings")
     """
-    _check_pro_access("GeoJSON building import")
-    path = Path(geojson_path)
-    if not path.exists():
-        raise FileNotFoundError(f"GeoJSON file not found: {path}")
-
-    layer_name = name or path.stem
+    path, layer_name = _building_source(geojson_path, name, "GeoJSON", "GeoJSON file")
 
     with open(path, "r", encoding="utf-8") as f:
         geojson_str = f.read()
@@ -350,17 +371,8 @@ def add_buildings(
         geom = feature.get("geometry", {})
 
         # Get height
-        h = default_height
-        if height_key and height_key in props:
-            try:
-                h = float(props[height_key])
-            except (ValueError, TypeError):
-                pass
-        elif "height" in props:
-            try:
-                h = float(props["height"])
-            except (ValueError, TypeError):
-                pass
+        keys = (height_key,) if height_key and height_key in props else ("height",)
+        h = _building_height(props, keys, default_height)
 
         # Skip non-polygon geometries
         if geom.get("type") not in ("Polygon", "MultiPolygon"):
@@ -368,16 +380,7 @@ def add_buildings(
 
         # Create placeholder building (geometry would need actual extrusion)
         _record_empty_geometry_degradation()
-        building = Building(
-            id=props.get("id", f"building_{i}"),
-            positions=np.zeros((0, 3), dtype=np.float32),
-            indices=np.zeros(0, dtype=np.uint32),
-            height=h,
-            roof_type=infer_roof_type(props),
-            material=material_from_tags(props),
-            attributes=props,
-        )
-        buildings.append(building)
+        buildings.append(_unextruded_building(props.get("id", f"building_{i}"), h, props))
 
     return BuildingLayer(
         name=layer_name,
@@ -412,12 +415,7 @@ def add_buildings_cityjson(
         layer = add_buildings_cityjson("3dbag_tile.json")
         print(f"Loaded {layer.building_count} buildings at LOD {layer.max_lod}")
     """
-    _check_pro_access("CityJSON building import")
-    path = Path(cityjson_path)
-    if not path.exists():
-        raise FileNotFoundError(f"CityJSON file not found: {path}")
-
-    layer_name = name or path.stem
+    path, layer_name = _building_source(cityjson_path, name, "CityJSON", "CityJSON file")
 
     with open(path, "rb") as f:
         data = f.read()
@@ -503,28 +501,11 @@ def add_buildings_cityjson(
 
         # Extract attributes
         attrs = obj.get("attributes", {})
-        height = None
-        for key in ("measuredHeight", "height", "h_dak", "h_max"):
-            if key in attrs:
-                try:
-                    height = float(attrs[key])
-                    break
-                except (ValueError, TypeError):
-                    pass
+        height = _building_height(attrs, ("measuredHeight", "height", "h_dak", "h_max"))
 
         # Create placeholder building
         _record_empty_geometry_degradation()
-        building = Building(
-            id=obj_id,
-            positions=np.zeros((0, 3), dtype=np.float32),
-            indices=np.zeros(0, dtype=np.uint32),
-            height=height,
-            roof_type=infer_roof_type(attrs),
-            material=material_from_tags(attrs),
-            lod=1,
-            attributes=attrs,
-        )
-        buildings.append(building)
+        buildings.append(_unextruded_building(obj_id, height, attrs))
 
     return BuildingLayer(
         name=layer_name,
@@ -560,12 +541,7 @@ def add_buildings_3dtiles(
         layer = add_buildings_3dtiles("path/to/tileset.json")
         print(f"Tileset bounds: {layer.bounds()}")
     """
-    _check_pro_access("3D Tiles building import")
-    path = Path(tileset_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Tileset not found: {path}")
-
-    layer_name = name or path.stem
+    path, layer_name = _building_source(tileset_path, name, "3D Tiles", "Tileset")
 
     with open(path, "r", encoding="utf-8") as f:
         tileset = json.load(f)

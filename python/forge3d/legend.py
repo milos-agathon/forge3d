@@ -129,7 +129,7 @@ class Legend:
         """Render geometry plus every label through packaged native text."""
         from ._cache_policy import report_cache_bypass
         report_cache_bypass(cache, "legend.render")
-        from ._map_scene_render import _draw_text, _text_outline_metrics
+        from ._map_scene_render import _draw_plain_text, _text_outline_metrics
 
         def extent(text: str, size: int) -> tuple[int, int]:
             width, height, _bounds = _text_outline_metrics(text, float(size))
@@ -166,13 +166,11 @@ class Legend:
                 _lw, lh = label_extents[index]
                 label_x = tick_x1 + cfg.padding // 2
                 label_y = y - lh // 2
-                _draw_text(
+                _draw_plain_text(
                     image,
                     label,
                     (label_x, label_y),
                     color=cfg.label_color,
-                    halo=(0, 0, 0, 0),
-                    halo_width_px=0.0,
                     font_size=float(cfg.font_size),
                 )
         else:
@@ -188,23 +186,19 @@ class Legend:
                 lw, _lh = label_extents[index]
                 label_x = x - lw // 2
                 label_y = tick_y1 + 2
-                _draw_text(
+                _draw_plain_text(
                     image,
                     label,
                     (label_x, label_y),
                     color=cfg.label_color,
-                    halo=(0, 0, 0, 0),
-                    halo_width_px=0.0,
                     font_size=float(cfg.font_size),
                 )
         if cfg.title:
-            _draw_text(
+            _draw_plain_text(
                 image,
                 cfg.title,
                 ((total_width - title_extent[0]) // 2, cfg.padding // 2),
                 color=cfg.label_color,
-                halo=(0, 0, 0, 0),
-                halo_width_px=0.0,
                 font_size=float(cfg.title_font_size),
             )
         return image

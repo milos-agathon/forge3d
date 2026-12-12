@@ -20,9 +20,7 @@ pub fn roi_bounds(
 
 /// Sample mean luminance over a rectangular ROI.
 pub fn sample_roi_mean(pixels: &[u8], width: u32, (x0, x1, y0, y1): (i32, i32, i32, i32)) -> f32 {
-    if pixels.is_empty() || width == 0 {
-        return 0.0;
-    }
+    return_if!(pixels.is_empty() || width == 0 => 0.0);
     let mut sum = 0.0f64;
     let mut count = 0u32;
     let w = width as usize;
@@ -34,9 +32,7 @@ pub fn sample_roi_mean(pixels: &[u8], width: u32, (x0, x1, y0, y1): (i32, i32, i
         let x_end = x1.max(x_start);
         for x in x_start..=x_end {
             let idx = (row * w + x as usize) * 4;
-            if idx + 3 >= pixels.len() {
-                continue;
-            }
+            continue_if!(idx + 3 >= pixels.len());
             sum += luminance(&pixels[idx..idx + 4]) as f64;
             count += 1;
         }
@@ -74,28 +70,18 @@ pub fn masked_band_min_max(
             let px = x as f32 + 0.5;
             let dx = (px - cx) / radius;
             let dy = (py - cy) / radius;
-            if dx * dx + dy * dy > 1.0 {
-                continue;
-            }
+            continue_if!(dx * dx + dy * dy > 1.0);
             let idx = (y * w + x) * 4;
-            if idx + 3 >= pixels.len() {
-                continue;
-            }
+            continue_if!(idx + 3 >= pixels.len());
             let l = luminance(&pixels[idx..idx + 4]);
-            if l < min_l {
-                min_l = l;
-            }
-            if l > max_l {
-                max_l = l;
+            apply_if! {
+                l < min_l => min_l = l,
+                l > max_l => max_l = l,
             }
             found = true;
         }
     }
-    if !found {
-        (0.0, 0.0)
-    } else {
-        (min_l, max_l)
-    }
+    select_value!(!found => (0.0, 0.0); otherwise (min_l, max_l))
 }
 
 /// Compute mean luminance over a disk-masked horizontal band.
@@ -111,9 +97,7 @@ pub fn masked_band_mean(
     cy: f32,
     radius: f32,
 ) -> f32 {
-    if pixels.is_empty() {
-        return 0.0;
-    }
+    return_if!(pixels.is_empty() => 0.0);
     let mut sum = 0.0f64;
     let mut count = 0usize;
     let w = width as usize;
@@ -125,13 +109,9 @@ pub fn masked_band_mean(
             let px = x as f32 + 0.5;
             let dx = (px - cx) / radius;
             let dy = (py - cy) / radius;
-            if dx * dx + dy * dy > 1.0 {
-                continue;
-            }
+            continue_if!(dx * dx + dy * dy > 1.0);
             let idx = (y * w + x) * 4;
-            if idx + 3 >= pixels.len() {
-                continue;
-            }
+            continue_if!(idx + 3 >= pixels.len());
             sum += luminance(&pixels[idx..idx + 4]) as f64;
             count += 1;
         }

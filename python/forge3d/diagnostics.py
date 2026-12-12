@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace
 import json
 from typing import Any, Mapping, Sequence
 
@@ -121,9 +121,7 @@ def _json_safe(value: Any, *, context: str) -> Any:
                 raise TypeError(f"{context} must use string mapping keys")
             normalized[key] = _json_safe(value[key], context=context)
         return normalized
-    if isinstance(value, tuple):
-        return [_json_safe(item, context=context) for item in value]
-    if isinstance(value, list):
+    if isinstance(value, (tuple, list)):
         return [_json_safe(item, context=context) for item in value]
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
@@ -187,6 +185,118 @@ class Diagnostic:
         )
 
 
+@dataclass(frozen=True)
+class _DiagnosticSpec:
+    message: str
+    remediation: str
+    severity: str = "error"
+    support_level: str = "unsupported"
+
+
+_FIXED_DIAGNOSTICS = {
+    "crs_mismatch": _DiagnosticSpec(
+        "Layer CRS differs from the scene or terrain CRS and no transform was provided.",
+        "Use matching CRS metadata or provide an explicit transform before rendering.",
+    ),
+    "unsupported_style_field": _DiagnosticSpec(
+        "Style layer uses paint or layout fields that forge3d does not support.",
+        "Remove unsupported fields or use the documented local feature styling subset.", severity="warning",
+    ),
+    "unsupported_style_filter": _DiagnosticSpec(
+        "Style layer uses an unsupported or malformed filter.",
+        "Use supported legacy or expression filter operators and operands.", severity="warning",
+    ),
+    "unsupported_style_layer_type": _DiagnosticSpec(
+        "Style layer type is not supported by forge3d offline feature styling.",
+        "Use a supported local feature layer type such as fill, line, or circle.",
+    ),
+    "pro_gated_path": _DiagnosticSpec(
+        "Requested workflow requires a Pro-gated native path.",
+        "Enable the required Pro/native capability or choose a supported public path.", support_level="Pro-gated",
+    ),
+    "placeholder_fallback": _DiagnosticSpec(
+        "Requested workflow would use placeholder or non-renderable fallback output.",
+        "Use a renderable supported path or keep the workflow blocked before render.",
+        support_level="placeholder/fallback",
+    ),
+    "experimental_feature": _DiagnosticSpec(
+        "Requested workflow uses a feature that is not production-stable.",
+        "Treat this path as experimental or use a documented supported alternative.",
+        severity="warning", support_level="experimental",
+    ),
+    "vt_unsupported_family": _DiagnosticSpec(
+        "Requested terrain virtual-texturing family is not paged by the native runtime.",
+        "Use one of the native terrain VT families: albedo, normal, or mask.",
+    ),
+    "python_public_3dtiles_incomplete": _DiagnosticSpec(
+        "Public Python 3D Tiles workflow cannot complete the requested render path.",
+        "Use supported local fixtures only for validation, or wait for public MapScene integration.",
+        support_level="underdeveloped",
+    ),
+    "missing_label_field": _DiagnosticSpec(
+        "Label text expression references a missing feature field.",
+        "Provide the referenced property or change the label text expression.",
+    ),
+    "unsupported_tile_format": _DiagnosticSpec(
+        "3D Tiles source uses a format that is not supported by the public MapScene workflow.",
+        "Use a supported local tileset JSON or B3DM fixture, or keep the layer diagnostic-only.",
+    ),
+    "unsupported_tile_feature": _DiagnosticSpec(
+        "3D Tiles content requires a feature not supported by the public MapScene workflow.",
+        "Remove the unsupported tile feature or use a documented supported local fixture.",
+    ),
+    "missing_external_asset": _DiagnosticSpec(
+        "Scene or bundle references an external asset that cannot be found.",
+        "Provide the referenced asset or update the scene/bundle to point at an available file.",
+    ),
+    "missing_texture_path": _DiagnosticSpec(
+        "Building material references a texture path that is missing or unreadable.",
+        "Provide the referenced texture asset or remove the textured-material intent before rendering.",
+    ),
+    "missing_uvs": _DiagnosticSpec(
+        "Building material requests a texture but the affected geometry has no usable UVs.",
+        "Provide UV coordinates for the textured geometry or use an explicit scalar-material fallback.",
+    ),
+    "unsupported_texture_format": _DiagnosticSpec(
+        "Building material texture uses a format that is not supported by the current MapScene workflow.",
+        "Use a documented supported texture format or keep the textured material diagnostic-only.",
+    ),
+    "unavailable_cache_lod_stats": _DiagnosticSpec(
+        "Requested cache or LOD statistics are not available for this layer.",
+        "Use available layer metadata only, or add a renderer/stat source before relying on these stats.",
+        severity="warning", support_level="underdeveloped",
+    ),
+    "unsupported_instancing_path": _DiagnosticSpec(
+        "Requested MapScene instancing workflow is not supported in this configuration.",
+        "Use a supported non-instanced workflow or enable a documented instancing path with tests.",
+    ),
+    "unavailable_terrain_sampler": _DiagnosticSpec(
+        "Terrain-height sampling was requested but no terrain sampler is available.",
+        "Provide a terrain sampler or choose a label terrain policy that does not require sampling.",
+        severity="warning", support_level="underdeveloped",
+    ),
+}
+
+
+def _fixed_diagnostic(
+    code: str, layer_id: str | None = None, object_id: str | None = None, **details: Any,
+) -> Diagnostic:
+    spec = _FIXED_DIAGNOSTICS[code]
+    return Diagnostic(code, spec.severity, spec.message, spec.remediation,
+                      spec.support_level, layer_id, object_id, details)
+
+
+def _unsupported_diagnostic(
+    code: str, message: str, remediation: str, *,
+    severity: str = "error", layer_id: str | None = None,
+    object_id: str | None = None, details: Mapping[str, Any] | None = None,
+) -> Diagnostic:
+    return Diagnostic(
+        code=code, severity=severity, message=message, remediation=remediation,
+        support_level="unsupported", layer_id=layer_id, object_id=object_id, details=details,
+    )
+
+
 def crs_mismatch_diagnostic(
     scene_crs: str,
     layer_crs: str,
@@ -194,15 +304,19 @@ def crs_mismatch_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
+    return _fixed_diagnostic("crs_mismatch", layer_id, object_id, layer_crs=layer_crs, scene_crs=scene_crs)
+
+
+def _glyph_coverage_diagnostic(
+    missing_glyphs: Sequence[str], *, code: str, message: str, remediation: str,
+    layer_id: str | None, object_id: str | None,
+) -> Diagnostic:
+    glyphs = sorted(str(glyph) for glyph in missing_glyphs)
     return Diagnostic(
-        code="crs_mismatch",
-        severity="error",
-        message="Layer CRS differs from the scene or terrain CRS and no transform was provided.",
-        remediation="Use matching CRS metadata or provide an explicit transform before rendering.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={"layer_crs": layer_crs, "scene_crs": scene_crs},
+        code=code, severity="warning", support_level="underdeveloped",
+        message=message.format(count=len(glyphs)), remediation=remediation,
+        layer_id=layer_id, object_id=object_id,
+        details={"count": len(glyphs), "missing_glyphs": glyphs},
     )
 
 
@@ -212,16 +326,11 @@ def missing_glyphs_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
-    glyphs = sorted(str(glyph) for glyph in missing_glyphs)
-    return Diagnostic(
-        code="missing_glyphs",
-        severity="warning",
-        message=f"{len(glyphs)} glyphs are missing from the active atlas.",
+    return _glyph_coverage_diagnostic(
+        missing_glyphs, code="missing_glyphs",
+        message="{count} glyphs are missing from the active atlas.",
         remediation="Load an atlas with the missing glyphs or change label text before rendering.",
-        support_level="underdeveloped",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={"count": len(glyphs), "missing_glyphs": glyphs},
+        layer_id=layer_id, object_id=object_id,
     )
 
 
@@ -235,39 +344,15 @@ def unsupported_style_field_diagnostic(
     details: dict[str, Any] = {"fields": unsupported_fields}
     if section:
         details["section"] = section
-    return Diagnostic(
-        code="unsupported_style_field",
-        severity="warning",
-        message="Style layer uses paint or layout fields that forge3d does not support.",
-        remediation="Remove unsupported fields or use the documented local feature styling subset.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        details=details,
-    )
+    return _fixed_diagnostic("unsupported_style_field", layer_id, **details)
 
 
 def unsupported_style_filter_diagnostic(layer_id: str, reason: str) -> Diagnostic:
-    return Diagnostic(
-        code="unsupported_style_filter",
-        severity="warning",
-        message="Style layer uses an unsupported or malformed filter.",
-        remediation="Use supported legacy or expression filter operators and operands.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        details={"reason": reason},
-    )
+    return _fixed_diagnostic("unsupported_style_filter", layer_id, reason=reason)
 
 
 def unsupported_style_layer_type_diagnostic(layer_id: str, layer_type: str) -> Diagnostic:
-    return Diagnostic(
-        code="unsupported_style_layer_type",
-        severity="error",
-        message="Style layer type is not supported by forge3d offline feature styling.",
-        remediation="Use a supported local feature layer type such as fill, line, or circle.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        details={"layer_type": layer_type},
-    )
+    return _fixed_diagnostic("unsupported_style_layer_type", layer_id, layer_type=layer_type)
 
 
 def pro_gated_path_diagnostic(
@@ -276,16 +361,7 @@ def pro_gated_path_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
-    return Diagnostic(
-        code="pro_gated_path",
-        severity="error",
-        message="Requested workflow requires a Pro-gated native path.",
-        remediation="Enable the required Pro/native capability or choose a supported public path.",
-        support_level="Pro-gated",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={"feature": feature},
-    )
+    return _fixed_diagnostic("pro_gated_path", layer_id, object_id, feature=feature)
 
 
 def placeholder_fallback_diagnostic(
@@ -294,16 +370,7 @@ def placeholder_fallback_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
-    return Diagnostic(
-        code="placeholder_fallback",
-        severity="error",
-        message="Requested workflow would use placeholder or non-renderable fallback output.",
-        remediation="Use a renderable supported path or keep the workflow blocked before render.",
-        support_level="placeholder/fallback",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={"feature": feature},
-    )
+    return _fixed_diagnostic("placeholder_fallback", layer_id, object_id, feature=feature)
 
 
 def experimental_feature_diagnostic(
@@ -312,16 +379,7 @@ def experimental_feature_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
-    return Diagnostic(
-        code="experimental_feature",
-        severity="warning",
-        message="Requested workflow uses a feature that is not production-stable.",
-        remediation="Treat this path as experimental or use a documented supported alternative.",
-        support_level="experimental",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={"feature": feature},
-    )
+    return _fixed_diagnostic("experimental_feature", layer_id, object_id, feature=feature)
 
 
 def vt_unsupported_family_diagnostic(
@@ -331,15 +389,10 @@ def vt_unsupported_family_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
-    return Diagnostic(
-        code="vt_unsupported_family",
-        severity="error",
-        message="Requested terrain virtual-texturing family is not paged by the native runtime.",
-        remediation="Use one of the native terrain VT families: albedo, normal, or mask.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={"family": family, "supported_family": supported_family},
+    return _fixed_diagnostic(
+        "vt_unsupported_family", layer_id, object_id,
+        family=family,
+        supported_family=supported_family,
     )
 
 
@@ -348,15 +401,7 @@ def python_public_3dtiles_incomplete_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
-    return Diagnostic(
-        code="python_public_3dtiles_incomplete",
-        severity="error",
-        message="Public Python 3D Tiles workflow cannot complete the requested render path.",
-        remediation="Use supported local fixtures only for validation, or wait for public MapScene integration.",
-        support_level="underdeveloped",
-        layer_id=layer_id,
-        object_id=object_id,
-    )
+    return _fixed_diagnostic("python_public_3dtiles_incomplete", layer_id, object_id)
 
 
 def estimated_gpu_memory_diagnostic(
@@ -417,14 +462,8 @@ def memory_budget_validation_report(
     )
     return ValidationReport(
         diagnostics=(
-            Diagnostic(
-                code=diagnostic.code,
-                severity="warning" if not within_budget else diagnostic.severity,
-                message=diagnostic.message,
-                remediation=diagnostic.remediation,
-                support_level=diagnostic.support_level,
-                details=details,
-            ),
+            _replace(diagnostic, severity="warning" if not within_budget else diagnostic.severity,
+                     details=details),
         ),
         estimated_gpu_memory_bytes=host_visible_bytes,
     )
@@ -473,6 +512,19 @@ def memory_tracking_completeness_report(
     )
 
 
+def _native_report_method(public_name: str, symbol: str, *, build_hint: bool = False):
+    from ._native import get_native_module
+
+    native = get_native_module()
+    if native is None or not hasattr(native, symbol):
+        hint = " (build with `maturin develop`)" if build_hint else ""
+        raise RuntimeError(
+            f"forge3d native extension is unavailable; {public_name}() requires "
+            f"the compiled _forge3d module{hint}."
+        )
+    return getattr(native, symbol)
+
+
 def capabilities() -> dict[str, Any]:
     """Report the negotiated GPU capability set for the active device.
 
@@ -484,66 +536,27 @@ def capabilities() -> dict[str, Any]:
     Raises ``RuntimeError`` when the native extension is unavailable or no GPU
     adapter can be acquired.
     """
-    from ._native import get_native_module
-
-    native = get_native_module()
-    if native is None or not hasattr(native, "capabilities"):
-        raise RuntimeError(
-            "forge3d native extension is unavailable; capabilities() requires the "
-            "compiled _forge3d module (build with `maturin develop`)."
-        )
-    return native.capabilities()
+    return _native_report_method("capabilities", "capabilities", build_hint=True)()
 
 
 def culling_stats() -> dict[str, Any]:
     """Return GPU-read two-phase terrain culling counters for the last frame."""
-    from ._native import get_native_module
+    return dict(_native_report_method("culling_stats", "terrain_culling_stats", build_hint=True)())
 
-    native = get_native_module()
-    if native is None or not hasattr(native, "terrain_culling_stats"):
-        raise RuntimeError(
-            "forge3d native extension is unavailable; culling_stats() requires "
-            "the compiled _forge3d module (build with `maturin develop`)."
-        )
-    return dict(native.terrain_culling_stats())
 
 def visibility_stats() -> dict[str, Any]:
     """Return one-record-per-visible-pixel counters for the last frame."""
-    from ._native import get_native_module
-
-    native = get_native_module()
-    if native is None or not hasattr(native, "terrain_visibility_stats"):
-        raise RuntimeError(
-            "forge3d native extension is unavailable; visibility_stats() "
-            "requires the compiled _forge3d module."
-        )
-    return dict(native.terrain_visibility_stats())
+    return dict(_native_report_method("visibility_stats", "terrain_visibility_stats")())
 
 
 def vt_stats() -> dict[str, Any]:
     """Return live terrain virtual-texture residency and footprint counters."""
-    from ._native import get_native_module
-
-    native = get_native_module()
-    if native is None or not hasattr(native, "terrain_vt_stats"):
-        raise RuntimeError(
-            "forge3d native extension is unavailable; vt_stats() requires "
-            "the compiled _forge3d module."
-        )
-    return dict(native.terrain_vt_stats())
+    return dict(_native_report_method("vt_stats", "terrain_vt_stats")())
 
 
 def seam_stats() -> dict[str, Any]:
     """Return live clipmap seam-analysis counters for the last geometry build."""
-    from ._native import get_native_module
-
-    native = get_native_module()
-    if native is None or not hasattr(native, "terrain_seam_stats"):
-        raise RuntimeError(
-            "forge3d native extension is unavailable; seam_stats() requires "
-            "the compiled _forge3d module."
-        )
-    return dict(native.terrain_seam_stats())
+    return dict(_native_report_method("seam_stats", "terrain_seam_stats")())
 
 
 def render_certificate(sign: bool = True) -> dict[str, Any]:
@@ -602,16 +615,7 @@ def missing_label_field_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
-    return Diagnostic(
-        code="missing_label_field",
-        severity="error",
-        message="Label text expression references a missing feature field.",
-        remediation="Provide the referenced property or change the label text expression.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={"field": str(field)},
-    )
+    return _fixed_diagnostic("missing_label_field", layer_id, object_id, field=str(field))
 
 
 def unicode_coverage_gap_diagnostic(
@@ -620,16 +624,11 @@ def unicode_coverage_gap_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
-    glyphs = sorted(str(glyph) for glyph in missing_glyphs)
-    return Diagnostic(
-        code="unicode_coverage_gap",
-        severity="warning",
+    return _glyph_coverage_diagnostic(
+        missing_glyphs, code="unicode_coverage_gap",
         message="Label text contains Unicode code points outside configured atlas coverage.",
         remediation="Load an atlas or fallback range covering the missing code points before rendering.",
-        support_level="underdeveloped",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={"count": len(glyphs), "missing_glyphs": glyphs},
+        layer_id=layer_id, object_id=object_id,
     )
 
 
@@ -640,18 +639,10 @@ def unsupported_tile_format_diagnostic(
     object_id: str | None = None,
     supported_formats: Sequence[str] = ("tileset.json", "b3dm"),
 ) -> Diagnostic:
-    return Diagnostic(
-        code="unsupported_tile_format",
-        severity="error",
-        message="3D Tiles source uses a format that is not supported by the public MapScene workflow.",
-        remediation="Use a supported local tileset JSON or B3DM fixture, or keep the layer diagnostic-only.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={
-            "format": str(tile_format),
-            "supported_formats": sorted(str(value) for value in supported_formats),
-        },
+    return _fixed_diagnostic(
+        "unsupported_tile_format", layer_id, object_id,
+        format=str(tile_format),
+        supported_formats=sorted(str(value) for value in supported_formats),
     )
 
 
@@ -661,16 +652,7 @@ def unsupported_tile_feature_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
-    return Diagnostic(
-        code="unsupported_tile_feature",
-        severity="error",
-        message="3D Tiles content requires a feature not supported by the public MapScene workflow.",
-        remediation="Remove the unsupported tile feature or use a documented supported local fixture.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={"feature": str(feature)},
-    )
+    return _fixed_diagnostic("unsupported_tile_feature", layer_id, object_id, feature=str(feature))
 
 
 def missing_external_asset_diagnostic(
@@ -680,15 +662,10 @@ def missing_external_asset_diagnostic(
     object_id: str | None = None,
     path: str,
 ) -> Diagnostic:
-    return Diagnostic(
-        code="missing_external_asset",
-        severity="error",
-        message="Scene or bundle references an external asset that cannot be found.",
-        remediation="Provide the referenced asset or update the scene/bundle to point at an available file.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={"layer_type": str(layer_type), "path": str(path)},
+    return _fixed_diagnostic(
+        "missing_external_asset", layer_id, object_id,
+        layer_type=str(layer_type),
+        path=str(path),
     )
 
 
@@ -702,16 +679,7 @@ def missing_texture_path_diagnostic(
     details: dict[str, Any] = {"path": str(path)}
     if material_id is not None:
         details["material_id"] = str(material_id)
-    return Diagnostic(
-        code="missing_texture_path",
-        severity="error",
-        message="Building material references a texture path that is missing or unreadable.",
-        remediation="Provide the referenced texture asset or remove the textured-material intent before rendering.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        object_id=object_id,
-        details=details,
-    )
+    return _fixed_diagnostic("missing_texture_path", layer_id, object_id, **details)
 
 
 def missing_uvs_diagnostic(
@@ -723,16 +691,7 @@ def missing_uvs_diagnostic(
     details: dict[str, Any] = {}
     if material_id is not None:
         details["material_id"] = str(material_id)
-    return Diagnostic(
-        code="missing_uvs",
-        severity="error",
-        message="Building material requests a texture but the affected geometry has no usable UVs.",
-        remediation="Provide UV coordinates for the textured geometry or use an explicit scalar-material fallback.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        object_id=object_id,
-        details=details,
-    )
+    return _fixed_diagnostic("missing_uvs", layer_id, object_id, **details)
 
 
 def unsupported_texture_format_diagnostic(
@@ -749,16 +708,7 @@ def unsupported_texture_format_diagnostic(
     }
     if path is not None:
         details["path"] = str(path)
-    return Diagnostic(
-        code="unsupported_texture_format",
-        severity="error",
-        message="Building material texture uses a format that is not supported by the current MapScene workflow.",
-        remediation="Use a documented supported texture format or keep the textured material diagnostic-only.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        object_id=object_id,
-        details=details,
-    )
+    return _fixed_diagnostic("unsupported_texture_format", layer_id, object_id, **details)
 
 
 def unavailable_cache_lod_stats_diagnostic(
@@ -769,15 +719,10 @@ def unavailable_cache_lod_stats_diagnostic(
     object_id: str | None = None,
 ) -> Diagnostic:
     stats = sorted(str(stat) for stat in unavailable_stats)
-    return Diagnostic(
-        code="unavailable_cache_lod_stats",
-        severity="warning",
-        message="Requested cache or LOD statistics are not available for this layer.",
-        remediation="Use available layer metadata only, or add a renderer/stat source before relying on these stats.",
-        support_level="underdeveloped",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={"layer_type": str(layer_type), "unavailable_stats": stats},
+    return _fixed_diagnostic(
+        "unavailable_cache_lod_stats", layer_id, object_id,
+        layer_type=str(layer_type),
+        unavailable_stats=stats,
     )
 
 
@@ -787,16 +732,7 @@ def unsupported_instancing_path_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
-    return Diagnostic(
-        code="unsupported_instancing_path",
-        severity="error",
-        message="Requested MapScene instancing workflow is not supported in this configuration.",
-        remediation="Use a supported non-instanced workflow or enable a documented instancing path with tests.",
-        support_level="unsupported",
-        layer_id=layer_id,
-        object_id=object_id,
-        details={"path": str(path)},
-    )
+    return _fixed_diagnostic("unsupported_instancing_path", layer_id, object_id, path=str(path))
 
 
 def unavailable_terrain_sampler_diagnostic(
@@ -804,15 +740,7 @@ def unavailable_terrain_sampler_diagnostic(
     layer_id: str | None = None,
     object_id: str | None = None,
 ) -> Diagnostic:
-    return Diagnostic(
-        code="unavailable_terrain_sampler",
-        severity="warning",
-        message="Terrain-height sampling was requested but no terrain sampler is available.",
-        remediation="Provide a terrain sampler or choose a label terrain policy that does not require sampling.",
-        support_level="underdeveloped",
-        layer_id=layer_id,
-        object_id=object_id,
-    )
+    return _fixed_diagnostic("unavailable_terrain_sampler", layer_id, object_id)
 
 
 def validate_label_support(
@@ -955,6 +883,14 @@ class SupportMatrixEntry:
         )
 
 
+def _sorted_records(records, record_type):
+    normalized = (
+        record if isinstance(record, record_type) else record_type.from_dict(record)
+        for record in records
+    )
+    return tuple(sorted(normalized, key=lambda record: record.sort_key()))
+
+
 @dataclass
 class ValidationReport:
     diagnostics: Sequence[Diagnostic | Mapping[str, Any]] = field(default_factory=tuple)
@@ -965,24 +901,8 @@ class ValidationReport:
     status: str | None = None
 
     def __post_init__(self) -> None:
-        self.diagnostics = tuple(
-            sorted(
-                (
-                    diag if isinstance(diag, Diagnostic) else Diagnostic.from_dict(diag)
-                    for diag in self.diagnostics
-                ),
-                key=lambda diag: diag.sort_key(),
-            )
-        )
-        self.layer_summaries = tuple(
-            sorted(
-                (
-                    summary if isinstance(summary, LayerSummary) else LayerSummary.from_dict(summary)
-                    for summary in self.layer_summaries
-                ),
-                key=lambda summary: summary.sort_key(),
-            )
-        )
+        self.diagnostics = _sorted_records(self.diagnostics, Diagnostic)
+        self.layer_summaries = _sorted_records(self.layer_summaries, LayerSummary)
         derived_status = SeverityPolicy.status_for([diag.severity for diag in self.diagnostics])
         if self.status is not None:
             if self.status not in ("ok", "warning", "error", "fatal"):

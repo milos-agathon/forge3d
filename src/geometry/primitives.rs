@@ -21,31 +21,18 @@ pub enum PrimitiveType {
     TextStub,
 }
 
-/// Shared tessellation parameters for primitives.
-#[derive(Debug, Clone, Copy)]
-pub struct PrimitiveParams {
-    pub resolution: (u32, u32),
-    pub radial_segments: u32,
-    pub rings: u32,
-    pub height_segments: u32,
-    pub tube_segments: u32,
-    pub radius: f32,
-    pub tube_radius: f32,
-    pub include_caps: bool,
-}
-
-impl Default for PrimitiveParams {
-    fn default() -> Self {
-        Self {
-            resolution: (1, 1),
-            radial_segments: 32,
-            rings: 16,
-            height_segments: 1,
-            tube_segments: 12,
-            radius: 0.5,
-            tube_radius: 0.15,
-            include_caps: true,
-        }
+settings_with_defaults! {
+    /// Shared tessellation parameters for primitives.
+    #[derive(Debug, Clone, Copy)]
+    pub struct PrimitiveParams {
+        pub resolution: (u32, u32) = (1, 1),
+        pub radial_segments: u32 = 32,
+        pub rings: u32 = 16,
+        pub height_segments: u32 = 1,
+        pub tube_segments: u32 = 12,
+        pub radius: f32 = 0.5,
+        pub tube_radius: f32 = 0.15,
+        pub include_caps: bool = true,
     }
 }
 
@@ -100,16 +87,14 @@ pub fn generate_plane(segments_x: u32, segments_y: u32) -> MeshBuffers {
         }
     }
 
-    for y in 0..sy {
-        for x in 0..sx {
-            let row_start = y * (sx + 1);
-            let a = row_start + x;
-            let b = a + 1;
-            let c = a + sx + 1;
-            let d = c + 1;
-            mesh.indices
-                .extend_from_slice(&[a as u32, d as u32, c as u32, a as u32, b as u32, d as u32]);
-        }
+    for (y, x) in crate::util::grid_indices(0..sy, 0..sx) {
+        let row_start = y * (sx + 1);
+        let a = row_start + x;
+        let b = a + 1;
+        let c = a + sx + 1;
+        let d = c + 1;
+        mesh.indices
+            .extend_from_slice(&[a as u32, d as u32, c as u32, a as u32, b as u32, d as u32]);
     }
 
     mesh
@@ -148,6 +133,15 @@ pub fn generate_unit_box() -> MeshBuffers {
     mesh
 }
 
+/// Join adjacent vertex rings with two triangles per segment in their original winding.
+fn append_ring_indices(indices: &mut Vec<u32>, rings: u32, segments: u32) {
+    for (ring, segment) in crate::util::grid_indices(0..rings, 0..segments) {
+        let a = ring * (segments + 1) + segment;
+        let b = a + segments + 1;
+        indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
+    }
+}
+
 /// Generate a UV sphere centered at the origin.
 pub fn generate_sphere(rings: u32, segments: u32, radius: f32) -> MeshBuffers {
     let rings = rings.max(2);
@@ -174,22 +168,19 @@ pub fn generate_sphere(rings: u32, segments: u32, radius: f32) -> MeshBuffers {
         }
     }
 
-    for ring in 0..rings {
-        for seg in 0..segments {
-            let a = ring * (segments + 1) + seg;
-            let b = a + segments + 1;
-            mesh.indices.extend_from_slice(&[
-                a as u32,
-                (a + 1) as u32,
-                b as u32,
-                (a + 1) as u32,
-                (b + 1) as u32,
-                b as u32,
-            ]);
-        }
-    }
+    append_ring_indices(&mut mesh.indices, rings, segments);
 
     mesh
+}
+
+fn reserve_axial_mesh(radial_segments: u32, height_segments: u32, caps: usize) -> MeshBuffers {
+    let side_vertex_count = ((height_segments + 1) * (radial_segments + 1)) as usize;
+    let cap_vertex_count = select_value!(caps == 0 =>
+        0; otherwise (radial_segments + 2) as usize * caps);
+    MeshBuffers::with_capacity(
+        side_vertex_count + cap_vertex_count,
+        (height_segments * radial_segments * 6) as usize + radial_segments as usize * (3 * caps),
+    )
 }
 
 /// Generate a cylinder along the Y axis with optional caps.
@@ -202,21 +193,8 @@ pub fn generate_cylinder(
     let radial_segments = radial_segments.max(3);
     let height_segments = height_segments.max(1);
 
-    let side_vertex_count = ((height_segments + 1) * (radial_segments + 1)) as usize;
-    let cap_vertex_count = if include_caps {
-        (radial_segments + 2) as usize * 2
-    } else {
-        0
-    };
-    let mut mesh = MeshBuffers::with_capacity(
-        side_vertex_count + cap_vertex_count,
-        (height_segments * radial_segments * 6) as usize
-            + if include_caps {
-                radial_segments as usize * 6
-            } else {
-                0
-            },
-    );
+    let cap_count = if include_caps { 2 } else { 0 };
+    let mut mesh = reserve_axial_mesh(radial_segments, height_segments, cap_count);
 
     for h in 0..=height_segments {
         let v = h as f32 / height_segments as f32;
@@ -233,20 +211,7 @@ pub fn generate_cylinder(
         }
     }
 
-    for h in 0..height_segments {
-        for seg in 0..radial_segments {
-            let a = h * (radial_segments + 1) + seg;
-            let b = a + radial_segments + 1;
-            mesh.indices.extend_from_slice(&[
-                a as u32,
-                (a + 1) as u32,
-                b as u32,
-                (a + 1) as u32,
-                (b + 1) as u32,
-                b as u32,
-            ]);
-        }
-    }
+    append_ring_indices(&mut mesh.indices, height_segments, radial_segments);
 
     if include_caps {
         add_cylinder_cap(&mut mesh, radial_segments, radius, 0.5, true);
@@ -294,20 +259,7 @@ pub fn generate_cone(
     let radial_segments = radial_segments.max(3);
     let height_segments = height_segments.max(1);
 
-    let mut mesh = MeshBuffers::with_capacity(
-        ((height_segments + 1) * (radial_segments + 1)) as usize
-            + if include_caps {
-                (radial_segments + 2) as usize
-            } else {
-                0
-            },
-        (height_segments * radial_segments * 6) as usize
-            + if include_caps {
-                radial_segments as usize * 3
-            } else {
-                0
-            },
-    );
+    let mut mesh = reserve_axial_mesh(radial_segments, height_segments, usize::from(include_caps));
 
     let slope = radius / 1.0;
     for h in 0..=height_segments {
@@ -327,24 +279,9 @@ pub fn generate_cone(
         }
     }
 
-    for h in 0..height_segments {
-        for seg in 0..radial_segments {
-            let a = h * (radial_segments + 1) + seg;
-            let b = a + radial_segments + 1;
-            mesh.indices.extend_from_slice(&[
-                a as u32,
-                (a + 1) as u32,
-                b as u32,
-                (a + 1) as u32,
-                (b + 1) as u32,
-                b as u32,
-            ]);
-        }
-    }
+    append_ring_indices(&mut mesh.indices, height_segments, radial_segments);
 
-    if include_caps {
-        add_cylinder_cap(&mut mesh, radial_segments, radius, -0.5, false);
-    }
+    apply_if!(include_caps => add_cylinder_cap(&mut mesh, radial_segments, radius, -0.5, false));
 
     mesh
 }
@@ -386,20 +323,7 @@ pub fn generate_torus(
         }
     }
 
-    for i in 0..major_segments {
-        for j in 0..minor_segments {
-            let a = i * (minor_segments + 1) + j;
-            let b = a + minor_segments + 1;
-            mesh.indices.extend_from_slice(&[
-                a as u32,
-                (a + 1) as u32,
-                b as u32,
-                (a + 1) as u32,
-                (b + 1) as u32,
-                b as u32,
-            ]);
-        }
-    }
+    append_ring_indices(&mut mesh.indices, major_segments, minor_segments);
 
     mesh
 }

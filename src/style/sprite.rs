@@ -5,9 +5,7 @@
 //! - `{sprite}.png` - Sprite atlas image
 //! - `{sprite}@2x.json` / `{sprite}@2x.png` - High-DPI variants
 
-use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
+use std::{collections::HashMap, fs, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -84,14 +82,12 @@ impl SpriteAtlas {
         }
     }
 
-    /// Get a sprite entry by name.
-    pub fn get(&self, name: &str) -> Option<&SpriteEntry> {
-        self.entries.get(name)
-    }
+    delegate_methods! {
+        /// Get a sprite entry by name.
+        pub fn get(&self, name: &str) -> Option<&SpriteEntry> => entries.get;
 
-    /// Check if sprite exists.
-    pub fn contains(&self, name: &str) -> bool {
-        self.entries.contains_key(name)
+        /// Check if sprite exists.
+        pub fn contains(&self, name: &str) -> bool => entries.contains_key;
     }
 
     /// List all sprite names.
@@ -124,20 +120,15 @@ impl SpriteAtlas {
             let src_offset = ((src_y * self.image_width + entry.x) * 4) as usize;
             let row_bytes = (entry.width * 4) as usize;
 
-            if src_offset + row_bytes <= image_data.len() {
-                pixels.extend_from_slice(&image_data[src_offset..src_offset + row_bytes]);
-            }
+            apply_if!(src_offset + row_bytes <= image_data.len() =>
+                pixels.extend_from_slice(&image_data[src_offset..src_offset + row_bytes]));
         }
 
         Some((pixels, entry.width, entry.height))
     }
 }
 
-impl Default for SpriteAtlas {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(SpriteAtlas => new());
 
 /// Load sprite atlas from local files.
 ///
@@ -171,11 +162,8 @@ pub fn load_sprite_atlas(base_path: &Path) -> Result<SpriteAtlas, SpriteError> {
     let entries: HashMap<String, SpriteEntry> = serde_json::from_str(&json_content)?;
 
     // Load PNG if exists
-    let (image_data, image_width, image_height) = if png_path.exists() {
-        load_png_rgba(&png_path)?
-    } else {
-        (None, 0, 0)
-    };
+    let (image_data, image_width, image_height) = select_value!(png_path.exists() =>
+        load_png_rgba(&png_path)?; otherwise (None, 0, 0));
 
     Ok(SpriteAtlas {
         entries,
@@ -192,17 +180,15 @@ fn load_png_rgba(path: &Path) -> Result<(Option<Vec<u8>>, u32, u32), SpriteError
 
     // Simple PNG decoder - just get dimensions for now
     // In production, use image crate or lodepng
-    if data.len() < 24 || &data[0..8] != b"\x89PNG\r\n\x1a\n" {
-        return Err(SpriteError::Image("Invalid PNG signature".to_string()));
-    }
+    reject_if!(data.len() < 24 || &data[0..8] != b"\x89PNG\r\n\x1a\n" =>
+        SpriteError::Image("Invalid PNG signature".to_string()));
 
     // Read IHDR chunk (must be first)
     let chunk_length = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
     let chunk_type = &data[12..16];
 
-    if chunk_type != b"IHDR" || chunk_length < 13 {
-        return Err(SpriteError::Image("Missing IHDR chunk".to_string()));
-    }
+    reject_if!(chunk_type != b"IHDR" || chunk_length < 13 =>
+        SpriteError::Image("Missing IHDR chunk".to_string()));
 
     let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
     let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
@@ -254,26 +240,23 @@ pub struct GlyphMetrics {
     pub advance: u32,
 }
 
-/// Font stack for glyph loading.
-#[derive(Debug, Clone)]
-pub struct FontStack {
-    /// Font names in priority order.
-    pub fonts: Vec<String>,
-    /// Loaded glyph metrics by codepoint.
-    pub glyphs: HashMap<u32, GlyphMetrics>,
-    /// SDF glyph bitmap data (indexed by codepoint).
-    pub glyph_data: HashMap<u32, Vec<u8>>,
+crate::core::record_with_constructor! {
+    /// Font stack for glyph loading.
+    #[derive(Debug, Clone)]
+    pub struct FontStack {
+        /// Font names in priority order.
+        pub fonts: Vec<String>,
+    }
+    => defaults {
+        /// Loaded glyph metrics by codepoint.
+        pub glyphs: HashMap<u32, GlyphMetrics> = HashMap::new(),
+        /// SDF glyph bitmap data (indexed by codepoint).
+        pub glyph_data: HashMap<u32, Vec<u8>> = HashMap::new(),
+    }
+    pub fn new(fields);
 }
 
 impl FontStack {
-    pub fn new(fonts: Vec<String>) -> Self {
-        Self {
-            fonts,
-            glyphs: HashMap::new(),
-            glyph_data: HashMap::new(),
-        }
-    }
-
     /// Get glyph metrics for codepoint.
     pub fn get_glyph(&self, codepoint: u32) -> Option<&GlyphMetrics> {
         self.glyphs.get(&codepoint)

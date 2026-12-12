@@ -93,13 +93,12 @@ impl GeoReference {
                     .to_string(),
             ));
         };
-        if result.0.is_finite() && result.1.is_finite() {
-            Ok(result)
-        } else {
-            Err(CogError::InvalidIfd(
+        result_if!(
+            result.0.is_finite() && result.1.is_finite() => result,
+            CogError::InvalidIfd(
                 "GeoTIFF transform produced non-finite coordinates".to_string(),
-            ))
-        }
+            ),
+        )
     }
 
     pub fn model_to_pixel(&self, model_x: f64, model_y: f64) -> Result<(f64, f64), CogError> {
@@ -111,20 +110,14 @@ impl GeoReference {
             let e = matrix[5];
             let f = matrix[7];
             let det = a * e - b * d;
-            if !det.is_finite() || det.abs() <= f64::EPSILON {
-                return Err(CogError::InvalidIfd(
-                    "GeoTIFF ModelTransformation is not invertible".to_string(),
-                ));
-            }
+            reject_if!(!det.is_finite() || det.abs() <= f64::EPSILON =>
+                CogError::InvalidIfd("GeoTIFF ModelTransformation is not invertible".to_string()));
             let dx = model_x - c;
             let dy = model_y - f;
             ((e * dx - b * dy) / det, (-d * dx + a * dy) / det)
         } else if let (Some(scale), Some(tie)) = (self.model_pixel_scale, self.model_tiepoint) {
-            if scale[0] == 0.0 || scale[1] == 0.0 {
-                return Err(CogError::InvalidIfd(
-                    "GeoTIFF ModelPixelScale is not invertible".to_string(),
-                ));
-            }
+            reject_if!(scale[0] == 0.0 || scale[1] == 0.0 =>
+                CogError::InvalidIfd("GeoTIFF ModelPixelScale is not invertible".to_string()));
             (
                 tie[0] + (model_x - tie[3]) / scale[0],
                 tie[1] - (model_y - tie[4]) / scale[1],
@@ -137,13 +130,12 @@ impl GeoReference {
         };
         let offset = self.registration.native_sample_offset();
         let result = (result.0 + offset, result.1 + offset);
-        if result.0.is_finite() && result.1.is_finite() {
-            Ok(result)
-        } else {
-            Err(CogError::InvalidIfd(
+        result_if!(
+            result.0.is_finite() && result.1.is_finite() => result,
+            CogError::InvalidIfd(
                 "GeoTIFF inverse transform produced non-finite pixels".to_string(),
-            ))
-        }
+            ),
+        )
     }
 }
 
@@ -165,9 +157,7 @@ impl IfdEntry {
 
     /// Get tile index for given tile coordinates.
     pub fn tile_index(&self, tile_x: u32, tile_y: u32) -> Option<usize> {
-        if tile_x >= self.tiles_across || tile_y >= self.tiles_down {
-            return None;
-        }
+        return_if!(tile_x >= self.tiles_across || tile_y >= self.tiles_down => None);
         Some((tile_y * self.tiles_across + tile_x) as usize)
     }
 }
@@ -242,11 +232,7 @@ pub async fn parse_cog_header(reader: &RangeReader) -> Result<CogHeader, CogErro
         }
     }
 
-    if ifds.is_empty() {
-        return Err(CogError::InvalidIfd(
-            "COG contains no image file directories".into(),
-        ));
-    }
+    reject_if!(ifds.is_empty() => CogError::InvalidIfd("COG contains no image file directories".into()));
 
     Ok(CogHeader {
         is_big_endian,
@@ -261,58 +247,16 @@ fn first_ifd_offset(
     is_bigtiff: bool,
 ) -> Result<u64, CogError> {
     if is_bigtiff {
-        if header_bytes.len() < 16 {
-            return Err(CogError::InvalidTiffHeader(
-                "BigTIFF header too short for first IFD offset".into(),
-            ));
-        }
-        Ok(if is_big_endian {
-            u64::from_be_bytes([
-                header_bytes[8],
-                header_bytes[9],
-                header_bytes[10],
-                header_bytes[11],
-                header_bytes[12],
-                header_bytes[13],
-                header_bytes[14],
-                header_bytes[15],
-            ])
-        } else {
-            u64::from_le_bytes([
-                header_bytes[8],
-                header_bytes[9],
-                header_bytes[10],
-                header_bytes[11],
-                header_bytes[12],
-                header_bytes[13],
-                header_bytes[14],
-                header_bytes[15],
-            ])
-        })
+        reject_if!(header_bytes.len() < 16 =>
+            CogError::InvalidTiffHeader("BigTIFF header too short for first IFD offset".into()));
+        Ok(read_u64(header_bytes, 8, is_big_endian))
     } else {
-        let offset = if is_big_endian {
-            u32::from_be_bytes([
-                header_bytes[4],
-                header_bytes[5],
-                header_bytes[6],
-                header_bytes[7],
-            ])
-        } else {
-            u32::from_le_bytes([
-                header_bytes[4],
-                header_bytes[5],
-                header_bytes[6],
-                header_bytes[7],
-            ])
-        };
-        Ok(offset as u64)
+        Ok(read_u32(&header_bytes[..8], 4, is_big_endian) as u64)
     }
 }
 
 fn parse_tiff_header(header: &[u8]) -> Result<(bool, bool), CogError> {
-    if header.len() < 8 {
-        return Err(CogError::InvalidTiffHeader("Header too short".into()));
-    }
+    reject_if!(header.len() < 8 => CogError::InvalidTiffHeader("Header too short".into()));
 
     let is_big_endian = match &header[0..2] {
         b"II" => false,
@@ -320,20 +264,16 @@ fn parse_tiff_header(header: &[u8]) -> Result<(bool, bool), CogError> {
         _ => return Err(CogError::InvalidTiffHeader("Invalid byte order".into())),
     };
 
-    let magic = if is_big_endian {
-        u16::from_be_bytes([header[2], header[3]])
-    } else {
-        u16::from_le_bytes([header[2], header[3]])
+    let magic = select_value! {
+        is_big_endian => u16::from_be_bytes([header[2], header[3]]);
+        otherwise u16::from_le_bytes([header[2], header[3]]),
     };
 
     let is_bigtiff = match magic {
         42 => false,
         43 => true,
         _ => {
-            return Err(CogError::InvalidTiffHeader(format!(
-                "Invalid magic number: {}",
-                magic
-            )))
+            return Err(CogError::InvalidTiffHeader(format!("Invalid magic number: {magic}")))
         }
     };
 
@@ -352,10 +292,9 @@ async fn parse_ifd(
     let next_size: u64 = if bigtiff { 8 } else { 4 };
 
     let count_bytes = reader.read_range(offset, count_size).await?;
-    let entry_count = if bigtiff {
-        read_u64(&count_bytes, 0, big_endian)
-    } else {
-        read_u16(&count_bytes, 0, big_endian) as u64
+    let entry_count = select_value! {
+        bigtiff => read_u64(&count_bytes, 0, big_endian);
+        otherwise read_u16(&count_bytes, 0, big_endian) as u64,
     };
 
     let entries_size = entry_count
@@ -392,10 +331,9 @@ async fn parse_ifd(
         let entry_offset = (i * entry_size) as usize;
         let tag = read_u16(&ifd_data, entry_offset, big_endian);
         let field_type = read_u16(&ifd_data, entry_offset + 2, big_endian);
-        let count = if bigtiff {
-            read_u64(&ifd_data, entry_offset + 4, big_endian)
-        } else {
-            read_u32(&ifd_data, entry_offset + 4, big_endian) as u64
+        let count = select_value! {
+            bigtiff => read_u64(&ifd_data, entry_offset + 4, big_endian);
+            otherwise read_u32(&ifd_data, entry_offset + 4, big_endian) as u64,
         };
 
         let value_offset = if bigtiff { 12 } else { 8 };
@@ -415,78 +353,36 @@ async fn parse_ifd(
             ))
         };
 
+        let tag_offset = |byte_len: usize| {
+            let inline_capacity = if bigtiff { 8 } else { 4 };
+            select_value! {
+                byte_len > inline_capacity => external_offset;
+                otherwise offset + count_size + (i * entry_size) + value_offset as u64,
+            }
+        };
+        let array_tag = || {
+            let byte_len = type_size(field_type) * count as usize;
+            Some((tag_offset(byte_len), count, field_type))
+        };
         match tag {
             TAG_IMAGE_WIDTH => width = value as u32,
             TAG_IMAGE_LENGTH => height = value as u32,
             TAG_BITS_PER_SAMPLE => bits_per_sample = value as u16,
             TAG_COMPRESSION => compression = value as u16,
-            TAG_STRIP_OFFSETS => {
-                let inline_capacity = if bigtiff { 8 } else { 4 };
-                let data_offset = if type_size(field_type) * count as usize > inline_capacity {
-                    external_offset
-                } else {
-                    offset + count_size + (i * entry_size) + value_offset as u64
-                };
-                strip_offsets_info = Some((data_offset, count, field_type));
-            }
+            TAG_STRIP_OFFSETS => strip_offsets_info = array_tag(),
             TAG_PREDICTOR => predictor = value as u16,
             TAG_ROWS_PER_STRIP => rows_per_strip = value as u32,
-            TAG_STRIP_BYTE_COUNTS => {
-                let inline_capacity = if bigtiff { 8 } else { 4 };
-                let data_offset = if type_size(field_type) * count as usize > inline_capacity {
-                    external_offset
-                } else {
-                    offset + count_size + (i * entry_size) + value_offset as u64
-                };
-                strip_byte_counts_info = Some((data_offset, count, field_type));
-            }
+            TAG_STRIP_BYTE_COUNTS => strip_byte_counts_info = array_tag(),
             TAG_SAMPLE_FORMAT => sample_format = value as u16,
             TAG_TILE_WIDTH => tile_width = value as u32,
             TAG_TILE_LENGTH => tile_height = value as u32,
-            TAG_TILE_OFFSETS => {
-                let inline_capacity = if bigtiff { 8 } else { 4 };
-                let data_offset = if type_size(field_type) * count as usize > inline_capacity {
-                    external_offset
-                } else {
-                    offset + count_size + (i * entry_size) + value_offset as u64
-                };
-                tile_offsets_info = Some((data_offset, count, field_type));
-            }
-            TAG_TILE_BYTE_COUNTS => {
-                let inline_capacity = if bigtiff { 8 } else { 4 };
-                let data_offset = if type_size(field_type) * count as usize > inline_capacity {
-                    external_offset
-                } else {
-                    offset + count_size + (i * entry_size) + value_offset as u64
-                };
-                tile_byte_counts_info = Some((data_offset, count, field_type));
-            }
-            TAG_MODEL_PIXEL_SCALE | TAG_MODEL_TIEPOINT | TAG_MODEL_TRANSFORMATION
-            | TAG_GEO_KEY_DIRECTORY => {
-                let inline_capacity = if bigtiff { 8 } else { 4 };
-                let data_offset = if type_size(field_type) * count as usize > inline_capacity {
-                    external_offset
-                } else {
-                    offset + count_size + (i * entry_size) + value_offset as u64
-                };
-                let info = Some((data_offset, count, field_type));
-                match tag {
-                    TAG_MODEL_PIXEL_SCALE => pixel_scale_info = info,
-                    TAG_MODEL_TIEPOINT => tiepoint_info = info,
-                    TAG_MODEL_TRANSFORMATION => transformation_info = info,
-                    TAG_GEO_KEY_DIRECTORY => geo_keys_info = info,
-                    _ => unreachable!(),
-                }
-            }
-            TAG_GDAL_NODATA => {
-                let inline_capacity = if bigtiff { 8 } else { 4 };
-                let data_offset = if count as usize > inline_capacity {
-                    external_offset
-                } else {
-                    offset + count_size + (i * entry_size) + value_offset as u64
-                };
-                nodata_info = Some((data_offset, count));
-            }
+            TAG_TILE_OFFSETS => tile_offsets_info = array_tag(),
+            TAG_TILE_BYTE_COUNTS => tile_byte_counts_info = array_tag(),
+            TAG_MODEL_PIXEL_SCALE => pixel_scale_info = array_tag(),
+            TAG_MODEL_TIEPOINT => tiepoint_info = array_tag(),
+            TAG_MODEL_TRANSFORMATION => transformation_info = array_tag(),
+            TAG_GEO_KEY_DIRECTORY => geo_keys_info = array_tag(),
+            TAG_GDAL_NODATA => nodata_info = Some((tag_offset(count as usize), count)),
             _ => {}
         }
     }
@@ -498,28 +394,9 @@ async fn parse_ifd(
         None
     };
 
-    let model_pixel_scale = if let Some((off, count, field_type)) = pixel_scale_info {
-        let values = read_f64_array(reader, off, count as usize, field_type, big_endian).await?;
-        (values.len() >= 3).then(|| [values[0], values[1], values[2]])
-    } else {
-        None
-    };
-    let model_tiepoint = if let Some((off, count, field_type)) = tiepoint_info {
-        let values = read_f64_array(reader, off, count as usize, field_type, big_endian).await?;
-        (values.len() >= 6).then(|| [values[0], values[1], values[2], values[3], values[4], values[5]])
-    } else {
-        None
-    };
-    let model_transformation = if let Some((off, count, field_type)) = transformation_info {
-        let values = read_f64_array(reader, off, count as usize, field_type, big_endian).await?;
-        (values.len() >= 16).then(|| {
-            let mut matrix = [0.0; 16];
-            matrix.copy_from_slice(&values[..16]);
-            matrix
-        })
-    } else {
-        None
-    };
+    let model_pixel_scale = read_model_tag(reader, pixel_scale_info, big_endian).await?;
+    let model_tiepoint = read_model_tag(reader, tiepoint_info, big_endian).await?;
+    let model_transformation = read_model_tag(reader, transformation_info, big_endian).await?;
     let (epsg, registration) = if let Some((off, count, field_type)) = geo_keys_info {
         let keys = read_u16_array(reader, off, count as usize, field_type, big_endian).await?;
         let registration = crate::gis::raster_tags::registration_from_geokeys(&keys)
@@ -536,38 +413,18 @@ async fn parse_ifd(
         registration,
     });
 
-    let mut tile_offsets = if let Some((off, count, field_type)) = tile_offsets_info {
-        read_offset_array(reader, off, count as usize, field_type, big_endian).await?
-    } else {
-        Vec::new()
-    };
-
-    let mut tile_byte_counts = if let Some((off, count, field_type)) = tile_byte_counts_info {
-        read_offset_array(reader, off, count as usize, field_type, big_endian).await?
-    } else {
-        Vec::new()
-    };
-
-    if tile_offsets.is_empty() {
-        if let Some((off, count, field_type)) = strip_offsets_info {
-            tile_offsets =
-                read_offset_array(reader, off, count as usize, field_type, big_endian).await?;
-            tile_width = width;
-            tile_height = rows_per_strip.max(1).min(height);
-        }
+    let mut tile_offsets = read_offset_array(reader, tile_offsets_info, big_endian).await?;
+    let mut tile_byte_counts = read_offset_array(reader, tile_byte_counts_info, big_endian).await?;
+    if tile_offsets.is_empty() && strip_offsets_info.is_some() {
+        tile_offsets = read_offset_array(reader, strip_offsets_info, big_endian).await?;
+        tile_width = width;
+        tile_height = rows_per_strip.max(1).min(height);
     }
-    if tile_byte_counts.is_empty() {
-        if let Some((off, count, field_type)) = strip_byte_counts_info {
-            tile_byte_counts =
-                read_offset_array(reader, off, count as usize, field_type, big_endian).await?;
-        }
-    }
+    apply_if!(tile_byte_counts.is_empty() =>
+        tile_byte_counts = read_offset_array(reader, strip_byte_counts_info, big_endian).await?);
 
-    if tile_width == 0 || tile_height == 0 {
-        return Err(CogError::InvalidIfd(
-            "tile width and height must be non-zero".into(),
-        ));
-    }
+    reject_if!(tile_width == 0 || tile_height == 0 =>
+        CogError::InvalidIfd("tile width and height must be non-zero".into()));
     let tiles_across = width
         .checked_add(tile_width - 1)
         .ok_or_else(|| CogError::InvalidIfd("tile column count overflow".into()))?
@@ -577,10 +434,9 @@ async fn parse_ifd(
         .ok_or_else(|| CogError::InvalidIfd("tile row count overflow".into()))?
         / tile_height;
 
-    let next_ifd_offset = if bigtiff {
-        read_u64(&ifd_data, entries_size as usize, big_endian)
-    } else {
-        read_u32(&ifd_data, entries_size as usize, big_endian) as u64
+    let next_ifd_offset = select_value! {
+        bigtiff => read_u64(&ifd_data, entries_size as usize, big_endian);
+        otherwise read_u32(&ifd_data, entries_size as usize, big_endian) as u64,
     };
 
     Ok((
@@ -609,37 +465,26 @@ async fn parse_ifd(
 fn parse_gdal_nodata(bytes: &[u8]) -> Option<f64> {
     let text = std::str::from_utf8(bytes).ok()?;
     let text = text.trim_end_matches('\0').trim();
-    if text.eq_ignore_ascii_case("nan") {
-        return Some(f64::NAN);
-    }
+    return_if!(text.eq_ignore_ascii_case("nan") => Some(f64::NAN));
     text.parse::<f64>().ok()
 }
 
-async fn read_f64_array(
+async fn read_model_tag<const N: usize>(
     reader: &RangeReader,
-    offset: u64,
-    count: usize,
-    field_type: u16,
+    tag: Option<(u64, u64, u16)>,
     big_endian: bool,
-) -> Result<Vec<f64>, CogError> {
-    if field_type != 12 {
-        return Err(CogError::InvalidIfd(format!(
+) -> Result<Option<[f64; N]>, CogError> {
+    let_or!(Some((offset, count, field_type)) = tag => return Ok(None));
+    let count = count as usize;
+    reject_if!(field_type != 12 =>
+        CogError::InvalidIfd(format!(
             "GeoTIFF floating tag uses unsupported TIFF field type {field_type}"
         )));
-    }
     let bytes = reader.read_range(offset, (count as u64).saturating_mul(8)).await?;
-    Ok(bytes
-        .chunks_exact(8)
-        .map(|chunk| {
-            let mut value = [0; 8];
-            value.copy_from_slice(chunk);
-            if big_endian {
-                f64::from_be_bytes(value)
-            } else {
-                f64::from_le_bytes(value)
-            }
-        })
-        .collect())
+    return_if!(bytes.len() / 8 < N => Ok(None));
+    Ok(Some(std::array::from_fn(|i| {
+        f64::from_bits(read_u64(&bytes, i * 8, big_endian))
+    })))
 }
 
 async fn read_u16_array(
@@ -649,15 +494,10 @@ async fn read_u16_array(
     field_type: u16,
     big_endian: bool,
 ) -> Result<Vec<u16>, CogError> {
-    if field_type != 3 {
-        return Err(CogError::InvalidIfd(format!(
-            "GeoKeyDirectory uses unsupported TIFF field type {field_type}"
-        )));
-    }
+    reject_if!(field_type != 3 =>
+        CogError::InvalidIfd(format!("GeoKeyDirectory uses unsupported TIFF field type {field_type}")));
     let bytes = reader.read_range(offset, (count as u64).saturating_mul(2)).await?;
-    Ok((0..count)
-        .map(|index| read_u16(&bytes, index * 2, big_endian))
-        .collect())
+    Ok(crate::util::map_collect(0..count, |index| read_u16(&bytes, index * 2, big_endian)))
 }
 
 fn parse_epsg_from_geo_keys(keys: &[u16]) -> Option<u32> {
@@ -665,9 +505,7 @@ fn parse_epsg_from_geo_keys(keys: &[u16]) -> Option<u32> {
     let mut geographic = None;
     let mut projected = None;
     for entry in keys.get(4..)?.chunks_exact(4).take(key_count) {
-        if entry[1] != 0 || entry[2] != 1 {
-            continue;
-        }
+        continue_if!(entry[1] != 0 || entry[2] != 1);
         match entry[0] {
             2048 => geographic = Some(u32::from(entry[3])),
             3072 => projected = Some(u32::from(entry[3])),
@@ -679,11 +517,11 @@ fn parse_epsg_from_geo_keys(keys: &[u16]) -> Option<u32> {
 
 async fn read_offset_array(
     reader: &RangeReader,
-    offset: u64,
-    count: usize,
-    field_type: u16,
+    tag: Option<(u64, u64, u16)>,
     big_endian: bool,
 ) -> Result<Vec<u64>, CogError> {
+    let_or!(Some((offset, count, field_type)) = tag => return Ok(Vec::new()));
+    let count = count as usize;
     let item_size = type_size(field_type);
     let byte_count = count
         .checked_mul(item_size)
@@ -706,65 +544,25 @@ async fn read_offset_array(
     Ok(offsets)
 }
 
+fn integer_bytes<const N: usize>(data: &[u8], offset: usize, big_endian: bool) -> [u8; N] {
+    let mut bytes = [0; N];
+    if offset + N <= data.len() {
+        bytes.copy_from_slice(&data[offset..offset + N]);
+        apply_if!(big_endian => bytes.reverse())
+    }
+    bytes
+}
+
 fn read_u16(data: &[u8], offset: usize, big_endian: bool) -> u16 {
-    if offset + 2 > data.len() {
-        return 0;
-    }
-    if big_endian {
-        u16::from_be_bytes([data[offset], data[offset + 1]])
-    } else {
-        u16::from_le_bytes([data[offset], data[offset + 1]])
-    }
+    u16::from_le_bytes(integer_bytes(data, offset, big_endian))
 }
 
 fn read_u32(data: &[u8], offset: usize, big_endian: bool) -> u32 {
-    if offset + 4 > data.len() {
-        return 0;
-    }
-    if big_endian {
-        u32::from_be_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ])
-    } else {
-        u32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ])
-    }
+    u32::from_le_bytes(integer_bytes(data, offset, big_endian))
 }
 
 fn read_u64(data: &[u8], offset: usize, big_endian: bool) -> u64 {
-    if offset + 8 > data.len() {
-        return 0;
-    }
-    if big_endian {
-        u64::from_be_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-            data[offset + 4],
-            data[offset + 5],
-            data[offset + 6],
-            data[offset + 7],
-        ])
-    } else {
-        u64::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-            data[offset + 4],
-            data[offset + 5],
-            data[offset + 6],
-            data[offset + 7],
-        ])
-    }
+    u64::from_le_bytes(integer_bytes(data, offset, big_endian))
 }
 
 fn read_tag_value(data: &[u8], offset: usize, field_type: u16, big_endian: bool) -> u64 {

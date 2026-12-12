@@ -6,13 +6,9 @@ pub(super) fn resolve_sequences(characters: &[char], units: &mut [Unit], paragra
     let explicit_levels: Vec<_> = units.iter().map(|unit| unit.level).collect();
     let runs = level_runs(units);
     for sequence in isolating_sequences(units, &runs) {
-        let indices: Vec<_> = sequence
-            .iter()
-            .flat_map(|&run| runs[run].iter().copied())
-            .collect();
-        if indices.is_empty() {
-            continue;
-        }
+        let indices: Vec<_> =
+            crate::util::flat_map_collect(sequence.iter(), |&run| runs[run].iter().copied());
+        continue_if!(indices.is_empty());
         let sos = direction(sequence_start_level(
             units,
             &explicit_levels,
@@ -35,13 +31,10 @@ pub(super) fn resolve_sequences(characters: &[char], units: &mut [Unit], paragra
 fn level_runs(units: &[Unit]) -> Vec<Vec<usize>> {
     let mut runs: Vec<Vec<usize>> = Vec::new();
     for (index, unit) in units.iter().enumerate().filter(|(_, unit)| !unit.removed) {
-        if runs
+        apply_if!(runs
             .last()
             .and_then(|run| run.last())
-            .is_none_or(|&previous| units[previous].level != unit.level)
-        {
-            runs.push(Vec::new());
-        }
+            .is_none_or(|&previous| units[previous].level != unit.level) => runs.push(Vec::new()));
         runs.last_mut().unwrap().push(index);
     }
     runs
@@ -53,17 +46,11 @@ fn isolating_sequences(units: &[Unit], runs: &[Vec<usize>]) -> Vec<Vec<usize>> {
     for (run_index, run) in runs.iter().enumerate() {
         let first = units[run[0]].original;
         let last = units[*run.last().unwrap()].original;
-        let mut sequence = if first == C::Pdi && stack.len() > 1 {
-            stack.pop().unwrap()
-        } else {
-            Vec::new()
-        };
+        let mut sequence = select_value!(first == C::Pdi && stack.len() > 1 =>
+            stack.pop().unwrap(); otherwise Vec::new());
         sequence.push(run_index);
-        if matches!(last, C::Lri | C::Rli | C::Fsi) {
-            stack.push(sequence);
-        } else {
-            finished.push(sequence);
-        }
+        apply_if!(matches!(last, C::Lri | C::Rli | C::Fsi) =>
+            stack.push(sequence); otherwise finished.push(sequence));
     }
     finished.extend(
         stack
@@ -99,13 +86,11 @@ fn sequence_end_level(units: &[Unit], levels: &[u8], indices: &[usize], paragrap
 fn resolve_weak(units: &mut [Unit], indices: &[usize], sos: C) {
     let mut previous = sos;
     for &index in indices {
-        if units[index].class == C::Nsm {
-            units[index].class = if matches!(previous, C::Lri | C::Rli | C::Fsi | C::Pdi) {
-                C::On
-            } else {
-                previous
-            };
-        }
+        apply_if!(units[index].class == C::Nsm =>
+            units[index].class = select_value! {
+                matches!(previous, C::Lri | C::Rli | C::Fsi | C::Pdi) => C::On;
+                otherwise previous,
+            });
         previous = units[index].class;
     }
     let mut strong = sos;
@@ -117,25 +102,19 @@ fn resolve_weak(units: &mut [Unit], indices: &[usize], sos: C) {
         }
     }
     for &index in indices.iter() {
-        if units[index].class == C::Al {
-            units[index].class = C::R;
-        }
+        apply_if!(units[index].class == C::Al => units[index].class = C::R)
     }
     for window in indices.windows(3) {
         let (left, middle, right) = (window[0], window[1], window[2]);
         units[middle].class = match (units[left].class, units[middle].class, units[right].class) {
-            (C::En, C::Es, C::En) => C::En,
-            (C::En, C::Cs, C::En) => C::En,
+            (C::En, C::Es, C::En) | (C::En, C::Cs, C::En) => C::En,
             (C::An, C::Cs, C::An) => C::An,
             (_, class, _) => class,
         };
     }
     let mut cursor = 0;
     while cursor < indices.len() {
-        if units[indices[cursor]].class != C::Et {
-            cursor += 1;
-            continue;
-        }
+        exit_if!(units[indices[cursor]].class != C::Et => cursor += 1; continue);
         let start = cursor;
         while cursor < indices.len() && units[indices[cursor]].class == C::Et {
             cursor += 1;
@@ -149,9 +128,7 @@ fn resolve_weak(units: &mut [Unit], indices: &[usize], sos: C) {
         }
     }
     for &index in indices.iter() {
-        if matches!(units[index].class, C::Es | C::Et | C::Cs) {
-            units[index].class = C::On;
-        }
+        apply_if!(matches!(units[index].class, C::Es | C::Et | C::Cs) => units[index].class = C::On)
     }
     let mut strong = sos;
     for &index in indices.iter() {
@@ -167,16 +144,10 @@ fn resolve_brackets(characters: &[char], units: &mut [Unit], indices: &[usize], 
     let mut stack: Vec<(char, usize)> = Vec::new();
     let mut pairs = Vec::new();
     for (position, &index) in indices.iter().enumerate() {
-        if units[index].class != C::On {
-            continue;
-        }
-        let Some((skeleton, opening)) = bracket(characters[index]) else {
-            continue;
-        };
+        continue_if!(units[index].class != C::On);
+        let_or!(Some((skeleton, opening)) = bracket(characters[index]) => continue);
         if opening {
-            if stack.len() >= 63 {
-                break;
-            }
+            break_if!(stack.len() >= 63);
             stack.push((skeleton, position));
         } else if let Some(at) = stack.iter().rposition(|&(open, _)| open == skeleton) {
             pairs.push((stack[at].1, position));
@@ -207,11 +178,7 @@ fn resolve_brackets(characters: &[char], units: &mut [Unit], indices: &[usize], 
                 .map(|&index| strong_type(units[index].class))
                 .find(|class| matches!(class, C::L | C::R))
                 .unwrap_or(sos);
-            Some(if preceding == opposite {
-                opposite
-            } else {
-                embedding
-            })
+            Some(select_value!(preceding == opposite => opposite; otherwise embedding))
         } else {
             None
         };
@@ -232,29 +199,17 @@ fn resolve_brackets(characters: &[char], units: &mut [Unit], indices: &[usize], 
 fn resolve_neutral(units: &mut [Unit], indices: &[usize], sos: C, eos: C) {
     let mut cursor = 0;
     while cursor < indices.len() {
-        if !neutral(units[indices[cursor]].class) {
-            cursor += 1;
-            continue;
-        }
+        exit_if!(!neutral(units[indices[cursor]].class) => cursor += 1; continue);
         let start = cursor;
         while cursor < indices.len() && neutral(units[indices[cursor]].class) {
             cursor += 1;
         }
-        let before = if start == 0 {
-            sos
-        } else {
-            strong_type(units[indices[start - 1]].class)
-        };
-        let after = if cursor == indices.len() {
-            eos
-        } else {
-            strong_type(units[indices[cursor]].class)
-        };
-        let resolved = if before == after {
-            before
-        } else {
-            direction(units[indices[start]].level)
-        };
+        let before = select_value!(start == 0 =>
+            sos; otherwise strong_type(units[indices[start - 1]].class));
+        let after = select_value!(cursor == indices.len() =>
+            eos; otherwise strong_type(units[indices[cursor]].class));
+        let resolved = select_value!(before == after =>
+            before; otherwise direction(units[indices[start]].level));
         for &index in &indices[start..cursor] {
             units[index].class = resolved;
         }
@@ -295,9 +250,5 @@ fn strong_type(class: C) -> C {
 }
 
 fn direction(level: u8) -> C {
-    if level & 1 == 0 {
-        C::L
-    } else {
-        C::R
-    }
+    select_value!(level & 1 == 0 => C::L; otherwise C::R)
 }

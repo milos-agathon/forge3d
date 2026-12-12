@@ -6,15 +6,26 @@ to be a continuously textured mesh, and unsupported presentation modes raise.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace, fields as dataclass_fields
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 import copy
 
 import numpy as np
 
+from ._checks import reject_if as _reject_if
 from .terrain_materials import (
-    MaterialGrid, TerrainMaterialLayer,
+    MaterialGrid, TerrainMaterialLayer, _bound_grid_metadata, _readonly_copy,
     TerrainMaterialRecipe, TerrainMaterialStyle, _display, _material_classes,
 )
+
+if TYPE_CHECKING:
+    from .map_scene import BuildingLayer as _BuildingLayer, SceneRecipe as _SceneRecipe, VectorOverlay as _VectorOverlay
+    from .raster_style import CategoricalRasterStyle, RasterStyleResult as _RasterStyleResult
+    from .terrain_materials import MaterialTexture
+    _SurfaceChannels = tuple[np.ndarray | None, np.ndarray | None]
+else:
+    _BuildingLayer = _SceneRecipe = _VectorOverlay = _RasterStyleResult = Any
+    _SurfaceChannels = tuple[Any, Any]
+
 
 MaterialLayer = TerrainMaterialLayer
 __all__ = ["GeospatialMaterialRecipe", "MaterialLayer", "MaterialEvaluation", "MaterialRasterStyle"]
@@ -32,6 +43,20 @@ class MaterialEvaluation:
 
 class GeospatialMaterialRecipe(TerrainMaterialRecipe):
     """Shared layers, typed masks, parameters and categorical meaning for all families."""
+
+    if TYPE_CHECKING:
+        @classmethod
+        def land_cover(cls, categorical: CategoricalRasterStyle, *, albedo: Sequence[int],
+                       texture: MaterialTexture | None = ..., relief_strength: float = ...) -> GeospatialMaterialRecipe: ...
+        @classmethod
+        def rock_snow(cls, ground: TerrainMaterialLayer, rock: TerrainMaterialLayer, snow: TerrainMaterialLayer, *,
+                      rock_slope_degrees: tuple[float, float], snow_elevation_m: tuple[float, float],
+                      snow_slope_degrees: tuple[float, float], presentation: str = ...,
+                      categorical: CategoricalRasterStyle | None = ..., relief_strength: float = ...,
+                      relief_mode: str = ...) -> GeospatialMaterialRecipe: ...
+        def with_layer(self, name: str, **overrides: Any) -> GeospatialMaterialRecipe: ...
+        @classmethod
+        def from_dict(cls, data: Mapping[str, Any]) -> GeospatialMaterialRecipe: ...
 
     def evaluate_samples(self, coordinates_m: Any, *, crs: str, units: str,
                          fields: Mapping[str, tuple[Any, str]] | None = None,
@@ -63,8 +88,7 @@ class GeospatialMaterialRecipe(TerrainMaterialRecipe):
             if name in values or not isinstance(field_units, str) or not field_units:
                 raise ValueError("sample fields need explicit units and cannot override measured geometry")
             data = np.asarray(data, dtype=np.float64)
-            if data.shape != (count,):
-                raise ValueError("sample field must contain one value per coordinate")
+            _reject_if(data.shape != (count,), "sample field must contain one value per coordinate")
             values[name] = data, field_units
         class_data = None if classes is None else np.asarray(classes)
         if class_data is not None:
@@ -77,17 +101,29 @@ class GeospatialMaterialRecipe(TerrainMaterialRecipe):
         rgba = np.concatenate((_display(rgb), np.rint(coverage[:, None] * 255).astype(np.uint8)), axis=-1)
         legend = None
         if self.categorical is not None:
-            if class_data is None:
-                raise ValueError("categorical material needs class IDs")
+            _reject_if(class_data is None, "categorical material needs class IDs")
             styled = self.categorical.apply(class_data[None, :])
             selected = styled.valid_mask[0]
             rgba[selected] = styled.rgba[0, selected]
             legend = styled.legend
         return MaterialEvaluation(rgba, masks, legend, context.crs, normals, roughness)
 
+    def _evaluate_raster_samples(self, source: np.ndarray, grid: MaterialGrid, units: str,
+                                 fields: Mapping[str, tuple[Any, str]] | None, classes: Any, *,
+                                 reject_value_field: bool = False) -> MaterialEvaluation:
+        yy, xx = np.indices(source.shape)
+        coordinates = np.column_stack((grid.origin[0] + xx.ravel() * grid.spacing[0],
+                                      grid.origin[1] - yy.ravel() * grid.spacing[1]))
+        supplied = {name: (np.asarray(data).ravel(), field_units) for name, (data, field_units) in (fields or {}).items()}
+        if reject_value_field and "value" in supplied:
+            raise ValueError("value field is owned by the raster input")
+        supplied["value"] = source.ravel(), units
+        return self.evaluate_samples(coordinates, crs=grid.crs, units=grid.units, fields=supplied,
+                                     classes=None if classes is None else np.asarray(classes).ravel(), footprint_m=grid.spacing)
+
     def prepare_raster(self, values: Any, grid: MaterialGrid, *, units: str,
                        classes: Any = None, fields: Mapping[str, tuple[Any, str]] | None = None,
-                       elevations: Any = None, derivative_halo: Any = None) -> Any:
+                       elevations: Any = None, derivative_halo: Any = None) -> _RasterStyleResult:
         from .raster_style import RasterStyleResult, _single
         source = _single(values).astype(np.float64)
         if not isinstance(units, str) or not units:
@@ -98,32 +134,23 @@ class GeospatialMaterialRecipe(TerrainMaterialRecipe):
             raise ValueError("raster data fields must use the value grid shape")
         if elevations is not None:
             supplied = dict(fields or {})
-            if "value" in supplied:
-                raise ValueError("value field is owned by the raster input")
+            _reject_if("value" in supplied, "value field is owned by the raster input")
             supplied["value"] = source, units
             prepared = self.prepare(elevations, grid, classes=classes, fields=supplied,
                                     valid_mask=np.isfinite(source), derivative_halo=derivative_halo)
             return RasterStyleResult(prepared.rgba, prepared.valid_mask, prepared.legend or {"kind": "material", "entries": []})
         if derivative_halo is not None:
             raise ValueError("raster derivative halo requires a measured elevation grid")
-        yy, xx = np.indices(source.shape)
-        coordinates = np.column_stack((grid.origin[0] + xx.ravel() * grid.spacing[0],
-                                      grid.origin[1] - yy.ravel() * grid.spacing[1]))
-        supplied = {name: (np.asarray(data).ravel(), field_units) for name, (data, field_units) in (fields or {}).items()}
-        if "value" in supplied:
-            raise ValueError("value field is owned by the raster input")
-        supplied["value"] = source.ravel(), units
-        result = self.evaluate_samples(coordinates, crs=grid.crs, units=grid.units, fields=supplied,
-                                       classes=None if classes is None else np.asarray(classes).ravel(), footprint_m=grid.spacing)
+        result = self._evaluate_raster_samples(source, grid, units, fields, classes, reject_value_field=True)
         rgba = result.rgba.reshape((*source.shape, 4))
         valid = np.isfinite(source)
         rgba[~valid] = 0
         return RasterStyleResult(rgba, valid, result.legend or {"kind": "material", "entries": []})
 
-    def bind_raster(self, scene: Any, values: Any, grid: MaterialGrid, *, units: str,
+    def bind_raster(self, scene: _SceneRecipe, values: Any, grid: MaterialGrid, *, units: str,
                     classes: Any = None, fields: Mapping[str, tuple[Any, str]] | None = None,
                     elevations: Any = None, derivative_halo: Any = None,
-                    layer_id: str = "material-raster") -> Any:
+                    layer_id: str = "material-raster") -> _SceneRecipe:
         from .map_scene import RasterOverlay, MapFurnitureLayer, _load_raw_heightmap
         shape = np.asarray(_load_raw_heightmap(scene.terrain)).shape
         if np.asarray(values).shape != shape:
@@ -132,14 +159,8 @@ class GeospatialMaterialRecipe(TerrainMaterialRecipe):
         style = MaterialRasterStyle(bound_recipe, grid, classes, fields, derivative_halo,
                                     value_units=units, elevations=elevations)
         result = style.apply(values)
-        h, w = shape
-        x, y = grid.origin
-        sx, sy = grid.spacing
-        bounds = (x - sx / 2, y - (h - .5) * sy, x + (w - .5) * sx, y + sy / 2)
-        metadata = dict(scene.terrain.metadata or {})
-        if metadata.get("bounds") is not None and tuple(metadata["bounds"]) != bounds:
-            raise ValueError("raster material grid must agree with terrain bounds")
-        metadata.update(bounds=list(bounds), resolution=list(grid.spacing), width=w, height=h)
+        metadata = _bound_grid_metadata(scene, grid, shape,
+                                        "raster material grid must agree with terrain bounds")
         if scene.terrain.data is not None:
             from .raster_style import raster_values_to_dict
             # Opt-in C01 geometry snapshot. Bare legacy TerrainSource bundles
@@ -174,11 +195,9 @@ class GeospatialMaterialRecipe(TerrainMaterialRecipe):
             raise ValueError("feature material anchors must correspond to every provided feature")
         recipe = replace(self, presentation=presentation)
         crs = getattr(layer, "crs", None) or (layer.metadata or {}).get("crs")
-        if not crs:
-            raise ValueError("feature materials require their projected source CRS")
+        _reject_if(not crs, "feature materials require their projected source CRS")
         result = recipe.evaluate_samples(coordinates_m, crs=crs, units=units, classes=classes, fields=fields)
-        if np.any(result.rgba[:, 3] != 255):
-            raise ValueError("feature material needs opaque albedo coverage")
+        _reject_if(np.any(result.rgba[:, 3] != 255), "feature material needs opaque albedo coverage")
         for feature, rgba in zip(features, result.rgba):
             properties = dict(feature.get("properties") or {})
             properties["forge3d:material:color"] = "#" + "".join(f"{v:02x}" for v in rgba)
@@ -186,8 +205,8 @@ class GeospatialMaterialRecipe(TerrainMaterialRecipe):
             feature["properties"] = properties
         return features, result
 
-    def bind_vector(self, layer: Any, coordinates_m: Any, *, units: str,
-                    classes: Any = None, fields: Any = None) -> Any:
+    def bind_vector(self, layer: _VectorOverlay, coordinates_m: Any, *, units: str,
+                    classes: Any = None, fields: Any = None) -> _VectorOverlay:
         features, result = self._feature_binding(layer, coordinates_m, units=units,
             classes=classes, fields=fields, presentation=self.presentation)
         style = copy.deepcopy(dict(layer.style or {}))
@@ -213,9 +232,9 @@ class GeospatialMaterialRecipe(TerrainMaterialRecipe):
         metadata["material_polygon_outline"] = explicit_outline
         return replace(layer, features=features, style=style, metadata=metadata)
 
-    def bind_buildings(self, layer: Any, coordinates_m: Any, *, units: str,
+    def bind_buildings(self, layer: _BuildingLayer, coordinates_m: Any, *, units: str,
                        classes: Any = None, fields: Any = None,
-                       presentation: str = "physical") -> Any:
+                       presentation: str = "physical") -> _BuildingLayer:
         features, result = self._feature_binding(layer, coordinates_m, units=units,
             classes=classes, fields=fields, presentation=presentation)
         metadata = dict(layer.metadata or {})
@@ -224,12 +243,11 @@ class GeospatialMaterialRecipe(TerrainMaterialRecipe):
                                                else "protected building swatches"))
         return replace(layer, features=features, metadata=metadata, material_status="scalar_material_recipe")
 
-    def attach(self, scene: Any, *layers: Any) -> Any:
+    def attach(self, scene: _SceneRecipe, *layers: Any) -> _SceneRecipe:
         """Replace/append bound layers and keep the publication legend connected."""
         from .map_scene import MapFurnitureLayer
         replacements = {layer.layer_id: layer for layer in layers}
-        if len(replacements) != len(layers):
-            raise ValueError("material layer IDs must be unique")
+        _reject_if(len(replacements) != len(layers), "material layer IDs must be unique")
         combined = tuple(replacements.pop(layer.layer_id, layer) for layer in scene.layers) + tuple(replacements.values())
         from .terrain_materials import _interpreted_legend
         legends = []
@@ -262,7 +280,13 @@ class MaterialRasterStyle:
     recipe: TerrainMaterialRecipe
     grid: MaterialGrid
     classes: Any = None
-    fields: Mapping[str, tuple[Any, str]] | None = None
+    if TYPE_CHECKING:
+        fields: Mapping[str, tuple[Any, str]]
+        def __init__(self, recipe: TerrainMaterialRecipe, grid: MaterialGrid, classes: Any = ...,
+                     fields: Mapping[str, tuple[Any, str]] | None = ..., derivative_halo: Any = ...,
+                     value_units: str = ..., elevations: Any = ...) -> None: ...
+    else:
+        fields: Mapping[str, tuple[Any, str]] | None = None
     derivative_halo: Any = None
     value_units: str = ""
     elevations: Any = None
@@ -275,11 +299,9 @@ class MaterialRasterStyle:
         if not isinstance(self.value_units, str) or not self.value_units:
             raise ValueError("material raster needs value units")
         if self.elevations is not None:
-            data = np.asarray(self.elevations).copy()
-            data.flags.writeable = False
-            object.__setattr__(self, "elevations", data)
+            object.__setattr__(self, "elevations", _readonly_copy(self.elevations))
 
-    def apply(self, source: Any, *, valid_mask: Any = None) -> Any:
+    def apply(self, source: Any, *, valid_mask: Any = None) -> _RasterStyleResult:
         recipe = GeospatialMaterialRecipe(**{item.name: getattr(self.recipe, item.name)
                                             for item in dataclass_fields(TerrainMaterialRecipe)})
         result = recipe.prepare_raster(source, self.grid, units=self.value_units, classes=self.classes,
@@ -292,7 +314,7 @@ class MaterialRasterStyle:
             raise ValueError("native raster material requires opaque valid samples")
         return result
 
-    def channels(self, source: Any) -> tuple[Any, Any]:
+    def channels(self, source: Any) -> _SurfaceChannels:
         from .raster_style import _single
         values = _single(source)
         recipe = GeospatialMaterialRecipe(**{item.name: getattr(self.recipe, item.name)
@@ -303,17 +325,11 @@ class MaterialRasterStyle:
             result = recipe.prepare(self.elevations, self.grid, classes=self.classes, fields=fields,
                                     derivative_halo=self.derivative_halo, valid_mask=np.isfinite(values))
             return result.normals, result.roughness
-        yy, xx = np.indices(values.shape)
-        coordinates = np.column_stack((self.grid.origin[0] + xx.ravel() * self.grid.spacing[0],
-                                       self.grid.origin[1] - yy.ravel() * self.grid.spacing[1]))
-        fields = {name: (data.ravel(), units) for name, (data, units) in self.fields.items()}
-        fields["value"] = values.ravel(), self.value_units
-        result = recipe.evaluate_samples(coordinates, crs=self.grid.crs, units=self.grid.units, fields=fields,
-                                         classes=None if self.classes is None else self.classes.ravel(), footprint_m=self.grid.spacing)
+        result = recipe._evaluate_raster_samples(values, self.grid, self.value_units, self.fields, self.classes)
         return (None if result.normals is None else result.normals.reshape((*values.shape, 3)),
                 None if result.roughness is None else result.roughness.reshape(values.shape))
 
-    def validate_scene(self, scene: Any) -> None:
+    def validate_scene(self, scene: _SceneRecipe) -> None:
         self._inputs.validate_scene(scene)
 
     def to_dict(self) -> dict[str, Any]:

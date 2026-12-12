@@ -1,3 +1,4 @@
+use crate::core::{gpu_types::DeviceSetup as _, resource_tracker::tracked_sampled_texel};
 use super::*;
 
 #[pymethods]
@@ -10,18 +11,18 @@ impl TerrainSpike {
         grid: Option<u32>,
         colormap: Option<String>,
     ) -> PyResult<Self> {
+        use crate::core::gpu_types::descriptor;
         let grid = grid.unwrap_or(128).max(2);
 
         let colormap_name = colormap.as_deref().unwrap_or("viridis");
 
         // Validate colormap against central SUPPORTED list
-        if !SUPPORTED.contains(&colormap_name) {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+        reject_if!(!SUPPORTED.contains(&colormap_name) =>
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
                 "Unknown colormap '{}'. Supported: {}",
                 colormap_name,
                 SUPPORTED.join(", ")
             )));
-        }
 
         let which = map_name_to_type(colormap_name).map_err(|_| {
             pyo3::exceptions::PyRuntimeError::new_err(format!(
@@ -54,9 +55,8 @@ impl TerrainSpike {
             },
             None,
         ));
-        let (device, queue) = match first_request {
-            Ok(pair) => pair,
-            Err(error) => {
+        let (device, queue) = value_or!(
+            first_request, pair, error => {
                 capabilities.downgrade_after_request_failure(&error.to_string());
                 pollster::block_on(adapter.request_device(
                     &wgpu::DeviceDescriptor {
@@ -67,48 +67,15 @@ impl TerrainSpike {
                     None,
                 ))
                 .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?
-            }
-        };
+            },
+        );
         let device = std::sync::Arc::new(device);
         let queue = std::sync::Arc::new(queue);
 
         // Offscreen color + depth
-        let color = tracked_create_texture(
-            &device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain-color"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: TEXTURE_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
-        )?;
+        let color = device.tracked_readback_target("terrain-color", [width, height], TEXTURE_FORMAT)?;
         let color_view = color.create_view(&Default::default());
-        let normal = tracked_create_texture(
-            &device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain-normal"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: NORMAL_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        )?;
+        let normal = device.tracked_sampled_target("terrain-normal", [width, height], NORMAL_FORMAT)?;
         let normal_view = normal.create_view(&Default::default());
 
         // Shader + pipeline - using T33 shared pipeline
@@ -152,55 +119,24 @@ impl TerrainSpike {
 
         let ubo = tracked_create_buffer_init(
             &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain-ubo"),
-                contents: bytemuck::cast_slice(&[uniforms]),
-                usage: ubo_usage,
-            },
+            &descriptor::buffer_init("terrain-ubo", bytemuck::cast_slice(&[uniforms]), ubo_usage),
         )?;
 
         // E2: Create a default tile uniforms buffer
         let tile_init = TileUniformsCPU {
             world_remap: [globals.spacing, globals.spacing, 0.0, 0.0],
         };
-        let tile_ubo = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain-tile-ubo"),
-                contents: bytemuck::bytes_of(&tile_init),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let tile_ubo = device.tracked_updatable_uniform("terrain-tile-ubo", &tile_init)?;
 
         // E1b: Create default tile slot and mosaic params UBOs
-        let tile_slot_init = TileSlotCPU {
-            lod: 0,
-            x: 0,
-            y: 0,
-            slot: 0,
+        let tile_slot_init = record_fields!(TileSlotCPU; (value 0; lod, x, y, slot));
+        let tile_slot_ubo = device.tracked_updatable_uniform("terrain-tile-slot-ubo", &tile_slot_init)?;
+        let mosaic_params_init = record_fields! { MosaicParamsCPU;
+            (value 1.0; inv_tiles_x, inv_tiles_y)
+            (value 1; tiles_x, tiles_y)
         };
-        let tile_slot_ubo = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain-tile-slot-ubo"),
-                contents: bytemuck::bytes_of(&tile_slot_init),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
-        let mosaic_params_init = MosaicParamsCPU {
-            inv_tiles_x: 1.0,
-            inv_tiles_y: 1.0,
-            tiles_x: 1,
-            tiles_y: 1,
-        };
-        let mosaic_params_ubo = tracked_create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain-mosaic-params-ubo"),
-                contents: bytemuck::bytes_of(&mosaic_params_init),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        )?;
+        let mosaic_params_ubo = device
+            .tracked_updatable_uniform("terrain-mosaic-params-ubo", &mosaic_params_init)?;
 
         // tracked_create_buffer_init already accounts for the UBO allocation;
         // no manual track_buffer_allocation here (it would double-count).
@@ -211,62 +147,18 @@ impl TerrainSpike {
         // T33-BEGIN:bg1-height-dummy
         // Provide a tiny dummy height if the spike has none yet (keeps validation clean)
         let (hview, hsamp) = {
-            let tex = tracked_create_texture(
+            let tex = tracked_sampled_texel(
                 &device,
-                &wgpu::TextureDescriptor {
-                    label: Some("dummy-height-r32f"),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::R32Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
-            )?;
-            queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
+                &queue,
+                "dummy-height-r32f",
+                wgpu::TextureFormat::R32Float,
                 bytemuck::bytes_of(&0.0f32),
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(std::num::NonZeroU32::new(4).unwrap().into()),
-                    rows_per_image: Some(std::num::NonZeroU32::new(1).unwrap().into()),
-                },
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
+            )?;
             let view = tex.create_view(&Default::default());
             // Sampler type matches current pipeline expectation (filterable vs non-filterable)
-            let samp = device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("dummy-height-sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: if init_height_filterable {
-                    wgpu::FilterMode::Linear
-                } else {
-                    wgpu::FilterMode::Nearest
-                },
-                min_filter: if init_height_filterable {
-                    wgpu::FilterMode::Linear
-                } else {
-                    wgpu::FilterMode::Nearest
-                },
-                mipmap_filter: wgpu::FilterMode::Nearest,
-                ..Default::default()
-            });
+            let samp = device.create_sampler(&descriptor::height_sampler(
+                "dummy-height-sampler", init_height_filterable,
+            ));
             (view, samp)
         };
 

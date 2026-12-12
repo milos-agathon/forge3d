@@ -2,40 +2,31 @@
 // Native text overlay pass for SDF/MSDF glyph quads.
 // Renders screen-space quads (pixel coords) with alpha blending on top of the scene color target.
 
+use crate::core::gpu_types::{
+    texture_usage, DeviceSetup as _, RenderPassExt as _, color_attachment as gpu_color_attachment,
+    layout as gpu_layout, texture_2d_descriptor, binding,
+};
 use wgpu::{
-    vertex_attr_array, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
-    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingType, BufferAddress, BufferBindingType,
-    BufferDescriptor, BufferUsages, ColorTargetState, ColorWrites, Device, FragmentState,
-    PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology, Queue, RenderPipeline,
-    RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
-    TextureView, TextureViewDescriptor, VertexBufferLayout, VertexState, VertexStepMode,
+    vertex_attr_array, BindGroup, BindGroupLayout, BufferAddress, BufferUsages, ColorTargetState,
+    ColorWrites, Device, PrimitiveState, Queue, RenderPipeline, RenderPipelineDescriptor, Sampler,
+    ShaderStages, TextureFormat, TextureView, VertexBufferLayout, VertexStepMode,
 };
 
-use crate::core::error::{RenderError, RenderResult};
+use crate::core::error::{RenderError, RenderResult, OrError as _};
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
+    tracked_create_buffer_from_bytes, tracked_create_texture, tracked_empty_uniform_buffer,
+    TrackedBuffer, TrackedTexture,
 };
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct TextOverlayUniforms {
-    pub resolution: [f32; 2], // (width, height)
-    pub alpha: f32,
-    pub enabled: f32,
-    pub channels: f32,  // 1.0 for SDF, 3.0 for MSDF
-    pub smoothing: f32, // smoothing factor (pixels)
-}
-
-impl Default for TextOverlayUniforms {
-    fn default() -> Self {
-        Self {
-            resolution: [1.0, 1.0],
-            alpha: 1.0,
-            enabled: 0.0,
-            channels: 3.0,
-            smoothing: 1.0,
-        }
+settings_with_defaults! {
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct TextOverlayUniforms {
+        pub resolution: [f32; 2] = [1.0, 1.0], // (width, height)
+        pub alpha: f32 = 1.0,
+        pub enabled: f32 = 0.0,
+        pub channels: f32 = 3.0,  // 1.0 for SDF, 3.0 for MSDF
+        pub smoothing: f32 = 1.0, // smoothing factor (pixels)
     }
 }
 
@@ -47,39 +38,25 @@ struct GpuTextOverlayUniforms {
     px_range: f32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct TextInstance {
-    pub rect_min: [f32; 2], // x0, y0 in pixels
-    pub rect_max: [f32; 2], // x1, y1 in pixels
-    pub uv_min: [f32; 2],   // u0, v0 in atlas
-    pub uv_max: [f32; 2],   // u1, v1 in atlas
-    pub color: [f32; 4],    // rgba in linear 0..1
-    pub halo_color: [f32; 4],
-    pub halo_width: f32, // outward halo width in screen pixels
-    pub rotation: f32,   // radians around rect center in screen space
+crate::core::record_with_constructor! {
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    pub struct TextInstance {
+        pub rect_min: [f32; 2], // x0, y0 in pixels
+        pub rect_max: [f32; 2], // x1, y1 in pixels
+        pub uv_min: [f32; 2],   // u0, v0 in atlas
+        pub uv_max: [f32; 2],   // u1, v1 in atlas
+        pub color: [f32; 4],    // rgba in linear 0..1
+    }
+    => defaults {
+        pub halo_color: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+        pub halo_width: f32 = 0.0, // outward halo width in screen pixels
+        pub rotation: f32 = 0.0,   // radians around rect center in screen space
+    }
+    pub fn new(fields);
 }
 
 impl TextInstance {
-    pub fn new(
-        rect_min: [f32; 2],
-        rect_max: [f32; 2],
-        uv_min: [f32; 2],
-        uv_max: [f32; 2],
-        color: [f32; 4],
-    ) -> Self {
-        Self {
-            rect_min,
-            rect_max,
-            uv_min,
-            uv_max,
-            color,
-            halo_color: [0.0, 0.0, 0.0, 0.0],
-            halo_width: 0.0,
-            rotation: 0.0,
-        }
-    }
-
     pub fn with_halo(mut self, halo_color: [f32; 4], halo_width: f32) -> Self {
         self.halo_color = halo_color;
         self.halo_width = halo_width.max(0.0);
@@ -97,12 +74,11 @@ struct UnionTargets {
 }
 
 fn validate_union_target_extents(size: [u32; 2], limit: u32) -> RenderResult<()> {
-    if size.into_iter().any(|dimension| dimension > limit) {
-        return Err(RenderError::degraded_capability(format!(
+    reject_if!(size.into_iter().any(|dimension| dimension > limit) =>
+        RenderError::degraded_capability(format!(
             "text union target {}x{} exceeds max_texture_dimension_2d={limit}",
             size[0], size[1]
         )));
-    }
     Ok(())
 }
 
@@ -111,21 +87,16 @@ fn finalize_union_target(
     jacobian_scale: f64,
     limit: u32,
 ) -> RenderResult<([u32; 2], f32)> {
-    if !jacobian_scale.is_finite() {
-        return Err(RenderError::degraded_capability(
-            "text union target scale is not finite",
-        ));
-    }
+    reject_if!(!jacobian_scale.is_finite() =>
+        RenderError::degraded_capability("text union target scale is not finite"));
     let required_scale = jacobian_scale.max(1.0).ceil();
     let mut shader_scale = required_scale as f32;
-    if f64::from(shader_scale) < required_scale {
-        shader_scale = f32::from_bits(shader_scale.to_bits() + 1);
-    }
-    if !shader_scale.is_finite() || f64::from(shader_scale) > f64::from(u32::MAX) {
-        return Err(RenderError::degraded_capability(format!(
+    apply_if!(f64::from(shader_scale) < required_scale =>
+        shader_scale = f32::from_bits(shader_scale.to_bits() + 1));
+    reject_if!(!shader_scale.is_finite() || f64::from(shader_scale) > f64::from(u32::MAX) =>
+        RenderError::degraded_capability(format!(
             "text union target at {required_scale} texels/display-pixel exceeds max_texture_dimension_2d={limit}"
         )));
-    }
     let scale = shader_scale as u32;
     let mut size = [0; 2];
     for (target, dimension) in size.iter_mut().zip(resolution) {
@@ -165,11 +136,7 @@ pub struct TextOverlayRenderer {
 }
 
 pub(crate) fn text_overlay_shader_label(linear_light: bool) -> &'static str {
-    if linear_light {
-        "text_overlay_linear_shader"
-    } else {
-        "text_overlay_shader"
-    }
+    select_value!(linear_light => "text_overlay_linear_shader"; otherwise "text_overlay_shader")
 }
 
 fn linear_text_overlay_source() -> RenderResult<String> {
@@ -186,9 +153,8 @@ fn linear_text_overlay_source() -> RenderResult<String> {
         ("let rgb = (in.color.rgb * fill_a + in.halo_color.rgb * halo_a * (1.0 - fill_a)) / local_a;",
          "let rgb = rgba_straight_rgb(composed);"),
     ] {
-        if source.matches(before).count() != 1 {
-            return Err(RenderError::Render(format!("text source-over contract missing: {before}")));
-        }
+        reject_if!(source.matches(before).count() != 1 =>
+            RenderError::Render(format!("text source-over contract missing: {before}")));
         source = source.replacen(before, after, 1);
     }
     source.push('\n');
@@ -206,97 +172,39 @@ impl TextOverlayRenderer {
         color_format: TextureFormat,
         linear_light: bool,
     ) -> RenderResult<Self> {
+        use crate::core::gpu_types::{descriptor, layout};
         let uniforms = TextOverlayUniforms::default();
-        let uniform_buffer = tracked_create_buffer(
+        let uniform_buffer = tracked_empty_uniform_buffer::<GpuTextOverlayUniforms>(
             device,
-            &BufferDescriptor {
-                label: Some("text_overlay_uniforms"),
-                size: std::mem::size_of::<GpuTextOverlayUniforms>() as u64,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "text_overlay_uniforms",
         )?;
 
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("text_overlay_bgl"),
-            entries: &[
+        let bind_group_layout = device.bind_group_layout(
+            "text_overlay_bgl",
+            &[
                 // uniforms
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::VERTEX_FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                layout::uniform(0, ShaderStages::VERTEX_FRAGMENT),
                 // atlas texture (optional)
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
+                layout::filterable_texture_2d(1, ShaderStages::FRAGMENT),
                 // atlas sampler
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
+                layout::filtering_sampler(2, ShaderStages::FRAGMENT),
             ],
-        });
+        );
 
         // Fallback 1x1 white atlas for empty text.
         let dummy_tex = tracked_create_texture(
             device,
-            &TextureDescriptor {
-                label: Some("text_dummy_atlas"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+            &texture_2d_descriptor(
+                "text_dummy_atlas", 1, 1, TextureFormat::Rgba8Unorm, texture_usage::SAMPLED_UPLOAD,
+            ),
         )?;
-        let dummy_view = dummy_tex.create_view(&TextureViewDescriptor::default());
-        let atlas_sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("text_atlas_sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let dummy_view = dummy_tex.default_view();
+        let atlas_sampler = device.linear_sampler("text_atlas_sampler", wgpu::FilterMode::Nearest);
 
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("text_overlay_bg"),
-            layout: &bind_group_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&dummy_view),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&atlas_sampler),
-                },
-            ],
-        });
+        let bind_group = device.bind_buffer_texture(
+            "text_overlay_bg", &bind_group_layout,
+            &uniform_buffer, &dummy_view, &atlas_sampler,
+        );
 
         let linear_source;
         let source = if linear_light {
@@ -305,17 +213,9 @@ impl TextOverlayRenderer {
         } else {
             include_str!("../shaders/text_overlay.wgsl")
         };
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            text_overlay_shader_label(linear_light),
-            source,
-        );
+        let shader = device.registered_shader(text_overlay_shader_label(linear_light), source);
 
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("text_overlay_pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.pipeline_layout("text_overlay_pl", &[&bind_group_layout]);
 
         // Vertex buffer layouts: 0) unit quad verts, 1) instance data (rect/color)
         let quad_layout = VertexBufferLayout {
@@ -339,53 +239,46 @@ impl TextOverlayRenderer {
         };
 
         let vertex_buffers = [quad_layout, inst_layout];
-        let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-            device,
-            &RenderPipelineDescriptor {
-                label: Some("text_overlay_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &vertex_buffers,
+        let create_pipeline = |label,
+                               layout: &wgpu::PipelineLayout,
+                               vertex_entry,
+                               fragment_entry,
+                               targets: &[Option<ColorTargetState>]| {
+            crate::core::shader_registry::create_render_pipeline_scoped(
+                device,
+                &RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    vertex: descriptor::vertex_stage(&shader, vertex_entry, &vertex_buffers),
+                    primitive: PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(descriptor::fragment_stage(&shader, fragment_entry, targets)),
+                    multiview: None,
                 },
-                primitive: PrimitiveState {
-                    topology: PrimitiveTopology::TriangleList,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(FragmentState {
-                    module: &shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(ColorTargetState {
-                        format: color_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: ColorWrites::ALL,
-                    })],
-                }),
-                multiview: None,
-            },
+            )
+        };
+        let color_target = [Some(descriptor::blended_color_target(
+            color_format,
+            wgpu::BlendState::ALPHA_BLENDING,
+        ))];
+        let pipeline = create_pipeline(
+            "text_overlay_pipeline",
+            &pipeline_layout,
+            "vs_main",
+            "fs_main",
+            &color_target,
         );
 
-        let union_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("text_union_bgl"),
-            entries: &[0, 1].map(|binding| BindGroupLayoutEntry {
-                binding,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Texture {
-                    multisampled: false,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    sample_type: TextureSampleType::Float { filterable: true },
-                },
-                count: None,
+        let union_layout = device.bind_group_layout(
+            "text_union_bgl",
+            &[0, 1].map(|binding| {
+                gpu_layout::filterable_texture_2d(binding, ShaderStages::FRAGMENT)
             }),
-        });
-        let union_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("text_union_pl"),
-            bind_group_layouts: &[&bind_group_layout, &union_layout],
-            push_constant_ranges: &[],
-        });
+        );
+        let union_pipeline_layout = device.pipeline_layout(
+            "text_union_pl", &[&bind_group_layout, &union_layout],
+        );
         let maximum = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
             dst_factor: wgpu::BlendFactor::One,
@@ -399,57 +292,19 @@ impl TextOverlayRenderer {
             }),
             write_mask: ColorWrites::RED,
         });
-        let distance_pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-            device,
-            &RenderPipelineDescriptor {
-                label: Some("text_union_distance_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &vertex_buffers,
-                },
-                primitive: PrimitiveState {
-                    topology: PrimitiveTopology::TriangleList,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(FragmentState {
-                    module: &shader,
-                    entry_point: "fs_distance",
-                    targets: &[distance_target.clone(), distance_target],
-                }),
-                multiview: None,
-            },
+        let distance_pipeline = create_pipeline(
+            "text_union_distance_pipeline",
+            &pipeline_layout,
+            "vs_main",
+            "fs_distance",
+            &[distance_target.clone(), distance_target],
         );
-        let union_pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-            device,
-            &RenderPipelineDescriptor {
-                label: Some("text_union_colour_pipeline"),
-                layout: Some(&union_pipeline_layout),
-                vertex: VertexState {
-                    module: &shader,
-                    entry_point: "vs_union",
-                    buffers: &vertex_buffers,
-                },
-                primitive: PrimitiveState {
-                    topology: PrimitiveTopology::TriangleList,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(FragmentState {
-                    module: &shader,
-                    entry_point: "fs_union",
-                    targets: &[Some(ColorTargetState {
-                        format: color_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: ColorWrites::ALL,
-                    })],
-                }),
-                multiview: None,
-            },
+        let union_pipeline = create_pipeline(
+            "text_union_colour_pipeline",
+            &union_pipeline_layout,
+            "vs_union",
+            "fs_union",
+            &color_target,
         );
 
         // Unit quad (0,0)-(1,1)
@@ -461,20 +316,12 @@ impl TextOverlayRenderer {
             [1.0, 1.0],
             [0.0, 1.0],
         ];
-        let quad_vbuf = tracked_create_buffer(
+        let quad_vbuf = tracked_create_buffer_from_bytes(
             device,
-            &BufferDescriptor {
-                label: Some("text_overlay_quad"),
-                size: (quad_data.len() * std::mem::size_of::<[f32; 2]>()) as u64,
-                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-                mapped_at_creation: true,
-            },
+            "text_overlay_quad",
+            bytemuck::cast_slice(&quad_data),
+            BufferUsages::VERTEX | BufferUsages::COPY_DST,
         )?;
-        quad_vbuf
-            .slice(..)
-            .get_mapped_range_mut()
-            .copy_from_slice(bytemuck::cast_slice(&quad_data));
-        quad_vbuf.unmap();
 
         Ok(Self {
             uniforms,
@@ -511,20 +358,16 @@ impl TextOverlayRenderer {
         self.uniforms.resolution = [w as f32, h as f32];
     }
     pub fn set_channels(&mut self, channels: u32) {
-        self.uniforms.channels = if channels == 4 {
-            4.0
-        } else if channels >= 3 {
-            3.0
-        } else {
-            1.0
+        self.uniforms.channels = select_value! {
+            channels == 4 => 4.0,
+            channels >= 3 => 3.0;
+            otherwise 1.0,
         };
     }
-    pub fn set_smoothing(&mut self, px: f32) {
-        self.uniforms.smoothing = px.max(0.1);
-    }
+    field_setters! {
+        pub fn set_smoothing(&mut self, px: f32) => uniforms.smoothing = px.max(0.1);
 
-    pub fn set_distance_range(&mut self, px_range: f32) {
-        self.atlas_px_range = px_range;
+        pub fn set_distance_range(&mut self, px_range: f32) => atlas_px_range;
     }
 
     pub fn upload_uniforms(&self, queue: &Queue) {
@@ -576,41 +419,27 @@ impl TextOverlayRenderer {
                     }
                 }
             }
-            if !instances.is_empty() {
+            apply_if!(!instances.is_empty() =>
                 self.union_groups.push(
                     u32::try_from(start)
                         .map_err(|_| RenderError::upload("text group exceeds u32"))?
                         ..u32::try_from(instances.len())
                             .map_err(|_| RenderError::upload("text group exceeds u32"))?,
-                );
-            }
+                ));
             let limit = device.limits().max_texture_dimension_2d;
             let (size, union_scale) = finalize_union_target(self.resolution, k, limit)?;
             self.union_scale = union_scale;
-            if !instances.is_empty() {
-                self.prepare_union_targets(device, size)?;
-            }
+            apply_if!(!instances.is_empty() => self.prepare_union_targets(device, size)?)
         }
-        self.instance_count = u32::try_from(instances.len()).map_err(|_| {
-            RenderError::Upload("text instance count exceeds the GPU u32 draw range".to_owned())
-        })?;
-        if self.instance_count == 0 {
-            return Ok(());
-        }
-        let size = (instances.len() * std::mem::size_of::<TextInstance>()) as u64;
-        let buf = tracked_create_buffer(
+        self.instance_count = u32::try_from(instances.len())
+            .or_message(RenderError::Upload, "text instance count exceeds the GPU u32 draw range")?;
+        return_if!(self.instance_count == 0 => Ok(()));
+        let buf = tracked_create_buffer_from_bytes(
             device,
-            &BufferDescriptor {
-                label: Some("text_overlay_instances"),
-                size,
-                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-                mapped_at_creation: true,
-            },
+            "text_overlay_instances",
+            bytemuck::cast_slice(instances),
+            BufferUsages::VERTEX | BufferUsages::COPY_DST,
         )?;
-        buf.slice(..)
-            .get_mapped_range_mut()
-            .copy_from_slice(bytemuck::cast_slice(instances));
-        buf.unmap();
         self.instance_buf = Some(buf);
         Ok(())
     }
@@ -622,24 +451,10 @@ impl TextOverlayRenderer {
     ) -> RenderResult<()> {
         // Use 1x1 fallback atlas when no view is available.
         let (dummy_tex, dummy_view) = if atlas_view.is_none() && self.atlas_view.is_none() {
-            let t = tracked_create_texture(
-                device,
-                &TextureDescriptor {
-                    label: Some("text_dummy_atlas_tmp"),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format: TextureFormat::Rgba8UnormSrgb,
-                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
+            let t = device.tracked_sampled_upload(
+                "text_dummy_atlas_tmp", [1, 1], TextureFormat::Rgba8UnormSrgb,
             )?;
-            let v = t.create_view(&TextureViewDescriptor::default());
+            let v = t.default_view();
             (Some(t), Some(v))
         } else {
             (None, None)
@@ -648,24 +463,10 @@ impl TextOverlayRenderer {
             .or(self.atlas_view.as_ref())
             .or(dummy_view.as_ref())
             .unwrap();
-        self.bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("text_overlay_bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
-                },
-            ],
-        });
+        self.bind_group = device.bind_buffer_texture(
+            "text_overlay_bg", &self.bind_group_layout,
+            &self.uniform_buffer, view, &self.atlas_sampler,
+        );
         drop(dummy_tex);
         Ok(())
     }
@@ -687,42 +488,15 @@ impl TextOverlayRenderer {
             .is_none_or(|target| target.size != size)
         {
             let make = |label| {
-                tracked_create_texture(
-                    device,
-                    &TextureDescriptor {
-                        label: Some(label),
-                        size: wgpu::Extent3d {
-                            width: size[0],
-                            height: size[1],
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: TextureDimension::D2,
-                        format: TextureFormat::R16Float,
-                        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    },
-                )
+                device.tracked_sampled_target(label, [size[0], size[1]], TextureFormat::R16Float)
             };
             let fill = make("text_union_fill")?;
             let halo = make("text_union_halo")?;
-            let fill_view = fill.create_view(&TextureViewDescriptor::default());
-            let halo_view = halo.create_view(&TextureViewDescriptor::default());
-            let bind_group = device.create_bind_group(&BindGroupDescriptor {
-                label: Some("text_union_bg"),
-                layout: &self.union_layout,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&fill_view),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&halo_view),
-                    },
-                ],
-            });
+            let fill_view = fill.default_view();
+            let halo_view = halo.default_view();
+            let bind_group = binding::group!(device, "text_union_bg", &self.union_layout;
+                texture 0 => &fill_view, texture 1 => &halo_view,
+            );
             self.union_targets = Some(UnionTargets {
                 _fill: fill,
                 _halo: halo,
@@ -740,6 +514,7 @@ impl TextOverlayRenderer {
         encoder: &mut wgpu::CommandEncoder,
         colour: &TextureView,
     ) -> RenderResult<()> {
+        use crate::core::gpu_types::color_attachment;
         if self.uniforms.channels != 4.0 || self.uniforms.enabled < 0.5 || self.instance_count == 0
         {
             return Ok(());
@@ -751,52 +526,36 @@ impl TextOverlayRenderer {
         };
         for group in &self.union_groups {
             let attachment = |view| {
-                Some(wgpu::RenderPassColorAttachment {
+                Some(gpu_color_attachment(
                     view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: -65504.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 0.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })
+                    wgpu::LoadOp::Clear(wgpu::Color {
+                        r: -65504.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }),
+                ))
             };
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("text_label_distance_union"),
-                    color_attachments: &[
+                let mut pass = encoder.color_pass(
+                    "text_label_distance_union",
+                    &[
                         attachment(&targets.fill_view),
                         attachment(&targets.halo_view),
                     ],
-                    depth_stencil_attachment: None,
-                    ..Default::default()
-                });
+                );
                 pass.set_pipeline(&self.distance_pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_vertex_buffer(0, self.quad_vbuf.slice(..));
                 pass.set_vertex_buffer(1, instances.slice(..));
                 pass.draw(0..6, group.clone());
             }
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("text_label_union_colour"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: colour,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
+            let mut pass = encoder.color_pass(
+                "text_label_union_colour",
+                &[Some(color_attachment(colour, wgpu::LoadOp::Load))],
+            );
             pass.set_pipeline(&self.union_pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_bind_group(1, &targets.bind_group, &[]);
+            bind_groups!(pass; 0 => &self.bind_group, 1 => &targets.bind_group);
             pass.set_vertex_buffer(0, self.quad_vbuf.slice(..));
             pass.set_vertex_buffer(1, instances.slice(..));
             pass.draw(0..6, group.start..group.start + 1);
@@ -805,9 +564,8 @@ impl TextOverlayRenderer {
     }
 
     pub fn render<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        if self.uniforms.enabled < 0.5 || self.instance_count == 0 || self.uniforms.channels == 4.0
-        {
-            return;
+        return_if! {
+            self.uniforms.enabled < 0.5 || self.instance_count == 0 || self.uniforms.channels == 4.0,
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);

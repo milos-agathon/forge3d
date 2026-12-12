@@ -1,15 +1,14 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::types::{MeshUniforms, VertexPN};
 use glam::Mat4;
 use wgpu::{
-    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindingType, Buffer, BufferDescriptor, BufferUsages, ColorTargetState, ColorWrites, Device,
-    FragmentState, IndexFormat, PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology, Queue,
-    RenderPass, RenderPipeline, RenderPipelineDescriptor, ShaderStages, TextureFormat,
-    VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
+    BindGroup, BindGroupLayout, Buffer, BufferUsages, Device, FragmentState, IndexFormat,
+    PrimitiveState, Queue, RenderPass, RenderPipeline, RenderPipelineDescriptor, ShaderStages,
+    TextureFormat, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 
 use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
+use crate::core::resource_tracker::{tracked_create_unmapped_buffer, tracked_empty_uniform_buffer, TrackedBuffer};
 
 pub struct TextMeshRenderer {
     pipeline: RenderPipeline,
@@ -28,50 +27,29 @@ impl TextMeshRenderer {
         color_format: TextureFormat,
         depth_format: Option<TextureFormat>,
     ) -> RenderResult<Self> {
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "mesh_basic_shader",
-            include_str!("../../shaders/mesh_basic.wgsl"),
+        use crate::core::gpu_types::{descriptor, layout};
+        let shader = device.registered_shader(
+            "mesh_basic_shader", include_str!("../../shaders/mesh_basic.wgsl"),
         );
 
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("text_mesh_bgl"),
-            entries: &[
+        let bind_group_layout = device.bind_group_layout(
+            "text_mesh_bgl",
+            &[
                 // uniforms
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                layout::uniform(0, ShaderStages::VERTEX | ShaderStages::FRAGMENT),
             ],
-        });
+        );
 
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("text_mesh_pl"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.pipeline_layout("text_mesh_pl", &[&bind_group_layout]);
 
         let vertex_layout = VertexBufferLayout {
             array_stride: std::mem::size_of::<VertexPN>() as u64,
             step_mode: VertexStepMode::Vertex,
-            attributes: &[
-                VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: VertexFormat::Float32x3,
-                },
-                VertexAttribute {
-                    offset: 12,
-                    shader_location: 1,
-                    format: VertexFormat::Float32x3,
-                },
-            ],
+            attributes: &repeat_calls! { array
+                using [record VertexAttribute; fields (offset, shader_location, format)];
+                (0, 0, VertexFormat::Float32x3),
+                (12, 1, VertexFormat::Float32x3),
+            },
         };
 
         let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
@@ -79,54 +57,28 @@ impl TextMeshRenderer {
             &RenderPipelineDescriptor {
                 label: Some("text_mesh_pipeline"),
                 layout: Some(&pipeline_layout),
-                vertex: VertexState {
-                    module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[vertex_layout],
-                },
-                primitive: PrimitiveState {
-                    topology: PrimitiveTopology::TriangleList,
-                    ..Default::default()
-                },
-                depth_stencil: depth_format.map(|df| wgpu::DepthStencilState {
-                    format: df,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
+                vertex: descriptor::vertex_stage(&shader, "vs_main", &[vertex_layout]),
+                primitive: PrimitiveState::default(),
+                depth_stencil: depth_format.map(|df| descriptor::depth_test(
+                    df, true, wgpu::CompareFunction::Less,
+                )),
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(FragmentState {
                     module: &shader,
                     entry_point: "fs_main",
-                    targets: &[Some(ColorTargetState {
-                        format: color_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: ColorWrites::ALL,
-                    })],
+                    targets: &[Some(descriptor::blended_color_target(
+                        color_format,
+                        wgpu::BlendState::ALPHA_BLENDING,
+                    ))],
                 }),
                 multiview: None,
             },
         );
 
         let uniforms = MeshUniforms::default();
-        let uniforms_buf = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("text_mesh_uniforms"),
-                size: std::mem::size_of::<MeshUniforms>() as u64,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("text_mesh_bg"),
-            layout: &bind_group_layout,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: uniforms_buf.as_entire_binding(),
-            }],
-        });
+        let uniforms_buf =
+            tracked_empty_uniform_buffer::<MeshUniforms>(device, "text_mesh_uniforms")?;
+        let bind_group = device.bind_buffers("text_mesh_bg", &bind_group_layout, [(0, &uniforms_buf)]);
 
         Ok(Self {
             pipeline,
@@ -149,24 +101,10 @@ impl TextMeshRenderer {
     ) -> RenderResult<()> {
         let vsize = (vertices.len() * std::mem::size_of::<VertexPN>()) as u64;
         let isize = (indices.len() * std::mem::size_of::<u32>()) as u64;
-        let vbuf = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("text_mesh_vbuf"),
-                size: vsize,
-                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        let ibuf = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("text_mesh_ibuf"),
-                size: isize,
-                usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        repeat_calls! { bind [function tracked_create_unmapped_buffer; before (device) then (?)];
+            vbuf => ("text_mesh_vbuf", vsize, BufferUsages::VERTEX | BufferUsages::COPY_DST),
+            ibuf => ("text_mesh_ibuf", isize, BufferUsages::INDEX | BufferUsages::COPY_DST),
+        };
         queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(vertices));
         queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(indices));
         self.vbuf = Some(vbuf);
@@ -199,16 +137,12 @@ impl TextMeshRenderer {
     }
 
     pub fn render<'a>(&'a self, pass: &mut RenderPass<'a>) {
-        if self.index_count == 0 {
-            return;
-        }
+        return_if!(self.index_count == 0);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        if let Some(ref v) = self.vbuf {
-            pass.set_vertex_buffer(0, v.slice(..));
-        }
-        if let Some(ref i) = self.ibuf {
-            pass.set_index_buffer(i.slice(..), IndexFormat::Uint32);
+        apply_if! {
+            let Some(ref v) = self.vbuf => pass.set_vertex_buffer(0, v.slice(..)),
+            let Some(ref i) = self.ibuf => pass.set_index_buffer(i.slice(..), IndexFormat::Uint32),
         }
         pass.draw_indexed(0..self.index_count, 0, 0..1);
     }
@@ -231,12 +165,7 @@ impl TextMeshRenderer {
         let mut u = self.uniforms;
         u.model = model.to_cols_array_2d();
         u.color = color;
-        u.light_dir_ws = [
-            light_dir[0],
-            light_dir[1],
-            light_dir[2],
-            light_intensity.max(0.0),
-        ];
+        u.light_dir_ws = crate::util::with_w(light_dir, light_intensity.max(0.0));
         u.mr = [metallic.clamp(0.0, 1.0), roughness.clamp(0.04, 1.0)];
         queue.write_buffer(&self.uniforms_buf, 0, bytemuck::bytes_of(&u));
         pass.set_pipeline(&self.pipeline);

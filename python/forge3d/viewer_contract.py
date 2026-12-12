@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Sequence, TypeAlias
+from typing import Any, Callable, Mapping, Sequence, TypeAlias
 
 WorldPosition: TypeAlias = tuple[float, float, float]
 VectorOverlayVertex: TypeAlias = tuple[float, float, float, float, float, float, float, int]
@@ -62,3 +62,74 @@ def vector_overlay_vertices(vertices: Sequence[Sequence[float]]) -> list[list[fl
             raise ValueError(f"vector vertex {row_index} feature ID must be an integer u32")
         validated.append([*xyz, *rgba, int(feature_id_float)])
     return validated
+
+
+def _float_components(values: Sequence[float]) -> list[float]:
+    return [float(value) for value in values]
+
+
+def _screen_offset(value: tuple[float, float]) -> list[float]:
+    return [float(value[0]), float(value[1])]
+
+
+_LABEL_STYLE_OPTIONS = {
+    "size": float,
+    "color": _float_components,
+    "halo_color": _float_components,
+    "halo_width": float,
+    "priority": int,
+}
+_POINT_LABEL_OPTIONS = {
+    **_LABEL_STYLE_OPTIONS,
+    "min_zoom": float,
+    "max_zoom": float,
+    "offset": _screen_offset,
+    "rotation": float,
+    "underline": bool,
+    "small_caps": bool,
+    "leader": bool,
+    "horizon_fade_angle": float,
+}
+_LINE_LABEL_OPTIONS = {
+    "repeat_distance": float,
+    "min_zoom": float,
+    "max_zoom": float,
+}
+_CALLOUT_OPTIONS = {
+    "background_color": _float_components,
+    "border_color": _float_components,
+    "border_width": float,
+    "corner_radius": float,
+    "padding": float,
+    "text_size": float,
+    "text_color": _float_components,
+}
+
+
+def _label_options(
+    values: Mapping[str, Any], *groups: Mapping[str, Callable[[Any], Any]], raw: bool = False,
+) -> dict[str, Any]:
+    """Share field order while retaining each viewer API's coercion rules."""
+    options = {}
+    for converters in groups:
+        for field, convert in converters.items():
+            value = values[field]
+            if value is not None:
+                if raw:
+                    # The socket API only converts sequences into JSON arrays.
+                    options[field] = list(value) if convert in (_float_components, _screen_offset) else value
+                else:
+                    options[field] = convert(value)
+    return options
+
+
+def _atlas_fields(png_path: str, metrics_path: str) -> dict[str, str]:
+    return {"atlas_png_path": png_path, "metrics_json_path": metrics_path}
+
+
+def _pick_command(x: int, y: int, *, shift: bool, ctrl: bool) -> dict[str, Any]:
+    return {"cmd": "pick_at", "x": int(x), "y": int(y), "shift": bool(shift), "ctrl": bool(ctrl)}
+
+
+def _review_layer_visibility_command(layer_id: str, visible: bool) -> dict[str, Any]:
+    return {"cmd": "set_review_layer_visible", "layer_id": str(layer_id), "visible": bool(visible)}

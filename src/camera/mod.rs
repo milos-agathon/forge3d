@@ -9,7 +9,7 @@ pub mod validation;
 
 pub use anchor::Anchor;
 
-use crate::geo::units::{SceneCoord, SceneOffset};
+use crate::{geo::units::{SceneCoord, SceneOffset}, geometry::array_convert::mat4_to_numpy};
 
 use glam::{DVec3, Mat4, Vec3, Vec4Swizzles};
 use numpy::PyArray2;
@@ -31,22 +31,15 @@ pub use dof::{
 };
 
 fn validate_dvec3_finite(v: DVec3) -> PyResult<()> {
-    if !v.is_finite() {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            validation::ERROR_VECFINITE,
-        ));
-    }
+    reject_if!(!v.is_finite() => pyo3::exceptions::PyRuntimeError::new_err(validation::ERROR_VECFINITE));
     Ok(())
 }
 
 fn validate_dvec3_up_not_colinear(eye: DVec3, target: DVec3, up: DVec3) -> PyResult<()> {
     let view_dir = (target - eye).normalize_or_zero();
     let up_norm = up.normalize_or_zero();
-    if view_dir.cross(up_norm).length_squared() < 1e-12 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            validation::ERROR_UPCOLINEAR,
-        ));
-    }
+    reject_if!(view_dir.cross(up_norm).length_squared() < 1e-12 =>
+        pyo3::exceptions::PyRuntimeError::new_err(validation::ERROR_UPCOLINEAR));
     Ok(())
 }
 
@@ -82,28 +75,6 @@ fn gl_to_wgpu() -> Mat4 {
         0.0, 0.0, 0.5, 0.0, // column 2
         0.0, 0.0, 0.5, 1.0, // column 3
     ])
-}
-
-/// Converts a Mat4 to a NumPy array with shape (4,4) and dtype float32, C-contiguous
-fn mat4_to_numpy<'py>(py: Python<'py>, mat: Mat4) -> PyResult<Bound<'py, PyArray2<f32>>> {
-    let data = mat.to_cols_array_2d();
-
-    // Create a flattened array in row-major order for NumPy
-    let flat: Vec<f32> = (0..4)
-        .flat_map(|row| (0..4).map(move |col| data[col][row]))
-        .collect();
-
-    let array = PyArray2::from_vec2_bound(
-        py,
-        &[
-            flat[0..4].to_vec(),
-            flat[4..8].to_vec(),
-            flat[8..12].to_vec(),
-            flat[12..16].to_vec(),
-        ],
-    )?;
-
-    Ok(array)
 }
 
 /// Compute view matrix using right-handed, Y-up, -Z forward convention

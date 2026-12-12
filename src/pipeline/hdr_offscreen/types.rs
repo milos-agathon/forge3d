@@ -1,9 +1,10 @@
 use wgpu::TextureFormat;
 
 /// HDR tone mapping operators
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum ToneMappingOperator {
     /// Simple Reinhard tone mapping: color / (color + 1)
+    #[default]
     Reinhard = 0,
     /// Extended Reinhard with white point: color * (1 + color/white²) / (1 + color)
     ReinhardExtended = 1,
@@ -15,39 +16,19 @@ pub enum ToneMappingOperator {
     Exposure = 4,
 }
 
-impl Default for ToneMappingOperator {
-    fn default() -> Self {
-        ToneMappingOperator::Reinhard
-    }
-}
-
-/// HDR off-screen pipeline configuration
-#[derive(Debug, Clone)]
-pub struct HdrOffscreenConfig {
-    pub width: u32,
-    pub height: u32,
-    pub hdr_format: TextureFormat,
-    pub ldr_format: TextureFormat,
-    pub tone_mapping: ToneMappingOperator,
-    pub exposure: f32,
-    pub white_point: f32,
-    pub gamma: f32,
-    pub sample_count: u32,
-}
-
-impl Default for HdrOffscreenConfig {
-    fn default() -> Self {
-        Self {
-            width: 512,
-            height: 512,
-            hdr_format: TextureFormat::Rgba16Float,
-            ldr_format: TextureFormat::Rgba8UnormSrgb,
-            tone_mapping: ToneMappingOperator::Reinhard,
-            exposure: 1.0,
-            white_point: 4.0,
-            gamma: 2.2,
-            sample_count: 1,
-        }
+settings_with_defaults! {
+    /// HDR off-screen pipeline configuration
+    #[derive(Debug, Clone)]
+    pub struct HdrOffscreenConfig {
+        pub width: u32 = 512,
+        pub height: u32 = 512,
+        pub hdr_format: TextureFormat = TextureFormat::Rgba16Float,
+        pub ldr_format: TextureFormat = TextureFormat::Rgba8UnormSrgb,
+        pub tone_mapping: ToneMappingOperator = ToneMappingOperator::Reinhard,
+        pub exposure: f32 = 1.0,
+        pub white_point: f32 = 4.0,
+        pub gamma: f32 = 2.2,
+        pub sample_count: u32 = 1,
     }
 }
 

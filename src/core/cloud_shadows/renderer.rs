@@ -1,15 +1,10 @@
+use crate::core::{gpu_types::{DeviceSetup as _, binding}, error::RenderResult};
 use super::types::{CloudAnimationParams, CloudShadowQuality, CloudShadowUniforms};
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
-};
+use crate::core::resource_tracker::{tracked_empty_uniform_buffer, TrackedBuffer, TrackedTexture};
 use glam::Vec2;
 use wgpu::{
-    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindingResource, BufferDescriptor,
-    BufferUsages, CommandEncoder, ComputePipeline, ComputePipelineDescriptor, Device, Extent3d,
-    FilterMode, PipelineLayoutDescriptor, Queue, Sampler, SamplerDescriptor, Texture,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
-    TextureViewDescriptor,
+    BindGroup, CommandEncoder, ComputePipeline, Device, Queue, Sampler, Texture, TextureFormat,
+    TextureView,
 };
 
 /// Cloud shadow renderer
@@ -41,107 +36,52 @@ pub struct CloudShadowRenderer {
 impl CloudShadowRenderer {
     /// Create a new cloud shadow renderer
     pub fn new(device: &Device, quality: CloudShadowQuality) -> RenderResult<Self> {
+        use crate::core::gpu_types::layout;
         let texture_size = quality.texture_size();
 
         // Create uniform buffer
-        let uniform_buffer = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("cloud_shadow_uniforms"),
-                size: std::mem::size_of::<CloudShadowUniforms>() as u64,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
+        let uniform_buffer =
+            tracked_empty_uniform_buffer::<CloudShadowUniforms>(device, "cloud_shadow_uniforms")?;
 
         // Create cloud shadow texture
-        let shadow_texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("cloud_shadow_texture"),
-                size: Extent3d {
-                    width: texture_size,
-                    height: texture_size,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsages::STORAGE_BINDING
-                    | TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
+        let shadow_texture = device.tracked_sampled_storage_readback(
+            "cloud_shadow_texture", [texture_size, texture_size], TextureFormat::Rgba8Unorm,
         )?;
 
         // Create texture views
-        let shadow_view = shadow_texture.create_view(&TextureViewDescriptor::default());
-        let shadow_storage_view = shadow_texture.create_view(&TextureViewDescriptor::default());
+        let shadow_view = shadow_texture.default_view();
+        let shadow_storage_view = shadow_texture.default_view();
 
         // Create sampler
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("cloud_shadow_sampler"),
-            address_mode_u: AddressMode::Repeat,
-            address_mode_v: AddressMode::Repeat,
-            address_mode_w: AddressMode::Repeat,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Linear,
-            compare: None,
-            ..Default::default()
-        });
+        let sampler = device.create_sampler(
+            &crate::core::gpu_types::descriptor::repeating_sampler("cloud_shadow_sampler"),
+        );
 
         // Load shader and create pipeline
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "cloud_shadow_compute_shader",
-            include_str!("../../shaders/cloud_shadows.wgsl"),
+        let shader = device.registered_shader(
+            "cloud_shadow_compute_shader", include_str!("../../shaders/cloud_shadows.wgsl"),
         );
 
         // Create bind group layout
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("cloud_shadow_bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
+        let bind_group_layout = device.bind_group_layout(
+            "cloud_shadow_bind_group_layout",
+            &[
+                layout::compute::uniform(0),
+                layout::compute::write_only_texture_2d(1, TextureFormat::Rgba8Unorm),
             ],
-        });
+        );
 
         // Create pipeline layout
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("cloud_shadow_pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout =
+            device.pipeline_layout("cloud_shadow_pipeline_layout", &[&bind_group_layout]);
 
         // Create compute pipeline
-        let compute_pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
+        let compute_pipeline = crate::core::shader_registry::try_create_compute_pipeline_for_entry(
             device,
-            &ComputePipelineDescriptor {
-                label: Some("cloud_shadow_pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: "cs_generate_cloud_shadows",
-            },
+            "cloud_shadow_pipeline",
+            Some(&pipeline_layout),
+            &shader,
+            "cs_generate_cloud_shadows",
         )
         .map_err(crate::core::error::RenderError::Render)?;
 
@@ -238,35 +178,22 @@ impl CloudShadowRenderer {
 
     /// Upload uniform data to GPU
     pub fn upload_uniforms(&self, queue: &Queue) {
-        queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[self.uniforms]),
-        );
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
     }
 
     /// Create bind group for cloud shadow resources
     pub fn create_bind_group(&mut self, device: &Device) {
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("cloud_shadow_bind_group"),
-            layout: &self.compute_pipeline.get_bind_group_layout(0),
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(&self.shadow_storage_view),
-                },
-            ],
-        });
+        let bind_group = binding::group!(
+            device, "cloud_shadow_bind_group", &self.compute_pipeline.get_bind_group_layout(0);
+            buffer 0 => self.uniform_buffer, texture 1 => &self.shadow_storage_view,
+        );
 
         self.bind_group = Some(bind_group);
     }
 
     /// Generate cloud shadow texture
     pub fn generate_shadows(&self, encoder: &mut CommandEncoder) {
+        use crate::core::gpu_types::descriptor;
         let Some(ref bind_group) = self.bind_group else {
             return; // No bind group created
         };
@@ -275,29 +202,23 @@ impl CloudShadowRenderer {
         let workgroup_count_x = (texture_size + 7) / 8;
         let workgroup_count_y = (texture_size + 7) / 8;
 
-        let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("cloud_shadow_generation_pass"),
-            timestamp_writes: None,
-        });
+        let mut compute_pass =
+            encoder.begin_compute_pass(&descriptor::compute_pass("cloud_shadow_generation_pass"));
 
         compute_pass.set_pipeline(&self.compute_pipeline);
         compute_pass.set_bind_group(0, bind_group, &[]);
         compute_pass.dispatch_workgroups(workgroup_count_x, workgroup_count_y, 1);
     }
 
-    /// Get cloud shadow texture
-    pub fn shadow_texture(&self) -> &Texture {
-        &self.shadow_texture
-    }
+    field_getters! {
+        /// Get cloud shadow texture
+        pub fn shadow_texture(&self) -> &Texture = &shadow_texture;
 
-    /// Get cloud shadow texture view
-    pub fn shadow_view(&self) -> &TextureView {
-        &self.shadow_view
-    }
+        /// Get cloud shadow texture view
+        pub fn shadow_view(&self) -> &TextureView = &shadow_view;
 
-    /// Get cloud shadow sampler
-    pub fn shadow_sampler(&self) -> &Sampler {
-        &self.sampler
+        /// Get cloud shadow sampler
+        pub fn shadow_sampler(&self) -> &Sampler = &sampler;
     }
 
     /// Resize cloud shadow texture
@@ -315,33 +236,13 @@ impl CloudShadowRenderer {
         self.uniforms.noise_octaves = new_quality.noise_octaves();
 
         // Recreate shadow texture
-        self.shadow_texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("cloud_shadow_texture"),
-                size: Extent3d {
-                    width: texture_size,
-                    height: texture_size,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsages::STORAGE_BINDING
-                    | TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
+        self.shadow_texture = device.tracked_sampled_storage_readback(
+            "cloud_shadow_texture", [texture_size, texture_size], TextureFormat::Rgba8Unorm,
         )?;
 
         // Recreate views
-        self.shadow_view = self
-            .shadow_texture
-            .create_view(&TextureViewDescriptor::default());
-        self.shadow_storage_view = self
-            .shadow_texture
-            .create_view(&TextureViewDescriptor::default());
+        self.shadow_view = self.shadow_texture.default_view();
+        self.shadow_storage_view = self.shadow_texture.default_view();
 
         // Clear bind group to force recreation
         self.bind_group = None;
@@ -362,11 +263,8 @@ impl CloudShadowRenderer {
 
     /// Get current cloud parameters for external use
     pub fn get_cloud_params(&self) -> (f32, f32, f32, f32) {
-        (
-            self.uniforms.cloud_density,
-            self.uniforms.cloud_coverage,
-            self.uniforms.shadow_intensity,
-            self.uniforms.shadow_softness,
+        field_values!(tuple self.uniforms;
+            cloud_density, cloud_coverage, shadow_intensity, shadow_softness,
         )
     }
 

@@ -7,6 +7,7 @@ functionality, including polygons, lines, points, and graphs.
 import json
 import numpy as np
 from typing import Any, Mapping, Optional, List, Tuple
+from ._checks import reject_if as _reject_if
 from ._forge3d import (
     add_polygons_py,
     add_lines_py, 
@@ -30,8 +31,7 @@ __all__ = [
 
 
 def _analytic_scene_json(scene: Mapping[str, Any]) -> str:
-    if not isinstance(scene, Mapping):
-        raise TypeError("scene must be a mapping")
+    _reject_if(not isinstance(scene, Mapping), "scene must be a mapping", TypeError)
     width = int(scene.get("width", 0))
     height = int(scene.get("height", 0))
     if width <= 0 or height <= 0:
@@ -106,6 +106,27 @@ def coverage_report(
     report["execution_report"] = json.loads(execution_json)
     return report
 
+
+def _coordinates(
+    values: np.ndarray, name: str, minimum: int, too_few: str, dimension: str = "N"
+) -> np.ndarray:
+    coords = np.asarray(values, dtype=np.float64)
+    if coords.ndim != 2 or coords.shape[1] != 2:
+        raise ValueError(f"{name} must have shape ({dimension}, 2), got {coords.shape}")
+    if coords.shape[0] < minimum:
+        raise ValueError(too_few)
+    return np.ascontiguousarray(coords)
+
+
+def _validate_color(color: Optional[Tuple[float, float, float, float]], name: str) -> None:
+    if color is None:
+        return
+    if len(color) != 4:
+        raise ValueError(f"{name} must be (r, g, b, a) tuple")
+    if any(c < 0 or c > 1 for c in color):
+        raise ValueError(f"{name} components must be in [0, 1]")
+
+
 def add_polygons(
     exterior_coords: np.ndarray,
     holes: Optional[List[np.ndarray]] = None,
@@ -141,47 +162,25 @@ def add_polygons(
     RuntimeError
         If array is not C-contiguous or validation fails.
     """
-    # Validate exterior coordinates
-    exterior_coords = np.asarray(exterior_coords, dtype=np.float64)
-    if exterior_coords.ndim != 2 or exterior_coords.shape[1] != 2:
-        raise ValueError(f"exterior_coords must have shape (N, 2), got {exterior_coords.shape}")
-    if exterior_coords.shape[0] < 3:
-        raise ValueError("Polygon exterior must have at least 3 vertices")
-    
-    # Ensure C-contiguous
-    if not exterior_coords.flags.c_contiguous:
-        exterior_coords = np.ascontiguousarray(exterior_coords)
+    exterior_coords = _coordinates(
+        exterior_coords, "exterior_coords", 3, "Polygon exterior must have at least 3 vertices"
+    )
     
     # Validate holes if provided
     validated_holes = None
     if holes is not None:
         validated_holes = []
         for i, hole in enumerate(holes):
-            hole_array = np.asarray(hole, dtype=np.float64)
-            if hole_array.ndim != 2 or hole_array.shape[1] != 2:
-                raise ValueError(f"Hole {i} must have shape (M, 2), got {hole_array.shape}")
-            if hole_array.shape[0] < 3:
-                raise ValueError(f"Hole {i} must have at least 3 vertices")
-                
-            if not hole_array.flags.c_contiguous:
-                hole_array = np.ascontiguousarray(hole_array)
-            validated_holes.append(hole_array)
+            validated_holes.append(_coordinates(
+                hole, f"Hole {i}", 3, f"Hole {i} must have at least 3 vertices", "M"
+            ))
     
     # Validate colors
-    if fill_color is not None:
-        if len(fill_color) != 4:
-            raise ValueError("fill_color must be (r, g, b, a) tuple")
-        if any(c < 0 or c > 1 for c in fill_color):
-            raise ValueError("fill_color components must be in [0, 1]")
+    _validate_color(fill_color, "fill_color")
     
-    if stroke_color is not None:
-        if len(stroke_color) != 4:
-            raise ValueError("stroke_color must be (r, g, b, a) tuple")
-        if any(c < 0 or c > 1 for c in stroke_color):
-            raise ValueError("stroke_color components must be in [0, 1]")
+    _validate_color(stroke_color, "stroke_color")
             
-    if stroke_width <= 0:
-        raise ValueError("stroke_width must be positive")
+    _reject_if(stroke_width <= 0, "stroke_width must be positive")
     
     return add_polygons_py(
         exterior_coords,
@@ -221,26 +220,14 @@ def add_lines(
     RuntimeError
         If array is not C-contiguous or validation fails.
     """
-    # Validate path coordinates
-    path_coords = np.asarray(path_coords, dtype=np.float64)
-    if path_coords.ndim != 2 or path_coords.shape[1] != 2:
-        raise ValueError(f"path_coords must have shape (N, 2), got {path_coords.shape}")
-    if path_coords.shape[0] < 2:
-        raise ValueError("Line path must have at least 2 vertices")
-    
-    # Ensure C-contiguous
-    if not path_coords.flags.c_contiguous:
-        path_coords = np.ascontiguousarray(path_coords)
+    path_coords = _coordinates(
+        path_coords, "path_coords", 2, "Line path must have at least 2 vertices"
+    )
     
     # Validate color
-    if stroke_color is not None:
-        if len(stroke_color) != 4:
-            raise ValueError("stroke_color must be (r, g, b, a) tuple")
-        if any(c < 0 or c > 1 for c in stroke_color):
-            raise ValueError("stroke_color components must be in [0, 1]")
+    _validate_color(stroke_color, "stroke_color")
             
-    if stroke_width <= 0:
-        raise ValueError("stroke_width must be positive")
+    _reject_if(stroke_width <= 0, "stroke_width must be positive")
     
     return add_lines_py(
         path_coords,
@@ -278,26 +265,14 @@ def add_points(
     RuntimeError
         If array is not C-contiguous or validation fails.
     """
-    # Validate positions
-    positions = np.asarray(positions, dtype=np.float64)
-    if positions.ndim != 2 or positions.shape[1] != 2:
-        raise ValueError(f"positions must have shape (N, 2), got {positions.shape}")
-    if positions.shape[0] == 0:
-        raise ValueError("Must provide at least one point")
-    
-    # Ensure C-contiguous
-    if not positions.flags.c_contiguous:
-        positions = np.ascontiguousarray(positions)
+    positions = _coordinates(
+        positions, "positions", 1, "Must provide at least one point"
+    )
     
     # Validate color
-    if fill_color is not None:
-        if len(fill_color) != 4:
-            raise ValueError("fill_color must be (r, g, b, a) tuple")
-        if any(c < 0 or c > 1 for c in fill_color):
-            raise ValueError("fill_color components must be in [0, 1]")
+    _validate_color(fill_color, "fill_color")
             
-    if point_size <= 0:
-        raise ValueError("point_size must be positive")
+    _reject_if(point_size <= 0, "point_size must be positive")
     
     return add_points_py(
         positions,
@@ -345,16 +320,9 @@ def add_graph(
     RuntimeError
         If array is not C-contiguous or validation fails.
     """
-    # Validate nodes
-    nodes = np.asarray(nodes, dtype=np.float64)
-    if nodes.ndim != 2 or nodes.shape[1] != 2:
-        raise ValueError(f"nodes must have shape (N, 2), got {nodes.shape}")
-    if nodes.shape[0] == 0:
-        raise ValueError("Graph must have at least one node")
-    
-    # Ensure C-contiguous
-    if not nodes.flags.c_contiguous:
-        nodes = np.ascontiguousarray(nodes)
+    nodes = _coordinates(
+        nodes, "nodes", 1, "Graph must have at least one node"
+    )
     
     # Validate edges
     edges = np.asarray(edges, dtype=np.uint32)
@@ -373,22 +341,12 @@ def add_graph(
             raise ValueError(f"Edge index {max_edge_index} exceeds node count {node_count}")
     
     # Validate colors
-    if node_fill_color is not None:
-        if len(node_fill_color) != 4:
-            raise ValueError("node_fill_color must be (r, g, b, a) tuple")
-        if any(c < 0 or c > 1 for c in node_fill_color):
-            raise ValueError("node_fill_color components must be in [0, 1]")
+    _validate_color(node_fill_color, "node_fill_color")
     
-    if edge_stroke_color is not None:
-        if len(edge_stroke_color) != 4:
-            raise ValueError("edge_stroke_color must be (r, g, b, a) tuple")
-        if any(c < 0 or c > 1 for c in edge_stroke_color):
-            raise ValueError("edge_stroke_color components must be in [0, 1]")
+    _validate_color(edge_stroke_color, "edge_stroke_color")
             
-    if node_size <= 0:
-        raise ValueError("node_size must be positive")
-    if edge_width <= 0:
-        raise ValueError("edge_width must be positive")
+    _reject_if(node_size <= 0, "node_size must be positive")
+    _reject_if(edge_width <= 0, "edge_width must be positive")
     
     return add_graph_py(
         nodes,
@@ -451,16 +409,12 @@ class VectorScene:
         self._polylines.clear(); self._polyline_rgba.clear(); self._stroke_width.clear()
 
     def add_point(self, x: float, y: float, rgba: tuple[float, float, float, float] | None = None, size: float | None = None) -> None:
-        if not (np.isfinite(x) and np.isfinite(y)):
-            raise ValueError("point coordinates must be finite")
+        _reject_if(not (np.isfinite(x) and np.isfinite(y)), "point coordinates must be finite")
         col = rgba if rgba is not None else self._default_point_rgba
-        if len(col) != 4:
-            raise ValueError("rgba must be (r,g,b,a)")
-        if any((c < 0.0 or c > 1.0) for c in col):
-            raise ValueError("rgba components must be in [0,1]")
+        _reject_if(len(col) != 4, "rgba must be (r,g,b,a)")
+        _reject_if(any((c < 0.0 or c > 1.0) for c in col), "rgba components must be in [0,1]")
         s = float(size) if size is not None else float(self._default_point_size)
-        if s <= 0.0:
-            raise ValueError("point size must be positive")
+        _reject_if(s <= 0.0, "point size must be positive")
         self._points.append((float(x), float(y)))
         self._point_rgba.append((float(col[0]), float(col[1]), float(col[2]), float(col[3])))
         self._point_size.append(s)
@@ -470,17 +424,13 @@ class VectorScene:
             raise ValueError("polyline path must be a sequence of at least 2 (x,y) points")
         p2: list[tuple[float, float]] = []
         for (x, y) in path:
-            if not (np.isfinite(x) and np.isfinite(y)):
-                raise ValueError("polyline coordinates must be finite")
+            _reject_if(not (np.isfinite(x) and np.isfinite(y)), "polyline coordinates must be finite")
             p2.append((float(x), float(y)))
         col = rgba if rgba is not None else self._default_polyline_rgba
-        if len(col) != 4:
-            raise ValueError("rgba must be (r,g,b,a)")
-        if any((c < 0.0 or c > 1.0) for c in col):
-            raise ValueError("rgba components must be in [0,1]")
+        _reject_if(len(col) != 4, "rgba must be (r,g,b,a)")
+        _reject_if(any((c < 0.0 or c > 1.0) for c in col), "rgba components must be in [0,1]")
         w = float(width) if width is not None else float(self._default_stroke_width)
-        if w <= 0.0:
-            raise ValueError("stroke width must be positive")
+        _reject_if(w <= 0.0, "stroke width must be positive")
         self._polylines.append(p2)
         self._polyline_rgba.append((float(col[0]), float(col[1]), float(col[2]), float(col[3])))
         self._stroke_width.append(w)
@@ -506,13 +456,10 @@ class VectorScene:
         """
         from ._cache_policy import report_cache_bypass
         report_cache_bypass(cache, "vector.render_oit")
-        if quality not in {"default", "analytic"}:
-            raise ValueError("quality must be 'default' or 'analytic'")
+        _reject_if(quality not in {"default", "analytic"}, "quality must be 'default' or 'analytic'")
         if quality == "analytic":
-            if self._points:
-                raise ValueError("analytic vector coverage does not render points")
-            if not self._polylines:
-                raise ValueError("analytic vector coverage requires at least one polyline")
+            _reject_if(self._points, "analytic vector coverage does not render points")
+            _reject_if(not self._polylines, "analytic vector coverage requires at least one polyline")
             layers = []
             for index, path in enumerate(self._polylines):
                 layers.append(

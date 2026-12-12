@@ -38,32 +38,21 @@ pub struct CompressionStats {
     pub psnr_db: f32,
 }
 
-/// Texture compression options
-#[derive(Debug, Clone)]
-pub struct CompressionOptions {
-    /// Target format (None = auto-select)
-    pub target_format: Option<TextureFormat>,
-    /// Quality level
-    pub quality: CompressionQuality,
-    /// Generate mip maps
-    pub generate_mipmaps: bool,
-    /// Use case for format selection
-    pub use_case: TextureUseCase,
-    /// Maximum texture size (power of 2)
-    pub max_size: u32,
-    /// Whether to enforce power-of-2 dimensions
-    pub force_power_of_2: bool,
-}
-
-impl Default for CompressionOptions {
-    fn default() -> Self {
-        Self {
-            target_format: None,
-            quality: CompressionQuality::Normal,
-            generate_mipmaps: true,
-            use_case: TextureUseCase::Albedo,
-            max_size: 4096,
-            force_power_of_2: false,
-        }
+settings_with_defaults! {
+    /// Texture compression options
+    #[derive(Debug, Clone)]
+    pub struct CompressionOptions {
+        /// Target format (None = auto-select)
+        pub target_format: Option<TextureFormat> = None,
+        /// Quality level
+        pub quality: CompressionQuality = CompressionQuality::Normal,
+        /// Generate mip maps
+        pub generate_mipmaps: bool = true,
+        /// Use case for format selection
+        pub use_case: TextureUseCase = TextureUseCase::Albedo,
+        /// Maximum texture size (power of 2)
+        pub max_size: u32 = 4096,
+        /// Whether to enforce power-of-2 dimensions
+        pub force_power_of_2: bool = false,
     }
 }

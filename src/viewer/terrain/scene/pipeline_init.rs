@@ -1,5 +1,7 @@
+use crate::core::{error::OrError as _, gpu_types::{DeviceSetup as _, layout as gpu_layout}};
 use super::*;
-use crate::core::resource_tracker::{tracked_create_buffer, tracked_create_texture};
+use crate::core::resource_tracker::tracked_empty_uniform_buffer;
+use crate::viewer::terrain::render::{OverlayTarget, WboitAttachment};
 
 struct ShadowResources {
     csm_renderer: CsmRenderer,
@@ -10,120 +12,47 @@ struct ShadowResources {
 
 impl ViewerTerrainScene {
     pub fn init_wboit_pipeline(&mut self) {
+        use crate::core::gpu_types::{descriptor, layout};
         if self.wboit_compose_pipeline.is_some() {
             return; // Already initialized
         }
 
         // Create sampler if not already created
-        if self.wboit_sampler.is_none() {
-            self.wboit_sampler = Some(self.device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("terrain_viewer.wboit.sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::FilterMode::Nearest,
-                ..Default::default()
-            }));
-        }
+        apply_if!(self.wboit_sampler.is_none() =>
+            self.wboit_sampler = Some(self.device.create_sampler(&descriptor::linear_sampler(
+                "terrain_viewer.wboit.sampler",
+                wgpu::FilterMode::Nearest,
+            ))));
 
         // Create compose bind group layout if not already created
-        if self.wboit_compose_bind_group_layout.is_none() {
-            self.wboit_compose_bind_group_layout = Some(self.device.create_bind_group_layout(
-                &wgpu::BindGroupLayoutDescriptor {
-                    label: Some("terrain_viewer.wboit.compose_bind_group_layout"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                multisampled: false,
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                multisampled: false,
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                            count: None,
-                        },
-                    ],
-                },
-            ));
-        }
+        apply_if!(self.wboit_compose_bind_group_layout.is_none() =>
+            self.wboit_compose_bind_group_layout = Some(self.device.bind_group_layout(
+                "terrain_viewer.wboit.compose_bind_group_layout",
+                &[
+                    layout::filterable_texture_2d(0, wgpu::ShaderStages::FRAGMENT),
+                    layout::filterable_texture_2d(1, wgpu::ShaderStages::FRAGMENT),
+                    layout::filtering_sampler(2, wgpu::ShaderStages::FRAGMENT),
+                ],
+            )));
 
         // Create compose pipeline
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            &self.device,
-            "terrain_viewer.wboit.compose_shader",
-            WBOIT_COMPOSE_SHADER,
+        let shader = self.device.registered_shader(
+            "terrain_viewer.wboit.compose_shader", WBOIT_COMPOSE_SHADER,
         );
 
-        let pipeline_layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("terrain_viewer.wboit.compose_pipeline_layout"),
-                bind_group_layouts: &[self.wboit_compose_bind_group_layout.as_ref().unwrap()],
-                push_constant_ranges: &[],
-            });
+        let pipeline_layout = self.device.pipeline_layout(
+            "terrain_viewer.wboit.compose_pipeline_layout",
+            &[self.wboit_compose_bind_group_layout.as_ref().unwrap()],
+        );
 
         self.wboit_compose_pipeline =
-            Some(crate::core::shader_registry::create_render_pipeline_scoped(
-                &self.device,
-                &wgpu::RenderPipelineDescriptor {
-                    label: Some("terrain_viewer.wboit.compose_pipeline"),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: "vs_main",
-                        buffers: &[],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: "fs_main",
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: self.scene_color_format(),
-                            blend: Some(wgpu::BlendState {
-                                color: wgpu::BlendComponent {
-                                    src_factor: wgpu::BlendFactor::One,
-                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                    operation: wgpu::BlendOperation::Add,
-                                },
-                                alpha: wgpu::BlendComponent {
-                                    src_factor: wgpu::BlendFactor::One,
-                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                    operation: wgpu::BlendOperation::Add,
-                                },
-                            }),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: None,
-                        unclipped_depth: false,
-                        polygon_mode: wgpu::PolygonMode::Fill,
-                        conservative: false,
-                    },
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                },
+            Some(descriptor::fullscreen_main(
+                &self.device, "terrain_viewer.wboit.compose_pipeline",
+                &pipeline_layout, &shader,
+                descriptor::blended_color_target(
+                    self.scene_color_format(),
+                    wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+                ),
             ));
     }
 
@@ -145,14 +74,11 @@ impl ViewerTerrainScene {
         let desired_cascade_count = 4;
 
         if let Some(existing) = self.csm_renderer.as_ref() {
-            if existing.config.shadow_map_size == desired_shadow_map_size
+            return_if!(existing.config.shadow_map_size == desired_shadow_map_size
                 && existing.config.cascade_count == desired_cascade_count
                 && existing.config.enable_evsm == requires_moments
                 && (!requires_moments
-                    || (self.moment_pass.is_some() && self.moment_blur_pass.is_some()))
-            {
-                return Ok(());
-            }
+                    || (self.moment_pass.is_some() && self.moment_blur_pass.is_some())) => Ok(()));
         }
 
         // Create CSM renderer using the active PBR shadow resolution instead of
@@ -182,14 +108,9 @@ impl ViewerTerrainScene {
         );
 
         // Create CSM uniform buffer - must match WGSL CsmUniforms struct size
-        let buffer = tracked_create_buffer(
-            &self.device,
-            &wgpu::BufferDescriptor {
-                label: Some("terrain_viewer.csm_uniforms"),
-                size: std::mem::size_of::<crate::shadows::CsmUniforms>() as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, // ReadOnlyStorage in shader
-                mapped_at_creation: false,
-            },
+        // ReadOnlyStorage in shader
+        let buffer = self.device.tracked_storage_upload(
+            "terrain_viewer.csm_uniforms", std::mem::size_of::<crate::shadows::CsmUniforms>() as u64,
         )?;
 
         // Initialize MomentGenerationPass for VSM/EVSM/MSM techniques
@@ -234,59 +155,37 @@ impl ViewerTerrainScene {
     }
 
     /// Initialize shadow depth render pipeline for CSM shadow passes
+    fn shadow_uniform_layout(&self) -> wgpu::BindGroupLayout {
+        use crate::core::gpu_types::layout;
+
+        self.device.bind_group_layout(
+            "terrain_viewer.shadow_depth.bind_group_layout",
+            &[
+                // Uniform buffer (ShadowPassUniforms)
+                gpu_layout::uniform_with_size(
+                    0, wgpu::ShaderStages::VERTEX, wgpu::BufferSize::new(128),
+                ),
+                // Heightmap texture (R32Float is non-filterable, use textureLoad in shader)
+                layout::unfilterable_texture_2d(1, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                // Heightmap sampler (non-filtering for R32Float compatibility)
+                layout::nonfiltering_sampler(2, wgpu::ShaderStages::VERTEX),
+            ],
+        )
+    }
+
     pub fn init_shadow_depth_pipeline(&mut self) -> Result<()> {
-        if self.shadow_pipeline.is_some() {
-            return Ok(());
-        }
+        use crate::core::gpu_types::descriptor;
+        return_if!(self.shadow_pipeline.is_some() => Ok(()));
 
         // Must have CSM renderer initialized first
-        if self.csm_renderer.is_none() {
-            self.init_shadows()?;
-        }
+        apply_if!(self.csm_renderer.is_none() => self.init_shadows()?);
 
-        let csm = self
-            .csm_renderer
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("shadow resources unavailable after initialization"))?;
+        let csm = self.csm_renderer.as_ref()
+            .or_failure("shadow resources unavailable after initialization")?;
         let cascade_count = csm.config.cascade_count as usize;
 
         // Create bind group layout for shadow depth pass
-        let shadow_bind_group_layout =
-            self.device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("terrain_viewer.shadow_depth.bind_group_layout"),
-                    entries: &[
-                        // Uniform buffer (ShadowPassUniforms)
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::VERTEX,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: wgpu::BufferSize::new(128),
-                            },
-                            count: None,
-                        },
-                        // Heightmap texture (R32Float is non-filterable, use textureLoad in shader)
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                multisampled: false,
-                            },
-                            count: None,
-                        },
-                        // Heightmap sampler (non-filtering for R32Float compatibility)
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::VERTEX,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                            count: None,
-                        },
-                    ],
-                });
+        let shadow_bind_group_layout = self.shadow_uniform_layout();
 
         // Create shader module
         let shader = crate::core::shader_registry::create_labeled_shader_module(
@@ -296,13 +195,9 @@ impl ViewerTerrainScene {
         );
 
         // Create pipeline layout
-        let pipeline_layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("terrain_viewer.shadow_depth.pipeline_layout"),
-                bind_group_layouts: &[&shadow_bind_group_layout],
-                push_constant_ranges: &[],
-            });
+        let pipeline_layout = self.device.pipeline_layout(
+            "terrain_viewer.shadow_depth.pipeline_layout", &[&shadow_bind_group_layout],
+        );
 
         // Create depth-only render pipeline
         let make_pipeline = |entry_point, buffers: &[wgpu::VertexBufferLayout<'_>]| {
@@ -311,11 +206,7 @@ impl ViewerTerrainScene {
                 &wgpu::RenderPipelineDescriptor {
                     label: Some("terrain_viewer.shadow_depth.pipeline"),
                     layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point,
-                        buffers,
-                    },
+                    vertex: descriptor::vertex_stage(&shader, entry_point, buffers),
                     fragment: Some(wgpu::FragmentState {
                         module: &shader,
                         entry_point: "fs_shadow",
@@ -347,31 +238,17 @@ impl ViewerTerrainScene {
             )
         };
         let dense = make_pipeline("vs_shadow", &[]);
-        let masked = make_pipeline(
-            "vs_shadow_masked",
-            &[wgpu::VertexBufferLayout {
-                array_stride: 16,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2],
-            }],
-        );
+        let masked = make_pipeline("vs_shadow_masked", &[TERRAIN_VERTEX_LAYOUT]);
         self.shadow_pipeline = Some((dense, masked));
 
         // Create per-cascade uniform buffers
         self.shadow_uniform_buffers.clear();
         for i in 0..cascade_count {
-            let buffer = match tracked_create_buffer(
-                &self.device,
-                &wgpu::BufferDescriptor {
-                    label: Some(&format!("terrain_viewer.shadow_uniforms_{}", i)),
-                    size: std::mem::size_of::<crate::viewer::terrain::render::ShadowPassUniforms>()
-                        as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            ) {
-                Ok(b) => b,
-                Err(e) => {
+            let buffer = value_or!(
+                tracked_empty_uniform_buffer::<crate::viewer::terrain::render::ShadowPassUniforms>(
+                    &self.device,
+                    &format!("terrain_viewer.shadow_uniforms_{}", i),
+                ), b, e => {
                     eprintln!("[terrain_scene] failed to allocate shadow uniform buffer: {e}");
                     crate::core::degradation::record_degradation(
                         "allocation_fallback",
@@ -381,20 +258,13 @@ impl ViewerTerrainScene {
                     self.shadow_uniform_buffers.clear();
                     self.shadow_pipeline = None;
                     return Err(e.into());
-                }
-            };
+                },
+            );
             self.shadow_uniform_buffers.push(buffer);
         }
 
         // Create sampler for heightmap (non-filtering for R32Float compatibility)
-        let height_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terrain_viewer.shadow_depth.height_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let height_sampler = self.device.create_sampler(&descriptor::labeled_sampler("terrain_viewer.shadow_depth.height_sampler"));
 
         // Create per-cascade bind groups (will be recreated when terrain loads)
         // For now, store the layout for later use
@@ -403,47 +273,25 @@ impl ViewerTerrainScene {
         // Store layout for bind group creation when terrain is available
         if let Some(ref terrain) = self.terrain {
             for i in 0..cascade_count {
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(&format!("terrain_viewer.shadow_bind_group_{}", i)),
-                    layout: &shadow_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.shadow_uniform_buffers[i].as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&terrain.heightmap_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&height_sampler),
-                        },
-                    ],
-                });
+                let bind_group = self.device.bind_buffer_texture(
+                    &format!("terrain_viewer.shadow_bind_group_{}", i), &shadow_bind_group_layout,
+                    &self.shadow_uniform_buffers[i], &terrain.heightmap_view, &height_sampler,
+                );
                 self.shadow_bind_groups.push(bind_group);
             }
         }
 
-        println!(
-            "[terrain_scene] Shadow depth pipeline initialized ({} cascades)",
-            cascade_count
-        );
+        println!("[terrain_scene] Shadow depth pipeline initialized ({cascade_count} cascades)");
         Ok(())
     }
 
     /// Recreate shadow bind groups when terrain is loaded/changed
     pub fn update_shadow_bind_groups(&mut self) {
-        let terrain = match self.terrain.as_ref() {
-            Some(t) => t,
-            None => return,
-        };
+        let terrain = value_or!(self.terrain.as_ref(), t => return);
 
         let revision = terrain.revision;
         let bind_groups = self.build_shadow_bind_groups_for(terrain);
-        if bind_groups.is_empty() {
-            return;
-        }
+        return_if!(bind_groups.is_empty());
         self.shadow_bind_groups = bind_groups;
         self.shadow_bind_group_revision = revision;
     }
@@ -455,84 +303,26 @@ impl ViewerTerrainScene {
         &self,
         terrain: &ViewerTerrainData,
     ) -> Vec<wgpu::BindGroup> {
-        let csm = match self.csm_renderer.as_ref() {
-            Some(c) => c,
-            None => return Vec::new(),
-        };
+        use crate::core::gpu_types::descriptor;
+        let csm = value_or!(self.csm_renderer.as_ref(), c => return Vec::new());
 
-        if self.shadow_pipeline.is_none() || self.shadow_uniform_buffers.is_empty() {
-            return Vec::new();
-        }
+        return_if!(self.shadow_pipeline.is_none() || self.shadow_uniform_buffers.is_empty() =>
+            Vec::new());
 
         let cascade_count = csm.config.cascade_count as usize;
 
         // Recreate bind group layout (needed for bind group creation)
-        let shadow_bind_group_layout =
-            self.device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("terrain_viewer.shadow_depth.bind_group_layout"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::VERTEX,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: wgpu::BufferSize::new(128),
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                multisampled: false,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::VERTEX,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                            count: None,
-                        },
-                    ],
-                });
+        let shadow_bind_group_layout = self.shadow_uniform_layout();
 
-        let height_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terrain_viewer.shadow_depth.height_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
+        let height_sampler = self.device.create_sampler(&descriptor::labeled_sampler("terrain_viewer.shadow_depth.height_sampler"));
 
         let mut bind_groups = Vec::with_capacity(cascade_count);
         for i in 0..cascade_count {
-            if i >= self.shadow_uniform_buffers.len() {
-                break;
-            }
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("terrain_viewer.shadow_bind_group_{}", i)),
-                layout: &shadow_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.shadow_uniform_buffers[i].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&terrain.heightmap_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&height_sampler),
-                    },
-                ],
-            });
+            break_if!(i >= self.shadow_uniform_buffers.len());
+            let bind_group = self.device.bind_buffer_texture(
+                &format!("terrain_viewer.shadow_bind_group_{}", i), &shadow_bind_group_layout,
+                &self.shadow_uniform_buffers[i], &terrain.heightmap_view, &height_sampler,
+            );
             bind_groups.push(bind_group);
         }
         bind_groups
@@ -541,6 +331,7 @@ impl ViewerTerrainScene {
     /// P0.1/M1: Initialize WBOIT resources for given dimensions
     /// Creates size-dependent textures and bind group for interactive rendering
     pub fn init_wboit(&mut self, width: u32, height: u32) {
+        use crate::core::gpu_types::binding;
         if self.wboit_size == (width, height) && self.wboit_color_texture.is_some() {
             return; // Already initialized at correct size
         }
@@ -548,89 +339,23 @@ impl ViewerTerrainScene {
         // First ensure pipeline/layout/sampler exist
         self.init_wboit_pipeline();
 
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-
-        // Create color accumulation texture (Rgba16Float for weighted color)
-        let color_texture = match tracked_create_texture(
-            &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain_viewer.wboit.color_accum"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("[terrain_scene] failed to allocate WBOIT color texture: {e}");
-                crate::core::degradation::record_degradation(
-                    "allocation_fallback",
-                    "viewer.wboit",
-                    "weighted OIT disabled; transparent overlays may composite incorrectly",
-                );
-                return;
-            }
-        };
-        let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // Create reveal accumulation texture (R16Float for alpha product)
-        let reveal_texture = match tracked_create_texture(
-            &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain_viewer.wboit.reveal_accum"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R16Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("[terrain_scene] failed to allocate WBOIT reveal texture: {e}");
-                crate::core::degradation::record_degradation(
-                    "allocation_fallback",
-                    "viewer.wboit",
-                    "weighted OIT disabled; transparent overlays may composite incorrectly",
-                );
-                return;
-            }
-        };
-        let reveal_view = reveal_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // Now create size-dependent resources (textures)
+        let_or! {
+            Some((color_texture, color_view)) = self.create_wboit_target((width, height), OverlayTarget::Screen, WboitAttachment::Color) =>
+                return,
+            Some((reveal_texture, reveal_view)) = self.create_wboit_target((width, height), OverlayTarget::Screen, WboitAttachment::Reveal) =>
+                return,
+        }
 
         // Create compose bind group
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain_viewer.wboit.compose_bind_group"),
-            layout: self.wboit_compose_bind_group_layout.as_ref().unwrap(),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&reveal_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(self.wboit_sampler.as_ref().unwrap()),
-                },
+        let bind_group = self.device.bind_group(
+            "terrain_viewer.wboit.compose_bind_group",
+            self.wboit_compose_bind_group_layout.as_ref().unwrap(),
+            &[
+                binding::texture(0, &color_view),
+                binding::texture(1, &reveal_view),
+                binding::sampler(2, self.wboit_sampler.as_ref().unwrap()),
             ],
-        });
+        );
 
         // Create bind group with new textures
 

@@ -1,3 +1,4 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::*;
 
 impl PbrPipelineWithShadows {
@@ -9,34 +10,16 @@ impl PbrPipelineWithShadows {
     ) -> RenderResult<Self> {
         let material_gpu = PbrMaterialGpu::new(device, material)?;
         let scene_uniforms = PbrSceneUniforms::default();
-        let scene_uniform_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("pbr_scene_uniforms_buffer"),
-                contents: bytemuck::bytes_of(&scene_uniforms),
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            },
-        )?;
+        let scene_uniform_buffer = device
+            .tracked_updatable_uniform("pbr_scene_uniforms_buffer", &scene_uniforms)?;
         let lighting_uniforms = PbrLighting::default();
-        let lighting_uniform_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("pbr_lighting_uniforms_buffer"),
-                contents: bytemuck::bytes_of(&lighting_uniforms),
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            },
-        )?;
+        let lighting_uniform_buffer = device
+            .tracked_updatable_uniform("pbr_lighting_uniforms_buffer", &lighting_uniforms)?;
 
         // P2-06: Shading (BRDF selection) uniforms using MaterialShading
         let shading_uniforms = MaterialShading::default();
-        let shading_uniform_buffer = tracked_create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("pbr_shading_uniforms_buffer"),
-                contents: bytemuck::bytes_of(&shading_uniforms),
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            },
-        )?;
+        let shading_uniform_buffer = device
+            .tracked_updatable_uniform("pbr_shading_uniforms_buffer", &shading_uniforms)?;
 
         let mut shadow_config = ShadowManagerConfig::default();
         shadow_config.technique = ShadowTechnique::PCF;
@@ -56,77 +39,7 @@ impl PbrPipelineWithShadows {
 
         // P1-06: Initialize light buffer for multi-light support
         let light_buffer = LightBuffer::new(device)?;
-        // P4 spec: group(2) bindings - binding(0)=specular, binding(1)=irradiance, binding(2)=sampler, binding(3)=brdfLUT
-        // Use fallback resources until the IBL renderer owns these textures.
-        let ibl_bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("pbr_ibl_bind_group"),
-            layout: &ibl_bind_group_layout,
-            entries: &[
-                // @group(2) @binding(0) envSpecular : texture_cube<f32>
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(&ibl_resources.prefilter_view),
-                },
-                // @group(2) @binding(1) envIrradiance : texture_cube<f32>
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(&ibl_resources.irradiance_view),
-                },
-                // @group(2) @binding(2) envSampler : sampler
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Sampler(&ibl_resources.irradiance_sampler), // Shared sampler
-                },
-                // @group(2) @binding(3) brdfLUT : texture_2d<f32>
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::TextureView(&ibl_resources.brdf_lut_view),
-                },
-            ],
-        });
-        let globals_bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("pbr_globals_bind_group"),
-            layout: &globals_bind_group_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: scene_uniform_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: lighting_uniform_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: shading_uniform_buffer.as_entire_binding(),
-                },
-                // P1-06: Light buffer bindings (3, 4, 5)
-                BindGroupEntry {
-                    binding: 3,
-                    resource: light_buffer.current_light_buffer().as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: light_buffer.current_count_buffer().as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 5,
-                    resource: light_buffer.environment_buffer().as_entire_binding(),
-                },
-            ],
-        });
-
-        let mut shadow_manager = None;
-        let mut shadow_bind_group_layout = None;
-
-        if enable_shadows {
-            let manager = ShadowManager::new(device, shadow_config.clone())?;
-            shadow_config = manager.config().clone();
-            shadow_bind_group_layout = Some(manager.create_bind_group_layout(device));
-            shadow_manager = Some(manager);
-        }
-
-        Ok(Self {
+        let mut pipeline = Self {
             material: material_gpu,
             scene_uniforms,
             scene_uniform_buffer,
@@ -134,13 +47,13 @@ impl PbrPipelineWithShadows {
             lighting_uniform_buffer,
             shading_uniforms,
             shading_uniform_buffer,
-            globals_bind_group: Some(globals_bind_group),
+            globals_bind_group: None,
             ibl_resources,
-            ibl_bind_group: Some(ibl_bind_group),
+            ibl_bind_group: None,
             shadow_config,
-            shadow_manager,
+            shadow_manager: None,
             shadow_bind_group: None,
-            shadow_bind_group_layout,
+            shadow_bind_group_layout: None,
             globals_bind_group_layout,
             material_bind_group_layout,
             ibl_bind_group_layout,
@@ -149,14 +62,21 @@ impl PbrPipelineWithShadows {
             pipeline_format: None,
             tone_mapping: ToneMappingConfig::new(ToneMappingMode::Reinhard, 1.0),
             light_buffer,
-        })
+        };
+        pipeline.ensure_ibl_bind_group(device);
+        pipeline.ensure_globals_bind_group(device);
+        if enable_shadows {
+            let manager = ShadowManager::new(device, pipeline.shadow_config.clone())?;
+            pipeline.shadow_config = manager.config().clone();
+            pipeline.shadow_bind_group_layout = Some(manager.create_bind_group_layout(device));
+            pipeline.shadow_manager = Some(manager);
+        }
+        Ok(pipeline)
     }
 
     pub fn set_shadow_enabled(&mut self, device: &Device, enabled: bool) {
         if enabled {
-            if self.shadow_manager.is_none() {
-                self.rebuild_shadow_resources(device);
-            }
+            apply_if!(self.shadow_manager.is_none() => self.rebuild_shadow_resources(device))
         } else if self.shadow_manager.is_some() {
             self.drop_shadow_resources();
         }
@@ -173,23 +93,16 @@ impl PbrPipelineWithShadows {
         self.shadow_config.csm.shadow_map_size = shadow_map_size;
         self.shadow_config.csm.debug_mode = debug_mode;
 
-        if self.shadow_manager.is_some() {
-            self.rebuild_shadow_resources(device);
-        }
+        apply_if!(self.shadow_manager.is_some() => self.rebuild_shadow_resources(device));
         self.shadow_bind_group = None;
     }
 
     pub fn set_shadow_technique(&mut self, device: &Device, technique: ShadowTechnique) {
-        if self.shadow_config.technique == technique {
-            return;
-        }
+        return_if!(self.shadow_config.technique == technique);
 
         self.shadow_config.technique = technique;
-        if self.shadow_manager.is_some() {
-            self.rebuild_shadow_resources(device);
-        } else {
-            self.shadow_bind_group_layout = None;
-        }
+        apply_if!(self.shadow_manager.is_some() =>
+            self.rebuild_shadow_resources(device); otherwise self.shadow_bind_group_layout = None);
 
         self.shadow_bind_group = None;
     }

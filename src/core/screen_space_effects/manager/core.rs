@@ -16,10 +16,9 @@ impl ScreenSpaceEffectsManager {
             ..Default::default()
         };
         let gbuffer = GBuffer::new_with_readback(device, gbuffer_config, linear)?;
-        let hzb = if linear {
-            Some(HzbPyramid::new_linear(device, width, height)?)
-        } else {
-            HzbPyramid::new(device, width, height).ok()
+        let hzb = select_value! {
+            linear => Some(HzbPyramid::new_linear(device, width, height)?);
+            otherwise HzbPyramid::new(device, width, height).ok(),
         };
 
         Ok(Self {
@@ -35,12 +34,10 @@ impl ScreenSpaceEffectsManager {
     }
 
     pub fn set_environment_texture(&mut self, device: &Device, env_texture: &Texture) {
-        if let Some(ref mut ssgi) = self.ssgi_renderer {
-            ssgi.set_environment_texture(device, env_texture);
-        }
-        if let Some(ref mut ssr) = self.ssr_renderer {
-            ssr.set_environment_texture(device, env_texture);
-        }
+        apply_if!(let Some(ref mut ssgi) = self.ssgi_renderer =>
+            ssgi.set_environment_texture(device, env_texture));
+        apply_if!(let Some(ref mut ssr) = self.ssr_renderer =>
+            ssr.set_environment_texture(device, env_texture));
     }
 
     pub fn enable_effect(
@@ -48,9 +45,7 @@ impl ScreenSpaceEffectsManager {
         device: &Device,
         effect: ScreenSpaceEffect,
     ) -> RenderResult<()> {
-        if !self.enabled_effects.contains(&effect) {
-            self.enabled_effects.push(effect);
-        }
+        apply_if!(!self.enabled_effects.contains(&effect) => self.enabled_effects.push(effect));
 
         match effect {
             ScreenSpaceEffect::SSAO => {
@@ -129,18 +124,15 @@ impl ScreenSpaceEffectsManager {
 
     fn refresh_ssr_settings(&mut self, queue: &Queue) {
         let settings = self.build_ssr_settings();
-        if let Some(ref mut renderer) = self.ssr_renderer {
-            renderer.update_settings(queue, settings);
-        }
+        apply_if!(let Some(ref mut renderer) = self.ssr_renderer =>
+            renderer.update_settings(queue, settings));
     }
 
     fn build_ssr_settings(&self) -> SsrSettings {
         let (mut w, mut h) = self.gbuffer.dimensions();
-        if w == 0 {
-            w = 1;
-        }
-        if h == 0 {
-            h = 1;
+        apply_if! {
+            w == 0 => w = 1,
+            h == 0 => h = 1,
         }
         SsrSettings {
             max_steps: self.ssr_params.ssr_max_steps,

@@ -1,8 +1,7 @@
+use crate::core::{error::OrError as _, gpu_types::DeviceSetup as _};
 use super::*;
 use crate::core::atmosphere::AETHER_RADIOMETRIC_SCALE_MAX;
-use crate::core::resource_tracker::{
-    tracked_create_buffer_init, tracked_create_texture, TrackedTexture,
-};
+use crate::core::resource_tracker::{tracked_create_texture, tracked_sampled_texel, TrackedTexture};
 use crate::terrain::hosek_sky::hosek_rgb_sky;
 
 pub(super) mod luts;
@@ -70,59 +69,33 @@ pub(super) fn create_atmosphere_init_resources(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> Result<AtmosphereInitResources> {
-    let sky_bind_group_layout0 =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("terrain.sky.bgl0"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
+    use crate::core::gpu_types::{extent_2d, layout};
+    let sky_bind_group_layout0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("terrain.sky.bgl0"),
+        entries: &[
+            layout::compute::uniform(0),
+            layout::layout_entry(
+                1,
+                wgpu::ShaderStages::COMPUTE,
+                wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    view_dimension: wgpu::TextureViewDimension::D2,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-            ],
-        });
+            ),
+        ],
+    });
 
     let sky_bind_group_layout1 =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("terrain.sky.bgl1"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
+        device.bind_group_layout("terrain.sky.bgl1", &[layout::compute::uniform(0)]);
 
-    let sky_shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "terrain.sky.shader",
-        &crate::shader_sources::sky_module(),
+    let sky_shader = device.registered_shader(
+        "terrain.sky.shader", &crate::shader_sources::sky_module(),
     );
 
-    let sky_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("terrain.sky.pipeline_layout"),
-        bind_group_layouts: &[&sky_bind_group_layout0, &sky_bind_group_layout1],
-        push_constant_ranges: &[],
-    });
+    let sky_pipeline_layout = device.pipeline_layout(
+        "terrain.sky.pipeline_layout", &[&sky_bind_group_layout0, &sky_bind_group_layout1],
+    );
 
     let sky_pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
         device,
@@ -135,67 +108,30 @@ pub(super) fn create_atmosphere_init_resources(
     )
     .map_err(|message| anyhow!("terrain.sky.pipeline: {message}"))?;
 
-    let aether_sky_bind_group_layout2 =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("terrain.aether.sky.bgl2"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-    let aether_source = crate::shader_sources::aether_sky();
-    let aether_shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "terrain.aether.sky.shader",
-        &aether_source,
+    let aether_sky_bind_group_layout2 = device.bind_group_layout(
+        "terrain.aether.sky.bgl2",
+        &repeat_calls! { array
+            before [
+                layout::compute::uniform(0),
+                layout::compute::unfilterable_texture_2d(1)
+            ];
+            using [function layout::sampled_texture;
+                after (
+                    wgpu::ShaderStages::COMPUTE, wgpu::TextureViewDimension::D3,
+                    layout::UNFILTERABLE_FLOAT,
+                )
+            ];
+            (2),
+            (3),
+        },
     );
-    let aether_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("terrain.aether.sky.pipeline_layout"),
-        bind_group_layouts: &[
-            &sky_bind_group_layout0,
-            &sky_bind_group_layout1,
-            &aether_sky_bind_group_layout2,
-        ],
-        push_constant_ranges: &[],
-    });
+    let aether_source = crate::shader_sources::aether_sky();
+    let aether_shader = device.registered_shader("terrain.aether.sky.shader", &aether_source);
+    let aether_pipeline_layout = device.pipeline_layout("terrain.aether.sky.pipeline_layout", &[
+        &sky_bind_group_layout0,
+        &sky_bind_group_layout1,
+        &aether_sky_bind_group_layout2,
+    ]);
     let aether_sky_pipeline = crate::core::shader_registry::try_create_compute_pipeline_scoped(
         device,
         &wgpu::ComputePipelineDescriptor {
@@ -207,60 +143,18 @@ pub(super) fn create_atmosphere_init_resources(
     )
     .map_err(|error| anyhow!("AETHER sky pipeline validation failed: {error}"))?;
 
-    let sky_fallback_texture = tracked_create_texture(
+    let sky_fallback_texture = tracked_sampled_texel(
         device,
-        &wgpu::TextureDescriptor {
-            label: Some("terrain.sky.fallback"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
-    )?;
-    queue.write_texture(
-        wgpu::ImageCopyTexture {
-            texture: &sky_fallback_texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
+        queue,
+        "terrain.sky.fallback",
+        wgpu::TextureFormat::Rgba8Unorm,
         &[26, 26, 38, 255],
-        wgpu::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(4),
-            rows_per_image: Some(1),
-        },
-        wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-    );
+    )?;
     let sky_fallback_view =
-        sky_fallback_texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let scattering_fallback_texture = tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some("terrain.aether.scattering.fallback"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
+        sky_fallback_texture.default_view();
+    let scattering_fallback_texture = device.tracked_sampled_texture(
+        "terrain.aether.scattering.fallback",
+        (extent_2d(1, 1), wgpu::TextureDimension::D3), wgpu::TextureFormat::Rgba16Float,
     )?;
     let scattering_fallback_view =
         scattering_fallback_texture.create_view(&wgpu::TextureViewDescriptor {
@@ -294,9 +188,8 @@ impl TerrainScene {
         width: u32,
         height: u32,
     ) -> Result<Option<RenderedSky>> {
-        if !decoded.sky.enabled || width == 0 || height == 0 {
-            return Ok(None);
-        }
+        use crate::core::gpu_types::{binding, descriptor, extent_2d, texture_usage};
+        return_if!(!decoded.sky.enabled || width == 0 || height == 0 => Ok(None));
         let aether_sun_intensity = decoded
             .sky
             .sun_intensity
@@ -334,24 +227,11 @@ impl TerrainScene {
             hosek_coeff_i: hosek.uniform_i(),
             hosek_radiance: hosek.uniform_radiance(),
         };
-        let sky_params = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.sky.params"),
-                contents: bytemuck::bytes_of(&sky_uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
+        let sky_params = self.device.tracked_uniform("terrain.sky.params", &sky_uniforms)?;
         let mut directional_uniforms = sky_uniforms;
         directional_uniforms.model_pad[1] = 1;
-        let directional_params = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.sky.directional.params"),
-                contents: bytemuck::bytes_of(&directional_uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
+        let directional_params = self.device
+            .tracked_uniform("terrain.sky.directional.params", &directional_uniforms)?;
 
         let sky_camera_uniforms = TerrainSkyCameraUniforms {
             view: view_matrix.to_cols_array_2d(),
@@ -361,91 +241,39 @@ impl TerrainScene {
             eye_position: eye.to_array(),
             _pad0: 0.0,
         };
-        let sky_camera = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("terrain.sky.camera"),
-                contents: bytemuck::bytes_of(&sky_camera_uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-        )?;
+        let sky_camera = self.device.tracked_uniform("terrain.sky.camera", &sky_camera_uniforms)?;
 
         let sky_texture = tracked_create_texture(
             &self.device,
             &wgpu::TextureDescriptor {
                 label: Some("terrain.sky.output"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
+                size: extent_2d(width, height),
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
+                usage: texture_usage::SAMPLED_STORAGE_READBACK,
                 view_formats: &[],
             },
         )?;
-        let sky_view = sky_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let directional_texture = tracked_create_texture(
-            &self.device,
-            &wgpu::TextureDescriptor {
-                label: Some("terrain.sky.directional.output"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
+        let sky_view = sky_texture.default_view();
+        let directional_texture = self.device.tracked_storage_readback(
+            "terrain.sky.directional.output", [width, height], wgpu::TextureFormat::Rgba16Float,
         )?;
         let directional_view =
-            directional_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            directional_texture.default_view();
 
-        let sky_bg0 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.sky.bg0"),
-            layout: &self.sky_bind_group_layout0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: sky_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&sky_view),
-                },
-            ],
-        });
-        let sky_bg1 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.sky.bg1"),
-            layout: &self.sky_bind_group_layout1,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: sky_camera.as_entire_binding(),
-            }],
-        });
-        let directional_bg0 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain.sky.directional.bg0"),
-            layout: &self.sky_bind_group_layout0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: directional_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&directional_view),
-                },
-            ],
-        });
+        let sky_bg0 = binding::group!(self.device, "terrain.sky.bg0", &self.sky_bind_group_layout0;
+            buffer 0 => sky_params, texture 1 => &sky_view,
+        );
+        let sky_bg1 = self.device.bind_buffers(
+            "terrain.sky.bg1", &self.sky_bind_group_layout1,
+            [(0, &sky_camera)],
+        );
+        let directional_bg0 = binding::group!(
+            self.device, "terrain.sky.directional.bg0", &self.sky_bind_group_layout0;
+            buffer 0 => directional_params, texture 1 => &directional_view,
+        );
 
         let gx = (width + 7) / 8;
         let gy = (height + 7) / 8;
@@ -457,17 +285,14 @@ impl TerrainScene {
                 )
             })?;
             let config = lut_handle.config();
-            let mut cache = self
-                .atmosphere_lut_cache
-                .lock()
-                .map_err(|_| anyhow!("AETHER LUT cache mutex poisoned"))?;
+            let mut cache = self.atmosphere_lut_cache.lock()
+                .or_failure("AETHER LUT cache mutex poisoned")?;
             let key = lut_handle.deterministic_sha256();
-            let cache_index = match cache
-                .iter()
-                .position(|entry| entry.deterministic_sha256 == key)
-            {
-                Some(index) => index,
-                None => {
+            let cache_index = value_or!(
+                cache
+                    .iter()
+                    .position(|entry| entry.deterministic_sha256 == key),
+                index => {
                     if cache.len() >= AETHER_LUT_CACHE_CAPACITY {
                         return Err(anyhow!(
                             "AETHER LUT cache capacity ({AETHER_LUT_CACHE_CAPACITY}) exhausted; refusing an untracked fallback"
@@ -490,24 +315,18 @@ impl TerrainScene {
                     );
                     cache.push(uploaded);
                     cache.len() - 1
-                }
-            };
+                },
+            );
             let gpu_luts = &cache[cache_index];
             material_scattering_view = Some(gpu_luts.scattering_view());
             let dimensions = gpu_luts.dimensions;
             let atmosphere_uniforms = AtmosphereScatteringUniforms {
-                planet_radii_path: [
-                    config.bottom_radius_m,
-                    config.top_radius_m,
-                    config.max_aerial_distance_m,
-                    config.ozone_du,
-                ],
-                mie_ground_scales: [
-                    config.mie_g,
-                    config.ground_albedo,
-                    config.rayleigh_scale_height_m,
-                    config.mie_scale_height_m,
-                ],
+                planet_radii_path: field_values!(config;
+                    bottom_radius_m, top_radius_m, max_aerial_distance_m, ozone_du,
+                ),
+                mie_ground_scales: field_values!(config;
+                    mie_g, ground_albedo, rayleigh_scale_height_m, mie_scale_height_m,
+                ),
                 sun_direction_intensity: [
                     decoded.light.direction[0],
                     decoded.light.direction[2],
@@ -522,70 +341,36 @@ impl TerrainScene {
                     decoded.sky.aerial_density,
                     3.0,
                 ],
-                lut_dimensions0: [
-                    dimensions.transmittance_mu,
-                    dimensions.transmittance_height,
-                    dimensions.scattering_mu_view,
-                    dimensions.scattering_mu_sun,
-                ],
-                lut_dimensions1: [
-                    dimensions.scattering_height,
-                    dimensions.scattering_nu,
-                    dimensions.aerial_distance,
-                    dimensions.aerial_mu_view,
-                ],
+                lut_dimensions0: field_values!(dimensions;
+                    transmittance_mu, transmittance_height, scattering_mu_view, scattering_mu_sun,
+                ),
+                lut_dimensions1: field_values!(dimensions;
+                    scattering_height, scattering_nu, aerial_distance, aerial_mu_view,
+                ),
             };
-            let atmosphere_buffer = tracked_create_buffer_init(
-                &self.device,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("terrain.aether.sky.uniforms"),
-                    contents: bytemuck::bytes_of(&atmosphere_uniforms),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                },
-            )?;
-            let aether_bg2 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("terrain.aether.sky.bg2"),
-                layout: &self.aether_sky_bind_group_layout2,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: atmosphere_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&gpu_luts.transmittance_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&gpu_luts.scattering_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&gpu_luts.aerial_view),
-                    },
-                ],
-            });
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("terrain.aether.sky.compute"),
-                timestamp_writes: None,
-            });
+            let atmosphere_buffer = self.device
+                .tracked_uniform("terrain.aether.sky.uniforms", &atmosphere_uniforms)?;
+            let aether_bg2 = binding::group!(
+                self.device, "terrain.aether.sky.bg2", &self.aether_sky_bind_group_layout2;
+                buffer 0 => atmosphere_buffer,
+                texture 1 => &gpu_luts.transmittance_view,
+                texture 2 => &gpu_luts.scattering_view,
+                texture 3 => &gpu_luts.aerial_view,
+            );
+            let mut cpass =
+                encoder.begin_compute_pass(&descriptor::compute_pass("terrain.aether.sky.compute"));
             crate::core::shader_registry::record_shader_use("terrain.aether.sky.shader");
             cpass.set_pipeline(&self.aether_sky_pipeline);
-            cpass.set_bind_group(0, &sky_bg0, &[]);
-            cpass.set_bind_group(1, &sky_bg1, &[]);
-            cpass.set_bind_group(2, &aether_bg2, &[]);
+            bind_groups!(cpass; 0 => &sky_bg0, 1 => &sky_bg1, 2 => &aether_bg2);
             cpass.dispatch_workgroups(gx, gy, 1);
             cpass.set_bind_group(0, &directional_bg0, &[]);
             cpass.dispatch_workgroups(gx, gy, 1);
         } else {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("terrain.sky.compute"),
-                timestamp_writes: None,
-            });
+            let mut cpass =
+                encoder.begin_compute_pass(&descriptor::compute_pass("terrain.sky.compute"));
             crate::core::shader_registry::record_shader_use("terrain.sky.shader");
             cpass.set_pipeline(&self.sky_pipeline);
-            cpass.set_bind_group(0, &sky_bg0, &[]);
-            cpass.set_bind_group(1, &sky_bg1, &[]);
+            bind_groups!(cpass; 0 => &sky_bg0, 1 => &sky_bg1);
             cpass.dispatch_workgroups(gx, gy, 1);
             cpass.set_bind_group(0, &directional_bg0, &[]);
             cpass.dispatch_workgroups(gx, gy, 1);

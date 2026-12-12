@@ -80,9 +80,26 @@ fn chained_context_uses_lookup_filtering_for_input_positions() {
 
 fn ligature_subtable() -> Vec<u8> {
     let mut ligature = Vec::from([0, 1, 0, 8, 0, 1, 0, 14]);
-    ligature.extend_from_slice(&coverage(10));
-    ligature.extend_from_slice(&[0, 1, 0, 4, 0, 99, 0, 2, 0, 11]);
+    extend_slices!(ligature; &coverage(10), &[0, 1, 0, 4, 0, 99, 0, 2, 0, 11]);
     ligature
+}
+
+fn assert_mark_filter(lookup: Vec<u8>, gdef: &[u8]) {
+    for (mark, expected) in [(20, vec![10, 20, 11]), (21, vec![99, 21])] {
+        let mut buffer = glyphs(&[10, mark, 11]);
+        apply_gsub_data_with_gdef(
+            &gsub(vec![lookup.clone()]),
+            gdef,
+            &mut buffer,
+            &[GsubLookup::unmasked(0)],
+            Tag::from_bytes(b"arab"),
+        )
+        .unwrap();
+        assert_eq!(
+            buffer.iter().map(|glyph| glyph.id.0).collect::<Vec<_>>(),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -93,21 +110,7 @@ fn mark_filtering_set_controls_which_marks_are_skipped() {
         0, 1, 0, 2, 0, 14, 0, 0, 0, 0, 0, 0, 0, 24, 0, 2, 0, 1, 0, 20, 0, 21, 0, 3, 0, 1, 0, 1, 0,
         0, 0, 8, 0, 1, 0, 1, 0, 20,
     ];
-    for (mark, expected) in [(20, vec![10, 20, 11]), (21, vec![99, 21])] {
-        let mut buffer = glyphs(&[10, mark, 11]);
-        apply_gsub_data_with_gdef(
-            &gsub(vec![lookup.clone()]),
-            &gdef,
-            &mut buffer,
-            &[GsubLookup::unmasked(0)],
-            Tag::from_bytes(b"arab"),
-        )
-        .unwrap();
-        assert_eq!(
-            buffer.iter().map(|glyph| glyph.id.0).collect::<Vec<_>>(),
-            expected
-        );
-    }
+    assert_mark_filter(lookup, &gdef);
 }
 
 #[test]
@@ -118,21 +121,7 @@ fn mark_attachment_type_filters_other_mark_classes() {
         0, 1, 0, 0, 0, 12, 0, 0, 0, 0, 0, 22, 0, 2, 0, 1, 0, 20, 0, 21, 0, 3, 0, 2, 0, 2, 0, 20, 0,
         20, 0, 1, 0, 21, 0, 21, 0, 2,
     ];
-    for (mark, expected) in [(20, vec![10, 20, 11]), (21, vec![99, 21])] {
-        let mut buffer = glyphs(&[10, mark, 11]);
-        apply_gsub_data_with_gdef(
-            &gsub(vec![lookup.clone()]),
-            &gdef,
-            &mut buffer,
-            &[GsubLookup::unmasked(0)],
-            Tag::from_bytes(b"arab"),
-        )
-        .unwrap();
-        assert_eq!(
-            buffer.iter().map(|glyph| glyph.id.0).collect::<Vec<_>>(),
-            expected
-        );
-    }
+    assert_mark_filter(lookup, &gdef);
 }
 
 #[test]

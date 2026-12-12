@@ -4,30 +4,20 @@
 
 use std::collections::{HashMap, HashSet};
 
-/// Highlight style for a selection set
-#[derive(Debug, Clone)]
-pub struct SelectionStyle {
-    /// Highlight color (RGBA)
-    pub color: [f32; 4],
-    /// Whether to show outline
-    pub outline: bool,
-    /// Outline width in pixels
-    pub outline_width: f32,
-    /// Whether to show glow effect
-    pub glow: bool,
-    /// Glow intensity (0.0 - 1.0)
-    pub glow_intensity: f32,
-}
-
-impl Default for SelectionStyle {
-    fn default() -> Self {
-        Self {
-            color: [1.0, 0.8, 0.0, 0.5], // Yellow semi-transparent
-            outline: false,
-            outline_width: 2.0,
-            glow: false,
-            glow_intensity: 0.5,
-        }
+settings_with_defaults! {
+    /// Highlight style for a selection set
+    #[derive(Debug, Clone)]
+    pub struct SelectionStyle {
+        /// Highlight color (RGBA)
+        pub color: [f32; 4] = [1.0, 0.8, 0.0, 0.5], // Yellow semi-transparent
+        /// Whether to show outline
+        pub outline: bool = false,
+        /// Outline width in pixels
+        pub outline_width: f32 = 2.0,
+        /// Whether to show glow effect
+        pub glow: bool = false,
+        /// Glow intensity (0.0 - 1.0)
+        pub glow_intensity: f32 = 0.5,
     }
 }
 
@@ -106,11 +96,8 @@ impl SelectionSet {
 
     /// Toggle a feature in the selection
     pub fn toggle(&mut self, feature_id: u32) {
-        if self.features.contains(&feature_id) {
-            self.features.remove(&feature_id);
-        } else {
-            self.features.insert(feature_id);
-        }
+        apply_if!(self.features.contains(&feature_id) =>
+            self.features.remove(&feature_id); otherwise self.features.insert(feature_id));
     }
 
     /// Check if a feature is selected
@@ -123,14 +110,12 @@ impl SelectionSet {
         self.features.clear();
     }
 
-    /// Get number of selected features
-    pub fn len(&self) -> usize {
-        self.features.len()
-    }
+    delegate_methods! {
+        /// Get number of selected features
+        pub fn len(&self) -> usize => features.len;
 
-    /// Check if selection is empty
-    pub fn is_empty(&self) -> bool {
-        self.features.is_empty()
+        /// Check if selection is empty
+        pub fn is_empty(&self) -> bool => features.is_empty;
     }
 
     /// Get all selected feature IDs
@@ -200,9 +185,7 @@ impl SelectionManager {
 
     /// Remove a selection set
     pub fn remove_set(&mut self, name: &str) {
-        if name != "primary" {
-            self.sets.remove(name);
-        }
+        apply_if!(name != "primary" => self.sets.remove(name))
     }
 
     /// Get the primary selection set
@@ -239,39 +222,29 @@ impl SelectionManager {
                 set.toggle(feature_id);
             } else {
                 set.clear();
-                if feature_id != 0 {
-                    set.add(feature_id);
-                }
+                apply_if!(feature_id != 0 => set.add(feature_id))
             }
         }
     }
 
     /// Add feature to a specific selection set
     pub fn add_to_set(&mut self, set_name: &str, feature_id: u32) {
-        if let Some(set) = self.sets.get_mut(set_name) {
-            set.add(feature_id);
-        }
+        apply_if!(let Some(set) = self.sets.get_mut(set_name) => set.add(feature_id))
     }
 
     /// Add multiple features to a specific selection set
     pub fn add_many_to_set(&mut self, set_name: &str, feature_ids: impl IntoIterator<Item = u32>) {
-        if let Some(set) = self.sets.get_mut(set_name) {
-            set.add_many(feature_ids);
-        }
+        apply_if!(let Some(set) = self.sets.get_mut(set_name) => set.add_many(feature_ids))
     }
 
     /// Remove feature from a specific selection set
     pub fn remove_from_set(&mut self, set_name: &str, feature_id: u32) {
-        if let Some(set) = self.sets.get_mut(set_name) {
-            set.remove(feature_id);
-        }
+        apply_if!(let Some(set) = self.sets.get_mut(set_name) => set.remove(feature_id))
     }
 
     /// Clear a specific selection set
     pub fn clear_set(&mut self, set_name: &str) {
-        if let Some(set) = self.sets.get_mut(set_name) {
-            set.clear();
-        }
+        apply_if!(let Some(set) = self.sets.get_mut(set_name) => set.clear())
     }
 
     /// Clear all selection sets

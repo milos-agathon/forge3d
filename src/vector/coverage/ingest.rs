@@ -1,6 +1,5 @@
 use super::types::{CoverageGeometry, CoverageLayer, FillRule, PrimitiveRecord};
-use crate::core::error::RenderError;
-use crate::vector::api::{PolygonDef, PolylineDef};
+use crate::{core::error::{RenderError, RenderResult}, vector::api::{PolygonDef, PolylineDef}};
 use glam::Vec2;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -23,11 +22,8 @@ pub struct CoverageGeometryBuilder {
 
 impl CoverageGeometryBuilder {
     pub fn new(width: u32, height: u32) -> Result<Self, RenderError> {
-        if width == 0 || height == 0 {
-            return Err(RenderError::Upload(
-                "vector_coverage_invalid_extent: width and height must be non-zero".into(),
-            ));
-        }
+        reject_if!(width == 0 || height == 0 =>
+            RenderError::upload("vector_coverage_invalid_extent: width and height must be non-zero"));
         Ok(Self {
             width,
             height,
@@ -44,17 +40,16 @@ impl CoverageGeometryBuilder {
         fill_rule: FillRule,
         color: [f32; 4],
     ) -> Result<u32, RenderError> {
-        if !color.into_iter().all(f32::is_finite)
-            || color
-                .into_iter()
-                .any(|channel| !(0.0..=1.0).contains(&channel))
-        {
-            return Err(RenderError::Upload(
-                "vector_coverage_invalid_color: RGBA channels must be finite and in [0,1]".into(),
-            ));
+        reject_if! {
+            !color.into_iter().all(f32::is_finite)
+                || color
+                    .into_iter()
+                    .any(|channel| !(0.0..=1.0).contains(&channel)) => RenderError::upload(
+                        "vector_coverage_invalid_color: RGBA channels must be finite and in [0,1]",
+                    ),
         }
         let layer = u32::try_from(self.layers.len()).map_err(|_| {
-            RenderError::Upload("vector_coverage_layer_overflow: more than u32::MAX layers".into())
+            RenderError::upload("vector_coverage_layer_overflow: more than u32::MAX layers")
         })?;
         self.layers.push(CoverageLayer {
             fill_rule,
@@ -67,9 +62,7 @@ impl CoverageGeometryBuilder {
     pub fn push_polygon(&mut self, layer: u32, polygon: &PolygonDef) -> Result<(), RenderError> {
         self.validate_layer(layer)?;
         self.push_ring(layer, &polygon.exterior, true)?;
-        for hole in &polygon.holes {
-            self.push_ring(layer, hole, false)?;
-        }
+        try_each!(hole in &polygon.holes => self.push_ring(layer, hole, false));
         Ok(())
     }
 
@@ -80,28 +73,18 @@ impl CoverageGeometryBuilder {
     /// of `segment ⊕ disk(radius)` capsules.  Keeping every capsule in the same
     /// nonzero layer makes overlaps (collinear joints and 180-degree folds
     /// included) a single filled region instead of double coverage.
-    pub fn push_round_polyline(
-        &mut self,
-        layer: u32,
-        polyline: &PolylineDef,
-    ) -> Result<(), RenderError> {
+    pub fn push_round_polyline(&mut self, layer: u32, polyline: &PolylineDef) -> RenderResult<()> {
         self.validate_layer(layer)?;
-        if self.layers[layer as usize].fill_rule != FillRule::NonZero {
-            return Err(RenderError::Upload(
-                "vector_coverage_stroke_fill_rule: analytic strokes require nonzero fill".into(),
-            ));
-        }
+        reject_if!(self.layers[layer as usize].fill_rule != FillRule::NonZero => RenderError::upload(
+            "vector_coverage_stroke_fill_rule: analytic strokes require nonzero fill",
+        ));
         let radius = 0.5 * polyline.style.stroke_width;
-        if !radius.is_finite() || radius <= 0.0 {
-            return Err(RenderError::Upload(
-                "vector_coverage_invalid_stroke_width: stroke width must be finite and positive"
-                    .into(),
-            ));
-        }
-        if polyline.path.len() < 2 {
-            return Err(RenderError::Upload(
+        reject_if! {
+            via RenderError::Upload;
+            !radius.is_finite() || radius <= 0.0 =>
+                "vector_coverage_invalid_stroke_width: stroke width must be finite and positive".into(),
+            polyline.path.len() < 2 =>
                 "vector_coverage_invalid_polyline: at least two vertices are required".into(),
-            ));
         }
 
         let mut emitted = 0_u32;
@@ -112,9 +95,7 @@ impl CoverageGeometryBuilder {
             self.validate_point(p1)?;
             let delta = p1 - p0;
             let length = delta.length();
-            if length <= GEOMETRY_EPSILON {
-                continue;
-            }
+            continue_if!(length <= GEOMETRY_EPSILON);
             let tangent = delta / length;
             let normal = Vec2::new(-tangent.y, tangent.x) * radius;
             let bin_bounds = [
@@ -146,81 +127,50 @@ impl CoverageGeometryBuilder {
             )?;
             emitted += 1;
         }
-        if emitted == 0 {
-            return Err(RenderError::Upload(
-                "vector_coverage_degenerate_polyline: all segments have zero length".into(),
-            ));
-        }
+        reject_if!(emitted == 0 =>
+            RenderError::upload("vector_coverage_degenerate_polyline: all segments have zero length"));
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<CoverageGeometry, RenderError> {
-        if self.layers.is_empty() {
-            return Err(RenderError::Upload(
-                "vector_coverage_no_layers: at least one layer is required".into(),
-            ));
-        }
+        reject_if!(self.layers.is_empty() =>
+            RenderError::upload("vector_coverage_no_layers: at least one layer is required"));
         // Atomic insertion order in the GPU bin pass is intentionally ignored.
         // Stable IDs are the canonical order the raster kernel restores.
         self.primitives
             .sort_by_key(|primitive| primitive.stable_id());
-        Ok(CoverageGeometry {
-            width: self.width,
-            height: self.height,
-            primitives: self.primitives,
-            layers: self.layers,
-        })
+        Ok(record_fields!(CoverageGeometry; (from self; width, height, primitives, layers)))
     }
 
     fn validate_layer(&self, layer: u32) -> Result<(), RenderError> {
-        if layer as usize >= self.layers.len() {
-            return Err(RenderError::Upload(format!(
-                "vector_coverage_unknown_layer: {layer}"
-            )));
-        }
+        reject_if!(layer as usize >= self.layers.len() =>
+            RenderError::Upload(format!("vector_coverage_unknown_layer: {layer}")));
         Ok(())
     }
 
     fn validate_point(&self, point: Vec2) -> Result<(), RenderError> {
-        if !point.is_finite() {
-            return Err(RenderError::Upload(
-                "vector_coverage_non_finite_geometry: coordinates must be finite".into(),
-            ));
-        }
+        reject_if!(!point.is_finite() =>
+            RenderError::upload("vector_coverage_non_finite_geometry: coordinates must be finite"));
         Ok(())
     }
 
     fn push_ring(&mut self, layer: u32, input: &[Vec2], exterior: bool) -> Result<(), RenderError> {
         let mut ring = input.to_vec();
-        if ring.first() == ring.last() {
-            ring.pop();
-        }
-        if ring.len() < 3 {
-            return Err(RenderError::Upload(
-                "vector_coverage_invalid_ring: at least three distinct vertices are required"
-                    .into(),
+        apply_if!(ring.first() == ring.last() => ring.pop());
+        reject_if!(ring.len() < 3 =>
+            RenderError::upload(
+                "vector_coverage_invalid_ring: at least three distinct vertices are required",
             ));
-        }
-        for &point in &ring {
-            self.validate_point(point)?;
-        }
+        try_each!(&point in &ring => self.validate_point(point));
         ring.dedup_by(|a, b| (*a - *b).length_squared() <= GEOMETRY_EPSILON.powi(2));
-        if ring.len() < 3 {
-            return Err(RenderError::Upload(
-                "vector_coverage_degenerate_ring: fewer than three vertices remain".into(),
-            ));
-        }
+        reject_if!(ring.len() < 3 =>
+            RenderError::upload("vector_coverage_degenerate_ring: fewer than three vertices remain"));
 
         let twice_area = signed_twice_area(&ring);
-        if twice_area.abs() <= f64::EPSILON {
-            return Err(RenderError::Upload(
-                "vector_coverage_zero_area_ring: ring has zero signed area".into(),
-            ));
-        }
+        reject_if!(twice_area.abs() <= f64::EPSILON =>
+            RenderError::upload("vector_coverage_zero_area_ring: ring has zero signed area"));
         let should_be_positive = exterior;
-        if (twice_area > 0.0) != should_be_positive {
-            ring.reverse();
-        }
+        apply_if!((twice_area > 0.0) != should_be_positive => ring.reverse());
         let bin_bounds = component_bounds(&ring);
         for index in 0..ring.len() {
             self.push_line(
@@ -262,8 +212,7 @@ impl CoverageGeometryBuilder {
         // exact circular-segment antiderivative.
         let mut cuts = std::mem::take(&mut self.arc_cuts);
         cuts.clear();
-        cuts.push(0.0);
-        cuts.push(1.0);
+        push_each!(cuts; 0.0, 1.0);
         let end = start + sweep;
         let low = start.min(end);
         let high = start.max(end);
@@ -275,9 +224,7 @@ impl CoverageGeometryBuilder {
             // Angles originate in f32 vector data.  Treat quadrant cuts within
             // one f32-scale epsilon of an endpoint as that endpoint; otherwise
             // an axis-aligned semicircle acquires a microscopic extra record.
-            if t > 1.0e-7 && t < 1.0 - 1.0e-7 {
-                cuts.push(t);
-            }
+            apply_if!(t > 1.0e-7 && t < 1.0 - 1.0e-7 => cuts.push(t))
         }
         cuts.sort_by(f64::total_cmp);
         cuts.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-12);
@@ -299,7 +246,7 @@ impl CoverageGeometryBuilder {
                 e0.y.max(e1.y),
             ];
             let stable_id = self.take_id()?;
-            if let Some(record) = PrimitiveRecord::arc(
+            apply_if!(let Some(record) = PrimitiveRecord::arc(
                 center.to_array(),
                 radius,
                 branch,
@@ -307,9 +254,7 @@ impl CoverageGeometryBuilder {
                 winding,
                 layer,
                 stable_id,
-            ) {
-                self.primitives.push(record.with_bin_bounds(bin_bounds));
-            }
+            ) => self.primitives.push(record.with_bin_bounds(bin_bounds)));
         }
         self.arc_cuts = cuts;
         Ok(())
@@ -318,9 +263,7 @@ impl CoverageGeometryBuilder {
     fn take_id(&mut self) -> Result<u32, RenderError> {
         let id = self.next_stable_id;
         self.next_stable_id = self.next_stable_id.checked_add(1).ok_or_else(|| {
-            RenderError::Upload(
-                "vector_coverage_primitive_overflow: more than u32::MAX records".into(),
-            )
+            RenderError::upload("vector_coverage_primitive_overflow: more than u32::MAX records")
         })?;
         Ok(id)
     }

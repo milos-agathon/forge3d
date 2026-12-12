@@ -1,39 +1,31 @@
 //! Async compute scheduler and executor.
 
+use crate::core::{error::{OrError as _, RenderError, RenderResult}, gpu_types::labeled_encoder};
 use super::types::{
     AsyncComputeConfig, ComputeBarrier, ComputeMetrics, ComputePassDescriptor, ComputePassId,
     ComputePassInfo, ComputePassStatus, ResourceUsage,
 };
-use crate::core::error::{RenderError, RenderResult};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use wgpu::{CommandEncoderDescriptor, Device, Queue};
+use std::{collections::HashMap, sync::{Arc, Mutex}};
+use wgpu::{Device, Queue};
 
-/// Async compute scheduler and executor
-pub struct AsyncComputeScheduler {
-    device: Arc<Device>,
-    queue: Arc<Queue>,
-    config: AsyncComputeConfig,
-    passes: HashMap<ComputePassId, ComputePassInfo>,
-    next_pass_id: usize,
-    resource_states: HashMap<String, ResourceUsage>,
-    mutex: Mutex<()>,
+crate::core::record_with_constructor! {
+    /// Async compute scheduler and executor
+    pub struct AsyncComputeScheduler {
+        device: Arc<Device>,
+        queue: Arc<Queue>,
+        config: AsyncComputeConfig,
+    }
+    => defaults {
+        passes: HashMap<ComputePassId, ComputePassInfo> = HashMap::new(),
+        next_pass_id: usize = 0,
+        resource_states: HashMap<String, ResourceUsage> = HashMap::new(),
+        mutex: Mutex<()> = Mutex::new(()),
+    }
+    /// Create a new async compute scheduler
+    pub fn new(fields);
 }
 
 impl AsyncComputeScheduler {
-    /// Create a new async compute scheduler
-    pub fn new(device: Arc<Device>, queue: Arc<Queue>, config: AsyncComputeConfig) -> Self {
-        Self {
-            device,
-            queue,
-            config,
-            passes: HashMap::new(),
-            next_pass_id: 0,
-            resource_states: HashMap::new(),
-            mutex: Mutex::new(()),
-        }
-    }
-
     /// Submit a compute pass for async execution
     pub fn submit_compute_pass(
         &mut self,
@@ -45,9 +37,8 @@ impl AsyncComputeScheduler {
         self.next_pass_id += 1;
 
         let active_passes = self.count_active_passes();
-        if active_passes >= self.config.max_concurrent_passes {
-            return Err(RenderError::render("Too many concurrent compute passes"));
-        }
+        reject_if!(active_passes >= self.config.max_concurrent_passes =>
+            RenderError::render("Too many concurrent compute passes"));
 
         let pass_info = ComputePassInfo {
             descriptor,
@@ -83,9 +74,8 @@ impl AsyncComputeScheduler {
                 Ok(()) => executed_passes.push(pass_id),
                 Err(e) => {
                     let _lock = self.mutex.lock().unwrap();
-                    if let Some(pass_info) = self.passes.get_mut(&pass_id) {
-                        pass_info.status = ComputePassStatus::Failed(e.to_string());
-                    }
+                    apply_if!(let Some(pass_info) = self.passes.get_mut(&pass_id) =>
+                        pass_info.status = ComputePassStatus::Failed(e.to_string()));
                 }
             }
         }
@@ -111,14 +101,9 @@ impl AsyncComputeScheduler {
         let start_time = std::time::Instant::now();
 
         loop {
-            if self.all_passes_completed(pass_ids) {
-                break;
-            }
-            if start_time.elapsed() > timeout {
-                return Err(RenderError::render(
-                    "Timeout waiting for compute passes to complete",
-                ));
-            }
+            break_if!(self.all_passes_completed(pass_ids));
+            reject_if!(start_time.elapsed() > timeout =>
+                RenderError::render("Timeout waiting for compute passes to complete"));
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
 
@@ -142,21 +127,14 @@ impl AsyncComputeScheduler {
 
     /// Insert barriers for compute/graphics synchronization
     pub fn insert_barriers(&mut self, barriers: Vec<ComputeBarrier>) -> RenderResult<()> {
-        if barriers.is_empty() {
-            return Ok(());
-        }
+        return_if!(barriers.is_empty() => Ok(()));
 
-        let encoder = self
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("compute_barriers"),
-            });
+        let encoder = labeled_encoder(&self.device, "compute_barriers");
 
         for barrier in barriers {
             let resource_name = self.get_barrier_resource_name(&barrier);
-            if let Some(name) = resource_name {
-                self.resource_states.insert(name, barrier.dst_usage);
-            }
+            apply_if!(let Some(name) = resource_name =>
+                self.resource_states.insert(name, barrier.dst_usage));
         }
 
         let command_buffer = encoder.finish();
@@ -255,10 +233,7 @@ impl AsyncComputeScheduler {
     fn execute_compute_pass_internal(&mut self, pass_id: ComputePassId) -> RenderResult<()> {
         let (label, label_prefix) = {
             let _lock = self.mutex.lock().unwrap();
-            let pass_info = self
-                .passes
-                .get_mut(&pass_id)
-                .ok_or_else(|| RenderError::render("Compute pass not found"))?;
+            let pass_info = self.passes.get_mut(&pass_id).or_render_error("Compute pass not found")?;
 
             pass_info.status = ComputePassStatus::Executing;
             pass_info.start_time = Some(std::time::Instant::now());
@@ -269,11 +244,7 @@ impl AsyncComputeScheduler {
             )
         };
 
-        let encoder = self
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some(&format!("{}_{}", label_prefix, label)),
-            });
+        let encoder = labeled_encoder(&self.device, &format!("{}_{}", label_prefix, label));
 
         let command_buffer = encoder.finish();
 

@@ -4,179 +4,101 @@
 //! multiple output channels from the GPU path tracer.
 //! RELEVANT FILES: src/shaders/pt_kernel.wgsl, src/path_tracing/compute.rs, python/forge3d/path_tracing.py
 
-use crate::core::error::RenderResult;
-use crate::core::resource_tracker::{tracked_create_texture, TrackedTexture};
+use crate::core::{error::RenderResult, resource_tracker::{tracked_create_texture, TrackedTexture}};
 use std::collections::HashMap;
-use wgpu::{
-    Device, Extent3d, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-};
+use wgpu::{Device, Texture, TextureDimension, TextureFormat, TextureUsages};
 
-/// AOV (Arbitrary Output Variable) types supported by the path tracer
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AovKind {
+macro_rules! path_tracing_outputs {
+    ($($(#[$doc:meta])* $kind:ident = $slot:literal => $name:literal, $format:ident;)+) => {
+        /// AOV (Arbitrary Output Variable) types supported by the path tracer
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum AovKind { $($(#[$doc])* $kind = $slot,)+ }
+
+        impl AovKind {
+            /// Get all available AOV types
+            pub fn all() -> &'static [AovKind] {
+                &[$(Self::$kind,)+]
+            }
+
+            /// Get the canonical string name for this AOV
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$kind => $name,)+ }
+            }
+
+            /// Parse AOV kind from string name
+            pub fn from_name(name: &str) -> Option<AovKind> {
+                match name.to_lowercase().as_str() {
+                    $($name => Some(Self::$kind),)+
+                    _ => None,
+                }
+            }
+
+            /// Get the GPU texture format for this AOV
+            pub fn texture_format(self) -> TextureFormat {
+                match self { $(Self::$kind => TextureFormat::$format,)+ }
+            }
+        }
+    };
+}
+
+path_tracing_outputs! {
     /// Material albedo/base color
-    Albedo,
+    Albedo = 0 => "albedo", Rgba16Float;
     /// Surface normal in world space
-    Normal,
+    Normal = 1 => "normal", Rgba16Float;
     /// Linear depth from camera
-    Depth,
+    Depth = 2 => "depth", R32Float;
     /// Direct illumination
-    Direct,
+    Direct = 3 => "direct", Rgba16Float;
     /// Indirect/ambient illumination
-    Indirect,
+    Indirect = 4 => "indirect", Rgba16Float;
     /// Emissive contribution
-    Emission,
+    Emission = 5 => "emission", Rgba16Float;
     /// Visibility mask (1 = hit geometry, 0 = sky)
-    Visibility,
+    Visibility = 6 => "visibility", Rgba8Unorm;
     /// RGB medium transmittance along the camera segment.
-    Transmittance,
+    Transmittance = 7 => "transmittance", Rgba16Float;
     /// RGB medium in-scattered radiance.
-    InScatter,
+    InScatter = 8 => "in_scatter", Rgba16Float;
     /// RGB medium transmittance applied to terrain direct lighting.
-    CloudShadow,
+    CloudShadow = 9 => "cloud_shadow", Rgba16Float;
     /// RGB optical depth along the camera segment.
-    OpticalDepth,
+    OpticalDepth = 10 => "optical_depth", Rgba16Float;
 }
 
 impl AovKind {
-    /// Get all available AOV types
-    pub fn all() -> &'static [AovKind] {
-        &[
-            AovKind::Albedo,
-            AovKind::Normal,
-            AovKind::Depth,
-            AovKind::Direct,
-            AovKind::Indirect,
-            AovKind::Emission,
-            AovKind::Visibility,
-            AovKind::Transmittance,
-            AovKind::InScatter,
-            AovKind::CloudShadow,
-            AovKind::OpticalDepth,
-        ]
-    }
-
-    /// Get the canonical string name for this AOV
-    pub fn name(self) -> &'static str {
-        match self {
-            AovKind::Albedo => "albedo",
-            AovKind::Normal => "normal",
-            AovKind::Depth => "depth",
-            AovKind::Direct => "direct",
-            AovKind::Indirect => "indirect",
-            AovKind::Emission => "emission",
-            AovKind::Visibility => "visibility",
-            AovKind::Transmittance => "transmittance",
-            AovKind::InScatter => "in_scatter",
-            AovKind::CloudShadow => "cloud_shadow",
-            AovKind::OpticalDepth => "optical_depth",
-        }
-    }
-
-    /// Parse AOV kind from string name
-    pub fn from_name(name: &str) -> Option<AovKind> {
-        match name.to_lowercase().as_str() {
-            "albedo" => Some(AovKind::Albedo),
-            "normal" => Some(AovKind::Normal),
-            "depth" => Some(AovKind::Depth),
-            "direct" => Some(AovKind::Direct),
-            "indirect" => Some(AovKind::Indirect),
-            "emission" => Some(AovKind::Emission),
-            "visibility" => Some(AovKind::Visibility),
-            "transmittance" => Some(AovKind::Transmittance),
-            "in_scatter" => Some(AovKind::InScatter),
-            "cloud_shadow" => Some(AovKind::CloudShadow),
-            "optical_depth" => Some(AovKind::OpticalDepth),
-            _ => None,
-        }
-    }
-
-    /// Get the GPU texture format for this AOV
-    pub fn texture_format(self) -> TextureFormat {
-        match self {
-            AovKind::Albedo
-            | AovKind::Normal
-            | AovKind::Direct
-            | AovKind::Indirect
-            | AovKind::Emission => TextureFormat::Rgba16Float,
-            AovKind::Transmittance
-            | AovKind::InScatter
-            | AovKind::CloudShadow
-            | AovKind::OpticalDepth => TextureFormat::Rgba16Float,
-            AovKind::Depth => TextureFormat::R32Float,
-            AovKind::Visibility => TextureFormat::Rgba8Unorm,
-        }
-    }
-
     /// Get the bind group binding index for this AOV in the shader
     pub fn binding_index(self) -> u32 {
-        match self {
-            AovKind::Albedo => 0,
-            AovKind::Normal => 1,
-            AovKind::Depth => 2,
-            AovKind::Direct => 3,
-            AovKind::Indirect => 4,
-            AovKind::Emission => 5,
-            AovKind::Visibility => 6,
-            AovKind::Transmittance => 7,
-            AovKind::InScatter => 8,
-            AovKind::CloudShadow => 9,
-            AovKind::OpticalDepth => 10,
-        }
+        self as u32
     }
 
     /// Get the number of color channels for this AOV
     pub fn channel_count(self) -> u32 {
         match self {
-            AovKind::Albedo
-            | AovKind::Normal
-            | AovKind::Direct
-            | AovKind::Indirect
-            | AovKind::Emission => 3, // RGB
-            AovKind::Transmittance
-            | AovKind::InScatter
-            | AovKind::CloudShadow
-            | AovKind::OpticalDepth => 3,
-            AovKind::Depth | AovKind::Visibility => 1, // Single channel
+            Self::Depth | Self::Visibility => 1,
+            _ => 3,
         }
     }
 
     /// Calculate memory usage for this AOV at given resolution
     pub fn memory_usage_bytes(self, width: u32, height: u32) -> u64 {
-        let pixel_count = width as u64 * height as u64;
-        match self {
-            AovKind::Albedo
-            | AovKind::Normal
-            | AovKind::Direct
-            | AovKind::Indirect
-            | AovKind::Emission => {
-                pixel_count * 8 // rgba16float = 4 channels * 2 bytes
-            }
-            AovKind::Transmittance
-            | AovKind::InScatter
-            | AovKind::CloudShadow
-            | AovKind::OpticalDepth => pixel_count * 8,
-            AovKind::Depth => {
-                pixel_count * 4 // r32float = 1 channel * 4 bytes
-            }
-            AovKind::Visibility => {
-                pixel_count * 4 // rgba8unorm = 4 channels * 1 byte
-            }
-        }
+        // Every AOV uses a single uncompressed color texel per pixel.
+        let bytes_per_pixel = self
+            .texture_format()
+            .block_copy_size(None)
+            .expect("AOV formats have a fixed-size color texel");
+        u64::from(width) * u64::from(height) * u64::from(bytes_per_pixel)
     }
 }
 
-/// AOV descriptor with enabled state
-#[derive(Debug, Clone)]
-pub struct AovDesc {
-    pub kind: AovKind,
-    pub enabled: bool,
-}
-
-impl AovDesc {
-    pub fn new(kind: AovKind, enabled: bool) -> Self {
-        Self { kind, enabled }
+crate::core::record_with_constructor! {
+    /// AOV descriptor with enabled state
+    #[derive(Debug, Clone)]
+    pub struct AovDesc {
+        pub kind: AovKind,
+        pub enabled: bool,
     }
+    pub fn new(fields);
 }
 
 /// GPU textures and resources for AOV rendering
@@ -204,34 +126,25 @@ impl AovFrames {
         aovs: &[AovKind],
         copy_dst: &[AovKind],
     ) -> RenderResult<Self> {
+        use crate::core::gpu_types::extent_2d;
         let mut textures = HashMap::new();
         let mut enabled_mask = 0u32;
 
-        let extent = Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
+        let extent = extent_2d(width, height);
 
         for &aov_kind in aovs {
             let texture = tracked_create_texture(
                 device,
-                &TextureDescriptor {
-                    label: Some(&format!("AOV_{}", aov_kind.name())),
-                    size: extent,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format: aov_kind.texture_format(),
-                    usage: TextureUsages::STORAGE_BINDING
+                &crate::core::gpu_types::single_level_texture_descriptor(
+                    &format!("AOV_{}", aov_kind.name()),
+                    extent,
+                    TextureDimension::D2,
+                    aov_kind.texture_format(),
+                    TextureUsages::STORAGE_BINDING
                         | TextureUsages::COPY_SRC
-                        | if copy_dst.contains(&aov_kind) {
-                            TextureUsages::COPY_DST
-                        } else {
-                            TextureUsages::empty()
-                        },
-                    view_formats: &[],
-                },
+                        | select_value!(copy_dst.contains(&aov_kind) =>
+                            TextureUsages::COPY_DST; otherwise TextureUsages::empty()),
+                ),
             )?;
 
             textures.insert(aov_kind, texture);

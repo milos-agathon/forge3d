@@ -1,9 +1,7 @@
 //! Global degradation sink: every fallback/placeholder/absent-capability path
 //! records a structured entry here; the RenderCertificate drains it.
 use serde::Serialize;
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::{cell::RefCell, sync::{atomic::{AtomicU64, Ordering}, Mutex}};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Degradation {
@@ -37,9 +35,8 @@ pub fn record_degradation(kind: &str, name: &str, consequence: &str) {
     record_global(&entry);
     CAPTURE.with(|capture| {
         if let Some(captured) = capture.borrow_mut().as_mut() {
-            if !captured.iter().any(|d| d.kind == kind && d.name == name) {
-                captured.push(entry);
-            }
+            apply_if!(!captured.iter().any(|d| d.kind == kind && d.name == name) =>
+                captured.push(entry));
         }
     });
 }
@@ -56,14 +53,10 @@ pub(crate) fn record_process_degradation(kind: &str, name: &str, consequence: &s
 
 fn record_global(entry: &Degradation) {
     let mut sink = SINK.lock().unwrap_or_else(|p| p.into_inner());
-    if !sink
-        .iter()
-        .any(|d| d.kind == entry.kind && d.name == entry.name)
-    {
-        sink.push(entry.clone());
-    }
-    if matches!(entry.kind.as_str(), "uncaptured_gpu_error" | "validation_error" | "device_lost") {
-        GPU_ERROR_EPOCH.fetch_add(1, Ordering::Release);
+    apply_if! {
+        !sink.iter().any(|d| d.kind == entry.kind && d.name == entry.name) => sink.push(entry.clone()),
+        matches!(entry.kind.as_str(), "uncaptured_gpu_error" | "validation_error" | "device_lost") =>
+            GPU_ERROR_EPOCH.fetch_add(1, Ordering::Release),
     }
 }
 

@@ -3,17 +3,13 @@
 //! when the `tiff` crate's `read_image` rejects a file the metadata says we
 //! can still assemble.
 
-use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use crate::core::error::OrError as _;
+use std::{fs::File, io::{BufReader, Read, Seek, SeekFrom}, path::Path};
 
-use tiff::decoder::{Decoder, DecodingResult};
-use tiff::tags::Tag;
+use tiff::{decoder::{Decoder, DecodingResult}, tags::Tag};
 
-use crate::gis::error::{GisError, GisResult};
-use crate::gis::raster_info::{read_raster_info, LoadedRaster};
-use crate::gis::raster_values::deinterleave;
-use crate::gis::raster_write::{RasterArray, RasterData};
+use crate::gis::{error::{GisError, GisResult}, raster_info::{read_raster_info, LoadedRaster}};
+use crate::gis::{raster_values::deinterleave, raster_write::{RasterArray, RasterData}};
 use crate::gis::types::{RasterDType, RasterInfo};
 
 pub(crate) fn read_raster_data(path: impl AsRef<Path>) -> GisResult<LoadedRaster> {
@@ -22,9 +18,8 @@ pub(crate) fn read_raster_data(path: impl AsRef<Path>) -> GisResult<LoadedRaster
 
 pub(crate) fn read_sampling_raster(path: impl AsRef<Path>) -> GisResult<LoadedRaster> {
     let mut loaded = decode_raster(path.as_ref(), true)?;
-    if let Some(mask) = loaded.explicit_mask.take() {
-        apply_sampling_mask(&mut loaded.array, &loaded.info.nodata_per_band, &mask)?;
-    }
+    apply_if!(let Some(mask) = loaded.explicit_mask.take() =>
+        apply_sampling_mask(&mut loaded.array, &loaded.info.nodata_per_band, &mask)?);
     Ok(loaded)
 }
 
@@ -38,15 +33,14 @@ pub(crate) struct CategoricalTiff {
 
 pub(crate) fn read_categorical_tiff(path: &Path) -> GisResult<CategoricalTiff> {
     let info = read_raster_info(path)?;
-    if info.band_count != 1 {
-        return Err(GisError::InvalidShape("categorical overlays require one TIFF band".into()));
-    }
+    reject_if!(info.band_count != 1 =>
+        GisError::InvalidShape("categorical overlays require one TIFF band".into()));
     let width = info.width as usize;
     let height = info.height as usize;
     let (values, nodata, explicit_mask) = if info.dtype_per_band[0] == "int64" {
         let mut decoder = Decoder::new(BufReader::new(File::open(path)?))?;
         let DecodingResult::I64(values) = decoder.read_image()? else {
-            return Err(GisError::InvalidRaster("expected signed 64-bit TIFF samples".into()));
+            return Err(GisError::raster_message("expected signed 64-bit TIFF samples"));
         };
         let nodata = super::raster_tags::signed64_nodata(&mut decoder)?;
         let mask = super::raster_mask::read_explicit_mask(path, &mut decoder, 1)?;
@@ -64,11 +58,9 @@ pub(crate) fn read_categorical_tiff(path: &Path) -> GisResult<CategoricalTiff> {
         let nodata = loaded.info.nodata_per_band[0].and_then(integral_i64_marker);
         (values, nodata, loaded.explicit_mask)
     };
-    if width.checked_mul(height) != Some(values.len())
-        || explicit_mask.as_ref().is_some_and(|mask| mask.len() != values.len())
-    {
-        return Err(GisError::InvalidShape("categorical TIFF shape differs from its samples or mask".into()));
-    }
+    reject_if!(width.checked_mul(height) != Some(values.len())
+        || explicit_mask.as_ref().is_some_and(|mask| mask.len() != values.len()) =>
+        GisError::InvalidShape("categorical TIFF shape differs from its samples or mask".into()));
     Ok(CategoricalTiff { values, width, height, nodata, explicit_mask })
 }
 
@@ -76,6 +68,46 @@ pub(crate) fn integral_i64_marker(value: f64) -> Option<i64> {
     (value.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&value))
         .then_some(value as i64)
 }
+
+// Decode whole images and strip windows with the same sample type table.
+// The caller supplies its own diagnostic for an unsupported first chunk.
+macro_rules! tiff_samples {
+    ($($data:ident, $sample:ty, $kind:ident, $name:literal, $bits:literal, $format:literal;)+) => {
+        pub(super) fn decoded_array(
+            first: DecodingResult,
+            rest: impl Iterator<Item = DecodingResult>,
+            shape: [usize; 3],
+            unsupported: impl FnOnce() -> GisError,
+        ) -> GisResult<RasterArray> {
+            let data = match first {
+                $(DecodingResult::$data(mut values) => {
+                    for chunk in rest {
+                        let DecodingResult::$data(more) = chunk else {
+                            return Err(GisError::raster_message(
+                                "invalid_raster: strips report mixed dtypes",
+                            ));
+                        };
+                        values.extend(more);
+                    }
+                    RasterData::$data(deinterleave(values, shape[0]))
+                },)+
+                _ => return Err(unsupported()),
+            };
+            RasterArray::new(data, &shape)
+        }
+
+        #[cfg(any(test, feature = "cog_streaming"))]
+        pub(super) fn decoded_samples(chunk: DecodingResult) -> Option<(RasterDType, Vec<f64>)> {
+            match chunk {
+                $(DecodingResult::$data(values) =>
+                    Some((RasterDType::$kind, values.into_iter().map(f64::from).collect())),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+super::types::raster_sample_types!(tiff_samples);
 
 pub(crate) fn decode_raster(path: &Path, with_mask: bool) -> GisResult<LoadedRaster> {
     let info = read_raster_info(path)?;
@@ -87,37 +119,11 @@ pub(crate) fn decode_raster(path: &Path, with_mask: bool) -> GisResult<LoadedRas
     };
     let bands = info.band_count as usize;
     let shape = [bands, info.height as usize, info.width as usize];
-    let array = match image {
-        DecodingResult::U8(data) => {
-            RasterArray::new(RasterData::U8(deinterleave(data, bands)), &shape)
-        }
-        DecodingResult::U16(data) => {
-            RasterArray::new(RasterData::U16(deinterleave(data, bands)), &shape)
-        }
-        DecodingResult::I16(data) => {
-            RasterArray::new(RasterData::I16(deinterleave(data, bands)), &shape)
-        }
-        DecodingResult::U32(data) => {
-            RasterArray::new(RasterData::U32(deinterleave(data, bands)), &shape)
-        }
-        DecodingResult::I32(data) => {
-            RasterArray::new(RasterData::I32(deinterleave(data, bands)), &shape)
-        }
-        DecodingResult::F32(data) => {
-            RasterArray::new(RasterData::F32(deinterleave(data, bands)), &shape)
-        }
-        DecodingResult::F64(data) => {
-            RasterArray::new(RasterData::F64(deinterleave(data, bands)), &shape)
-        }
-        _ => Err(GisError::UnsupportedDType(
-            "unsupported TIFF dtype for raster operation".to_string(),
-        )),
-    }?;
-    let explicit_mask = if with_mask {
-        super::raster_mask::read_explicit_mask(path, &mut decoder, bands)?
-    } else {
-        None
-    };
+    let array = decoded_array(image, std::iter::empty(), shape, || {
+        GisError::UnsupportedDType("unsupported TIFF dtype for raster operation".to_string())
+    })?;
+    let explicit_mask = select_value!(with_mask =>
+        super::raster_mask::read_explicit_mask(path, &mut decoder, bands)?; otherwise None);
     Ok(LoadedRaster { array, info, explicit_mask })
 }
 
@@ -126,9 +132,7 @@ fn apply_sampling_mask(
     nodata: &[Option<f64>],
     mask: &[bool],
 ) -> GisResult<()> {
-    if mask.iter().all(|v| *v) {
-        return Ok(());
-    }
+    return_if!(mask.iter().all(|v| *v) => Ok(()));
     let dtype = array.dtype();
     let output_type = if dtype.is_float()
         || nodata
@@ -145,9 +149,7 @@ fn apply_sampling_mask(
         let covered = super::raster_values::mask_plane(mask, band, plane);
         let fill = nodata[band].unwrap_or(f64::NAN);
         for (value, valid) in samples.iter_mut().zip(covered) {
-            if !valid {
-                *value = fill;
-            }
+            apply_if!(!valid => *value = fill)
         }
     }
     *array = super::raster_values::f64_to_raster_data(
@@ -162,107 +164,85 @@ fn apply_sampling_mask(
 
 fn read_uncompressed_strips(path: &Path, info: &RasterInfo) -> GisResult<DecodingResult> {
     if info.tiling.as_deref() != Some("striped") || info.compression.as_deref() != Some("NONE") {
-        return Err(GisError::InvalidRaster(
-            "raw strip fallback only supports uncompressed striped TIFFs".to_string(),
+        return Err(GisError::raster_message(
+            "raw strip fallback only supports uncompressed striped TIFFs",
         ));
     }
     let dtype = dtype_name_to_dtype(
-        info.dtype_per_band
-            .first()
-            .ok_or_else(|| GisError::InvalidRaster("raster has no dtype metadata".to_string()))?,
+        info.dtype_per_band.first()
+            .or_message(GisError::InvalidRaster, "raster has no dtype metadata")?,
     )?;
-    if info
-        .dtype_per_band
-        .iter()
-        .any(|name| dtype_name_to_dtype(name).ok() != Some(dtype))
-    {
-        return Err(GisError::UnsupportedDType(
-            "mixed per-band TIFF dtypes are not supported".to_string(),
-        ));
+    reject_if! {
+        info
+            .dtype_per_band
+            .iter()
+            .any(|name| dtype_name_to_dtype(name).ok() != Some(dtype)) =>
+            GisError::UnsupportedDType("mixed per-band TIFF dtypes are not supported".to_string()),
     }
 
     let mut decoder = Decoder::new(BufReader::new(File::open(path)?))?;
     let planar_config = decoder
         .find_tag_unsigned::<u16>(Tag::PlanarConfiguration)?
         .unwrap_or(1);
-    if planar_config != 1 {
-        return Err(GisError::InvalidRaster(
-            "raw strip fallback only supports chunky planar configuration".to_string(),
-        ));
-    }
+    reject_if!(planar_config != 1 =>
+        GisError::raster_message("raw strip fallback only supports chunky planar configuration"));
     let offsets = decoder
         .find_tag_unsigned_vec::<u64>(Tag::StripOffsets)?
-        .ok_or_else(|| GisError::InvalidRaster("TIFF StripOffsets tag is missing".to_string()))?;
+        .ok_or_else(|| GisError::raster_message("TIFF StripOffsets tag is missing"))?;
     let byte_counts = decoder
         .find_tag_unsigned_vec::<u64>(Tag::StripByteCounts)?
-        .ok_or_else(|| {
-            GisError::InvalidRaster("TIFF StripByteCounts tag is missing".to_string())
-        })?;
-    if offsets.len() != byte_counts.len() {
-        return Err(GisError::InvalidRaster(
-            "TIFF strip offset/count metadata length mismatch".to_string(),
-        ));
-    }
+        .or_message(GisError::InvalidRaster, "TIFF StripByteCounts tag is missing")?;
+    reject_if!(offsets.len() != byte_counts.len() =>
+        GisError::raster_message("TIFF strip offset/count metadata length mismatch"));
 
+    let (bits_per_sample, _) = dtype.tiff_tags();
     let expected_bytes = (info.width as usize)
         .checked_mul(info.height as usize)
         .and_then(|value| value.checked_mul(info.band_count as usize))
-        .and_then(|value| value.checked_mul(dtype_size(dtype)))
-        .ok_or_else(|| GisError::InvalidRaster("raster byte size is too large".to_string()))?;
+        .and_then(|value| value.checked_mul(usize::from(bits_per_sample / 8)))
+        .ok_or_else(|| GisError::raster_message("raster byte size is too large"))?;
     let little_endian = read_tiff_little_endian(path)?;
     let mut file = File::open(path)?;
     let mut bytes = Vec::with_capacity(expected_bytes);
     for (offset, byte_count) in offsets.into_iter().zip(byte_counts) {
-        let byte_count = usize::try_from(byte_count).map_err(|_| {
-            GisError::InvalidRaster("TIFF strip byte count exceeds usize range".to_string())
-        })?;
+        let byte_count = usize::try_from(byte_count)
+            .or_message(GisError::InvalidRaster, "TIFF strip byte count exceeds usize range")?;
         let start_len = bytes.len();
         bytes.resize(start_len + byte_count, 0);
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(&mut bytes[start_len..])?;
     }
-    if bytes.len() != expected_bytes {
-        return Err(GisError::InvalidRaster(format!(
+    reject_if!(bytes.len() != expected_bytes =>
+        GisError::InvalidRaster(format!(
             "TIFF strip data has {} bytes, expected {expected_bytes}",
             bytes.len()
         )));
-    }
 
-    match dtype {
-        RasterDType::UInt8 => Ok(DecodingResult::U8(bytes)),
-        RasterDType::Int16 => Ok(DecodingResult::I16(
-            bytes_to_i16(&bytes, little_endian)?.into_iter().collect(),
-        )),
-        RasterDType::UInt16 => Ok(DecodingResult::U16(bytes_to_u16(&bytes, little_endian)?)),
-        RasterDType::Int32 => Ok(DecodingResult::I32(bytes_to_i32(&bytes, little_endian)?)),
-        RasterDType::UInt32 => Ok(DecodingResult::U32(bytes_to_u32(&bytes, little_endian)?)),
-        RasterDType::Float32 => Ok(DecodingResult::F32(bytes_to_f32(&bytes, little_endian)?)),
-        RasterDType::Float64 => Ok(DecodingResult::F64(bytes_to_f64(&bytes, little_endian)?)),
+    macro_rules! samples {
+        ($ty:ty) => {
+            bytes_to_array(&bytes, |chunk| {
+                if little_endian {
+                    <$ty>::from_le_bytes(chunk)
+                } else {
+                    <$ty>::from_be_bytes(chunk)
+                }
+            })?
+        };
     }
+    Ok(match dtype {
+        RasterDType::UInt8 => DecodingResult::U8(bytes),
+        RasterDType::Int16 => DecodingResult::I16(samples!(i16)),
+        RasterDType::UInt16 => DecodingResult::U16(samples!(u16)),
+        RasterDType::Int32 => DecodingResult::I32(samples!(i32)),
+        RasterDType::UInt32 => DecodingResult::U32(samples!(u32)),
+        RasterDType::Float32 => DecodingResult::F32(samples!(f32)),
+        RasterDType::Float64 => DecodingResult::F64(samples!(f64)),
+    })
 }
 
 fn dtype_name_to_dtype(name: &str) -> GisResult<RasterDType> {
-    match name {
-        "uint8" => Ok(RasterDType::UInt8),
-        "int16" => Ok(RasterDType::Int16),
-        "uint16" => Ok(RasterDType::UInt16),
-        "int32" => Ok(RasterDType::Int32),
-        "uint32" => Ok(RasterDType::UInt32),
-        "float32" => Ok(RasterDType::Float32),
-        "float64" => Ok(RasterDType::Float64),
-        other => Err(GisError::UnsupportedDType(format!(
-            "unsupported TIFF dtype {other:?}"
-        ))),
-    }
-}
-
-fn dtype_size(dtype: RasterDType) -> usize {
-    match dtype {
-        RasterDType::UInt8 => 1,
-        RasterDType::Int16 | RasterDType::UInt16 => 2,
-        RasterDType::Int32 | RasterDType::UInt32 | RasterDType::Float32 => 4,
-        RasterDType::Float64 => 8,
-    }
+    RasterDType::from_name(name)
+        .ok_or_else(|| GisError::UnsupportedDType(format!("unsupported TIFF dtype {name:?}")))
 }
 
 fn read_tiff_little_endian(path: &Path) -> GisResult<bool> {
@@ -272,82 +252,19 @@ fn read_tiff_little_endian(path: &Path) -> GisResult<bool> {
     match &header {
         b"II" => Ok(true),
         b"MM" => Ok(false),
-        _ => Err(GisError::InvalidRaster(
-            "TIFF byte order marker is invalid".to_string(),
-        )),
+        _ => Err(GisError::raster_message("TIFF byte order marker is invalid")),
     }
-}
-
-fn bytes_to_u16(bytes: &[u8], little_endian: bool) -> GisResult<Vec<u16>> {
-    bytes_to_array::<2, u16>(bytes, |chunk| {
-        if little_endian {
-            u16::from_le_bytes(chunk)
-        } else {
-            u16::from_be_bytes(chunk)
-        }
-    })
-}
-
-fn bytes_to_i16(bytes: &[u8], little_endian: bool) -> GisResult<Vec<i16>> {
-    bytes_to_array::<2, i16>(bytes, |chunk| {
-        if little_endian {
-            i16::from_le_bytes(chunk)
-        } else {
-            i16::from_be_bytes(chunk)
-        }
-    })
-}
-
-fn bytes_to_u32(bytes: &[u8], little_endian: bool) -> GisResult<Vec<u32>> {
-    bytes_to_array::<4, u32>(bytes, |chunk| {
-        if little_endian {
-            u32::from_le_bytes(chunk)
-        } else {
-            u32::from_be_bytes(chunk)
-        }
-    })
-}
-
-fn bytes_to_i32(bytes: &[u8], little_endian: bool) -> GisResult<Vec<i32>> {
-    bytes_to_array::<4, i32>(bytes, |chunk| {
-        if little_endian {
-            i32::from_le_bytes(chunk)
-        } else {
-            i32::from_be_bytes(chunk)
-        }
-    })
-}
-
-fn bytes_to_f32(bytes: &[u8], little_endian: bool) -> GisResult<Vec<f32>> {
-    bytes_to_u32(bytes, little_endian)
-        .map(|values| values.into_iter().map(f32::from_bits).collect())
-}
-
-fn bytes_to_f64(bytes: &[u8], little_endian: bool) -> GisResult<Vec<f64>> {
-    bytes_to_array::<8, f64>(bytes, |chunk| {
-        if little_endian {
-            f64::from_le_bytes(chunk)
-        } else {
-            f64::from_be_bytes(chunk)
-        }
-    })
 }
 
 fn bytes_to_array<const N: usize, T>(
     bytes: &[u8],
     convert: impl Fn([u8; N]) -> T,
 ) -> GisResult<Vec<T>> {
-    if !bytes.chunks_exact(N).remainder().is_empty() {
-        return Err(GisError::InvalidRaster(
-            "TIFF strip byte count is not aligned to sample size".to_string(),
-        ));
-    }
-    Ok(bytes
-        .chunks_exact(N)
-        .map(|chunk| {
-            let mut array = [0u8; N];
-            array.copy_from_slice(chunk);
-            convert(array)
-        })
-        .collect())
+    reject_if!(!bytes.chunks_exact(N).remainder().is_empty() =>
+        GisError::raster_message("TIFF strip byte count is not aligned to sample size"));
+    Ok(crate::util::map_collect(bytes.chunks_exact(N), |chunk| {
+        let mut array = [0u8; N];
+        array.copy_from_slice(chunk);
+        convert(array)
+    }))
 }

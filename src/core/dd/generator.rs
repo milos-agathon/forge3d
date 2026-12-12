@@ -27,22 +27,16 @@ pub(super) fn generated_pair(index: u32, op: u32) -> OperandPair {
     let s3 = mix32(index.wrapping_mul(4).wrapping_add(3));
     let exponent_a = (s0 % 121) as i32 - 60;
     let mut exponent_b = (s1 % 121) as i32 - 60;
-    if op == 1 {
-        exponent_b = -exponent_a;
-    }
-    if op == 2 {
-        exponent_b = exponent_a + (s1 % 7) as i32 - 3;
+    apply_if! {
+        op == 1 => exponent_b = -exponent_a,
+        op == 2 => exponent_b = exponent_a + (s1 % 7) as i32 - 3,
     }
     let a_hi = normal_from_bits(s0, exponent_a);
     let mut b_hi = normal_from_bits(s1, exponent_b);
-    if op == 0 && index & 3 == 0 {
-        b_hi = -a_hi;
-    }
+    apply_if!(op == 0 && index & 3 == 0 => b_hi = -a_hi);
     let a_lo = normal_from_bits(s2, exponent_a - 25);
     let mut b_lo = normal_from_bits(s3, exponent_b - 25);
-    if op == 0 && index & 3 == 0 {
-        b_lo = -a_lo + normal_from_bits(s3, exponent_a - 48);
-    }
+    apply_if!(op == 0 && index & 3 == 0 => b_lo = -a_lo + normal_from_bits(s3, exponent_a - 48));
     OperandPair {
         a: quick_two_sum(a_hi, a_lo),
         b: quick_two_sum(b_hi, b_lo),
@@ -52,92 +46,43 @@ pub(super) fn generated_pair(index: u32, op: u32) -> OperandPair {
 pub(super) fn adversarial_pair(index: u32, _op: u32) -> OperandPair {
     let family = index & 7;
     let salt = mix32(index);
-    let pair = match family {
+    let component = |bits: u32, shift: u32| f32::from_bits(bits | ((salt >> shift) & 0x7f_ffff));
+    let pair = |hi, lo| DD { hi, lo };
+    let (a, b) = match family {
         0 => (
-            DD {
-                hi: 1.0,
-                lo: f32::from_bits(0x3380_0000 | (salt & 0x7f_ffff)),
-            },
-            DD {
-                hi: -1.0,
-                lo: f32::from_bits(0x3300_0000 | (salt & 0x7f_ffff)),
-            },
+            pair(1.0, component(0x3380_0000, 0)),
+            pair(-1.0, component(0x3300_0000, 0)),
         ),
         1 => (
-            DD {
-                hi: f32::from_bits(0x5880_0000 | (salt & 0x7f_ffff)),
-                lo: 1.0,
-            },
-            DD {
-                hi: f32::from_bits(0x2680_0000 | ((salt >> 1) & 0x7f_ffff)),
-                lo: f32::from_bits(0x1a00_0000 | (salt & 0x7f_ffff)),
-            },
+            pair(component(0x5880_0000, 0), 1.0),
+            pair(component(0x2680_0000, 1), component(0x1a00_0000, 0)),
         ),
         2 => (
-            DD {
-                hi: f32::from_bits(0x2b80_0000 | (salt & 0x7f_ffff)),
-                lo: f32::from_bits(0x1f00_0000 | (salt & 0x7f_ffff)),
-            },
-            DD {
-                hi: 2.0,
-                lo: f32::from_bits(0x3380_0000),
-            },
+            pair(component(0x2b80_0000, 0), component(0x1f00_0000, 0)),
+            pair(2.0, f32::from_bits(0x3380_0000)),
         ),
         3 => (
-            DD {
-                hi: f32::from_bits(0x5e00_0000 | (salt & 0x7f_ffff)),
-                lo: f32::from_bits(0x5180_0000 | (salt & 0x7f_ffff)),
-            },
-            DD {
-                hi: f32::from_bits(0x2000_0000 | ((salt >> 2) & 0x7f_ffff)),
-                lo: f32::from_bits(0x1380_0000 | (salt & 0x7f_ffff)),
-            },
+            pair(component(0x5e00_0000, 0), component(0x5180_0000, 0)),
+            pair(component(0x2000_0000, 2), component(0x1380_0000, 0)),
         ),
         4 => (
-            DD {
-                hi: f32::from_bits(0x3f80_0000 | (salt & 0x7f_ffff)),
-                lo: f32::from_bits(0x3300_0000 | ((salt >> 1) & 0x7f_ffff)),
-            },
-            DD {
-                hi: -f32::from_bits(0x3f80_0000 | (salt & 0x7f_ffff)),
-                lo: f32::from_bits(0x3280_0000 | ((salt >> 2) & 0x7f_ffff)),
-            },
+            pair(component(0x3f80_0000, 0), component(0x3300_0000, 1)),
+            pair(-component(0x3f80_0000, 0), component(0x3280_0000, 2)),
         ),
         5 => (
-            DD {
-                hi: f32::from_bits(0x5880_0000 | (salt & 0x7f_ffff)),
-                lo: f32::from_bits(0x4c00_0000 | ((salt >> 1) & 0x7f_ffff)),
-            },
-            DD {
-                hi: f32::from_bits(0x2680_0000 | ((salt >> 2) & 0x7f_ffff)),
-                lo: f32::from_bits(0x1a00_0000 | ((salt >> 3) & 0x7f_ffff)),
-            },
+            pair(component(0x5880_0000, 0), component(0x4c00_0000, 1)),
+            pair(component(0x2680_0000, 2), component(0x1a00_0000, 3)),
         ),
         6 => (
-            DD {
-                hi: f32::from_bits(0x3f00_0000 | (salt & 0x7f_ffff)),
-                lo: f32::from_bits(0x3280_0000 | ((salt >> 1) & 0x7f_ffff)),
-            },
-            DD {
-                hi: f32::from_bits(0x3f80_0000 | ((salt >> 2) & 0x7f_ffff)),
-                lo: -f32::from_bits(0x3300_0000 | ((salt >> 3) & 0x7f_ffff)),
-            },
+            pair(component(0x3f00_0000, 0), component(0x3280_0000, 1)),
+            pair(component(0x3f80_0000, 2), -component(0x3300_0000, 3)),
         ),
         _ => (
-            DD {
-                hi: -f32::from_bits(0x4f00_0000 | (salt & 0x7f_ffff)),
-                lo: f32::from_bits(0x4200_0000 | ((salt >> 1) & 0x7f_ffff)),
-            },
-            DD {
-                hi: f32::from_bits(0x2f00_0000 | ((salt >> 2) & 0x7f_ffff)),
-                lo: f32::from_bits(0x2300_0000 | ((salt >> 3) & 0x7f_ffff)),
-            },
+            pair(-component(0x4f00_0000, 0), component(0x4200_0000, 1)),
+            pair(component(0x2f00_0000, 2), component(0x2300_0000, 3)),
         ),
     };
-    OperandPair {
-        a: pair.0,
-        b: pair.1,
-    }
+    OperandPair { a, b }
 }
 
 pub(super) fn canary_pair(index: u32) -> (f32, f32) {

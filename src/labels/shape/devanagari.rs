@@ -20,9 +20,7 @@ fn syllable_ranges(text: &str) -> Vec<(u32, u32)> {
     let mut previous = None;
     for (offset, ch) in text.char_indices() {
         if ch.is_whitespace() {
-            if start < offset {
-                ranges.push((start as u32, offset as u32));
-            }
+            apply_if!(start < offset => ranges.push((start as u32, offset as u32)));
             start = offset + ch.len_utf8();
             seen_consonant = false;
             previous = None;
@@ -37,32 +35,22 @@ fn syllable_ranges(text: &str) -> Vec<(u32, u32)> {
         }
         previous = Some(ch);
     }
-    if start < text.len() {
-        ranges.push((start as u32, text.len() as u32));
-    }
+    apply_if!(start < text.len() => ranges.push((start as u32, text.len() as u32)));
     ranges
 }
 
 pub fn reorder_devanagari(text: &str) -> Vec<ClusteredChar> {
-    let mut output: Vec<_> = text
-        .char_indices()
-        .map(|(cluster, ch)| ClusteredChar {
+    let mut output: Vec<_> =
+        crate::util::map_collect(text.char_indices(), |(cluster, ch)| ClusteredChar {
             ch,
             cluster: cluster as u32,
             features: Vec::new(),
-        })
-        .collect();
+        });
     let mut index = 0;
     while index < output.len() {
-        if output[index].ch != '\u{093F}' || index == 0 {
-            index += 1;
-            continue;
-        }
+        exit_if!(output[index].ch != '\u{093F}' || index == 0 => index += 1; continue);
         let mut start = index - 1;
-        if !is_consonant(output[start].ch) {
-            index += 1;
-            continue;
-        }
+        exit_if!(!is_consonant(output[start].ch) => index += 1; continue);
         while start >= 2 && output[start - 1].ch == '\u{094D}' && is_consonant(output[start - 2].ch)
         {
             start -= 2;
@@ -75,14 +63,12 @@ pub fn reorder_devanagari(text: &str) -> Vec<ClusteredChar> {
 }
 
 pub fn devanagari_features(text: &str) -> Vec<ClusteredChar> {
-    let mut chars: Vec<_> = text
-        .char_indices()
-        .map(|(cluster, ch)| ClusteredChar {
+    let mut chars: Vec<_> =
+        crate::util::map_collect(text.char_indices(), |(cluster, ch)| ClusteredChar {
             ch,
             cluster: cluster as u32,
             features: Vec::new(),
-        })
-        .collect();
+        });
     let tag = |bytes| ttf_parser::Tag::from_bytes(bytes);
     let syllables = syllable_ranges(text);
     for index in 0..chars.len().saturating_sub(1) {
@@ -92,9 +78,7 @@ pub fn devanagari_features(text: &str) -> Vec<ClusteredChar> {
             .find(|(start, end)| (*start..*end).contains(&chars[index].cluster));
         let same_syllable =
             range.is_some_and(|(start, end)| (start..end).contains(&chars[index + 1].cluster));
-        if !same_syllable {
-            continue;
-        }
+        continue_if!(!same_syllable);
         if chars[index].ch == 'र'
             && chars[index + 1].ch == '\u{094D}'
             && range.is_some_and(|(start, _)| chars[index].cluster == start)
@@ -122,9 +106,8 @@ pub fn apply_feature_masks(text: &str, glyphs: &mut [crate::labels::shape::gsub:
             for &feature in &item.features {
                 glyph.enable_feature(feature);
             }
-            if item.ch == '\u{093F}' {
-                glyph.enable_feature(ttf_parser::Tag::from_bytes(b"imtr"));
-            }
+            apply_if!(item.ch == '\u{093F}' =>
+                glyph.enable_feature(ttf_parser::Tag::from_bytes(b"imtr")));
         }
     }
 }
@@ -134,12 +117,11 @@ pub fn finish_reordering(text: &str, glyphs: &mut Vec<crate::labels::shape::gsub
     let reph = ttf_parser::Tag::from_bytes(b"rphf");
     let imatra = ttf_parser::Tag::from_bytes(b"imtr");
     for (start, end) in syllable_ranges(text).into_iter().rev() {
-        let Some(first) = glyphs
-            .iter()
-            .position(|glyph| (start..end).contains(&glyph.cluster))
-        else {
-            continue;
-        };
+        let_or! {
+            Some(first) = glyphs
+                .iter()
+                .position(|glyph| (start..end).contains(&glyph.cluster)) => continue,
+        }
         let last = glyphs
             .iter()
             .rposition(|glyph| (start..end).contains(&glyph.cluster))

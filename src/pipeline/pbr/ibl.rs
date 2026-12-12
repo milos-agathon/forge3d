@@ -1,3 +1,4 @@
+use crate::core::gpu_types::DeviceSetup as _;
 use super::*;
 
 pub(super) struct PbrIblResources {
@@ -25,15 +26,13 @@ pub(super) fn create_ibl_resources(
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(3));
-    if width == 0
+    reject_if!(width == 0
         || height == 0
         || expected != Some(pixels.len())
-        || !pixels.iter().all(|v| v.is_finite() && *v >= 0.0)
-    {
-        return Err(crate::core::error::RenderError::Render(
-            "PBR environment must be a finite nonnegative RGB image".into(),
+        || !pixels.iter().all(|v| v.is_finite() && *v >= 0.0) =>
+        crate::core::error::RenderError::render(
+            "PBR environment must be a finite nonnegative RGB image",
         ));
-    }
     let mut renderer = crate::core::ibl::IBLRenderer::new(device, Default::default())?;
     renderer
         .load_environment_map(device, queue, pixels, width, height)
@@ -42,8 +41,8 @@ pub(super) fn create_ibl_resources(
         .initialize(device, queue)
         .map_err(crate::core::error::RenderError::Render)?;
     let (Some(irradiance), Some(specular), Some(brdf)) = renderer.textures() else {
-        return Err(crate::core::error::RenderError::Render(
-            "IBL precomputation produced incomplete maps".into(),
+        return Err(crate::core::error::RenderError::render(
+            "IBL precomputation produced incomplete maps",
         ));
     };
     let cube_view = TextureViewDescriptor {
@@ -53,13 +52,7 @@ pub(super) fn create_ibl_resources(
     let irradiance_view = irradiance.create_view(&cube_view);
     let prefilter_view = specular.create_view(&cube_view);
     let brdf_lut_view = brdf.create_view(&TextureViewDescriptor::default());
-    let irradiance_sampler = device.create_sampler(&SamplerDescriptor {
-        label: Some("pbr_ibl_sampler"),
-        mag_filter: FilterMode::Linear,
-        min_filter: FilterMode::Linear,
-        mipmap_filter: FilterMode::Linear,
-        ..Default::default()
-    });
+    let irradiance_sampler = device.linear_sampler("pbr_ibl_sampler", wgpu::FilterMode::Linear);
     Ok(PbrIblResources {
         _renderer: renderer,
         irradiance_view,

@@ -225,19 +225,14 @@ impl TextFieldValue {
         match self {
             TextFieldValue::String(s) => {
                 // Parse "{property}" format
-                if s.starts_with('{') && s.ends_with('}') {
-                    Some(&s[1..s.len() - 1])
-                } else {
-                    None
-                }
+                option_if!(s.starts_with('{') && s.ends_with('}') => &s[1..s.len() - 1])
             }
             TextFieldValue::Expression(expr) => {
                 // Parse ["get", "property"] format
                 if let Some(arr) = expr.as_array() {
                     if arr.len() == 2 {
-                        if let (Some("get"), Some(prop)) = (arr[0].as_str(), arr[1].as_str()) {
-                            return Some(prop);
-                        }
+                        apply_if!(let (Some("get"), Some(prop)) = (arr[0].as_str(), arr[1].as_str()) =>
+                            return Some(prop));
                     }
                 }
                 None
@@ -270,75 +265,29 @@ fn evaluate_filter_array(
     arr: &[serde_json::Value],
     props: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
-    if arr.is_empty() {
-        return true;
-    }
+    use serde_json::Value;
 
-    let op = match arr[0].as_str() {
-        Some(s) => s,
-        None => return true,
-    };
-
-    match op {
-        "==" | "eq" => {
-            if arr.len() != 3 {
-                return true;
-            }
-            let key = arr[1].as_str().unwrap_or("");
-            let expected = &arr[2];
-            props.get(key).map(|v| v == expected).unwrap_or(false)
+    let_or!(Some(op) = arr.first().and_then(Value::as_str) => return true);
+    let property = |key: &Value| props.get(key.as_str().unwrap_or(""));
+    match (op, &arr[1..]) {
+        ("==" | "eq", [key, expected]) => property(key) == Some(expected),
+        ("!=" | "neq", [key, expected]) => property(key) != Some(expected),
+        ("all", children) => children
+            .iter()
+            .filter_map(Value::as_array)
+            .all(|child| evaluate_filter_array(child, props)),
+        ("any", children) => children
+            .iter()
+            .filter_map(Value::as_array)
+            .any(|child| evaluate_filter_array(child, props)),
+        ("has", [key]) => property(key).is_some(),
+        ("!" | "not", [child]) => !child
+            .as_array()
+            .is_some_and(|child| evaluate_filter_array(child, props)),
+        ("in", [key, values @ ..]) if !values.is_empty() => {
+            property(key).is_some_and(|value| values.contains(value))
         }
-        "!=" | "neq" => {
-            if arr.len() != 3 {
-                return true;
-            }
-            let key = arr[1].as_str().unwrap_or("");
-            let expected = &arr[2];
-            props.get(key).map(|v| v != expected).unwrap_or(true)
-        }
-        "all" => arr[1..].iter().all(|sub| {
-            if let Some(sub_arr) = sub.as_array() {
-                evaluate_filter_array(sub_arr, props)
-            } else {
-                true
-            }
-        }),
-        "any" => arr[1..].iter().any(|sub| {
-            if let Some(sub_arr) = sub.as_array() {
-                evaluate_filter_array(sub_arr, props)
-            } else {
-                false
-            }
-        }),
-        "has" => {
-            if arr.len() != 2 {
-                return true;
-            }
-            let key = arr[1].as_str().unwrap_or("");
-            props.contains_key(key)
-        }
-        "!" | "not" => {
-            if arr.len() != 2 {
-                return true;
-            }
-            if let Some(sub_arr) = arr[1].as_array() {
-                !evaluate_filter_array(sub_arr, props)
-            } else {
-                true
-            }
-        }
-        "in" => {
-            if arr.len() < 3 {
-                return true;
-            }
-            let key = arr[1].as_str().unwrap_or("");
-            if let Some(val) = props.get(key) {
-                arr[2..].iter().any(|v| v == val)
-            } else {
-                false
-            }
-        }
-        _ => true, // Unknown operators pass through
+        _ => true, // Unknown operators and malformed filters pass through.
     }
 }
 
@@ -347,19 +296,13 @@ pub fn parse_color_string(s: &str) -> Option<[f32; 4]> {
     let s = s.trim();
 
     // Hex colors
-    if s.starts_with('#') {
-        return parse_hex_color(s);
-    }
+    return_if!(s.starts_with('#') => parse_hex_color(s));
 
     // RGB/RGBA functions
-    if s.starts_with("rgb") {
-        return parse_rgb_color(s);
-    }
+    return_if!(s.starts_with("rgb") => parse_rgb_color(s));
 
     // HSL/HSLA functions
-    if s.starts_with("hsl") {
-        return parse_hsl_color(s);
-    }
+    return_if!(s.starts_with("hsl") => parse_hsl_color(s));
 
     // Named colors (subset)
     match s.to_lowercase().as_str() {
@@ -383,16 +326,12 @@ fn parse_hex_color(s: &str) -> Option<[f32; 4]> {
     match hex.len() {
         3 => {
             // #RGB -> #RRGGBB
-            let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?;
-            let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?;
-            let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?;
+            let [r, g, b] = crate::colormap::hex_rgb_channels(hex, 1).ok()?;
             Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0])
         }
         4 => {
             // #RGBA -> #RRGGBBAA
-            let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?;
-            let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?;
-            let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?;
+            let [r, g, b] = crate::colormap::hex_rgb_channels(hex, 1).ok()?;
             let a = u8::from_str_radix(&hex[3..4].repeat(2), 16).ok()?;
             Some([
                 r as f32 / 255.0,
@@ -402,15 +341,11 @@ fn parse_hex_color(s: &str) -> Option<[f32; 4]> {
             ])
         }
         6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let [r, g, b] = crate::colormap::hex_rgb_channels(hex, 2).ok()?;
             Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0])
         }
         8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let [r, g, b] = crate::colormap::hex_rgb_channels(hex, 2).ok()?;
             let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
             Some([
                 r as f32 / 255.0,
@@ -430,25 +365,16 @@ fn parse_rgb_color(s: &str) -> Option<[f32; 4]> {
         .trim_end_matches(')');
     let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
 
-    if parts.len() < 3 {
-        return None;
-    }
+    return_if!(parts.len() < 3 => None);
 
     let r: f32 = parts[0].trim_end_matches('%').parse().ok()?;
     let g: f32 = parts[1].trim_end_matches('%').parse().ok()?;
     let b: f32 = parts[2].trim_end_matches('%').parse().ok()?;
 
-    let (r, g, b) = if parts[0].contains('%') {
-        (r / 100.0, g / 100.0, b / 100.0)
-    } else {
-        (r / 255.0, g / 255.0, b / 255.0)
-    };
+    let (r, g, b) = select_value!(parts[0].contains('%') =>
+        (r / 100.0, g / 100.0, b / 100.0); otherwise (r / 255.0, g / 255.0, b / 255.0));
 
-    let a = if parts.len() >= 4 {
-        parts[3].parse().unwrap_or(1.0)
-    } else {
-        1.0
-    };
+    let a = select_value!(parts.len() >= 4 => parts[3].parse().unwrap_or(1.0); otherwise 1.0);
 
     Some([r, g, b, a])
 }
@@ -460,19 +386,13 @@ fn parse_hsl_color(s: &str) -> Option<[f32; 4]> {
         .trim_end_matches(')');
     let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
 
-    if parts.len() < 3 {
-        return None;
-    }
+    return_if!(parts.len() < 3 => None);
 
     let h: f32 = parts[0].parse().ok()?;
     let s_val: f32 = parts[1].trim_end_matches('%').parse::<f32>().ok()? / 100.0;
     let l: f32 = parts[2].trim_end_matches('%').parse::<f32>().ok()? / 100.0;
 
-    let a = if parts.len() >= 4 {
-        parts[3].parse().unwrap_or(1.0)
-    } else {
-        1.0
-    };
+    let a = select_value!(parts.len() >= 4 => parts[3].parse().unwrap_or(1.0); otherwise 1.0);
 
     // HSL to RGB conversion
     let (r, g, b) = hsl_to_rgb(h / 360.0, s_val, l);
@@ -480,15 +400,9 @@ fn parse_hsl_color(s: &str) -> Option<[f32; 4]> {
 }
 
 fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
-    if s == 0.0 {
-        return (l, l, l);
-    }
+    return_if!(s == 0.0 => (l, l, l));
 
-    let q = if l < 0.5 {
-        l * (1.0 + s)
-    } else {
-        l + s - l * s
-    };
+    let q = select_value!(l < 0.5 => l * (1.0 + s); otherwise l + s - l * s);
     let p = 2.0 * l - q;
 
     let r = hue_to_rgb(p, q, h + 1.0 / 3.0);
@@ -499,20 +413,14 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
 }
 
 fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
-    if t < 0.0 {
-        t += 1.0;
+    apply_if! {
+        t < 0.0 => t += 1.0,
+        t > 1.0 => t -= 1.0,
     }
-    if t > 1.0 {
-        t -= 1.0;
-    }
-    if t < 1.0 / 6.0 {
-        return p + (q - p) * 6.0 * t;
-    }
-    if t < 0.5 {
-        return q;
-    }
-    if t < 2.0 / 3.0 {
-        return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+    return_if! {
+        t < 1.0 / 6.0 => p + (q - p) * 6.0 * t,
+        t < 0.5 => q,
+        t < 2.0 / 3.0 => p + (q - p) * (2.0 / 3.0 - t) * 6.0,
     }
     p
 }

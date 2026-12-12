@@ -1,4 +1,4 @@
-use super::helpers::calculate_texture_size;
+use super::helpers::{calculate_texture_size, release_bytes};
 use super::MEMORY_BUDGET_LIMIT;
 use crate::core::error::RenderError;
 use std::collections::HashMap;
@@ -158,24 +158,9 @@ impl ResourceRegistry {
     }
 
     pub fn free_buffer_allocation(&self, size: u64, is_host_visible: bool) {
-        let _ = self
-            .buffer_count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_sub(1))
-            });
-        let _ = self
-            .buffer_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_sub(size))
-            });
-
-        if is_host_visible {
-            let _ = self.host_visible_bytes.fetch_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |current| Some(current.saturating_sub(size)),
-            );
-        }
+        release_count(&self.buffer_count);
+        release_bytes(&self.buffer_bytes, size);
+        apply_if!(is_host_visible => release_bytes(&self.host_visible_bytes, size));
     }
 
     pub fn track_texture_allocation(&self, width: u32, height: u32, format: TextureFormat) {
@@ -196,16 +181,8 @@ impl ResourceRegistry {
     }
 
     pub fn free_texture_allocation_bytes(&self, size: u64) {
-        let _ = self
-            .texture_count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_sub(1))
-            });
-        let _ = self
-            .texture_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_sub(size))
-            });
+        release_count(&self.texture_count);
+        release_bytes(&self.texture_bytes, size);
     }
 
     /// Record one allocation that also owns an allocation-ledger entry.
@@ -225,9 +202,7 @@ impl ResourceRegistry {
         } else {
             &self.ledger_device_local_bytes
         };
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            Some(current.saturating_sub(size))
-        });
+        release_bytes(counter, size);
     }
 
     /// Current registry totals for allocations that have ledger entries.
@@ -349,6 +324,12 @@ impl ResourceRegistry {
             |current| Some(current.max(value)),
         );
     }
+}
+
+fn release_count(counter: &AtomicU32) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_sub(1))
+    });
 }
 
 static GLOBAL_REGISTRY: std::sync::OnceLock<ResourceRegistry> = std::sync::OnceLock::new();

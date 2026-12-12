@@ -1,6 +1,5 @@
 use super::coverage::{decode_coverage_scene, ingest_coverage_scene};
-use crate::core::error::RenderError;
-use crate::vector::coverage::{compile_coverage, CoverageCompiledScene};
+use crate::{core::error::RenderError, vector::coverage::{compile_coverage, CoverageCompiledScene}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 struct CachedCoverageScene {
@@ -18,9 +17,7 @@ pub(super) struct CompiledCoverageSceneLookup {
 
 impl CompiledCoverageSceneLookup {
     pub(super) fn commit(&mut self) -> Result<(), RenderError> {
-        let Some(entry) = self.pending.take() else {
-            return Ok(());
-        };
+        let_or!(Some(entry) = self.pending.take() => return Ok(()));
         let mut cached = cache().lock().map_err(|_| cache_poisoned())?;
         *cached = Some(entry);
         Ok(())
@@ -33,9 +30,7 @@ pub(super) fn compiled_coverage_scene(
     {
         let cached = cache().lock().map_err(|_| cache_poisoned())?;
         if let Some(entry) = cached.as_ref() {
-            if entry.source_json == scene_json {
-                return Ok(cache_hit(entry));
-            }
+            return_if!(entry.source_json == scene_json => Ok(cache_hit(entry)));
         }
     }
 
@@ -46,19 +41,16 @@ pub(super) fn compiled_coverage_scene(
     {
         let mut cached = cache().lock().map_err(|_| cache_poisoned())?;
         if let Some(entry) = cached.as_mut() {
-            if entry.canonical_json == canonical_json {
-                entry.source_json = scene_json.to_owned();
-                return Ok(cache_hit(entry));
-            }
+            exit_if!(entry.canonical_json == canonical_json =>
+                entry.source_json = scene_json.to_owned(); return Ok(cache_hit(entry)))
         }
     }
 
     let compiled = Arc::new(compile_coverage(ingest_coverage_scene(input)?)?);
     // Release the preceding scene's GPU workspace before allocating the new
     // one. Keep its CPU plan until the new scene renders successfully.
-    if let Some(previous) = cache().lock().map_err(|_| cache_poisoned())?.as_ref() {
-        previous.compiled.release_device_resources();
-    }
+    apply_if!(let Some(previous) = cache().lock().map_err(|_| cache_poisoned())?.as_ref() =>
+        previous.compiled.release_device_resources());
     Ok(CompiledCoverageSceneLookup {
         compiled: compiled.clone(),
         pending: Some(CachedCoverageScene {
@@ -81,7 +73,7 @@ fn cache_hit(entry: &CachedCoverageScene) -> CompiledCoverageSceneLookup {
 }
 
 fn cache_poisoned() -> RenderError {
-    RenderError::Render("vector_coverage_scene_cache: lock poisoned".into())
+    RenderError::render("vector_coverage_scene_cache: lock poisoned")
 }
 
 #[cfg(test)]

@@ -7,7 +7,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from ._map_scene_common import _layer_id, _metadata, _same_crs, _stable_hash
+from ._checks import reject_if as _reject_if
+from ._map_scene_common import _layer_id, _same_crs, _stable_hash
 from .crs import transform_coords
 from ._raster_sampling import output_nodata, read_band_validity
 from .raster_registration import (
@@ -46,8 +47,7 @@ def transform_geometry(geometry: Mapping[str, Any], from_crs: str, to_crs: str) 
 
     def transform(value, depth):
         if depth == 0:
-            if not _is_point(value):
-                raise ValueError("Invalid geometry position")
+            _reject_if(not _is_point(value), "Invalid geometry position")
             return _transform_points([value], from_crs, to_crs)[0]
         if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
             raise ValueError("Invalid geometry coordinates")
@@ -95,8 +95,7 @@ def _resampling_method(name: str) -> Any:
 
     key = str(name or "nearest").lower()
     aliases = {"bilinear": "bilinear", "nearest": "nearest", "mode": "mode", "cubic": "cubic"}
-    if key not in aliases:
-        raise ValueError("resampling must be one of: nearest, bilinear, cubic, mode")
+    _reject_if(key not in aliases, "resampling must be one of: nearest, bilinear, cubic, mode")
     return getattr(Resampling, aliases[key])
 
 
@@ -189,6 +188,49 @@ def _verify_written_validity(rasterio, path, expected):
                 raise ValueError(f"GeoTIFF validity changed after writing {path} at {window}")
 
 
+def _aligned_raster_result(
+    rasterio, src, destination, validity, *, target_crs, transform, nodata,
+    registration, resampling, output_path, registration_change=None,
+):
+    """Package the aligned grid and, if requested, verify its persisted mask."""
+    height, width = destination.shape[-2:]
+    dem = destination.ndim == 2  # DEM reprojection returns band one as float32.
+    band_count = 1 if dem else destination.shape[0]
+    profile = src.profile.copy()
+    profile.update(driver="GTiff")
+    if dem:
+        profile.update(count=1, dtype="float32")
+    profile.update(crs=target_crs, transform=transform, width=width, height=height, nodata=nodata)
+
+    written_path = None
+    if output_path is not None:
+        out_path = Path(output_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with rasterio.open(out_path, "w", **profile) as dst:
+            if dem:
+                dst.write(destination, 1)
+            else:
+                dst.write(destination)
+            dst.write_mask(validity)
+            dst.update_tags(AREA_OR_POINT=registration.title())
+            dst.scales = src.scales[:band_count]
+            dst.offsets = src.offsets[:band_count]
+        _verify_written_validity(rasterio, out_path, validity)
+        written_path = str(out_path)
+
+    metadata = _grid_metadata(target_crs, transform, width, height, nodata, registration=registration)
+    if registration_change is not None:
+        metadata["registration_conversion"] = registration_change
+    metadata.update(
+        scales=list(src.scales[:band_count]), offsets=list(src.offsets[:band_count]),
+        source_crs=str(src.crs), target_crs=str(target_crs),
+        source_geotransform=_affine_to_metadata(src.transform), resampling=str(resampling),
+    )
+    array = destination[0] if not dem and band_count == 1 else destination
+    return {"array": array, "validity_mask": validity if dem else validity > 0,
+            "metadata": metadata, "profile": profile, "path": written_path}
+
+
 def reproject_dem_to_target(
     source: str | Path,
     target_crs: str,
@@ -208,8 +250,7 @@ def reproject_dem_to_target(
 
     src_path = Path(source)
     with rasterio.open(src_path) as src:
-        if src.crs is None:
-            raise ValueError("source DEM is missing CRS metadata")
+        _reject_if(src.crs is None, "source DEM is missing CRS metadata")
         registration = geotiff_registration(src)
         transform, width, height = calculate_default_transform(
             src.crs,
@@ -230,41 +271,10 @@ def reproject_dem_to_target(
             raise ValueError("valid warped elevation cannot be represented as Float32")
         nodata = output_nodata(destination, validity, nodata)
         destination[~validity] = nodata
-        profile = src.profile.copy()
-        profile.update(
-            driver="GTiff",
-            count=1,
-            dtype="float32",
-            crs=target_crs,
-            transform=transform,
-            width=width,
-            height=height,
-            nodata=nodata,
+        return _aligned_raster_result(
+            rasterio, src, destination, validity, target_crs=target_crs, transform=transform,
+            nodata=nodata, registration=registration, resampling=resampling, output_path=output_path,
         )
-        written_path: str | None = None
-        if output_path is not None:
-            out_path = Path(output_path)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            with rasterio.open(out_path, "w", **profile) as dst:
-                dst.write(destination, 1)
-                dst.write_mask(validity)
-                dst.update_tags(AREA_OR_POINT=registration.title())
-                dst.scales = src.scales[:1]
-                dst.offsets = src.offsets[:1]
-            _verify_written_validity(rasterio, out_path, validity)
-            written_path = str(out_path)
-        metadata = _grid_metadata(target_crs, transform, width, height, nodata, registration=registration)
-        metadata["scales"] = list(src.scales[:1])
-        metadata["offsets"] = list(src.offsets[:1])
-        metadata.update(
-            {
-                "source_crs": str(src.crs),
-                "target_crs": str(target_crs),
-                "source_geotransform": _affine_to_metadata(src.transform),
-                "resampling": str(resampling),
-            }
-        )
-    return {"array": destination, "validity_mask": validity, "metadata": metadata, "profile": profile, "path": written_path}
 
 
 def resample_raster_to_grid(
@@ -281,14 +291,12 @@ def resample_raster_to_grid(
     rasterio = _require_rasterio()
 
     target_crs = target_grid.get("crs") or target_grid.get("target_crs")
-    if target_crs is None:
-        raise ValueError("target grid requires crs")
+    _reject_if(target_crs is None, "target grid requires crs")
     transform = _affine_from_metadata(target_grid.get("transform", target_grid.get("geotransform")))
     height, width = _grid_shape(target_grid)
     src_path = Path(source)
     with rasterio.open(src_path) as src:
-        if src.crs is None:
-            raise ValueError("source raster is missing CRS metadata")
+        _reject_if(src.crs is None, "source raster is missing CRS metadata")
         source_registration = geotiff_registration(src)
         registration = pixel_registration(target_grid.get("registration", "area"))
         native_origin_shift = require_compatible_registration(
@@ -306,45 +314,17 @@ def resample_raster_to_grid(
         nodata = output_nodata(destination, validity, nodata)
         if nodata is not None and np.isnan(nodata):
             destination[:, ~validity] = nodata
-        profile = src.profile.copy()
-        profile.update(
-            driver="GTiff",
-            crs=target_crs,
-            transform=transform,
-            width=width,
-            height=height,
-            nodata=nodata,
-        )
-        written_path: str | None = None
-        if output_path is not None:
-            out_path = Path(output_path)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            with rasterio.open(out_path, "w", **profile) as dst:
-                dst.write(destination)
-                dst.write_mask(validity)
-                dst.update_tags(AREA_OR_POINT=registration.title())
-                dst.scales = src.scales
-                dst.offsets = src.offsets
-            _verify_written_validity(rasterio, out_path, validity)
-            written_path = str(out_path)
-        metadata = _grid_metadata(target_crs, transform, width, height, nodata, registration=registration)
+        registration_change = None
         if native_origin_shift:
-            metadata["registration_conversion"] = {
+            registration_change = {
                 "method": registration_conversion, "from": source_registration, "to": registration,
                 "native_origin_shift_pixels": [native_origin_shift, native_origin_shift],
             }
-        metadata["scales"] = list(src.scales)
-        metadata["offsets"] = list(src.offsets)
-        metadata.update(
-            {
-                "source_crs": str(src.crs),
-                "target_crs": str(target_crs),
-                "source_geotransform": _affine_to_metadata(src.transform),
-                "resampling": str(resampling),
-            }
+        return _aligned_raster_result(
+            rasterio, src, destination, validity, target_crs=target_crs, transform=transform,
+            nodata=nodata, registration=registration, resampling=resampling, output_path=output_path,
+            registration_change=registration_change,
         )
-    array = destination[0] if destination.shape[0] == 1 else destination
-    return {"array": array, "validity_mask": validity > 0, "metadata": metadata, "profile": profile, "path": written_path}
 
 
 def alignment_residual(

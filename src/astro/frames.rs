@@ -155,9 +155,7 @@ pub fn equatorial_to_horizontal(
 /// altitude is returned unchanged rather than extrapolated.
 pub fn refract_altitude(altitude: Angle<Degree>) -> Angle<Degree> {
     let degrees = altitude.value();
-    if !degrees.is_finite() || !(-1.0..89.0).contains(&degrees) {
-        return altitude;
-    }
+    return_if!(!degrees.is_finite() || !(-1.0..89.0).contains(&degrees) => altitude);
     let correction_arcminutes = 1.02 / (degrees + 10.3 / (degrees + 5.11)).to_radians().tan();
     Angle::new(degrees + correction_arcminutes / 60.0)
 }
@@ -188,15 +186,11 @@ pub fn unrefract_altitude(apparent: Angle<Degree>) -> Option<Angle<Degree>> {
     const CONVERGENCE_DEG: f64 = 1e-12;
     let target = apparent.value();
     let domain_floor = refract_altitude(Angle::<Degree>::new(-1.0)).value();
-    if !target.is_finite() || !(domain_floor..89.0).contains(&target) {
-        return None;
-    }
+    return_if!(!target.is_finite() || !(domain_floor..89.0).contains(&target) => None);
     let mut true_altitude = target - bennett_refraction_arcminutes(apparent) / 60.0;
     for _ in 0..64 {
         let error = refract_altitude(Angle::new(true_altitude)).value() - target;
-        if error.abs() < CONVERGENCE_DEG {
-            return Some(Angle::new(true_altitude));
-        }
+        return_if!(error.abs() < CONVERGENCE_DEG => Some(Angle::new(true_altitude)));
         true_altitude -= error;
     }
     None

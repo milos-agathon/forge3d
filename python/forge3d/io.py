@@ -97,7 +97,7 @@ def calculate_dem_stats(data: np.ndarray, nodata: Optional[float] = None) -> Dic
             "count": 0,
         }
 
-    stats = {
+    return {
         "min": float(np.min(valid_data)),
         "max": float(np.max(valid_data)),
         "mean": float(np.mean(valid_data)),
@@ -107,8 +107,6 @@ def calculate_dem_stats(data: np.ndarray, nodata: Optional[float] = None) -> Dic
         "p99": float(np.percentile(valid_data, 99)),
         "count": int(len(valid_data)),
     }
-
-    return stats
 
 
 def robust_dem_domain(
@@ -126,19 +124,21 @@ def robust_dem_domain(
 
     data = np.asarray(heightmap, dtype=np.float32).reshape(-1)
     finite = data[np.isfinite(data)]
-    if finite.size == 0:
-        if fallback is not None:
-            return fallback
-        return (0.0, 1.0)
+    if finite.size:
+        lo = float(np.quantile(finite, q_lo))
+        hi = float(np.quantile(finite, q_hi))
+        if hi > lo:
+            return (lo, hi)
+    return (0.0, 1.0) if fallback is None else fallback
 
-    lo = float(np.quantile(finite, q_lo))
-    hi = float(np.quantile(finite, q_hi))
-    if not hi > lo:
-        if fallback is not None:
-            return fallback
-        return (0.0, 1.0)
 
-    return (lo, hi)
+def _increasing_dem_range(pair: Any) -> Optional[Tuple[float, float]]:
+    try:
+        lo = float(pair[0])
+        hi = float(pair[1])
+    except Exception:
+        return None
+    return (lo, hi) if hi > lo else None
 
 
 def infer_dem_domain(
@@ -152,23 +152,12 @@ def infer_dem_domain(
     callable ``stats()`` that returns a mapping with ``min``/``max`` keys.
     """
 
-    candidates = (
-        "domain",
-        "elevation_range",
-        "height_range",
-        "bounds",
-        "range",
-    )
-    for name in candidates:
+    for name in ("domain", "elevation_range", "height_range", "bounds", "range"):
         value = getattr(dem, name, None)
         if isinstance(value, (tuple, list)) and len(value) == 2:
-            try:
-                lo = float(value[0])
-                hi = float(value[1])
-            except Exception:
-                continue
-            if hi > lo:
-                return (lo, hi)
+            domain = _increasing_dem_range(value)
+            if domain is not None:
+                return domain
 
     min_keys = ("min_elevation", "min_height", "minimum")
     max_keys = ("max_elevation", "max_height", "maximum")
@@ -178,31 +167,18 @@ def infer_dem_domain(
             hi_val = getattr(dem, max_name, None)
             if lo_val is None or hi_val is None:
                 continue
-            try:
-                lo = float(lo_val)
-                hi = float(hi_val)
-            except Exception:
-                continue
-            if hi > lo:
-                return (lo, hi)
+            domain = _increasing_dem_range((lo_val, hi_val))
+            if domain is not None:
+                return domain
 
     stats_fn = getattr(dem, "stats", None)
     if callable(stats_fn):
         try:
             result = stats_fn()
         except Exception:
-            result = None
+            return fallback
         if isinstance(result, dict):
-            lo_val = result.get("min")
-            hi_val = result.get("max")
-            try:
-                lo = float(lo_val)
-                hi = float(hi_val)
-            except Exception:
-                lo = None  # type: ignore[assignment]
-                hi = None  # type: ignore[assignment]
-            if lo is not None and hi is not None and hi > lo:
-                return (lo, hi)
+            return _increasing_dem_range((result.get("min"), result.get("max"))) or fallback
 
     return fallback
 
@@ -234,10 +210,7 @@ def _fill_nodata_with_method(data, nodata, method):
     # Create mask of nodata pixels
     nodata_mask = ~_valid_dem_mask(data, nodata)
 
-    if not np.any(nodata_mask):
-        return data.copy(), None
-
-    if np.all(nodata_mask):
+    if not np.any(nodata_mask) or np.all(nodata_mask):
         return data.copy(), None
     filled = data.copy()
 
@@ -261,14 +234,9 @@ def _fill_nodata_with_method(data, nodata, method):
             valid_values = data[valid_mask]
             invalid_points = np.column_stack((rows[nodata_mask], cols[nodata_mask]))
 
-            if len(valid_points) > 0 and len(invalid_points) > 0:
-                filled_values = interpolate.griddata(
-                    valid_points,
-                    valid_values,
-                    invalid_points,
-                    method=method if method in ["linear", "cubic"] else "nearest"
-                )
-                filled[nodata_mask] = filled_values
+            filled[nodata_mask] = interpolate.griddata(
+                valid_points, valid_values, invalid_points, method=method
+            )
 
     except ImportError:
         # Fallback to simple mean filling if scipy not available
@@ -429,20 +397,10 @@ def load_dem_from_array(
     if data.ndim != 2:
         raise ValueError(f"DEM data must be 2D, got shape {data.shape}")
 
+    stats = calculate_dem_stats(data, nodata)
     if domain is None:
-        valid_data = data[_valid_dem_mask(data, nodata)]
-        domain = (float(valid_data.min()), float(valid_data.max())) if valid_data.size else (0.0, 1.0)
-
-    return DEMData(
-        data=data,
-        domain=domain,
-        nodata_value=nodata,
-        crs=None,
-        transform=None,
-        resolution=(1.0, 1.0),
-        bounds=None,
-        stats=calculate_dem_stats(data, nodata),
-    )
+        domain = (stats["min"], stats["max"]) if stats["count"] else (0.0, 1.0)
+    return DEMData(data=data, domain=domain, nodata_value=nodata, stats=stats)
 
 
 @dataclass
@@ -572,19 +530,20 @@ def load_obj(
 
     # Backward-compat: prefer "material_groups" if present, otherwise fallback to "groups"
     mat_groups_src: Dict[str, Any] = result.get("material_groups", result.get("groups", {}))
-    material_groups: Dict[str, np.ndarray] = {}
-    for k, v in mat_groups_src.items():
-        material_groups[str(k)] = np.asarray(v, dtype=np.uint32)
+    return (
+        mesh,
+        materials,
+        _obj_groups(mat_groups_src),
+        _obj_groups(result.get("g_groups", {})),
+        _obj_groups(result.get("o_groups", {})),
+    )
 
-    g_groups: Dict[str, np.ndarray] = {}
-    for k, v in result.get("g_groups", {}).items():
-        g_groups[str(k)] = np.asarray(v, dtype=np.uint32)
 
-    o_groups: Dict[str, np.ndarray] = {}
-    for k, v in result.get("o_groups", {}).items():
-        o_groups[str(k)] = np.asarray(v, dtype=np.uint32)
-
-    return mesh, materials, material_groups, g_groups, o_groups
+def _obj_groups(groups: Dict[str, Any]) -> Dict[str, np.ndarray]:
+    result: Dict[str, np.ndarray] = {}
+    for key, indices in groups.items():
+        result[str(key)] = np.asarray(indices, dtype=np.uint32)
+    return result
 
 
 def save_obj(
@@ -637,18 +596,10 @@ def save_obj(
                 md["diffuse_texture"] = m.diffuse_texture
             mats_payload.append(md)
 
-    def _groups_to_py(d: Optional[Dict[str, np.ndarray]]):
-        if d is None:
-            return None
-        out: Dict[str, np.ndarray] = {}
-        for k, v in d.items():
-            out[str(k)] = np.asarray(v, dtype=np.uint32)
-        return out
-
-    mg = _groups_to_py(material_groups)
-    gg = _groups_to_py(g_groups)
-    og = _groups_to_py(o_groups)
-
+    mg, gg, og = (
+        None if groups is None else _obj_groups(groups)
+        for groups in (material_groups, g_groups, o_groups)
+    )
     _forge3d.io_export_obj_py(str(path), payload, mats_payload, mg, gg, og)
 
 

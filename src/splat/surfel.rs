@@ -27,11 +27,7 @@ fn oct_pack(x: f64, y: f64) -> u32 {
     let packed = q(x) | (q(y) << 16);
     // The (+1, +1) corner is the -z pole, which every octahedron corner
     // encodes; use the (-1, -1) corner so the sentinel stays unique.
-    if packed == SURFEL_SPHERE {
-        0
-    } else {
-        packed
-    }
+    select_value!(packed == SURFEL_SPHERE => 0; otherwise packed)
 }
 
 fn oct_encode_f64(n: [f64; 3]) -> u32 {
@@ -74,13 +70,9 @@ pub fn sym_eigen3(m: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
     let mut a = m;
     let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for _ in 0..32 {
-        if a[0][1].abs() + a[0][2].abs() + a[1][2].abs() < 1e-18 {
-            break;
-        }
+        break_if!(a[0][1].abs() + a[0][2].abs() + a[1][2].abs() < 1e-18);
         for (p, q) in [(0usize, 1usize), (0, 2), (1, 2)] {
-            if a[p][q] == 0.0 {
-                continue;
-            }
+            continue_if!(a[p][q] == 0.0);
             let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
             let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
             let c = 1.0 / (t * t + 1.0).sqrt();
@@ -120,9 +112,8 @@ pub fn sym_eigen3(m: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
 /// only on `positions` and `radius`.
 pub fn estimate_point_surfels(positions: &[[f32; 3]], radius: f32) -> Vec<u32> {
     let r = f64::from(radius);
-    if positions.is_empty() || !(r.is_finite() && r > 0.0) {
-        return vec![SURFEL_SPHERE; positions.len()];
-    }
+    return_if!(positions.is_empty() || !(r.is_finite() && r > 0.0) =>
+        vec![SURFEL_SPHERE; positions.len()]);
     let cell = 2.0 * r;
     let reach = NEIGHBOUR_RADII * r;
     let reach2 = reach * reach;
@@ -148,22 +139,15 @@ pub fn estimate_point_surfels(positions: &[[f32; 3]], radius: f32) -> Vec<u32> {
                     };
                     for &j in members {
                         let j = j as usize;
-                        if j == i {
-                            continue;
-                        }
+                        continue_if!(j == i);
                         let q = p64[j];
                         let d2 = (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2);
-                        if d2 <= reach2 {
-                            neighbours.push(j);
-                        }
+                        apply_if!(d2 <= reach2 => neighbours.push(j))
                     }
                 }
             }
         }
-        if neighbours.len() < MIN_NEIGHBOURS {
-            out.push(SURFEL_SPHERE);
-            continue;
-        }
+        exit_if!(neighbours.len() < MIN_NEIGHBOURS => out.push(SURFEL_SPHERE); continue);
         let count = f64::from(u32::try_from(neighbours.len() + 1).unwrap_or(u32::MAX));
         let mut mean = p;
         for &j in &neighbours {
@@ -183,19 +167,14 @@ pub fn estimate_point_surfels(positions: &[[f32; 3]], radius: f32) -> Vec<u32> {
         }
         let (values, vectors) = sym_eigen3(cov);
         let planar = values[0] <= PLANAR_FLATNESS * values[1] && values[1] >= PLANAR_SPREAD * values[2];
-        if !planar {
-            out.push(SURFEL_SPHERE);
-            continue;
-        }
+        exit_if!(!planar => out.push(SURFEL_SPHERE); continue);
         let mut n = vectors[0];
         let flip = if n[1].abs() < 1e-6 {
             n.iter().find(|v| **v != 0.0).is_some_and(|v| *v < 0.0)
         } else {
             n[1] < 0.0
         };
-        if flip {
-            n = n.map(|v| -v);
-        }
+        apply_if!(flip => n = n.map(|v| -v));
         out.push(oct_encode_f64(n));
     }
     out

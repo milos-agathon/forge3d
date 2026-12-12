@@ -1,11 +1,10 @@
 //! Bentley--Ottmann ordered segment discovery and exact-rational intersections.
 
-use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::{cmp::Ordering, collections::BTreeSet};
 
 use crate::geometry::exact::predicates::{
     difference_expansion, expansion_diff, expansion_estimate, expansion_product, expansion_sum,
-    orient2d, scale_expansion, sign_ordering,
+    scale_expansion,
 };
 
 use super::snap::SnapGrid;
@@ -54,18 +53,6 @@ fn compare_points(left: Point, right: Point) -> Ordering {
         .then_with(|| left.y.total_cmp(&right.y))
 }
 
-fn point_on_segment(point: Point, segment: Segment) -> bool {
-    sign_ordering(orient2d(
-        segment.start.as_array(),
-        segment.end.as_array(),
-        point.as_array(),
-    )) == Ordering::Equal
-        && point.x >= segment.start.x.min(segment.end.x)
-        && point.x <= segment.start.x.max(segment.end.x)
-        && point.y >= segment.start.y.min(segment.end.y)
-        && point.y <= segment.start.y.max(segment.end.y)
-}
-
 fn exact_cross(ax: &[f64], ay: &[f64], bx: &[f64], by: &[f64]) -> Vec<f64> {
     expansion_diff(&expansion_product(ax, by), &expansion_product(ay, bx))
 }
@@ -100,26 +87,10 @@ fn proper_intersection(left: Segment, right: Segment) -> ExactPoint {
 }
 
 fn intersections(left: Segment, right: Segment) -> Vec<Point> {
-    let o1 = sign_ordering(orient2d(
-        left.start.as_array(),
-        left.end.as_array(),
-        right.start.as_array(),
-    ));
-    let o2 = sign_ordering(orient2d(
-        left.start.as_array(),
-        left.end.as_array(),
-        right.end.as_array(),
-    ));
-    let o3 = sign_ordering(orient2d(
-        right.start.as_array(),
-        right.end.as_array(),
-        left.start.as_array(),
-    ));
-    let o4 = sign_ordering(orient2d(
-        right.start.as_array(),
-        right.end.as_array(),
-        left.end.as_array(),
-    ));
+    let o1 = left.orientation(right.start);
+    let o2 = left.orientation(right.end);
+    let o3 = right.orientation(left.start);
+    let o4 = right.orientation(left.end);
 
     let opposite = |a: Ordering, b: Ordering| {
         matches!(
@@ -127,17 +98,12 @@ fn intersections(left: Segment, right: Segment) -> Vec<Point> {
             (Ordering::Less, Ordering::Greater) | (Ordering::Greater, Ordering::Less)
         )
     };
-    if opposite(o1, o2) && opposite(o3, o4) {
-        return vec![proper_intersection(left, right).to_point()];
-    }
+    return_if!(opposite(o1, o2) && opposite(o3, o4) =>
+        vec![proper_intersection(left, right).to_point()]);
     let mut points = Vec::new();
-    for point in [left.start, left.end, right.start, right.end] {
-        if point_on_segment(point, left)
-            && point_on_segment(point, right)
-            && !points.contains(&point)
-        {
-            points.push(point);
-        }
+    push_each! {
+        points, for point in [left.start, left.end, right.start, right.end], if left.contains(point) && right.contains(point) && !points.contains(&point) =>
+            point,
     }
     points.sort_by(|a, b| compare_points(*a, *b));
     points
@@ -182,11 +148,8 @@ fn compare_along(segment: Segment, left: Point, right: Point) -> Ordering {
             .total_cmp(&right.y)
             .then_with(|| left.x.total_cmp(&right.x))
     };
-    if (dx.abs() >= dy.abs() && dx < 0.0) || (dx.abs() < dy.abs() && dy < 0.0) {
-        ordering.reverse()
-    } else {
-        ordering
-    }
+    select_value!((dx.abs() >= dy.abs() && dx < 0.0) || (dx.abs() < dy.abs() && dy < 0.0) =>
+        ordering.reverse(); otherwise ordering)
 }
 
 /// Split every segment at exact intersections and every crossed hot pixel.
@@ -194,14 +157,11 @@ pub(crate) fn snap_rounded_atomic_segments(
     segments: &[Segment],
     grid: SnapGrid,
 ) -> Result<Vec<Segment>, OverlayError> {
-    let mut points = segments
-        .iter()
-        .map(|segment| vec![segment.start, segment.end])
-        .collect::<Vec<_>>();
-    let mut hot_pixels = segments
-        .iter()
-        .flat_map(|segment| [segment.start, segment.end])
-        .collect::<Vec<_>>();
+    let mut points =
+        crate::util::map_vec(segments.iter(), |segment| vec![segment.start, segment.end]);
+    let mut hot_pixels = crate::util::flat_map_collect::<_, _, Vec<_>>(segments.iter(), |segment| {
+        [segment.start, segment.end]
+    });
     let mut active: BTreeSet<usize> = BTreeSet::new();
     for event in events(segments) {
         match event.kind {
@@ -209,11 +169,8 @@ pub(crate) fn snap_rounded_atomic_segments(
                 for &other in &active {
                     for point in intersections(segments[event.segment], segments[other]) {
                         let snapped = grid.snap(point);
-                        if !snapped.is_finite() {
-                            return Err(OverlayError(
-                                "non-finite exact-rational intersection".to_string(),
-                            ));
-                        }
+                        reject_if!(!snapped.is_finite() =>
+                            OverlayError("non-finite exact-rational intersection".to_string()));
                         points[event.segment].push(snapped);
                         points[other].push(snapped);
                         hot_pixels.push(snapped);
@@ -232,19 +189,15 @@ pub(crate) fn snap_rounded_atomic_segments(
     let mut atomic = Vec::new();
     for (index, segment) in segments.iter().copied().enumerate() {
         for &center in &hot_pixels {
-            if grid.hot_pixel_intersects(segment, center) {
-                points[index].push(center);
-            }
+            apply_if!(grid.hot_pixel_intersects(segment, center) => points[index].push(center))
         }
         points[index].sort_by(|a, b| compare_along(segment, *a, *b));
         points[index].dedup();
-        for pair in points[index].windows(2) {
-            if pair[0] != pair[1] {
-                atomic.push(Segment {
-                    start: pair[0],
-                    end: pair[1],
-                });
-            }
+        push_each! {
+            atomic, for pair in points[index].windows(2), if pair[0] != pair[1] => Segment {
+                start: pair[0],
+                end: pair[1],
+            },
         }
     }
     Ok(atomic)

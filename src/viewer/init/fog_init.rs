@@ -1,18 +1,20 @@
 // src/viewer/init/fog_init.rs
 // Fog pipeline initialization for the Viewer
 
+use crate::core::gpu_types::{DeviceSetup as _, texture_usage};
 use crate::viewer::render_targets::{Target, TargetKind};
 use std::sync::Arc;
 use wgpu::{BindGroupLayout, ComputePipeline, Device, Sampler, TextureView};
 
 use crate::core::error::RenderResult;
 use crate::core::resource_tracker::{
-    tracked_create_buffer_init, tracked_create_texture, TrackedBuffer, TrackedTexture,
+    tracked_updatable_uniform_buffer, tracked_single_level_texture, TrackedBuffer, TrackedTexture,
 };
 use crate::viewer::{FogCameraUniforms, VolumetricUniformsStd140};
 
 /// Resources created during fog initialization
 pub struct FogResources {
+    // Fog bind group layouts and shadow resources.
     pub fog_bgl0: BindGroupLayout,
     pub fog_bgl1: BindGroupLayout,
     pub fog_bgl2: BindGroupLayout,
@@ -20,27 +22,25 @@ pub struct FogResources {
     pub fog_pipeline: ComputePipeline,
     pub fog_params: TrackedBuffer,
     pub fog_camera: TrackedBuffer,
-    pub fog_output: TrackedTexture,
-    pub fog_output_view: TextureView,
-    pub fog_history: TrackedTexture,
-    pub fog_history_view: TextureView,
+    pub fog_output: Target,
+    pub fog_history: Target,
     pub fog_depth_sampler: Sampler,
     pub fog_history_sampler: Sampler,
     pub _fog_shadow_map: TrackedTexture,
     pub fog_shadow_view: TextureView,
     pub fog_shadow_sampler: Sampler,
     pub fog_shadow_matrix: TrackedBuffer,
+    // Fog zero fallback (1x1 RGBA16F zero) for disabled fog compositing.
     pub _fog_zero_tex: TrackedTexture,
     pub fog_zero_view: TextureView,
+    // Froxelized volumetrics (Milestone 4).
     pub _froxel_tex: TrackedTexture,
     pub froxel_view: TextureView,
     pub froxel_sampler: Sampler,
     pub froxel_build_pipeline: ComputePipeline,
     pub froxel_apply_pipeline: ComputePipeline,
-    pub fog_output_half: TrackedTexture,
-    pub fog_output_half_view: TextureView,
-    pub fog_history_half: TrackedTexture,
-    pub fog_history_half_view: TextureView,
+    pub fog_output_half: Target,
+    pub fog_history_half: Target,
     pub fog_upsample_bgl: BindGroupLayout,
     pub fog_upsample_pipeline: ComputePipeline,
     pub fog_upsample_params: TrackedBuffer,
@@ -71,157 +71,47 @@ fn create_fog_resources_internal(
     height: u32,
     shared: Option<(&str, &BindGroupLayout)>,
 ) -> RenderResult<FogResources> {
+    use crate::core::gpu_types::layout;
     // Fog BGL0: params + camera + depth
-    let fog_bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("viewer.fog.bgl0"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float {
-                        filterable: shared.is_none(),
-                    },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    });
+    let fog_bgl0 = device.bind_group_layout("viewer.fog.bgl0", &[
+        layout::compute::uniform(0),
+        layout::compute::uniform(1),
+        crate::core::gpu_types::layout::float_texture_2d(
+            2, wgpu::ShaderStages::COMPUTE, shared.is_none(),
+        ),
+        layout::filtering_sampler(3, wgpu::ShaderStages::COMPUTE),
+    ]);
 
     // Fog BGL1: shadow map + sampler + matrix
-    let fog_bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("viewer.fog.bgl1"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-        ],
-    });
+    let fog_bgl1 = device.bind_group_layout("viewer.fog.bgl1", &[
+        layout::depth_texture_array(0, wgpu::ShaderStages::COMPUTE),
+        layout::comparison_sampler(1, wgpu::ShaderStages::COMPUTE),
+        layout::compute::uniform(2),
+    ]);
 
     // Fog BGL2: output + history
-    let fog_bgl2 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("viewer.fog.bgl2"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    });
+    let fog_bgl2 = device.bind_group_layout("viewer.fog.bgl2", &[
+        layout::compute::write_only_texture_2d(0, wgpu::TextureFormat::Rgba16Float),
+        layout::filterable_texture_2d(1, wgpu::ShaderStages::COMPUTE),
+        layout::filtering_sampler(2, wgpu::ShaderStages::COMPUTE),
+    ]);
 
     // Fog BGL3: froxel 3D texture
-    let fog_bgl3 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("viewer.fog.bgl3"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    view_dimension: wgpu::TextureViewDimension::D3,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D3,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    });
+    let fog_bgl3 = device.bind_group_layout("viewer.fog.bgl3", &[
+        layout::storage_texture(
+            0,
+            wgpu::ShaderStages::COMPUTE,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureViewDimension::D3,
+            wgpu::StorageTextureAccess::WriteOnly,
+        ),
+        layout::filterable_volume(1, wgpu::ShaderStages::COMPUTE),
+        layout::filtering_sampler(2, wgpu::ShaderStages::COMPUTE),
+    ]);
 
     let fog_shader = crate::core::shader_registry::create_labeled_shader_module(
         device,
-        if shared.is_some() {
-            "concordia.froxel.shader"
-        } else {
-            "viewer.fog.shader"
-        },
+        select_value!(shared.is_some() => "concordia.froxel.shader"; otherwise "viewer.fog.shader"),
         shared
             .map(|value| value.0)
             .unwrap_or(include_str!("../../shaders/volumetric.wgsl")),
@@ -233,132 +123,51 @@ fn create_fog_resources_internal(
         raymarch_layouts.extend([&fog_bgl3, frame]);
         froxel_layouts.push(frame);
     }
-    let fog_raymarch_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("viewer.fog.raymarch.pl"),
-        bind_group_layouts: &raymarch_layouts,
-        push_constant_ranges: &[],
-    });
-    let fog_froxel_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("viewer.fog.froxel.pl"),
-        bind_group_layouts: &froxel_layouts,
-        push_constant_ranges: &[],
-    });
+    let fog_raymarch_pl = device.pipeline_layout("viewer.fog.raymarch.pl", &raymarch_layouts);
+    let fog_froxel_pl = device.pipeline_layout("viewer.fog.froxel.pl", &froxel_layouts);
 
-    let fog_pipeline =
-        crate::core::shader_registry::with_error_scope(device, "viewer.fog.pipeline", || {
-            crate::core::shader_registry::create_compute_pipeline_scoped(
-                device,
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("viewer.fog.pipeline"),
-                    layout: Some(&fog_raymarch_pl),
-                    module: &fog_shader,
-                    entry_point: "cs_volumetric",
-                },
-            )
-        });
-
-    let froxel_build_pipeline =
-        crate::core::shader_registry::with_error_scope(device, "viewer.fog.froxel.build", || {
-            crate::core::shader_registry::create_compute_pipeline_scoped(
-                device,
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("viewer.fog.froxel.build"),
-                    layout: Some(&fog_froxel_pl),
-                    module: &fog_shader,
-                    entry_point: "cs_build_froxels",
-                },
-            )
-        });
-
-    let froxel_apply_pipeline =
-        crate::core::shader_registry::with_error_scope(device, "viewer.fog.froxel.apply", || {
-            crate::core::shader_registry::create_compute_pipeline_scoped(
-                device,
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("viewer.fog.froxel.apply"),
-                    layout: Some(&fog_froxel_pl),
-                    module: &fog_shader,
-                    entry_point: "cs_apply_froxels",
-                },
-            )
-        });
+    let create_pipeline = |label, pipeline_layout: &wgpu::PipelineLayout, entry| {
+        crate::core::shader_registry::with_error_scope(device, label, || {
+            device.compute_entry(label, pipeline_layout, &fog_shader, entry)
+        })
+    };
+    repeat_calls! { bind [function create_pipeline];
+        fog_pipeline => ("viewer.fog.pipeline", &fog_raymarch_pl, "cs_volumetric"),
+        froxel_build_pipeline => ("viewer.fog.froxel.build", &fog_froxel_pl, "cs_build_froxels"),
+        froxel_apply_pipeline => ("viewer.fog.froxel.apply", &fog_froxel_pl, "cs_apply_froxels"),
+    };
 
     // Fog params buffer
     let fog_params_data = [0u8; std::mem::size_of::<VolumetricUniformsStd140>()];
-    let fog_params = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("viewer.fog.params"),
-            contents: &fog_params_data,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        },
-    )?;
+    let fog_params =
+        tracked_updatable_uniform_buffer(device, "viewer.fog.params", &fog_params_data)?;
 
     // Fog camera buffer
     let fog_camera_data = [0u8; std::mem::size_of::<FogCameraUniforms>()];
-    let fog_camera = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("viewer.fog.camera"),
-            contents: &fog_camera_data,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        },
-    )?;
+    let fog_camera =
+        tracked_updatable_uniform_buffer(device, "viewer.fog.camera", &fog_camera_data)?;
 
     // Fog output textures
-    let Target {
-        texture: fog_output,
-        view: fog_output_view,
-    } = TargetKind::FogOutput.create(device, width, height)?;
+    let fog_output = TargetKind::FogOutput.create(device, width, height)?;
 
-    let Target {
-        texture: fog_history,
-        view: fog_history_view,
-    } = TargetKind::FogHistory.create(device, width, height)?;
+    let fog_history = TargetKind::FogHistory.create(device, width, height)?;
 
     // Half-res fog textures
-    let Target {
-        texture: fog_output_half,
-        view: fog_output_half_view,
-    } = TargetKind::FogOutputHalf.create(device, width, height)?;
+    let fog_output_half = TargetKind::FogOutputHalf.create(device, width, height)?;
 
-    let Target {
-        texture: fog_history_half,
-        view: fog_history_half_view,
-    } = TargetKind::FogHistoryHalf.create(device, width, height)?;
+    let fog_history_half = TargetKind::FogHistoryHalf.create(device, width, height)?;
 
     // Samplers
-    let fog_depth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("viewer.fog.depth.sampler"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
+    let fog_depth_sampler =
+        device.linear_sampler("viewer.fog.depth.sampler", wgpu::FilterMode::Nearest);
 
-    let fog_history_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("viewer.fog.history.sampler"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
+    let fog_history_sampler =
+        device.linear_sampler("viewer.fog.history.sampler", wgpu::FilterMode::Nearest);
 
     // Dummy shadow map until fog integrates with the shadow pipeline.
-    let fog_shadow_map = tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some("viewer.fog.shadow.map"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 4,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        },
+    let fog_shadow_map = tracked_single_level_texture(
+        device, "viewer.fog.shadow.map", crate::core::texture_layout::extent_3d(1, 1, 4),
+        wgpu::TextureDimension::D2, wgpu::TextureFormat::Depth32Float, texture_usage::SAMPLED_TARGET,
     )?;
     let fog_shadow_view = fog_shadow_map.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -371,156 +180,56 @@ fn create_fog_resources_internal(
         ..Default::default()
     });
 
-    let fog_shadow_matrix = tracked_create_buffer_init(
+    let fog_shadow_matrix = tracked_updatable_uniform_buffer(
         device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("viewer.fog.shadow.matrix"),
-            contents: bytemuck::cast_slice(&glam::Mat4::IDENTITY.to_cols_array()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        },
+        "viewer.fog.shadow.matrix",
+        bytemuck::cast_slice(&glam::Mat4::IDENTITY.to_cols_array()),
     )?;
 
     // Zero fallback texture
-    let fog_zero_tex = tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some("viewer.fog.zero"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
-    )?;
-    let fog_zero_view = fog_zero_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let fog_zero_tex =
+        device.tracked_sampled_texture("viewer.fog.zero", [1, 1], wgpu::TextureFormat::Rgba16Float)?;
+    let fog_zero_view = fog_zero_tex.default_view();
 
     // Froxel 3D texture
-    let froxel_tex = tracked_create_texture(
-        device,
-        &wgpu::TextureDescriptor {
-            label: Some("viewer.fog.froxel"),
-            size: wgpu::Extent3d {
-                width: 16,
-                height: 8,
-                depth_or_array_layers: 64,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
+    let froxel_tex = tracked_single_level_texture(
+        device, "viewer.fog.froxel", crate::core::texture_layout::extent_3d(16, 8, 64),
+        wgpu::TextureDimension::D3, wgpu::TextureFormat::Rgba16Float, texture_usage::SAMPLED_STORAGE,
     )?;
-    let froxel_view = froxel_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let froxel_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("viewer.fog.froxel.sampler"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
+    let froxel_view = froxel_tex.default_view();
+    let froxel_sampler = device.linear_sampler("viewer.fog.froxel.sampler", wgpu::FilterMode::Nearest);
 
     // Fog upsample pipeline
-    let fog_upsample_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("viewer.fog.upsample.bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-        ],
-    });
+    let fog_upsample_bgl = device.bind_group_layout("viewer.fog.upsample.bgl", &[
+        layout::filterable_texture_2d(0, wgpu::ShaderStages::COMPUTE),
+        layout::filtering_sampler(1, wgpu::ShaderStages::COMPUTE),
+        layout::compute::write_only_texture_2d(2, wgpu::TextureFormat::Rgba16Float),
+        layout::filterable_texture_2d(3, wgpu::ShaderStages::COMPUTE),
+        layout::filtering_sampler(4, wgpu::ShaderStages::COMPUTE),
+        layout::compute::uniform(5),
+    ]);
 
-    let fog_upsample_shader = crate::core::shader_registry::create_labeled_shader_module(
-        device,
-        "viewer.fog.upsample.shader",
-        include_str!("../../shaders/fog_upsample.wgsl"),
+    let fog_upsample_shader = device.registered_shader(
+        "viewer.fog.upsample.shader", include_str!("../../shaders/fog_upsample.wgsl"),
     );
 
-    let fog_upsample_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("viewer.fog.upsample.pl"),
-        bind_group_layouts: &[&fog_upsample_bgl],
-        push_constant_ranges: &[],
-    });
+    let fog_upsample_pl = device.pipeline_layout("viewer.fog.upsample.pl", &[&fog_upsample_bgl]);
 
     let fog_upsample_pipeline = crate::core::shader_registry::with_error_scope(
         device,
         "viewer.fog.upsample.pipeline",
         || {
-            crate::core::shader_registry::create_compute_pipeline_scoped(
-                device,
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("viewer.fog.upsample.pipeline"),
-                    layout: Some(&fog_upsample_pl),
-                    module: &fog_upsample_shader,
-                    entry_point: "cs_main",
-                },
+            device.compute_entry(
+                "viewer.fog.upsample.pipeline",
+                &fog_upsample_pl,
+                &fog_upsample_shader,
+                "cs_main",
             )
         },
     );
 
-    let fog_upsample_params = tracked_create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("viewer.fog.upsample.params"),
-            contents: &[0u8; 16],
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        },
-    )?;
+    let fog_upsample_params =
+        tracked_updatable_uniform_buffer(device, "viewer.fog.upsample.params", &[0u8; 16])?;
 
     Ok(FogResources {
         fog_bgl0,
@@ -531,9 +240,7 @@ fn create_fog_resources_internal(
         fog_params,
         fog_camera,
         fog_output,
-        fog_output_view,
         fog_history,
-        fog_history_view,
         fog_depth_sampler,
         fog_history_sampler,
         _fog_shadow_map: fog_shadow_map,
@@ -548,9 +255,7 @@ fn create_fog_resources_internal(
         froxel_build_pipeline,
         froxel_apply_pipeline,
         fog_output_half,
-        fog_output_half_view,
         fog_history_half,
-        fog_history_half_view,
         fog_upsample_bgl,
         fog_upsample_pipeline,
         fog_upsample_params,

@@ -1,18 +1,10 @@
+use crate::core::{gpu_types::{DeviceSetup as _, binding}, error::RenderResult};
 use super::TerrainPipeline;
-use crate::core::error::RenderResult;
 use crate::core::reflections::PlanarReflectionRenderer;
-use crate::core::resource_tracker::tracked_create_buffer;
 use wgpu::*;
 
 pub fn make_bg_globals(pipeline: &TerrainPipeline, device: &Device, ubo: &Buffer) -> BindGroup {
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("vf.Terrain.bg.globals"),
-        layout: &pipeline.bgl_globals,
-        entries: &[BindGroupEntry {
-            binding: 0,
-            resource: ubo.as_entire_binding(),
-        }],
-    })
+    device.bind_buffers("vf.Terrain.bg.globals", &pipeline.bgl_globals, [(0, ubo)])
 }
 
 /// E2/E1: Per-tile uniform + page table bind group helper
@@ -24,42 +16,18 @@ pub fn make_bg_tile(
     tile_slot_ubo: &Buffer,
     mosaic_params_ubo: &Buffer,
 ) -> RenderResult<BindGroup> {
-    let pt_dummy = tracked_create_buffer(
-        device,
-        &BufferDescriptor {
-            label: Some("vf.Terrain.page_table.dummy"),
-            // Must be at least the size of one PageTableEntry (8 u32 = 32 bytes)
-            size: 32,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        },
-    )?;
+    // Must be at least the size of one PageTableEntry (8 u32 = 32 bytes)
+    let pt_dummy = device.tracked_storage_upload("vf.Terrain.page_table.dummy", 32)?;
     let pt_binding = page_table
         .map(|b| b.as_entire_binding())
         .unwrap_or_else(|| pt_dummy.as_entire_binding());
 
-    Ok(device.create_bind_group(&BindGroupDescriptor {
-        label: Some("vf.Terrain.bg.tile"),
-        layout: &pipeline.bgl_tile,
-        entries: &[
-            BindGroupEntry {
-                binding: 0,
-                resource: tile_ubo.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 1,
-                resource: pt_binding,
-            },
-            BindGroupEntry {
-                binding: 2,
-                resource: tile_slot_ubo.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 3,
-                resource: mosaic_params_ubo.as_entire_binding(),
-            },
-        ],
-    }))
+    Ok(device.bind_group("vf.Terrain.bg.tile", &pipeline.bgl_tile, &[
+        binding::resource(0, tile_ubo.as_entire_binding()),
+        binding::resource(1, pt_binding),
+        binding::resource(2, tile_slot_ubo.as_entire_binding()),
+        binding::resource(3, mosaic_params_ubo.as_entire_binding()),
+    ]))
 }
 
 /// Bind group for height texture/sampler
@@ -70,24 +38,11 @@ pub fn make_bg_height(
     samp: &Sampler,
     coverage: &TextureView,
 ) -> BindGroup {
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("vf.Terrain.bg.height"),
-        layout: &pipeline.bgl_height,
-        entries: &[
-            BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureView(view),
-            },
-            BindGroupEntry {
-                binding: 1,
-                resource: BindingResource::Sampler(samp),
-            },
-            BindGroupEntry {
-                binding: 2,
-                resource: BindingResource::TextureView(coverage),
-            },
-        ],
-    })
+    device.bind_group("vf.Terrain.bg.height", &pipeline.bgl_height, &[
+        binding::texture(0, view),
+        binding::sampler(1, samp),
+        binding::texture(2, coverage),
+    ])
 }
 
 pub fn make_bg_lut(
@@ -108,20 +63,7 @@ pub fn make_bg_lut(
             std::iter::repeat_n(view, pipeline.max_palette_textures.max(1) as usize).collect();
         return make_bg_lut_array(pipeline, device, &views, samp);
     }
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("vf.Terrain.bg.lut"),
-        layout: &pipeline.bgl_lut,
-        entries: &[
-            BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureView(view),
-            },
-            BindGroupEntry {
-                binding: 1,
-                resource: BindingResource::Sampler(samp),
-            },
-        ],
-    })
+    device.bind_group("vf.Terrain.bg.lut", &pipeline.bgl_lut, &binding::texture_sampler(view, samp))
 }
 
 /// Create bind group with texture array for descriptor indexing mode
@@ -135,20 +77,9 @@ pub fn make_bg_lut_array(
         panic!("make_bg_lut_array called but descriptor indexing is not available");
     }
 
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("vf.Terrain.bg.lut.array"),
-        layout: &pipeline.bgl_lut,
-        entries: &[
-            BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureViewArray(views),
-            },
-            BindGroupEntry {
-                binding: 1,
-                resource: BindingResource::Sampler(samp),
-            },
-        ],
-    })
+    binding::group!(device, "vf.Terrain.bg.lut.array", &pipeline.bgl_lut;
+        resource 0 => BindingResource::TextureViewArray(views), sampler 1 => samp,
+    )
 }
 
 // B7: Cloud shadow bind group helper
@@ -158,20 +89,9 @@ pub fn make_bg_cloud_shadows(
     view: &TextureView,
     samp: &Sampler,
 ) -> BindGroup {
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("vf.Terrain.bg.cloud_shadows"),
-        layout: &pipeline.bgl_cloud_shadows,
-        entries: &[
-            BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureView(view),
-            },
-            BindGroupEntry {
-                binding: 1,
-                resource: BindingResource::Sampler(samp),
-            },
-        ],
-    })
+    device.bind_group(
+        "vf.Terrain.bg.cloud_shadows", &pipeline.bgl_cloud_shadows, &binding::texture_sampler(view, samp),
+    )
 }
 
 pub fn make_bg_reflection(
@@ -179,26 +99,11 @@ pub fn make_bg_reflection(
     device: &Device,
     renderer: &PlanarReflectionRenderer,
 ) -> BindGroup {
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("vf.Terrain.bg.reflection"),
-        layout: &pipeline.bgl_reflection,
-        entries: &[
-            BindGroupEntry {
-                binding: 0,
-                resource: renderer.uniform_buffer.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 1,
-                resource: BindingResource::TextureView(&renderer.reflection_view),
-            },
-            BindGroupEntry {
-                binding: 2,
-                resource: BindingResource::Sampler(&renderer.reflection_sampler),
-            },
-            BindGroupEntry {
-                binding: 3,
-                resource: BindingResource::TextureView(&renderer.reflection_depth_view),
-            },
-        ],
-    })
+    device.bind_buffer_texture_pair(
+        "vf.Terrain.bg.reflection", &pipeline.bgl_reflection,
+        &renderer.uniform_buffer,
+        &renderer.reflection_view,
+        &renderer.reflection_sampler,
+        &renderer.reflection_depth_view,
+    )
 }

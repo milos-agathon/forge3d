@@ -115,9 +115,7 @@ pub(crate) fn initialize_for_context(
 ) -> RenderResult<()> {
     if crate::core::gpu::deterministic_mode() {
         let state = context.dd_capability.get_or_init(|| initialize(context));
-        if let Err(reason) = state {
-            return Err(RenderError::degraded_capability(reason));
-        }
+        apply_if!(let Err(reason) = state => return Err(RenderError::degraded_capability(reason)));
     }
     Ok(())
 }
@@ -168,13 +166,12 @@ fn run_harness(op: DdOperation, generated: u64, adversarial: u64) -> RenderResul
             offset += count as u64;
         }
     }
-    if mismatches != 0 || maximum > op.bound() {
-        return Err(RenderError::render(format!(
+    reject_if!(mismatches != 0 || maximum > op.bound() =>
+        RenderError::render(format!(
             "DD {:?} proof failed: mismatches={mismatches}, max={maximum}u², bound={}u²",
             op,
             op.bound()
         )));
-    }
     let evidence = crate::core::certificate::PrecisionEvidence {
         backend: capability.backend.clone(),
         adapter: capability.adapter.clone(),
@@ -210,16 +207,11 @@ fn run_harness(op: DdOperation, generated: u64, adversarial: u64) -> RenderResul
 }
 
 pub fn harness(operation: &str, n: u64) -> RenderResult<DdHarnessReport> {
-    if n < MIN_GENERATED_COUNT {
-        return Err(RenderError::render(format!(
-            "DD harness requires at least {MIN_GENERATED_COUNT} generated vectors"
-        )));
-    }
-    if n > u32::MAX as u64 {
-        return Err(RenderError::render(format!(
-            "DD harness vector count must not exceed {}",
-            u32::MAX
-        )));
+    reject_if! {
+        via RenderError::render;
+        n < MIN_GENERATED_COUNT =>
+            format!("DD harness requires at least {MIN_GENERATED_COUNT} generated vectors"),
+        n > u32::MAX as u64 => format!("DD harness vector count must not exceed {}", u32::MAX),
     }
     run_harness(DdOperation::parse(operation)?, n, ADVERSARIAL_COUNT)
 }

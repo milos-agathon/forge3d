@@ -1,5 +1,6 @@
 //! Python boundary for the unconditional F3DZ core.
 
+use crate::core::error::{OrError as _, runtime_context};
 use super::super::*;
 use numpy::{PyArray2, PyReadonlyArray2};
 use sha2::{Digest, Sha256};
@@ -8,52 +9,31 @@ fn py_codec_error(error: crate::codec::f3dz::F3dzError) -> PyErr {
     PyValueError::new_err(error.to_string())
 }
 
-#[pyfunction]
-pub(crate) fn encode_bc7_rgba8<'py>(
-    py: Python<'py>,
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-) -> PyResult<Bound<'py, PyBytes>> {
-    let encoded = crate::core::compressed_textures::encode_bc7_rgba8(rgba, width, height)
-        .map_err(PyValueError::new_err)?;
-    Ok(PyBytes::new_bound(py, &encoded))
+// Keep each input name in the Python signature, including the two
+// channel layouts accepted by the encoders.
+macro_rules! block_codecs {
+    ($($name:ident($input:ident)),+ $(,)?) => {
+        $(
+            #[pyfunction]
+            pub(crate) fn $name<'py>(
+                py: Python<'py>,
+                $input: &[u8],
+                width: u32,
+                height: u32,
+            ) -> PyResult<Bound<'py, PyBytes>> {
+                let bytes = crate::core::compressed_textures::$name($input, width, height)
+                    .map_err(PyValueError::new_err)?;
+                Ok(PyBytes::new_bound(py, &bytes))
+            }
+        )+
+    };
 }
 
-#[pyfunction]
-pub(crate) fn decode_bc7_rgba8<'py>(
-    py: Python<'py>,
-    blocks: &[u8],
-    width: u32,
-    height: u32,
-) -> PyResult<Bound<'py, PyBytes>> {
-    let decoded = crate::core::compressed_textures::decode_bc7_rgba8(blocks, width, height)
-        .map_err(PyValueError::new_err)?;
-    Ok(PyBytes::new_bound(py, &decoded))
-}
-
-#[pyfunction]
-pub(crate) fn encode_bc5_rg8<'py>(
-    py: Python<'py>,
-    rg: &[u8],
-    width: u32,
-    height: u32,
-) -> PyResult<Bound<'py, PyBytes>> {
-    let encoded = crate::core::compressed_textures::encode_bc5_rg8(rg, width, height)
-        .map_err(PyValueError::new_err)?;
-    Ok(PyBytes::new_bound(py, &encoded))
-}
-
-#[pyfunction]
-pub(crate) fn decode_bc5_rg8<'py>(
-    py: Python<'py>,
-    blocks: &[u8],
-    width: u32,
-    height: u32,
-) -> PyResult<Bound<'py, PyBytes>> {
-    let decoded = crate::core::compressed_textures::decode_bc5_rg8(blocks, width, height)
-        .map_err(PyValueError::new_err)?;
-    Ok(PyBytes::new_bound(py, &decoded))
+block_codecs! {
+    encode_bc7_rgba8(rgba),
+    decode_bc7_rgba8(blocks),
+    encode_bc5_rg8(rg),
+    decode_bc5_rg8(blocks),
 }
 
 #[pyfunction]
@@ -65,8 +45,7 @@ pub(crate) fn compress_dem<'py>(
     progressive: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let array = dem.as_array();
-    let height = u32::try_from(array.nrows())
-        .map_err(|_| PyValueError::new_err("DEM height exceeds u32"))?;
+    let height = u32::try_from(array.nrows()).or_value_error("DEM height exceeds u32")?;
     let width =
         u32::try_from(array.ncols()).map_err(|_| PyValueError::new_err("DEM width exceeds u32"))?;
     let values: Vec<f32> = array.iter().copied().collect();
@@ -88,17 +67,14 @@ pub(crate) fn decompress_dem<'py>(
     let array = ndarray::Array2::from_shape_vec(
         (decoded.height as usize, decoded.width as usize),
         decoded.values,
-    )
-    .map_err(|error| PyRuntimeError::new_err(format!("F3DZ array reshape failed: {error}")))?;
+    ).map_err(runtime_context("F3DZ array reshape failed"))?;
     let info = PyDict::new_bound(py);
     info.set_item("codec", "f3dz/1")?;
-    info.set_item("width", decoded.width)?;
-    info.set_item("height", decoded.height)?;
-    info.set_item("eps", decoded.epsilon)?;
-    info.set_item(
-        "progressive",
-        entries.first().is_some_and(|entry| entry.progressive()),
-    )?;
+    set_dict_fields!(info, decoded; width, height);
+    set_dict_fields!(info; items
+        "eps" => decoded.epsilon,
+        "progressive" => entries.first().is_some_and(|entry| entry.progressive()),
+    );
     info.set_item("base_quality", decoded.base_quality)?;
     info.set_item("page_count", entries.len())?;
     info.set_item("height_datum", decoded.height_datum)?;
@@ -118,14 +94,13 @@ pub(crate) fn verify_dem<'py>(
         crate::codec::f3dz::format::parse_prefix(data).map_err(py_codec_error)?;
     let source = source.map(|array| array.as_array().to_owned());
     if let Some(source) = &source {
-        if source.shape() != [decoded.height as usize, decoded.width as usize] {
-            return Err(PyValueError::new_err(format!(
+        reject_if!(source.shape() != [decoded.height as usize, decoded.width as usize] =>
+            PyValueError::new_err(format!(
                 "source shape {:?} does not match F3DZ grid ({}, {})",
                 source.shape(),
                 decoded.height,
                 decoded.width
             )));
-        }
     }
 
     let page_reports = pyo3::types::PyList::empty_bound(py);
@@ -162,18 +137,15 @@ pub(crate) fn verify_dem<'py>(
         }
         let report = PyDict::new_bound(py);
         report.set_item("page", page)?;
-        report.set_item("page_x", entry.page_x)?;
-        report.set_item("page_y", entry.page_y)?;
-        report.set_item("crc32", entry.crc32)?;
-        report.set_item("stored_max_abs_err", entry.max_abs_err)?;
-        report.set_item("measured_max_abs_err", source.as_ref().map(|_| max_error))?;
-        report.set_item("within_epsilon", source.as_ref().map(|_| page_within))?;
-        report.set_item(
-            "stored_error_matches",
-            source
+        set_dict_fields!(report, entry; page_x, page_y, crc32);
+        set_dict_fields!(report; items
+            "stored_max_abs_err" => entry.max_abs_err,
+            "measured_max_abs_err" => source.as_ref().map(|_| max_error),
+            "within_epsilon" => source.as_ref().map(|_| page_within),
+            "stored_error_matches" => source
                 .as_ref()
                 .map(|_| max_error.to_bits() == entry.max_abs_err.to_bits()),
-        )?;
+        );
         let cpu_sha = page_sha256(
             &decoded.values,
             decoded.width as usize,
@@ -210,8 +182,7 @@ pub(crate) fn verify_dem<'py>(
                 ))?;
             }
             gpu_report.set_item("available", true)?;
-            gpu_report.set_item("adapter", gpu.adapter)?;
-            gpu_report.set_item("elapsed_seconds", gpu.elapsed_seconds)?;
+            set_dict_fields!(gpu_report, gpu; adapter, elapsed_seconds);
             gpu_report.set_item("gpu_sha256", values_sha256(&gpu.values))?;
             gpu_report.set_item("gpu_page_sha256", gpu_page_shas)?;
             gpu_report.set_item("bit_identical", identical)?;
@@ -284,8 +255,7 @@ pub(crate) fn verify_dem<'py>(
                 base_max_error = base_max_error.max(measured);
                 base_stored_match &= measured.to_bits() == entry.base_max_abs_err.to_bits();
                 let page = PyDict::new_bound(py);
-                page.set_item("page_x", entry.page_x)?;
-                page.set_item("page_y", entry.page_y)?;
+                set_dict_fields!(page, entry; page_x, page_y);
                 page.set_item("stored_max_abs_err", entry.base_max_abs_err)?;
                 page.set_item("measured_max_abs_err", measured)?;
                 page.set_item(
@@ -316,8 +286,7 @@ pub(crate) fn verify_dem<'py>(
     result.set_item("codec", "f3dz/1")?;
     result.set_item("crc_ok", true)?;
     result.set_item("header_consistent", true)?;
-    result.set_item("width", decoded.width)?;
-    result.set_item("height", decoded.height)?;
+    set_dict_fields!(result, decoded; width, height);
     result.set_item("eps", decoded.epsilon)?;
     result.set_item("base_quality", decoded.base_quality)?;
     result.set_item("source_checked", source.is_some())?;
@@ -343,18 +312,12 @@ fn page_max_error(
     height: usize,
 ) -> f32 {
     let mut maximum = 0.0f32;
-    for y in 0..height {
-        for x in 0..width {
-            let original = source[(start_y + y, start_x + x)];
-            let reconstructed = decoded[(start_y + y) * decoded_width + start_x + x];
-            if original.is_nan() && reconstructed.is_nan() {
-                continue;
-            }
-            if original.is_nan() || reconstructed.is_nan() {
-                return f32::INFINITY;
-            }
-            maximum = maximum.max((original - reconstructed).abs());
-        }
+    for (y, x) in crate::util::grid_indices(0..height, 0..width) {
+        let original = source[(start_y + y, start_x + x)];
+        let reconstructed = decoded[(start_y + y) * decoded_width + start_x + x];
+        continue_if!(original.is_nan() && reconstructed.is_nan());
+        return_if!(original.is_nan() || reconstructed.is_nan() => f32::INFINITY);
+        maximum = maximum.max((original - reconstructed).abs());
     }
     maximum
 }

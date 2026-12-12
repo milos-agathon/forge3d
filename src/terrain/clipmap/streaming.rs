@@ -1,12 +1,11 @@
 //! P2.1/M5: Clipmap streaming integration with HeightMosaic and PageTable.
 
+#[cfg(feature = "enable-globe")]
+use crate::core::error::OrError as _;
 use super::geomorph::TileReadiness;
 use super::level::ClipmapLevel;
 use super::ClipmapConfig;
-use crate::terrain::lod::LodConfig;
-use crate::terrain::page_table::PageTable;
-use crate::terrain::stream::HeightMosaic;
-use crate::terrain::tiling::TileId;
+use crate::terrain::{lod::LodConfig, page_table::PageTable, stream::HeightMosaic, tiling::TileId};
 #[cfg(feature = "enable-globe")]
 use glam::DVec3;
 use glam::{Mat4, Vec2, Vec3};
@@ -25,12 +24,11 @@ pub struct ClipmapStreamer {
 impl ClipmapStreamer {
     /// Create a new clipmap streamer.
     pub fn new(config: ClipmapConfig, center: Vec2, terrain_extent: f32) -> Self {
-        Self {
-            clipmap: ClipmapLevel::new(config, center, terrain_extent),
-            pending_tiles: Vec::new(),
-            loaded_tiles: Vec::new(),
-            required_tiles: Vec::new(),
-            globe_ring_footprints: Vec::new(),
+        record_fields! { Self;
+            (fields
+                clipmap: ClipmapLevel::new(config, center, terrain_extent),
+            )
+            (value Vec::new(); pending_tiles, loaded_tiles, required_tiles, globe_ring_footprints)
         }
     }
 
@@ -41,12 +39,11 @@ impl ClipmapStreamer {
         frame: super::globe::GlobeFrame,
         terrain_extent: f32,
     ) -> Option<Self> {
-        Some(Self {
-            clipmap: ClipmapLevel::new_globe(config, center_ecef, frame, terrain_extent)?,
-            pending_tiles: Vec::new(),
-            loaded_tiles: Vec::new(),
-            required_tiles: Vec::new(),
-            globe_ring_footprints: Vec::new(),
+        Some(record_fields! { Self;
+            (fields
+                clipmap: ClipmapLevel::new_globe(config, center_ecef, frame, terrain_extent)?,
+            )
+            (value Vec::new(); pending_tiles, loaded_tiles, required_tiles, globe_ring_footprints)
         })
     }
 
@@ -61,11 +58,8 @@ impl ClipmapStreamer {
         // Update clipmap center to camera XZ position
         let new_center = Vec2::new(camera_pos.x, camera_pos.z);
         let required_tiles = self.clipmap.update_center(new_center);
-        let required_tiles = if required_tiles.is_empty() {
-            self.clipmap.calculate_required_tiles()
-        } else {
-            required_tiles
-        };
+        let required_tiles = select_value!(required_tiles.is_empty() =>
+            self.clipmap.calculate_required_tiles(); otherwise required_tiles);
 
         self.queue_required(required_tiles)
     }
@@ -78,9 +72,8 @@ impl ClipmapStreamer {
         target_lod: u32,
         max_leaf_tiles: usize,
     ) -> Result<Vec<TileId>, String> {
-        if !camera_anchor.is_finite() || camera_anchor.length_squared() == 0.0 {
-            return Err("globe streaming camera anchor must be finite and non-zero".to_string());
-        }
+        reject_if!(!camera_anchor.is_finite() || camera_anchor.length_squared() == 0.0 =>
+            "globe streaming camera anchor must be finite and non-zero".to_string());
         let focus_ecef = camera_anchor.normalize() * self.clipmap.center_ecef().length();
         self.update_globe_focus(camera_anchor, focus_ecef, target_lod, max_leaf_tiles)
     }
@@ -93,21 +86,17 @@ impl ClipmapStreamer {
         target_lod: u32,
         max_leaf_tiles: usize,
     ) -> Result<Vec<TileId>, String> {
-        if !camera_anchor.is_finite() || camera_anchor.length_squared() == 0.0 {
-            return Err("globe streaming camera anchor must be finite and non-zero".to_string());
-        }
-        if !focus_ecef.is_finite() || focus_ecef.length_squared() == 0.0 {
-            return Err("globe streaming focus must be finite and non-zero".to_string());
-        }
+        reject_if!(!camera_anchor.is_finite() || camera_anchor.length_squared() == 0.0 =>
+            "globe streaming camera anchor must be finite and non-zero".to_string());
+        reject_if!(!focus_ecef.is_finite() || focus_ecef.length_squared() == 0.0 =>
+            "globe streaming focus must be finite and non-zero".to_string());
         let surface_center = focus_ecef.normalize() * self.clipmap.center_ecef().length();
         // Build and validate the complete candidate demand before touching the
         // live camera frame, center, mesh cache, or residency bookkeeping. A
         // capacity error is therefore a rejected transaction, not a partial
         // camera update.
-        let candidate_frame = self
-            .clipmap
-            .globe_frame()
-            .ok_or_else(|| "globe streaming requires a valid globe frame".to_string())?;
+        let candidate_frame = self.clipmap.globe_frame()
+            .or_string_error("globe streaming requires a valid globe frame")?;
         let candidate = super::level::ClipmapLevel::new_globe(
             self.clipmap.config.clone(),
             surface_center,
@@ -123,16 +112,14 @@ impl ClipmapStreamer {
             .copied()
             .filter(|tile| seen.insert(*tile))
             .collect();
-        if required_tiles.is_empty() {
-            return Err(format!(
+        reject_if! {
+            required_tiles.is_empty() => format!(
                 "globe target-LOD {target_lod} footprint is empty"
-            ));
-        }
-        if required_tiles.len() > max_leaf_tiles {
-            return Err(format!(
+            ),
+            required_tiles.len() > max_leaf_tiles => format!(
                 "complete globe target-LOD {target_lod} footprint needs {} leaf slots, but only {max_leaf_tiles} remain after reserving local ancestors",
                 required_tiles.len()
-            ));
+            ),
         }
 
         self.clipmap.recenter(camera_anchor)?;
@@ -165,9 +152,7 @@ impl ClipmapStreamer {
             .retain(|tile| required.contains(tile) && !resident.contains(tile));
         for tile in &self.required_tiles {
             if resident.contains(tile) {
-                if !self.loaded_tiles.contains(tile) {
-                    self.loaded_tiles.push(*tile);
-                }
+                apply_if!(!self.loaded_tiles.contains(tile) => self.loaded_tiles.push(*tile));
                 self.pending_tiles.retain(|pending| pending != tile);
             } else if !self.pending_tiles.contains(tile) {
                 self.pending_tiles.push(*tile);
@@ -187,9 +172,8 @@ impl ClipmapStreamer {
     pub fn invalidate_loaded(&mut self, tiles: &[TileId]) {
         for tile in tiles {
             self.loaded_tiles.retain(|loaded| loaded != tile);
-            if self.required_tiles.contains(tile) && !self.pending_tiles.contains(tile) {
-                self.pending_tiles.push(*tile);
-            }
+            apply_if!(self.required_tiles.contains(tile) && !self.pending_tiles.contains(tile) =>
+                self.pending_tiles.push(*tile));
         }
     }
 
@@ -197,9 +181,7 @@ impl ClipmapStreamer {
     pub fn mark_loaded(&mut self, tiles: &[TileId]) {
         for tile in tiles {
             self.pending_tiles.retain(|t| t != tile);
-            if !self.loaded_tiles.contains(tile) {
-                self.loaded_tiles.push(*tile);
-            }
+            apply_if!(!self.loaded_tiles.contains(tile) => self.loaded_tiles.push(*tile))
         }
     }
 
@@ -208,14 +190,12 @@ impl ClipmapStreamer {
         self.clipmap.mesh()
     }
 
-    /// Map ring index to tile LOD level.
-    pub fn ring_to_tile_lod(&self, ring_index: u32) -> u32 {
-        self.clipmap.ring_lod(ring_index)
-    }
+    delegate_methods! {
+        /// Map ring index to tile LOD level.
+        pub fn ring_to_tile_lod(&self, ring_index: u32) -> u32 => clipmap.ring_lod;
 
-    /// Get current clipmap center.
-    pub fn center(&self) -> Result<Vec2, String> {
-        self.clipmap.render_center()
+        /// Get current clipmap center.
+        pub fn center(&self) -> Result<Vec2, String> => clipmap.render_center;
     }
 
     /// Get terrain extent.
@@ -223,14 +203,12 @@ impl ClipmapStreamer {
         self.clipmap.terrain_extent
     }
 
-    /// Get pending tile count.
-    pub fn pending_count(&self) -> usize {
-        self.pending_tiles.len()
-    }
+    delegate_methods! {
+        /// Get pending tile count.
+        pub fn pending_count(&self) -> usize => pending_tiles.len;
 
-    /// Get loaded tile count.
-    pub fn loaded_count(&self) -> usize {
-        self.loaded_tiles.len()
+        /// Get loaded tile count.
+        pub fn loaded_count(&self) -> usize => loaded_tiles.len;
     }
 
     /// Return whether the fine ring and its next-coarser neighbour are fully
@@ -268,11 +246,8 @@ impl ClipmapStreamer {
         };
         let fine_resident = loaded_for_lod(self.ring_to_tile_lod(ring_index));
         let coarse_ring = ring_index.saturating_add(1);
-        let coarse_resident = if coarse_ring >= self.clipmap.config.ring_count {
-            fine_resident
-        } else {
-            loaded_for_lod(self.ring_to_tile_lod(coarse_ring))
-        };
+        let coarse_resident = select_value!(coarse_ring >= self.clipmap.config.ring_count =>
+            fine_resident; otherwise loaded_for_lod(self.ring_to_tile_lod(coarse_ring)));
         TileReadiness {
             fine_resident,
             coarse_resident,
@@ -656,8 +631,7 @@ mod tests {
     }
 
     #[cfg(feature = "enable-globe")]
-    #[test]
-    fn rainier_lod14_full_footprint_converges_within_reserved_capacity() {
+    fn rainier_streamer() -> (super::super::globe::GlobeFrame, DVec3, ClipmapStreamer) {
         use super::super::globe::GlobeFrame;
 
         let radius = GlobeFrame::WGS84_MEAN_RADIUS_M;
@@ -665,14 +639,15 @@ mod tests {
         let center = seed.lonlat_alt_to_ecef(-121.7603, 46.8523, 0.0).unwrap();
         let camera = center + center.normalize() * 1_000.0;
         let frame = GlobeFrame::globe(radius, camera).unwrap();
-        let mut streamer = ClipmapStreamer::new_globe(
-            ClipmapConfig::new(4, 32),
-            center,
-            frame,
-            1_250.0,
-        )
-        .unwrap();
+        let streamer =
+            ClipmapStreamer::new_globe(ClipmapConfig::new(4, 32), center, frame, 1_250.0).unwrap();
+        (seed, camera, streamer)
+    }
 
+    #[cfg(feature = "enable-globe")]
+    #[test]
+    fn rainier_lod14_full_footprint_converges_within_reserved_capacity() {
+        let (_seed, camera, mut streamer) = rainier_streamer();
         let requested = streamer.update_globe(camera, 14, 242).unwrap();
         assert!(!requested.is_empty());
         assert!(requested.len() <= 242);
@@ -698,21 +673,7 @@ mod tests {
     #[cfg(feature = "enable-globe")]
     #[test]
     fn globe_capacity_rejection_is_transactional_across_camera_motion() {
-        use super::super::globe::GlobeFrame;
-
-        let radius = GlobeFrame::WGS84_MEAN_RADIUS_M;
-        let seed = GlobeFrame::globe(radius, DVec3::X * radius).unwrap();
-        let center = seed.lonlat_alt_to_ecef(-121.7603, 46.8523, 0.0).unwrap();
-        let camera = center + center.normalize() * 1_000.0;
-        let frame = GlobeFrame::globe(radius, camera).unwrap();
-        let mut streamer = ClipmapStreamer::new_globe(
-            ClipmapConfig::new(4, 32),
-            center,
-            frame,
-            1_250.0,
-        )
-        .unwrap();
-
+        let (seed, camera, mut streamer) = rainier_streamer();
         let requested = streamer.update_globe(camera, 14, 242).unwrap();
         streamer.mark_loaded(&requested[..requested.len() / 2]);
         let before_center = streamer.clipmap.center_ecef();

@@ -1,6 +1,18 @@
 use super::super::*;
 use crate::py_functions::*;
 
+macro_rules! add_functions {
+    ($module:ident, $($function:path),+ $(,)?) => {
+        add_functions!($module; $($function),+);
+    };
+    ($module:ident; $($(#[$attr:meta])* $function:path),+ $(,)?) => {
+        $(
+            $(#[$attr])*
+            $module.add_function(wrap_pyfunction!($function, $module)?)?;
+        )+
+    };
+}
+
 mod anamnesis;
 mod astro;
 mod atmosphere;

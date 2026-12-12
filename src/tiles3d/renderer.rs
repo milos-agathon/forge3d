@@ -2,7 +2,7 @@
 //! Extended with P4: 3D Buildings Pipeline support
 
 use glam::{DMat4, DVec3};
-use std::collections::HashMap;
+use crate::util::TimedCache;
 use std::path::PathBuf;
 
 use super::b3dm::decode_b3dm;
@@ -11,8 +11,8 @@ use super::pnts::decode_pnts;
 use super::sse::SseParams;
 use super::tileset::Tileset;
 use super::traversal::{TilesetTraverser, VisibleTile};
-use crate::import::building_materials::BuildingMaterial;
-use crate::import::cityjson::BuildingGeom;
+use crate::import::{building_materials::BuildingMaterial, cityjson::BuildingGeom};
+use crate::camera::Anchor;
 
 /// Cached tile content
 #[derive(Debug)]
@@ -40,27 +40,15 @@ pub struct PointData {
     pub normals: Option<Vec<f32>>,
 }
 
-struct CacheEntry {
-    content: TileContent,
-    byte_size: usize,
-    last_used: std::time::Instant,
-}
-
 /// 3D Tiles renderer with LRU caching
 pub struct Tiles3dRenderer {
-    cache: HashMap<String, CacheEntry>,
-    cache_budget: usize,
-    cache_used: usize,
+    cache: TimedCache<TileContent>,
     traverser: TilesetTraverser,
     cache_hits: usize,
     cache_misses: usize,
 }
 
-impl Default for Tiles3dRenderer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(Tiles3dRenderer => new());
 
 impl Tiles3dRenderer {
     pub fn new() -> Self {
@@ -69,21 +57,17 @@ impl Tiles3dRenderer {
 
     pub fn with_cache_budget(budget_bytes: usize) -> Self {
         Self {
-            cache: HashMap::new(),
-            cache_budget: budget_bytes,
-            cache_used: 0,
+            cache: TimedCache::new(budget_bytes),
             traverser: TilesetTraverser::default(),
             cache_hits: 0,
             cache_misses: 0,
         }
     }
 
-    pub fn set_sse_threshold(&mut self, threshold: f32) {
-        self.traverser.sse_threshold = threshold;
-    }
+    field_setters! {
+        pub fn set_sse_threshold(&mut self, threshold: f32) => traverser.sse_threshold;
 
-    pub fn set_sse_params(&mut self, params: SseParams) {
-        self.traverser.sse_params = params;
+        pub fn set_sse_params(&mut self, params: SseParams) => traverser.sse_params;
     }
 
     /// Get visible tiles for rendering
@@ -102,12 +86,9 @@ impl Tiles3dRenderer {
         tileset: &Tileset,
         uri: &str,
     ) -> Tiles3dResult<&TileContent> {
-        if self.cache.contains_key(uri) {
+        if self.cache.contains(uri) {
             self.cache_hits += 1;
-            if let Some(entry) = self.cache.get_mut(uri) {
-                entry.last_used = std::time::Instant::now();
-            }
-            return Ok(&self.cache.get(uri).unwrap().content);
+            return Ok(self.cache.touch(uri).unwrap());
         }
 
         self.cache_misses += 1;
@@ -115,24 +96,11 @@ impl Tiles3dRenderer {
         let content = self.load_content_from_path(&path)?;
         let byte_size = estimate_content_size(&content);
 
-        if !self.ensure_cache_space(byte_size) {
-            return Err(Tiles3dError::CacheBudget {
-                needed: byte_size,
-                budget: self.cache_budget,
-            });
-        }
+        reject_if!(!self.ensure_cache_space(byte_size) =>
+            Tiles3dError::CacheBudget { needed: byte_size, budget: self.cache.budget_bytes() });
 
-        self.cache.insert(
-            uri.to_string(),
-            CacheEntry {
-                content,
-                byte_size,
-                last_used: std::time::Instant::now(),
-            },
-        );
-        self.cache_used += byte_size;
-
-        Ok(&self.cache.get(uri).unwrap().content)
+        self.cache.insert(uri.to_string(), content, byte_size);
+        Ok(self.cache.get(uri).unwrap())
     }
 
     fn load_content_from_path(&self, path: &PathBuf) -> Tiles3dResult<TileContent> {
@@ -147,12 +115,9 @@ impl Tiles3dRenderer {
         match ext.as_str() {
             "b3dm" => {
                 let payload = decode_b3dm(&data)?;
-                Ok(TileContent::Mesh(MeshData {
-                    positions: payload.positions,
-                    normals: payload.normals,
-                    colors: payload.colors,
-                    indices: payload.indices,
-                }))
+                Ok(TileContent::Mesh(record_fields!(MeshData; (from payload;
+                    positions, normals, colors, indices,
+                ))))
             }
             "pnts" => {
                 let payload = decode_pnts(&data)?;
@@ -163,46 +128,28 @@ impl Tiles3dRenderer {
                     normals: payload.normals,
                 }))
             }
-            _ => Err(Tiles3dError::Unsupported(format!(
-                "Unknown format: {}",
-                ext
-            ))),
+            _ => Err(Tiles3dError::Unsupported(format!("Unknown format: {ext}"))),
         }
     }
 
     fn ensure_cache_space(&mut self, needed: usize) -> bool {
-        if needed > self.cache_budget {
-            return false;
-        }
-        while self.cache_used + needed > self.cache_budget && !self.cache.is_empty() {
-            let oldest = self
-                .cache
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone());
-
-            if let Some(key) = oldest {
-                if let Some(entry) = self.cache.remove(&key) {
-                    self.cache_used = self.cache_used.saturating_sub(entry.byte_size);
-                }
-            }
-        }
-        self.cache_used + needed <= self.cache_budget
+        return_if!(needed > self.cache.budget_bytes() => false);
+        self.cache.evict_to_fit(needed);
+        self.cache.used_bytes() + needed <= self.cache.budget_bytes()
     }
 
     pub fn cache_stats(&self) -> CacheStats {
         CacheStats {
             hits: self.cache_hits,
             misses: self.cache_misses,
-            entries: self.cache.len(),
-            used_bytes: self.cache_used,
-            budget_bytes: self.cache_budget,
+            entries: self.cache.entry_count(),
+            used_bytes: self.cache.used_bytes(),
+            budget_bytes: self.cache.budget_bytes(),
         }
     }
 
     pub fn clear_cache(&mut self) {
         self.cache.clear();
-        self.cache_used = 0;
     }
 }
 
@@ -280,22 +227,16 @@ pub struct BuildingInstance {
     pub material: BuildingMaterial,
 }
 
-impl Default for BuildingRenderData {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+default_from_constructor!(BuildingRenderData => new());
 
 impl BuildingRenderData {
     pub fn new() -> Self {
-        Self {
-            positions: Vec::new(),
-            normals: Vec::new(),
-            indices: Vec::new(),
-            instances: Vec::new(),
-            vertex_count: 0,
-            triangle_count: 0,
-            world_origin: DVec3::ZERO,
+        record_fields! { Self;
+            (value Vec::new(); positions, normals, indices, instances)
+            (value 0; vertex_count, triangle_count)
+            (fields
+                world_origin: DVec3::ZERO,
+            )
         }
     }
 
@@ -303,12 +244,10 @@ impl BuildingRenderData {
     pub fn from_buildings(buildings: &[BuildingGeom]) -> Self {
         let mut data = Self::new();
         let mut anchor = crate::camera::Anchor::new();
-        if let Some(position) = buildings
+        apply_if!(let Some(position) = buildings
             .iter()
-            .find_map(|building| building.positions.get(0..3))
-        {
-            anchor.rebase_if_needed(DVec3::new(position[0], position[1], position[2]));
-        }
+            .find_map(|building| building.positions.get(0..3)) =>
+            anchor.rebase_if_needed(DVec3::new(position[0], position[1], position[2])));
         data.world_origin = anchor.origin();
         data.add_buildings_anchored(buildings, &anchor);
         data
@@ -321,15 +260,9 @@ impl BuildingRenderData {
         self.add_buildings_anchored(buildings, &anchor);
     }
 
-    pub fn add_buildings_anchored(
-        &mut self,
-        buildings: &[BuildingGeom],
-        anchor: &crate::camera::Anchor,
-    ) {
+    pub fn add_buildings_anchored(&mut self, buildings: &[BuildingGeom], anchor: &Anchor) {
         for building in buildings {
-            if building.is_empty() {
-                continue;
-            }
+            continue_if!(building.is_empty());
 
             let vertex_offset = self.positions.len() as u32 / 3;
             let index_offset = self.indices.len() as u32;
@@ -352,15 +285,11 @@ impl BuildingRenderData {
             } else {
                 // Pad with up-facing normals
                 let n_verts = building.vertex_count();
-                for _ in 0..n_verts {
-                    self.normals.extend_from_slice(&[0.0, 0.0, 1.0]);
-                }
+                extend_slices!(self.normals, for _ in 0..n_verts => &[0.0, 0.0, 1.0]);
             }
 
             // Add indices (offset by vertex base)
-            for &idx in &building.indices {
-                self.indices.push(idx + vertex_offset);
-            }
+            push_each! { self.indices, for &idx in &building.indices => idx + vertex_offset }
 
             // Add instance
             self.instances.push(BuildingInstance {
@@ -375,21 +304,17 @@ impl BuildingRenderData {
         self.triangle_count = self.indices.len() / 3;
     }
 
-    /// Check if empty
-    pub fn is_empty(&self) -> bool {
-        self.positions.is_empty()
-    }
+    delegate_methods! {
+        /// Check if empty
+        pub fn is_empty(&self) -> bool => positions.is_empty;
 
-    /// Get building count
-    pub fn building_count(&self) -> usize {
-        self.instances.len()
+        /// Get building count
+        pub fn building_count(&self) -> usize => instances.len;
     }
 
     /// Get bounding box [min_x, min_y, min_z, max_x, max_y, max_z]
     pub fn bounds(&self) -> Option<[f32; 6]> {
-        if self.positions.is_empty() {
-            return None;
-        }
+        return_if!(self.positions.is_empty() => None);
 
         let mut min_x = f32::MAX;
         let mut min_y = f32::MAX;
@@ -399,9 +324,7 @@ impl BuildingRenderData {
         let mut max_z = f32::MIN;
 
         for chunk in self.positions.chunks(3) {
-            if chunk.len() < 3 {
-                continue;
-            }
+            continue_if!(chunk.len() < 3);
             min_x = min_x.min(chunk[0]);
             min_y = min_y.min(chunk[1]);
             min_z = min_z.min(chunk[2]);
@@ -437,13 +360,9 @@ impl Tiles3dRenderer {
         let visible: Vec<&BuildingGeom> = buildings
             .iter()
             .filter(|b| {
-                if b.positions.len() < 3 {
-                    return false;
-                }
+                return_if!(b.positions.len() < 3 => false);
                 // Use first vertex as building position
-                let bx = b.positions[0];
-                let by = b.positions[1];
-                let bz = b.positions[2];
+                let [bx, by, bz] = [0, 1, 2].map(|i| b.positions[i]);
                 let dist_sq = (bx - camera_pos.x).powi(2)
                     + (by - camera_pos.y).powi(2)
                     + (bz - camera_pos.z).powi(2);

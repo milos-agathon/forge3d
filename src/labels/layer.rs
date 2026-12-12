@@ -3,8 +3,7 @@
 //! Provides a high-level API for labeling geographic features
 //! with automatic style functions and placement strategies.
 
-use crate::labels::declutter::{DeclutterAlgorithm, DeclutterConfig};
-use crate::labels::types::{LabelId, LabelStyle};
+use crate::labels::{declutter::{DeclutterAlgorithm, DeclutterConfig}, types::{LabelId, LabelStyle}};
 use crate::labels::typography::TypographySettings;
 use glam::Vec3;
 
@@ -82,45 +81,30 @@ pub enum PlacementStrategy {
     Auto,
 }
 
-/// Label layer configuration.
-#[derive(Debug, Clone)]
-pub struct LabelLayerConfig {
-    /// Field name to use for label text.
-    pub label_field: String,
-    /// Base style for labels.
-    pub base_style: LabelStyle,
-    /// Typography settings.
-    pub typography: TypographySettings,
-    /// Placement strategy.
-    pub placement: PlacementStrategy,
-    /// Declutter algorithm.
-    pub declutter: DeclutterAlgorithm,
-    /// Declutter configuration.
-    pub declutter_config: DeclutterConfig,
-    /// Minimum zoom for visibility.
-    pub min_zoom: f32,
-    /// Maximum zoom for visibility.
-    pub max_zoom: f32,
-    /// Whether to allow curved text.
-    pub allow_curved: bool,
-    /// Repeat distance for line labels (0 = no repeat).
-    pub repeat_distance: f32,
-}
-
-impl Default for LabelLayerConfig {
-    fn default() -> Self {
-        Self {
-            label_field: "name".to_string(),
-            base_style: LabelStyle::default(),
-            typography: TypographySettings::default(),
-            placement: PlacementStrategy::Auto,
-            declutter: DeclutterAlgorithm::Greedy,
-            declutter_config: DeclutterConfig::default(),
-            min_zoom: 0.0,
-            max_zoom: f32::MAX,
-            allow_curved: true,
-            repeat_distance: 0.0,
-        }
+settings_with_defaults! {
+    /// Label layer configuration.
+    #[derive(Debug, Clone)]
+    pub struct LabelLayerConfig {
+        /// Field name to use for label text.
+        pub label_field: String = "name".to_string(),
+        /// Base style for labels.
+        pub base_style: LabelStyle = LabelStyle::default(),
+        /// Typography settings.
+        pub typography: TypographySettings = TypographySettings::default(),
+        /// Placement strategy.
+        pub placement: PlacementStrategy = PlacementStrategy::Auto,
+        /// Declutter algorithm.
+        pub declutter: DeclutterAlgorithm = DeclutterAlgorithm::Greedy,
+        /// Declutter configuration.
+        pub declutter_config: DeclutterConfig = DeclutterConfig::default(),
+        /// Minimum zoom for visibility.
+        pub min_zoom: f32 = 0.0,
+        /// Maximum zoom for visibility.
+        pub max_zoom: f32 = f32::MAX,
+        /// Whether to allow curved text.
+        pub allow_curved: bool = true,
+        /// Repeat distance for line labels (0 = no repeat).
+        pub repeat_distance: f32 = 0.0,
     }
 }
 
@@ -248,20 +232,15 @@ impl LabelLayer {
                 .cloned()
                 .unwrap_or_default();
 
-            if text.is_empty() {
-                continue;
-            }
+            continue_if!(text.is_empty());
 
             // Determine placement type
             let placement_type = match self.config.placement {
                 PlacementStrategy::Auto => match feature.feature_type {
                     FeatureType::Point => LabelPlacementType::Point,
                     FeatureType::Line => {
-                        if self.config.allow_curved {
-                            LabelPlacementType::Curved
-                        } else {
-                            LabelPlacementType::LineAlong
-                        }
+                        select_value!(self.config.allow_curved =>
+                            LabelPlacementType::Curved; otherwise LabelPlacementType::LineAlong)
                     }
                     FeatureType::Polygon => LabelPlacementType::Point,
                 },
@@ -282,8 +261,7 @@ impl LabelLayer {
 
             // Apply style with priority based on feature properties
             let mut style = self.config.base_style.clone();
-            style.min_zoom = self.config.min_zoom;
-            style.max_zoom = self.config.max_zoom;
+            assign_fields!(style; from self.config => min_zoom, max_zoom);
 
             // Priority from properties if available
             if let Some(pop_str) = feature.properties.get("population") {
@@ -303,14 +281,12 @@ impl LabelLayer {
         }
     }
 
-    /// Get number of features.
-    pub fn feature_count(&self) -> usize {
-        self.features.len()
-    }
+    delegate_methods! {
+        /// Get number of features.
+        pub fn feature_count(&self) -> usize => features.len;
 
-    /// Get number of generated labels.
-    pub fn label_count(&self) -> usize {
-        self.labels.len()
+        /// Get number of generated labels.
+        pub fn label_count(&self) -> usize => labels.len;
     }
 
     /// Clear all features and labels.
@@ -328,40 +304,32 @@ impl LabelLayer {
 
 /// Create features from simple point data.
 pub fn features_from_points(points: &[(Vec3, String)], label_field: &str) -> Vec<LabelFeature> {
-    points
-        .iter()
-        .enumerate()
-        .map(|(i, (pos, name))| {
-            let mut properties = std::collections::HashMap::new();
-            properties.insert(label_field.to_string(), name.clone());
+    crate::util::map_collect(points.iter().enumerate(), |(i, (pos, name))| {
+        let mut properties = std::collections::HashMap::new();
+        properties.insert(label_field.to_string(), name.clone());
 
-            LabelFeature {
-                id: i as u64,
-                feature_type: FeatureType::Point,
-                geometry: FeatureGeometry::Point(*pos),
-                properties,
-            }
-        })
-        .collect()
+        LabelFeature {
+            id: i as u64,
+            feature_type: FeatureType::Point,
+            geometry: FeatureGeometry::Point(*pos),
+            properties,
+        }
+    })
 }
 
 /// Create features from polylines.
 pub fn features_from_lines(lines: &[(Vec<Vec3>, String)], label_field: &str) -> Vec<LabelFeature> {
-    lines
-        .iter()
-        .enumerate()
-        .map(|(i, (pts, name))| {
-            let mut properties = std::collections::HashMap::new();
-            properties.insert(label_field.to_string(), name.clone());
+    crate::util::map_collect(lines.iter().enumerate(), |(i, (pts, name))| {
+        let mut properties = std::collections::HashMap::new();
+        properties.insert(label_field.to_string(), name.clone());
 
-            LabelFeature {
-                id: i as u64,
-                feature_type: FeatureType::Line,
-                geometry: FeatureGeometry::Line(pts.clone()),
-                properties,
-            }
-        })
-        .collect()
+        LabelFeature {
+            id: i as u64,
+            feature_type: FeatureType::Line,
+            geometry: FeatureGeometry::Line(pts.clone()),
+            properties,
+        }
+    })
 }
 
 // === MAPBOX STYLE SPEC INTEGRATION ===
@@ -415,8 +383,7 @@ impl MapboxSymbolLayer {
     pub fn to_label_config(&self) -> LabelLayerConfig {
         let mut config = LabelLayerConfig::default();
         config.label_field = self.text_field.clone();
-        config.min_zoom = self.min_zoom;
-        config.max_zoom = self.max_zoom;
+        assign_fields!(config; from self => min_zoom, max_zoom);
         config.base_style.size = self.text_size as f32;
         config.base_style.color = self.text_color;
         config.base_style.halo_color = self.text_halo_color;
@@ -462,18 +429,12 @@ pub fn apply_mapbox_text_style(
     text_halo_color: Option<[f32; 4]>,
     text_halo_width: Option<f32>,
 ) {
-    if let Some(size) = text_size {
-        style.size = size;
+    apply_if! {
+        let Some(size) = text_size => style.size = size,
+        let Some(color) = text_color => style.color = color,
+        let Some(halo) = text_halo_color => style.halo_color = halo,
     }
-    if let Some(color) = text_color {
-        style.color = color;
-    }
-    if let Some(halo) = text_halo_color {
-        style.halo_color = halo;
-    }
-    if let Some(width) = text_halo_width {
-        style.halo_width = width;
-    }
+    apply_if!(let Some(width) = text_halo_width => style.halo_width = width)
 }
 
 impl MapboxSymbolLayer {

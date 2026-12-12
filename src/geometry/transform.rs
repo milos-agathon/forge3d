@@ -4,9 +4,7 @@ use glam::{Mat3, Vec3};
 const EPSILON: f32 = 1e-8;
 
 fn bounding_box(positions: &[[f32; 3]]) -> Option<(Vec3, Vec3)> {
-    if positions.is_empty() {
-        return None;
-    }
+    return_if!(positions.is_empty() => None);
 
     let mut min = Vec3::from_array(positions[0]);
     let mut max = min;
@@ -21,9 +19,7 @@ fn bounding_box(positions: &[[f32; 3]]) -> Option<(Vec3, Vec3)> {
 }
 
 fn translate_mesh(mesh: &mut MeshBuffers, offset: Vec3) {
-    if offset.abs_diff_eq(Vec3::ZERO, 0.0) {
-        return;
-    }
+    return_if!(offset.abs_diff_eq(Vec3::ZERO, 0.0));
 
     for position in &mut mesh.positions {
         let mut v = Vec3::from_array(*position);
@@ -34,11 +30,8 @@ fn translate_mesh(mesh: &mut MeshBuffers, offset: Vec3) {
 
 fn apply_linear(mesh: &mut MeshBuffers, linear: Mat3) -> Result<bool, GeometryError> {
     let det = linear.determinant();
-    if det.abs() < EPSILON {
-        return Err(GeometryError::new(
-            "transform matrix must be non-singular for mesh operations",
-        ));
-    }
+    reject_if!(det.abs() < EPSILON =>
+        GeometryError::new("transform matrix must be non-singular for mesh operations"));
 
     for position in &mut mesh.positions {
         let v = Vec3::from_array(*position);
@@ -66,13 +59,12 @@ fn flip_winding(indices: &mut Vec<u32>) {
 }
 
 fn axis_index(axis: usize) -> Result<usize, GeometryError> {
-    if axis < 3 {
-        Ok(axis)
-    } else {
-        Err(GeometryError::new(
+    result_if!(
+        axis < 3 => axis,
+        GeometryError::new(
             "axis index must be 0 (x), 1 (y), or 2 (z)",
-        ))
-    }
+        ),
+    )
 }
 
 pub fn center_to_target(mesh: &mut MeshBuffers, target: Vec3) -> Result<Vec3, GeometryError> {
@@ -89,25 +81,20 @@ pub fn scale_about_pivot(
     scale: Vec3,
     pivot: Vec3,
 ) -> Result<bool, GeometryError> {
-    if (scale.x.abs() < EPSILON) || (scale.y.abs() < EPSILON) || (scale.z.abs() < EPSILON) {
-        return Err(GeometryError::new(
-            "scale components must be non-zero for mesh scaling",
-        ));
+    reject_if! {
+        (scale.x.abs() < EPSILON) || (scale.y.abs() < EPSILON) || (scale.z.abs() < EPSILON) =>
+            GeometryError::new("scale components must be non-zero for mesh scaling"),
     }
 
-    if pivot != Vec3::ZERO {
-        translate_mesh(mesh, -pivot);
-    }
+    apply_if!(pivot != Vec3::ZERO => translate_mesh(mesh, -pivot));
 
     let linear = Mat3::from_diagonal(scale);
     let flipped = apply_linear(mesh, linear)?;
 
-    if pivot != Vec3::ZERO {
-        translate_mesh(mesh, pivot);
-    }
+    apply_if! {
+        pivot != Vec3::ZERO => translate_mesh(mesh, pivot),
 
-    if flipped {
-        flip_winding(&mut mesh.indices);
+        flipped => flip_winding(&mut mesh.indices),
     }
 
     Ok(flipped)
@@ -127,9 +114,7 @@ pub fn swap_axes(
 ) -> Result<bool, GeometryError> {
     let a = axis_index(axis_a)?;
     let b = axis_index(axis_b)?;
-    if a == b {
-        return Ok(false);
-    }
+    return_if!(a == b => Ok(false));
 
     for position in &mut mesh.positions {
         position.swap(a, b);

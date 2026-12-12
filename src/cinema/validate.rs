@@ -127,30 +127,23 @@ pub fn framing(shot: &Shot, eye: DVec3, target: DVec3, fov_deg: f64) -> bool {
     let vp = projection * view;
     let project = |p: DVec3| {
         let q = vp * Anchor::offset_to_render(SceneOffset::scene(p - eye)).extend(1.0);
-        if q.w <= 0.0 || !q.is_finite() {
-            return None;
-        }
+        return_if!(q.w <= 0.0 || !q.is_finite() => None);
         Some([
             0.5 + 0.5 * f64::from(q.x / q.w),
             0.5 - 0.5 * f64::from(q.y / q.w),
         ])
     };
-    let Some(center) = project(shot.subject.center()) else {
-        return false;
-    };
-    if center[0] < f.region[0]
-        || center[0] > f.region[2]
-        || center[1] < f.region[1]
-        || center[1] > f.region[3]
-    {
-        return false;
+    let_or!(Some(center) = project(shot.subject.center()) => return false);
+    return_if! {
+        center[0] < f.region[0]
+            || center[0] > f.region[2]
+            || center[1] < f.region[1]
+            || center[1] > f.region[3] => false,
     }
     let mut lower = [f64::INFINITY; 2];
     let mut upper = [f64::NEG_INFINITY; 2];
     for p in shot.subject.corners() {
-        let Some(q) = project(p) else {
-            return false;
-        };
+        let_or!(Some(q) = project(p) => return false);
         for i in 0..2 {
             lower[i] = lower[i].min(q[i]);
             upper[i] = upper[i].max(q[i]);
@@ -197,9 +190,7 @@ fn sample_panels(shot: &Shot, offset: f64) -> f64 {
     // Leave one global-time rounding interval below the requested maximum dt.
     // At magnitude T, float32 spacing is bounded by EPSILON*T.
     let period = 1.0 / 240.0 - f64::from(f32::EPSILON) * (offset + shot.duration_s);
-    if period <= 0.0 {
-        return f64::INFINITY;
-    }
+    return_if!(period <= 0.0 => f64::INFINITY);
     (shot.duration_s / period).ceil() + 1.0
 }
 fn times(shot: &Shot, offset: f64) -> Vec<f64> {
@@ -211,12 +202,8 @@ fn times(shot: &Shot, offset: f64) -> Vec<f64> {
 pub fn check_resolution(shot: &Shot, offset: f64) -> Result<(), String> {
     let count = sample_panels(shot, offset) + 1.0;
     let capacity = gpu_trace::sample_capacity().map_err(|e| binding("gpu_trace", e))?;
-    if !count.is_finite() || count > capacity as f64 {
-        return Err(binding(
-            "validation_resolution",
-            "shot duration exceeds negotiated GPU trace batch capacity",
-        ));
-    }
+    reject_if!(!count.is_finite() || count > capacity as f64 =>
+        binding("validation_resolution", "shot duration exceeds negotiated GPU trace batch capacity"));
     Ok(())
 }
 pub fn approximation(
@@ -225,12 +212,8 @@ pub fn approximation(
     keys: &[Keyframe],
     offset: f64,
 ) -> Result<f64, String> {
-    if keys.windows(2).any(|k| k[1].time <= k[0].time) {
-        return Err(binding(
-            "consumer_precision",
-            "native f32 keyframe times coalesced",
-        ));
-    }
+    reject_if!(keys.windows(2).any(|k| k[1].time <= k[0].time) =>
+        binding("consumer_precision", "native f32 keyframe times coalesced"));
     let a = animation(keys)?;
     let mut error: f64 = 0.0;
     let mut samples = times(shot, offset);
@@ -304,17 +287,13 @@ pub fn validate(
     let mut orbit_error: f64 = 0.0;
     for &t in &ts {
         let (eye, aim) = consumer(&a, t + offset)?;
-        if shot.kind == "orbit" {
+        apply_if!(shot.kind == "orbit" =>
             orbit_error = orbit_error
-                .max(((eye.x - center.x).hypot(eye.z - center.z) / orbit_radius - 1.0).abs());
-        }
+            .max(((eye.x - center.x).hypot(eye.z - center.z) / orbit_radius - 1.0).abs()));
         // The last pose belongs to this shot's left-hand interval. A joined
         // next shot may have a different derivative at the same position.
-        let (pose, look) = if t == *ts.last().unwrap() {
-            continuous.sample_before(t + offset)
-        } else {
-            continuous.sample(t + offset)
-        };
+        let (pose, look) = select_value!(t == *ts.last().unwrap() =>
+            continuous.sample_before(t + offset); otherwise continuous.sample(t + offset));
         continuous_positions.push(pose[0]);
         continuous_targets.push(look[0]);
         analytic_max_jerk = analytic_max_jerk
@@ -394,9 +373,7 @@ pub fn validate(
         let blocked = trace.hits[middle..end].iter().any(|v| *v != 0);
         if blocked {
             occluded += 1;
-            if !transition {
-                repair_times.push(ts[index]);
-            }
+            apply_if!(!transition => repair_times.push(ts[index]))
         }
         if blocked && !transition {
             run += 1;
@@ -418,9 +395,7 @@ pub fn validate(
     .enumerate()
     {
         for (p, t) in path.windows(2).zip(ts.windows(2)) {
-            if i < 2 {
-                speed = speed.max(p[0].distance(p[1]) / (t[1] - t[0]));
-            }
+            apply_if!(i < 2 => speed = speed.max(p[0].distance(p[1]) / (t[1] - t[0])))
         }
         for (p, t) in path.windows(4).zip(ts.windows(4)) {
             let a = (p[1] - p[0]) / (t[1] - t[0]);
@@ -429,22 +404,16 @@ pub fn validate(
             let ab = (b - a) / (t[2] - t[0]);
             let bc = (c - b) / (t[3] - t[1]);
             let jerk = 6.0 * (bc - ab).length() / (t[3] - t[0]);
-            if i < 2 {
+            apply_if!(i < 2 =>
                 sampled_jerk = sampled_jerk.max(jerk);
-            } else {
-                continuous_jerk = continuous_jerk.max(jerk);
-            }
+                otherwise continuous_jerk = continuous_jerk.max(jerk));
         }
     }
     // A difference spanning a consumer knot measures its acceleration jump / dt,
     // not an interval jerk. Keep it diagnostic; gate the interval bound only.
     let jerk = continuous.jerk_bound(start_time, end_time);
-    if !jerk.is_finite() || !analytic_max_jerk.is_finite() {
-        return Err(binding(
-            "consumer_precision",
-            "consumer motion derivatives are not finite",
-        ));
-    }
+    reject_if!(!jerk.is_finite() || !analytic_max_jerk.is_finite() =>
+        binding("consumer_precision", "consumer motion derivatives are not finite"));
     let mut continuity: f64 = 0.0;
     for s in solution.segments.windows(2) {
         for d in 0..=2 {
@@ -491,24 +460,17 @@ pub fn in_transition(shot: &Shot, time: f64) -> bool {
         || (shot.transition[1] > 0.0 && time >= shot.duration_s - shot.transition[1])
 }
 pub fn failure(shot: &Shot, r: &Report) -> Option<&'static str> {
-    if r.max_dt_s > 1.0 / 240.0 {
-        Some("validation_resolution")
-    } else if r.heightfield_violations > 0 || r.trace_clearance_violations > 0 {
-        Some("clearance")
-    } else if r.framing_fraction < 0.95 || r.framing_outside_transitions > 0 {
-        Some("framing")
-    } else if r.occlusion_fraction > 0.05 || r.longest_occlusion_outside_transition_s > 0.5 {
-        Some("occlusion")
-    } else if r.knot_continuity_relative >= 1e-6 {
-        Some("C2_continuity")
-    } else if r.max_speed > shot.max_speed {
-        Some("speed")
-    } else if r.max_jerk > shot.max_jerk || r.spline_max_jerk > shot.max_jerk {
-        Some("jerk")
-    } else if r.resampling_relative_error >= 0.001 {
-        Some("consumer_resampling")
-    } else {
-        None
+    select_value! {
+        r.max_dt_s > 1.0 / 240.0 => Some("validation_resolution"),
+        r.heightfield_violations > 0 || r.trace_clearance_violations > 0 => Some("clearance"),
+        r.framing_fraction < 0.95 || r.framing_outside_transitions > 0 => Some("framing"),
+        r.occlusion_fraction > 0.05 || r.longest_occlusion_outside_transition_s > 0.5 =>
+            Some("occlusion"),
+        r.knot_continuity_relative >= 1e-6 => Some("C2_continuity"),
+        r.max_speed > shot.max_speed => Some("speed"),
+        r.max_jerk > shot.max_jerk || r.spline_max_jerk > shot.max_jerk => Some("jerk"),
+        r.resampling_relative_error >= 0.001 => Some("consumer_resampling");
+        otherwise None,
     }
 }
 pub fn require(shot: &Shot, r: &Report) -> Result<(), String> {

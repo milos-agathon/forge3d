@@ -1,12 +1,12 @@
 //! H5: Polygon fill pipeline with winding order and hole support
 //! GPU tessellation with proper sRGB target rendering
 
-use crate::core::error::RenderError;
-use crate::core::resource_tracker::{tracked_create_buffer, TrackedBuffer};
-use crate::vector::api::PolygonDef;
+use crate::core::{gpu_types::DeviceSetup as _, error::{RenderError, RenderResult}};
+use crate::core::resource_tracker::{tracked_empty_uniform_buffer, TrackedBuffer};
+use crate::vector::{api::PolygonDef, layer::Layer};
 use crate::vector::data::{validate_polygon_vertices, PackedPolygon, PolygonVertex};
-use crate::vector::layer::Layer;
 use bytemuck::{Pod, Zeroable};
+use wgpu::{Device, TextureFormat};
 
 /// Polygon renderer with GPU tessellation
 pub struct PolygonRenderer {
@@ -31,10 +31,7 @@ struct PolygonUniform {
 }
 
 impl PolygonRenderer {
-    pub fn new(
-        device: &wgpu::Device,
-        target_format: wgpu::TextureFormat,
-    ) -> Result<Self, RenderError> {
+    pub fn new(device: &Device, target_format: TextureFormat) -> RenderResult<Self> {
         Self::new_with_sample_count(device, target_format, 1)
     }
 
@@ -46,60 +43,35 @@ impl PolygonRenderer {
         target_format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Result<Self, RenderError> {
-        if !matches!(sample_count, 1 | 4) {
-            return Err(RenderError::Upload(format!(
+        use crate::core::gpu_types::{descriptor, layout};
+        reject_if!(!matches!(sample_count, 1 | 4) =>
+            RenderError::Upload(format!(
                 "PolygonRenderer sample_count must be 1 or 4, got {sample_count}"
             )));
-        }
         // Load and compile shader
-        let shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "polygon_fill.wgsl",
-            include_str!("../shaders/polygon_fill.wgsl"),
+        let shader = device.registered_shader(
+            "polygon_fill.wgsl", include_str!("../shaders/polygon_fill.wgsl"),
         );
 
         // Create uniform buffer
-        let uniform_buffer = tracked_create_buffer(
+        let uniform_buffer = tracked_empty_uniform_buffer::<PolygonUniform>(
             device,
-            &wgpu::BufferDescriptor {
-                label: Some("vf.Vector.Polygon.Uniform"),
-                size: std::mem::size_of::<PolygonUniform>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
+            "vf.Vector.Polygon.Uniform",
         )?;
 
         // Create bind group layout
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("vf.Vector.Polygon.BindGroupLayout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
+        let bind_group_layout = device.bind_group_layout(
+            "vf.Vector.Polygon.BindGroupLayout", &[layout::uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+        );
 
         // Create bind group
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vf.Vector.Polygon.BindGroup"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
+        let bind_group = device.bind_buffers(
+            "vf.Vector.Polygon.BindGroup", &bind_group_layout,
+            [(0, &uniform_buffer)],
+        );
 
         // Create pipeline layout
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("vf.Vector.Polygon.PipelineLayout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.layout_for("vf.Vector.Polygon.PipelineLayout", &bind_group_layout);
 
         // Create render pipeline
         let render_pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
@@ -113,36 +85,20 @@ impl PolygonRenderer {
                     buffers: &[wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<PolygonVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &[
-                            // Position
-                            wgpu::VertexAttribute {
-                                offset: 0,
-                                shader_location: 0,
-                                format: wgpu::VertexFormat::Float32x2,
-                            },
-                            // UV
-                            wgpu::VertexAttribute {
-                                offset: 8,
-                                shader_location: 1,
-                                format: wgpu::VertexFormat::Float32x2,
-                            },
-                            // Fill color
-                            wgpu::VertexAttribute {
-                                offset: 16,
-                                shader_location: 2,
-                                format: wgpu::VertexFormat::Float32x4,
-                            },
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x2, // Position
+                            1 => Float32x2, // UV
+                            2 => Float32x4 // Fill color
                         ],
                     }],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &[Some(descriptor::blended_color_target(
+                        target_format,
+                        wgpu::BlendState::ALPHA_BLENDING,
+                    ))],
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -185,11 +141,8 @@ impl PolygonRenderer {
         let mut path_builder = Path::builder();
 
         // Add exterior ring (should be CCW for filled areas)
-        if polygon.exterior.len() < 3 {
-            return Err(RenderError::Upload(
-                "Polygon exterior must have at least 3 vertices".to_string(),
-            ));
-        }
+        reject_if!(polygon.exterior.len() < 3 =>
+            RenderError::upload("Polygon exterior must have at least 3 vertices"));
 
         let first_point = lyon_path::math::Point::new(polygon.exterior[0].x, polygon.exterior[0].y);
         path_builder.begin(first_point);
@@ -201,11 +154,8 @@ impl PolygonRenderer {
 
         // Add holes (should be CW)
         for hole in &polygon.holes {
-            if hole.len() < 3 {
-                return Err(RenderError::Upload(
-                    "Polygon hole must have at least 3 vertices".to_string(),
-                ));
-            }
+            reject_if!(hole.len() < 3 =>
+                RenderError::upload("Polygon hole must have at least 3 vertices"));
 
             let first_hole_point = lyon_path::math::Point::new(hole[0].x, hole[0].y);
             path_builder.begin(first_hole_point);
@@ -232,22 +182,17 @@ impl PolygonRenderer {
             }),
         );
 
-        if let Err(e) = result {
-            return Err(RenderError::Upload(format!(
-                "Polygon tessellation failed: {:?}",
-                e
-            )));
-        }
+        apply_if!(let Err(e) = result =>
+            return Err(RenderError::Upload(format!("Polygon tessellation failed: {:?}", e))));
 
         // Validate tessellation result
         let validation_result = validate_polygon_vertices(&buffers.vertices, &buffers.indices);
-        if !validation_result.is_valid {
-            return Err(RenderError::Upload(
+        reject_if!(!validation_result.is_valid =>
+            RenderError::Upload(
                 validation_result
                     .error_message
                     .unwrap_or_else(|| "Polygon tessellation validation failed".to_string()),
             ));
-        }
 
         Ok(PackedPolygon {
             vertices: buffers.vertices,
@@ -263,9 +208,7 @@ impl PolygonRenderer {
         queue: &wgpu::Queue,
         polygons: &[PackedPolygon],
     ) -> Result<(), RenderError> {
-        if polygons.is_empty() {
-            return Ok(());
-        }
+        return_if!(polygons.is_empty() => Ok(()));
 
         // Calculate total buffer sizes needed
         let total_vertices: usize = polygons.iter().map(|p| p.vertices.len()).sum();
@@ -274,14 +217,9 @@ impl PolygonRenderer {
         // Reallocate vertex buffer if needed
         if total_vertices > self.vertex_capacity {
             let new_capacity = (total_vertices * 2).max(1024);
-            self.vertex_buffer = Some(tracked_create_buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("vf.Vector.Polygon.VertexBuffer"),
-                    size: (new_capacity * std::mem::size_of::<PolygonVertex>()) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
+            self.vertex_buffer = Some(device.tracked_vertex_upload(
+                "vf.Vector.Polygon.VertexBuffer",
+                (new_capacity * std::mem::size_of::<PolygonVertex>()) as u64,
             )?);
             self.vertex_capacity = new_capacity;
         }
@@ -289,14 +227,8 @@ impl PolygonRenderer {
         // Reallocate index buffer if needed
         if total_indices > self.index_capacity {
             let new_capacity = (total_indices * 2).max(3072); // At least 1024 triangles
-            self.index_buffer = Some(tracked_create_buffer(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("vf.Vector.Polygon.IndexBuffer"),
-                    size: (new_capacity * std::mem::size_of::<u32>()) as u64,
-                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
+            self.index_buffer = Some(device.tracked_index_upload(
+                "vf.Vector.Polygon.IndexBuffer", (new_capacity * std::mem::size_of::<u32>()) as u64,
             )?);
             self.index_capacity = new_capacity;
         }
@@ -310,9 +242,7 @@ impl PolygonRenderer {
             combined_vertices.extend_from_slice(&polygon.vertices);
 
             // Adjust indices by current vertex offset
-            for &index in &polygon.indices {
-                combined_indices.push(vertex_offset + index);
-            }
+            push_each! { combined_indices, for &index in &polygon.indices => vertex_offset + index }
         }
 
         // Upload vertices to GPU

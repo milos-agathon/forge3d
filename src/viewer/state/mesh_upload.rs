@@ -4,10 +4,8 @@
 
 use std::path::Path;
 
-use crate::core::resource_tracker::tracked_create_buffer_init;
-use crate::viewer::event_loop::update_ipc_stats;
-use crate::viewer::viewer_types::PackedVertex;
-use crate::viewer::Viewer;
+use crate::core::resource_tracker::tracked_create_buffer_from_bytes;
+use crate::viewer::{event_loop::update_ipc_stats, viewer_types::PackedVertex, Viewer};
 
 impl Viewer {
     /// Upload mesh geometry to GPU buffers for rendering
@@ -30,16 +28,9 @@ impl Viewer {
 
         for i in 0..vertex_count {
             let pos = mesh.positions[i];
-            let normal = if i < mesh.normals.len() {
-                mesh.normals[i]
-            } else {
-                [0.0, 1.0, 0.0]
-            };
-            let uv = if i < mesh.uvs.len() {
-                mesh.uvs[i]
-            } else {
-                [0.0, 0.0]
-            };
+            let normal = select_value!(i < mesh.normals.len() =>
+                mesh.normals[i]; otherwise [0.0, 1.0, 0.0]);
+            let uv = select_value!(i < mesh.uvs.len() => mesh.uvs[i]; otherwise [0.0, 0.0]);
             vertices.push(PackedVertex {
                 position: pos,
                 normal,
@@ -49,30 +40,22 @@ impl Viewer {
         }
 
         let vertex_data = bytemuck::cast_slice(&vertices);
-        let vb = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("viewer.ipc.mesh.vb"),
-                contents: vertex_data,
-                usage: wgpu::BufferUsages::VERTEX,
-            },
-        )?;
-
-        let ib = tracked_create_buffer_init(
-            &self.device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("viewer.ipc.mesh.ib"),
-                contents: bytemuck::cast_slice(&mesh.indices),
-                usage: wgpu::BufferUsages::INDEX,
-            },
-        )?;
+        repeat_calls! {
+            bind [function tracked_create_buffer_from_bytes; before (&self.device) then (?)];
+            vb => ("viewer.ipc.mesh.vb", vertex_data, wgpu::BufferUsages::VERTEX),
+            ib => (
+                "viewer.ipc.mesh.ib",
+                bytemuck::cast_slice(&mesh.indices),
+                wgpu::BufferUsages::INDEX,
+            ),
+        };
 
         self.geom_vb = Some(vb);
         self.geom_ib = Some(ib);
         self.geom_index_count = mesh.indices.len() as u32;
         self.object_source_positions.clone_from(&mesh.positions);
         self.object_source_indices.clone_from(&mesh.indices);
-        self.geom_bind_group = None;
+        self.geometry.geom_bind_group = None;
 
         update_ipc_stats(true, vertices.len() as u32, mesh.indices.len() as u32, true);
 

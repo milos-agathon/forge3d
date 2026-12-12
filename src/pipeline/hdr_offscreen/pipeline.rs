@@ -1,18 +1,19 @@
+use crate::core::{error::error_string, gpu_types::descriptor::labeled_view_descriptor};
+use crate::core::gpu_types::{DeviceSetup as _, texture_usage, labeled_encoder};
 use super::types::*;
 use crate::core::gpu_timing::GpuTimingManager;
+use crate::core::gpu_types::{
+    draw_fullscreen, binding, RenderPassExt as _, color_attachment as gpu_color_attachment,
+};
 use crate::core::resource_tracker::{
-    tracked_create_buffer, tracked_create_texture, TrackedBuffer, TrackedTexture,
+    tracked_empty_uniform_buffer, tracked_single_level_texture, tracked_create_texture,
+    TrackedBuffer, TrackedTexture,
 };
 use wgpu::{
-    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingResource, BindingType, BlendState, BufferBindingType,
-    BufferDescriptor, BufferUsages, ColorTargetState, ColorWrites, CommandEncoder, Device,
-    Extent3d, FilterMode, FragmentState, ImageCopyTexture, ImageDataLayout, LoadOp,
-    MultisampleState, Operations, Origin3d, PipelineLayoutDescriptor, PrimitiveState, Queue,
-    RenderPass, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
-    RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
-    StoreOp, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
-    TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension, VertexState,
+    BindGroup, BlendState, CommandEncoder, Device,
+    Extent3d, FilterMode, LoadOp, Operations, Queue, RenderPass, RenderPassColorAttachment,
+    RenderPipeline, Sampler, SamplerDescriptor, ShaderStages, StoreOp, TextureDimension,
+    TextureFormat, TextureView, TextureViewDimension,
 };
 
 /// HDR off-screen rendering pipeline
@@ -38,295 +39,111 @@ pub struct HdrOffscreenPipeline {
 impl HdrOffscreenPipeline {
     /// Create new HDR off-screen pipeline
     pub fn new(device: &Device, mut config: HdrOffscreenConfig) -> Result<Self, String> {
+        use crate::core::gpu_types::{descriptor, layout, extent_2d};
         let sample_count = match config.sample_count {
             0 | 1 => 1,
             2 | 4 | 8 => config.sample_count,
             other => {
-                return Err(format!(
-                    "Unsupported MSAA sample count: {} (allowed: 1, 2, 4, 8)",
-                    other
-                ));
+                return Err(format!("Unsupported MSAA sample count: {other} (allowed: 1, 2, 4, 8)"));
             }
         };
         config.sample_count = sample_count;
 
         // Create resolved HDR texture (always single-sample)
-        let hdr_texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("hdr_offscreen_texture"),
-                size: Extent3d {
-                    width: config.width,
-                    height: config.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: config.hdr_format,
-                usage: TextureUsages::RENDER_ATTACHMENT
-                    | TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        let hdr_texture = device.tracked_sampled_readback_target(
+            "hdr_offscreen_texture", [config.width, config.height], config.hdr_format,
+        ).map_err(error_string)?;
 
-        let hdr_view = hdr_texture.create_view(&TextureViewDescriptor {
-            label: Some("hdr_offscreen_view"),
-            ..Default::default()
-        });
+        let hdr_view = hdr_texture.create_view(&labeled_view_descriptor("hdr_offscreen_view"));
 
         // Optional multisampled color target when MSAA is requested
         let (msaa_texture, msaa_view) = if sample_count > 1 {
             let texture = tracked_create_texture(
                 device,
-                &TextureDescriptor {
-                    label: Some("hdr_offscreen_msaa_color"),
-                    size: Extent3d {
-                        width: config.width,
-                        height: config.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count,
-                    dimension: TextureDimension::D2,
-                    format: config.hdr_format,
-                    usage: TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                },
-            )
-            .map_err(|e| e.to_string())?;
-            let view = texture.create_view(&TextureViewDescriptor {
-                label: Some("hdr_offscreen_msaa_view"),
-                ..Default::default()
-            });
+                &crate::core::gpu_types::descriptor::render_attachment(
+                    "hdr_offscreen_msaa_color", extent_2d(config.width, config.height),
+                    sample_count, config.hdr_format,
+                ),
+            ).map_err(error_string)?;
+            let view = texture.create_view(&labeled_view_descriptor("hdr_offscreen_msaa_view"));
             (Some(texture), Some(view))
         } else {
             (None, None)
         };
 
         // Create LDR output texture (sRGB8 output buffer suitable for readback)
-        let ldr_texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("ldr_offscreen_texture"),
-                size: Extent3d {
-                    width: config.width,
-                    height: config.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: config.ldr_format,
-                usage: TextureUsages::RENDER_ATTACHMENT
-                    | TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        let ldr_texture = device.tracked_sampled_readback_target(
+            "ldr_offscreen_texture", [config.width, config.height], config.ldr_format,
+        ).map_err(error_string)?;
 
-        let ldr_view = ldr_texture.create_view(&TextureViewDescriptor {
-            label: Some("ldr_offscreen_view"),
-            ..Default::default()
-        });
+        let ldr_view = ldr_texture.create_view(&labeled_view_descriptor("ldr_offscreen_view"));
 
         // Create depth texture matching the MSAA sample count
         let depth_texture = tracked_create_texture(
             device,
-            &TextureDescriptor {
-                label: Some("hdr_offscreen_depth"),
-                size: Extent3d {
-                    width: config.width,
-                    height: config.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: sample_count.max(1),
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Depth32Float,
-                usage: TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            },
-        )
-        .map_err(|e| e.to_string())?;
+            &crate::core::gpu_types::descriptor::render_attachment(
+                "hdr_offscreen_depth", extent_2d(config.width, config.height),
+                sample_count.max(1), TextureFormat::Depth32Float,
+            ),
+        ).map_err(error_string)?;
 
-        let depth_view = depth_texture.create_view(&TextureViewDescriptor {
-            label: Some("hdr_offscreen_depth_view"),
-            ..Default::default()
-        });
+        let depth_view = depth_texture.create_view(&labeled_view_descriptor(
+            "hdr_offscreen_depth_view",
+        ));
 
         // Create tone mapping uniforms
-        let tonemap_uniforms = tracked_create_buffer(
+        let tonemap_uniforms = tracked_empty_uniform_buffer::<ToneMappingUniforms>(
             device,
-            &BufferDescriptor {
-                label: Some("tonemap_uniforms"),
-                size: std::mem::size_of::<ToneMappingUniforms>() as u64,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )
-        .map_err(|e| e.to_string())?;
+            "tonemap_uniforms",
+        ).map_err(error_string)?;
 
         // Create tonemap pipeline
         let tonemap_shader_source = crate::shader_sources::hdr_tonemap();
-        let tonemap_shader = crate::core::shader_registry::create_labeled_shader_module(
-            device,
-            "hdr_offscreen.tonemap_shader",
-            &tonemap_shader_source,
+        let tonemap_shader = device.registered_shader(
+            "hdr_offscreen.tonemap_shader", &tonemap_shader_source,
         );
 
         // Create bind group layout
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("tonemap_bind_group_layout"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: TextureViewDimension::D2,
-                        sample_type: TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: TextureViewDimension::D3,
-                        sample_type: TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let bind_group_layout = device.bind_group_layout("tonemap_bind_group_layout", &[
+            layout::filterable_texture_2d(0, ShaderStages::FRAGMENT),
+            layout::filtering_sampler(1, ShaderStages::FRAGMENT),
+            layout::uniform(2, ShaderStages::FRAGMENT),
+            layout::filterable_texture(3, ShaderStages::FRAGMENT, TextureViewDimension::D3),
+            layout::filtering_sampler(4, ShaderStages::FRAGMENT),
+        ]);
 
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("tonemap_pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
+        let pipeline_layout = device.pipeline_layout("tonemap_pipeline_layout", &[&bind_group_layout]);
 
-        let tonemap_pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
-            device,
-            &RenderPipelineDescriptor {
-                label: Some("tonemap_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: VertexState {
-                    module: &tonemap_shader,
-                    entry_point: "vs_main",
-                    buffers: &[],
-                },
-                fragment: Some(FragmentState {
-                    module: &tonemap_shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(ColorTargetState {
-                        format: config.ldr_format,
-                        blend: Some(BlendState::REPLACE),
-                        write_mask: ColorWrites::ALL,
-                    })],
-                }),
-                primitive: PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: MultisampleState::default(),
-                multiview: None,
-            },
+        let tonemap_pipeline = descriptor::fullscreen_main(
+            device, "tonemap_pipeline",
+            &pipeline_layout, &tonemap_shader,
+            descriptor::blended_color_target(config.ldr_format, BlendState::REPLACE),
         );
 
         // Create sampler for HDR texture
         let sampler = device.create_sampler(&SamplerDescriptor {
-            address_mode_u: AddressMode::ClampToEdge,
-            address_mode_v: AddressMode::ClampToEdge,
-            address_mode_w: AddressMode::ClampToEdge,
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Nearest,
             ..Default::default()
         });
 
-        let default_lut_texture = tracked_create_texture(
-            device,
-            &TextureDescriptor {
-                label: Some("hdr_offscreen_default_lut"),
-                size: Extent3d {
-                    width: 2,
-                    height: 2,
-                    depth_or_array_layers: 2,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D3,
-                format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
+        let default_lut_texture = tracked_single_level_texture(
+            device, "hdr_offscreen_default_lut",
+            record_fields!(Extent3d; (value 2; width, height, depth_or_array_layers)), TextureDimension::D3,
+            TextureFormat::Rgba8Unorm, texture_usage::SAMPLED_UPLOAD,
         )
         .map_err(|e| e.to_string())?;
-        let default_lut_view = default_lut_texture.create_view(&TextureViewDescriptor::default());
-        let lut_sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("hdr_offscreen_lut_sampler"),
-            address_mode_u: AddressMode::ClampToEdge,
-            address_mode_v: AddressMode::ClampToEdge,
-            address_mode_w: AddressMode::ClampToEdge,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Linear,
-            ..Default::default()
-        });
+        let default_lut_view = default_lut_texture.default_view();
+        let lut_sampler = device.linear_sampler("hdr_offscreen_lut_sampler", wgpu::FilterMode::Linear);
 
         // Create bind group for tone mapping
-        let tonemap_bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("tonemap_bind_group"),
-            layout: &bind_group_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(&hdr_view),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Sampler(&sampler),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: tonemap_uniforms.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::TextureView(&default_lut_view),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: BindingResource::Sampler(&lut_sampler),
-                },
-            ],
-        });
+        let tonemap_bind_group = device.bind_group("tonemap_bind_group", &bind_group_layout, &[
+            binding::texture(0, &hdr_view),
+            binding::sampler(1, &sampler),
+            binding::resource(2, tonemap_uniforms.as_entire_binding()),
+            binding::texture(3, &default_lut_view),
+            binding::sampler(4, &lut_sampler),
+        ]);
 
         Ok(Self {
             hdr_texture,
@@ -350,50 +167,28 @@ impl HdrOffscreenPipeline {
 
     /// Begin HDR render pass - renders to off-screen HDR texture
     pub fn begin_hdr_pass<'a>(&'a self, encoder: &'a mut CommandEncoder) -> RenderPass<'a> {
+        use crate::core::gpu_types::depth_attachment;
         let color_attachment = if let Some(msaa_view) = &self.msaa_view {
             RenderPassColorAttachment {
                 view: msaa_view,
                 resolve_target: Some(&self.hdr_view),
                 ops: Operations {
-                    load: LoadOp::Clear(wgpu::Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 1.0,
-                    }),
+                    load: LoadOp::Clear(wgpu::Color::BLACK),
                     store: StoreOp::Store,
                 },
             }
         } else {
-            RenderPassColorAttachment {
-                view: &self.hdr_view,
-                resolve_target: None,
-                ops: Operations {
-                    load: LoadOp::Clear(wgpu::Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 1.0,
-                    }),
-                    store: StoreOp::Store,
-                },
-            }
+            gpu_color_attachment(
+                &self.hdr_view,
+                LoadOp::Clear(wgpu::Color::BLACK),
+            )
         };
 
-        encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("hdr_offscreen_pass"),
-            color_attachments: &[Some(color_attachment)],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.depth_view,
-                depth_ops: Some(Operations {
-                    load: LoadOp::Clear(1.0),
-                    store: StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        })
+        encoder.render_pass(
+            "hdr_offscreen_pass",
+            &[Some(color_attachment)],
+            Some(depth_attachment(&self.depth_view, LoadOp::Clear(1.0))),
+        )
     }
 
     /// Update tone mapping parameters
@@ -419,40 +214,24 @@ impl HdrOffscreenPipeline {
         encoder: &mut CommandEncoder,
         mut timing_manager: Option<&mut GpuTimingManager>,
     ) {
-        let timing_scope = if let Some(timer) = timing_manager.as_deref_mut() {
-            Some(timer.begin_scope(encoder, "hdr_offscreen_tonemap"))
-        } else {
-            None
-        };
+        let timing_scope = select_value!(let Some(timer) = timing_manager.as_deref_mut() =>
+            Some(timer.begin_scope(encoder, "hdr_offscreen_tonemap")); otherwise None);
 
-        let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("tone_mapping_pass"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: &self.ldr_view,
-                resolve_target: None,
-                ops: Operations {
-                    load: LoadOp::Clear(wgpu::Color::BLACK),
-                    store: StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let mut render_pass = encoder.single_color_pass(
+            "tone_mapping_pass", &self.ldr_view,
+            LoadOp::Clear(wgpu::Color::BLACK),
+        );
 
         // Fullscreen pass binding hdr texture + sampler to tonemap shader
-        render_pass.set_pipeline(&self.tonemap_pipeline);
-        render_pass.set_bind_group(0, &self.tonemap_bind_group, &[]);
-        render_pass.draw(0..3, 0..1); // Full-screen triangle
+        draw_fullscreen(&mut render_pass, &self.tonemap_pipeline, &self.tonemap_bind_group); // Full-screen triangle
 
         // End render pass before ending timing scope
         drop(render_pass);
 
         // End GPU timing scope
         if let Some(scope_id) = timing_scope {
-            if let Some(timer) = timing_manager.as_deref_mut() {
-                timer.end_scope(encoder, scope_id);
-            }
+            apply_if!(let Some(timer) = timing_manager.as_deref_mut() =>
+                timer.end_scope(encoder, scope_id));
         }
     }
 
@@ -466,11 +245,8 @@ impl HdrOffscreenPipeline {
         };
 
         let resolved_hdr = pixel_count * hdr_bytes_per_pixel;
-        let msaa_extra = if self.sample_count > 1 {
-            resolved_hdr * self.sample_count as u64
-        } else {
-            0
-        };
+        let msaa_extra = select_value!(self.sample_count > 1 =>
+            resolved_hdr * self.sample_count as u64; otherwise 0);
         let ldr_size = pixel_count * 4; // RGBA8
         let depth_size = pixel_count * 4 * self.sample_count.max(1) as u64; // Depth32Float
 
@@ -479,6 +255,7 @@ impl HdrOffscreenPipeline {
 
     /// Resolve to sRGB8 output buffer suitable for readback
     pub fn read_ldr_data(&self, device: &Device, queue: &Queue) -> Result<Vec<u8>, String> {
+        use crate::core::gpu_types::{descriptor, extent_2d};
         let bpp = 4; // RGBA8
         let unpadded_bytes_per_row = self.config.width * bpp;
         let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -487,41 +264,17 @@ impl HdrOffscreenPipeline {
 
         let buffer_size = padded_bytes_per_row * self.config.height;
 
-        let staging_buffer = tracked_create_buffer(
-            device,
-            &BufferDescriptor {
-                label: Some("ldr_staging_buffer"),
-                size: buffer_size as u64,
-                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        let staging_buffer =
+            device.tracked_readback("ldr_staging_buffer", buffer_size as u64).map_err(error_string)?;
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ldr_copy_encoder"),
-        });
+        let mut encoder = labeled_encoder(device, "ldr_copy_encoder");
 
         encoder.copy_texture_to_buffer(
-            ImageCopyTexture {
-                texture: &self.ldr_texture,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-                aspect: TextureAspect::All,
-            },
-            wgpu::ImageCopyBuffer {
-                buffer: &staging_buffer,
-                layout: ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(self.config.height),
-                },
-            },
-            Extent3d {
-                width: self.config.width,
-                height: self.config.height,
-                depth_or_array_layers: 1,
-            },
+            self.ldr_texture.as_image_copy(),
+            descriptor::image_copy_buffer(
+                &staging_buffer, padded_bytes_per_row, self.config.height,
+            ),
+            extent_2d(self.config.width, self.config.height),
         );
 
         queue.submit(Some(encoder.finish()));

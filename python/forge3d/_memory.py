@@ -151,9 +151,7 @@ def set_budget_policy(policy: str) -> str:
 
 def get_budget_policy() -> str:
     native_fn = get_native_symbol("get_memory_budget_policy")
-    if callable(native_fn):
-        return str(native_fn())
-    return BUDGET_POLICY
+    return str(native_fn()) if callable(native_fn) else BUDGET_POLICY
 
 
 def enforce_memory_budget() -> None:
