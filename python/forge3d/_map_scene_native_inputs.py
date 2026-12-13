@@ -11,19 +11,30 @@ import numpy as np
 from ._rgba_composite import RgbaLayer
 
 
+def _vector_parts(layer, fill_only):
+    """Keep polygon fill and outline separate so a hidden outline reveals its fill."""
+    for feature in layer.features or ():
+        if feature["geometry"]["type"] not in ("Polygon", "MultiPolygon"):
+            yield feature
+            continue
+        if not feature.get("_terrain_stroke_only"):
+            yield dict(feature, _terrain_fill_only=True)
+        if not fill_only and not feature.get("_terrain_fill_only"):
+            yield dict(feature, _terrain_stroke_only=True)
+
+
 def vector_batches(recipe, projected):
     from . import map_scene as ms
-    from ._map_scene_projection import TerrainProjector
-    from ._map_scene_render import _ring_contains
+    from ._map_scene_projection import TerrainProjector, _polygon_contains, _stroke_samples
 
     width, height = recipe.output.width, recipe.output.height
     layers = [layer for layer in projected.layers if isinstance(layer, ms.VectorOverlay)]
     if not layers:
         return []
-    projector = TerrainProjector(recipe)
+    projector = TerrainProjector(recipe) if projected is not recipe else None
     terrain_depth = None
     surface_uv = None
-    terrain_dx = terrain_dy = None
+    slope = None
     batches = []
     linear_light = ms._uses_linear_compositing(recipe)
     blank = np.zeros((height, width, 4), dtype=np.float64 if linear_light else np.uint8)
@@ -33,21 +44,8 @@ def vector_batches(recipe, projected):
         for value in style_payload.get('features') or ():
             value.pop('_terrain_draped', None)
         fallback_rgb = ms._render_rgb(style_payload, salt='vector')
-        parts = []
         fill_only = linear_light and ms._vector_has_fill_only_style(layer)
-        for feature in layer.features or ():
-            polygon = feature['geometry']['type'] in ('Polygon', 'MultiPolygon')
-            if polygon and fill_only:
-                if not feature.get('_terrain_stroke_only'):
-                    parts.append(dict(feature, _terrain_fill_only=True))
-            elif polygon and not feature.get('_terrain_fill_only') and not feature.get('_terrain_stroke_only'):
-                # Fill and outline can have different visible depths. A hidden
-                # outline must reveal its fill, not erase the whole pixel.
-                parts.extend((dict(feature, _terrain_fill_only=True),
-                              dict(feature, _terrain_stroke_only=True)))
-            else:
-                parts.append(feature)
-        for feature in parts:
+        for feature in _vector_parts(layer, fill_only):
             one_layer = copy.copy(layer)
             one_layer.features = (feature,)
             one_recipe = copy.copy(projected)
@@ -61,80 +59,40 @@ def vector_batches(recipe, projected):
             rgba = raster.data if linear_light else raster
             if not rgba[..., 3].any():
                 continue
-            if projected is not recipe and terrain_depth is None:
-                terrain_depth = projector.depth_image(include_buildings=False)
-                dx = np.abs(np.diff(terrain_depth, axis=1))
-                dy = np.abs(np.diff(terrain_depth, axis=0))
-                terrain_dx = np.maximum(np.pad(dx, ((0,0),(0,1))), np.pad(dx, ((0,0),(1,0))))
-                terrain_dy = np.maximum(np.pad(dy, ((0,1),(0,0))), np.pad(dy, ((1,0),(0,0))))
-            depth = (terrain_depth.copy() if projected is not recipe
-                     else np.ones((height, width), dtype=np.float32))
-            yy, xx = np.nonzero(rgba[..., 3])
-            if len(xx) and projected is not recipe:
-                geometry = feature['geometry']
-                kind, coords = geometry['type'], geometry['coordinates']
-                distance = np.full(len(xx), np.inf)
-                offset_x = np.zeros(len(xx))
-                offset_y = np.zeros(len(xx))
-                stroke_depth = np.ones(len(xx))
-                if kind in ('Polygon', 'MultiPolygon'):
-                    if surface_uv is None:
-                        surface_uv = projector.params.unproject_terrain_depth(
-                            terrain_depth, shared_frame=projector.shared_frame)
-                    uv = surface_uv[yy, xx]
-                    polygons = (feature.get('_terrain_polygons_uv') if kind == 'MultiPolygon'
-                                else [feature['_terrain_rings_uv']])
-                    inside = np.zeros(len(xx), dtype=bool)
-                    for rings in polygons:
-                        mask = _ring_contains(rings[0], uv[:, 0], uv[:, 1])
-                        for ring in rings[1:]:
-                            mask &= ~_ring_contains(ring, uv[:, 0], uv[:, 1])
-                        inside |= mask
-                    if np.ptp(projector.heightmap) == 0.0:
-                        # A plane maps polygon rings by an exact homography.
-                        # Keep the already authored coverage (including holes);
-                        # inverse projection through f32 depth otherwise drops
-                        # edge pixels solely because of depth quantization.
-                        inside[:] = True
-                    depth[yy, xx] = terrain_depth[yy, xx]
-                    paths = [ring for polygon in ms._render_geometry_polygon_rings(geometry) for ring in polygon]
+            if projector is None:
+                depth = np.ones((height, width), dtype=np.float32)
+            else:
+                if terrain_depth is None:
+                    terrain_depth = projector.depth_image(include_buildings=False)
+                depth = terrain_depth.copy()
+                yy, xx = np.nonzero(rgba[..., 3])
+                if feature.get("_terrain_fill_only"):
+                    # On a plane the projected rings already describe the
+                    # footprint exactly. Depth inversion can only lose edges.
+                    if np.ptp(projector.heightmap) != 0:
+                        if surface_uv is None:
+                            surface_uv = projector.params.unproject_terrain_depth(
+                                terrain_depth, shared_frame=projector.shared_frame)
+                        inside = _polygon_contains(feature, surface_uv[yy, xx])
+                        rgba[yy[~inside], xx[~inside]] = 0
                 else:
-                    inside = np.ones(len(xx), dtype=bool)
-                    paths = [[coords]] if kind == 'Point' else [coords]
-                px, py = xx + 0.5, yy + 0.5
-                for path in paths:
-                    segments = zip(path, path[1:]) if len(path) > 1 else [(path[0], path[0])]
-                    for a, b in segments:
-                        dx, dy = b[0]-a[0], b[1]-a[1]
-                        length2 = dx*dx + dy*dy
-                        t = np.clip(((px-a[0])*dx+(py-a[1])*dy)/length2, 0, 1) if length2 else np.zeros(len(xx))
-                        d = (px-a[0]-t*dx)**2 + (py-a[1]-t*dy)**2
-                        nearest = d < distance
-                        distance[nearest] = d[nearest]
-                        offset_x[nearest] = (px-a[0]-t*dx)[nearest]
-                        offset_y[nearest] = (py-a[1]-t*dy)[nearest]
-                        stroke_depth[nearest] = a[2]+t[nearest]*(b[2]-a[2])
-                if kind in ('Polygon', 'MultiPolygon'):
-                    line_width = feature.get('_projected_width_px', ms._render_resolve_line_width_px(
-                        layer, ms._render_paint(layer, 'line'), recipe, width, height))
-                    stroke = (distance <= (line_width * 0.5)**2) & (not bool(feature.get('_terrain_fill_only')))
-                    if feature.get('_terrain_stroke_only'):
-                        # Raw raster coverage already includes caps and joins.
-                        stroke[:] = True
-                        inside[:] = True
-                    depth[yy[stroke], xx[stroke]] = stroke_depth[stroke]
-                    inside |= stroke
-                    rgba[yy[~inside], xx[~inside]] = 0
-                else:
-                    depth[yy, xx] = stroke_depth
-                if feature.get('_terrain_draped'):
-                    # The footprint bias comes only from terrain. A building
-                    # silhouette cannot enlarge it and expose a drape through
-                    # the building. Live GPU surface identity handles walls.
-                    bias = (terrain_dx[yy, xx]*np.abs(offset_x)
-                            + terrain_dy[yy, xx]*np.abs(offset_y) + 4*np.finfo(np.float32).eps)
-                    hidden = depth[yy, xx] > terrain_depth[yy, xx] + bias
-                    rgba[yy[hidden], xx[hidden]] = 0
+                    stroke, offset_x, offset_y = _stroke_samples(feature["geometry"], xx, yy)
+                    depth[yy, xx] = stroke
+                    if feature.get("_terrain_draped"):
+                        # Only terrain slope can enlarge the footprint bias.
+                        # A nearby building must still occlude the drape.
+                        if slope is None:
+                            dx = np.abs(np.diff(terrain_depth, axis=1))
+                            dy = np.abs(np.diff(terrain_depth, axis=0))
+                            slope = (
+                                np.maximum(np.pad(dx, ((0, 0), (0, 1))), np.pad(dx, ((0, 0), (1, 0)))),
+                                np.maximum(np.pad(dy, ((0, 1), (0, 0))), np.pad(dy, ((1, 0), (0, 0)))),
+                            )
+                        terrain_dx, terrain_dy = slope
+                        bias = (terrain_dx[yy, xx] * np.abs(offset_x)
+                                + terrain_dy[yy, xx] * np.abs(offset_y) + 4 * np.finfo(np.float32).eps)
+                        hidden = depth[yy, xx] > terrain_depth[yy, xx] + bias
+                        rgba[yy[hidden], xx[hidden]] = 0
             batches.append({'rgba': np.ascontiguousarray(rgba, dtype=np.float32 if linear_light else np.uint8),
                             'depth': np.ascontiguousarray(depth), 'linear_light': linear_light,
                             'depth_test': projected is not recipe, 'layer': str(layer.layer_id),
@@ -214,17 +172,7 @@ def point_batches(recipe):
         positions=np.asarray(metadata['positions'],dtype=np.float64)
         if positions.ndim!=2 or positions.shape[1]!=3 or not np.isfinite(positions).all():
             raise ValueError('native point positions must be finite Nx3 world XYZ')
-        base=ms._rgba01(ms._render_color(metadata.get('color'),(255,255,255,220)))
-        colors=metadata.get('colors')
-        if colors is not None:
-            colors=np.asarray(colors)
-            if colors.shape!=(len(positions),3):
-                raise ValueError('point colors must match XYZ count with three byte channels')
-            if not np.isfinite(colors).all() or np.any(colors<0) or np.any(colors>255):
-                raise ValueError('point colors must contain finite byte channels')
-        size=float(metadata.get('point_size',4.0))
-        if not np.isfinite(size) or size<=0:
-            raise ValueError('point_size must be positive and finite')
+        base, colors, size = ms._point_style(metadata, metadata.get("colors"), len(positions))
         values=[]
         for index,point in enumerate(positions):
             try:
@@ -240,8 +188,8 @@ def point_batches(recipe):
                         'edl':edl,'edl_strength':strength,'edl_radius_px':radius})
     if not batches:
         return []
-    edl={(batch['edl'],batch['edl_strength'],batch['edl_radius_px']) for batch in batches}
-    if len(edl)!=1:
+    settings = {(batch['edl'], batch['edl_strength'], batch['edl_radius_px']) for batch in batches}
+    if len(settings) != 1:
         raise ms.MapSceneNativeUnavailable([diagnostic_block(layer='point_clouds',
             reason='overlapping transparent sources need one shared EDL configuration for their resolved representative depth',
             required_native='CONCORDIA shared point EDL settings')])
@@ -252,70 +200,85 @@ def point_batches(recipe):
     return [first]
 
 
-def is_cartographic_landmark(layer):
-    """The legacy screen image, including its default rect, has no world mesh."""
+def is_cartographic_landmark(layer) -> bool:
+    """Screen images have no world geometry, even with a default rectangle."""
     from . import map_scene as ms
-    metadata=ms._metadata_dict(layer.metadata)
-    rect=metadata.get("screen_rect") or metadata.get("landmark_screen_rect")
-    return (isinstance(layer,ms.BuildingLayer) and bool(ms._building_gltf_path(layer))
-            and not layer.features and (rect is None or (isinstance(rect,(list,tuple)) and len(rect)==4)))
+
+    return isinstance(layer, ms.BuildingLayer) and not layer.features and bool(ms._building_gltf_path(layer))
+
+
+def prepare_landmarks(recipe, width: int, height: int, draw) -> dict:
+    """Sample each authored image once. The caller owns the destination and blend."""
+    from pathlib import Path
+
+    from . import io, map_scene as ms
+    from ._png import load_png_rgba
+
+    material_count = primitive_count = 0
+    assets = []
+    linear = ms._uses_linear_compositing(recipe)
+    for layer in recipe.layers:
+        if not is_cartographic_landmark(layer):
+            continue
+        intents = ms._building_textured_material_intents(layer)
+        style = intents[0] if intents else {}
+        texture_path = style.get("albedo_texture") or style.get("texture_path")
+        if not texture_path:
+            raise ValueError(f"landmark {layer.layer_id} has no authored texture")
+        opacity = float(style.get("opacity", 1.0))
+        if not np.isfinite(opacity) or not 0 <= opacity <= 1:
+            raise ValueError("cartographic landmark opacity must be finite in [0,1]")
+
+        path = ms._building_gltf_path(layer)
+        assert path is not None
+        imported = io.import_gltf(path, with_materials=True)
+        if not isinstance(imported, tuple):
+            raise ValueError(f"Missing material information for landmark {layer.layer_id}")
+        mesh, materials, primitives = imported
+        texture = np.asarray(load_png_rgba(texture_path), dtype=np.uint8)
+        if texture.ndim != 3 or texture.shape[2] != 4 or not texture.size:
+            raise ValueError("cartographic landmark texture must be nonempty RGBA")
+
+        metadata = ms._metadata_dict(layer.metadata)
+        rect = metadata.get("screen_rect") or metadata.get("landmark_screen_rect")
+        left, top, right, bottom = ms._screen_rect_pixels(rect, width=width, height=height)
+        w, h = right - left, bottom - top
+        shade = np.linspace(1.08, 0.78, h, dtype=np.float32)[:, None]
+        image: RgbaLayer | np.ndarray
+        if linear:
+            image = ms._prepare_landmark_texture_linear(texture, (w, h), shade, opacity)
+        else:
+            yy = np.linspace(0, texture.shape[0] - 1, h).astype(np.int32)
+            xx = np.linspace(0, texture.shape[1] - 1, w).astype(np.int32)
+            image = texture[np.ix_(yy, xx)].astype(np.float32)
+            image[..., :3] *= shade[..., None]
+        draw(str(layer.layer_id), (slice(top, bottom), slice(left, right)), image, opacity)
+        material_count += len(materials)
+        primitive_count += len(primitives) if primitives else np.asarray(mesh.indices).size // 3
+        assets.append(str(metadata.get("source_id") or Path(path).stem))
+
+    return {"gltf_textured_layer_count": len(assets), "gltf_material_count": material_count,
+            "gltf_primitive_count": primitive_count, "gltf_asset_ids": assets} if assets else {}
 
 
 def landmark_batches(recipe):
-    """Author the existing screen-image style before rendering; GPU blends it.
+    """Upload authored images for the GPU to blend over the live frame."""
+    width, height = recipe.output.width, recipe.output.height
+    batches = []
 
-    The input pixels come from the authored asset and recipe.
-    The existing vertical color ramp is an image style, not PBR lighting.
-    """
-    from . import map_scene as ms
-    from pathlib import Path
-    from . import io
-    from ._png import load_png_rgba
-    batches=[];materials_count=0;primitives_count=0;assets=[];stages={}
-    width,height=recipe.output.width,recipe.output.height
-    linear_light = ms._uses_linear_compositing(recipe)
-    for layer in recipe.layers:
-        if not isinstance(layer,ms.BuildingLayer) or not is_cartographic_landmark(layer):
-            continue
-        intents=ms._building_textured_material_intents(layer)
-        if not intents:
-            raise ValueError(f"landmark {layer.layer_id} has no authored texture")
-        gltf_path=ms._building_gltf_path(layer)
-        mesh,materials,primitives=io.import_gltf(gltf_path,with_materials=True)
-        texture_path=intents[0].get("albedo_texture") or intents[0].get("texture_path")
-        texture=np.asarray(load_png_rgba(texture_path),dtype=np.uint8)
-        if texture.ndim!=3 or texture.shape[2]!=4 or not texture.shape[0] or not texture.shape[1]:
-            raise ValueError("cartographic landmark texture must be nonempty RGBA")
-        metadata=ms._metadata_dict(layer.metadata)
-        rect=metadata.get("screen_rect") or metadata.get("landmark_screen_rect")
-        if rect is not None and not np.isfinite(np.asarray(rect,dtype=float)).all():
-            raise ValueError("cartographic landmark rectangle must be finite")
-        left,top,right,bottom=ms._screen_rect_pixels(rect,width=width,height=height)
-        target_h,target_w=bottom-top,right-left
-        opacity=float(intents[0].get("opacity",1.0))
-        if not np.isfinite(opacity) or not 0.0<=opacity<=1.0:
-            raise ValueError("cartographic landmark opacity must be finite in [0,1]")
-        shade = np.linspace(1.08,0.78,target_h,dtype=np.float32)[:,None]
-        if linear_light:
-            working = ms._prepare_landmark_texture_linear(texture, (target_w, target_h), shade, opacity)
-            rgba = np.zeros((height, width, 4), dtype=np.float32)
-            rgba[top:bottom, left:right] = working.data
+    def upload(layer, rect, image, opacity):
+        linear = isinstance(image, RgbaLayer)
+        rgba = np.zeros((height, width, 4), dtype=np.float32 if linear else np.uint8)
+        if linear:
+            rgba[rect] = image.data
         else:
-            yy=np.linspace(0,texture.shape[0]-1,target_h).astype(np.int32)
-            xx=np.linspace(0,texture.shape[1]-1,target_w).astype(np.int32)
-            sampled=texture[np.ix_(yy,xx)].astype(np.float32)
-            sampled[...,:3]*=shade[...,None]
-            sampled[...,3]*=opacity
-            rgba = np.zeros((height, width, 4), dtype=np.uint8)
-            rgba[top:bottom, left:right] = np.clip(sampled, 0, 255).astype(np.uint8)
-        batches.append({"rgba": rgba, "depth_test": False, "layer": str(layer.layer_id),
-                        "linear_light": linear_light})
-        materials_count+=len(materials)
-        primitives_count+=len(primitives) if primitives else int(np.asarray(mesh.indices).size//3)
-        assets.append(str(metadata.get("source_id") or Path(gltf_path).stem))
-        stages[str(layer.layer_id)]="post_resolve_cartographic"
-    if not batches:return [],{}
-    return batches,{"gltf_textured_backend":"native_cartographic_landmark",
-        "gltf_textured_layer_count":len(batches),"gltf_material_count":materials_count,
-        "gltf_primitive_count":primitives_count,"gltf_asset_ids":assets,
-        "gltf_layer_stages":stages,"gltf_material_model":"authored_screen_image"}
+            image[..., 3] *= opacity
+            rgba[rect] = np.clip(image, 0, 255).astype(np.uint8)
+        batches.append({"rgba": rgba, "depth_test": False, "layer": layer, "linear_light": linear})
+
+    metadata = prepare_landmarks(recipe, width, height, upload)
+    if batches:
+        metadata.update(gltf_textured_backend="native_cartographic_landmark",
+                        gltf_layer_stages={b["layer"]: "post_resolve_cartographic" for b in batches},
+                        gltf_material_model="authored_screen_image")
+    return batches, metadata

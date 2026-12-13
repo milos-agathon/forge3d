@@ -73,7 +73,7 @@ impl Scene {
         if self.water_surface_enabled {
             passes.push("water_surface");
         }
-        if self.soft_light_radius_enabled {
+        if self.terrain_enabled && self.soft_light_radius_renderer.is_some() {
             passes.push("soft_light_radius");
         }
         if self.point_spot_lights_enabled {

@@ -9,7 +9,9 @@ from typing import Literal
 
 import numpy as np
 
+from ._rgba_composite import convert_rgb
 from .certificate import _captured_cpu_render
+from .colormaps.core import Colormap
 
 
 def categorical_legend(palette, labels, *, units="") -> dict:
@@ -28,23 +30,6 @@ def bivariate_legend(style) -> dict:
             "nodata_rgba": [0, 0, 0, 0]}
 
 
-def _linear_to_srgb(rgb: np.ndarray) -> np.ndarray:
-    """Convert linear RGB values in [0, 1] to display sRGB."""
-    return np.where(
-        rgb <= 0.0031308,
-        rgb * 12.92,
-        1.055 * np.power(rgb, 1.0 / 2.4) - 0.055,
-    )
-
-
-def _rgba_linear_to_display_u8(rgba: np.ndarray) -> np.ndarray:
-    """Convert a linear RGBA color to uint8 display space."""
-    color = np.clip(np.asarray(rgba, dtype=np.float32), 0.0, 1.0)
-    out = np.empty(4, dtype=np.uint8)
-    out[:3] = np.round(_linear_to_srgb(color[:3]) * 255.0).astype(np.uint8)
-    out[3] = np.uint8(round(float(color[3]) * 255.0))
-    return out
-
 
 @dataclass
 class LegendConfig:
@@ -54,7 +39,7 @@ class LegendConfig:
     bar_height: int = 250
     tick_count: int = 5
     tick_length: int = 8
-    label_format: str = "{:.0f}"
+    label_format: str = "{:.12g}"
     label_suffix: str = " m"
     font_size: int = 14
     title: str | None = None
@@ -85,126 +70,94 @@ class Legend:
         self.config = config or LegendConfig()
 
     @classmethod
-    def from_colormap(cls, colormap, domain: tuple[float, float], config: LegendConfig | None = None):
+    def from_colormap(cls, colormap: Colormap, domain: tuple[float, float],
+                      config: LegendConfig | None = None) -> Legend:
         """Create Legend from a forge3d Colormap object."""
         return cls(colormap.rgba, domain, config)
 
     def get_ticks(self) -> list[tuple[float, str]]:
-        """Return (value, label) pairs for tick positions."""
+        """Return evenly spaced values and the labels that will be drawn."""
         cfg = self.config
-        vmin, vmax = self.domain
-        ticks = []
-        for i in range(cfg.tick_count):
-            t = i / (cfg.tick_count - 1) if cfg.tick_count > 1 else 0.5
-            value = vmin + t * (vmax - vmin)
-            label = cfg.label_format.format(value) + cfg.label_suffix
-            ticks.append((value, label))
-        return ticks
+        low, high = self.domain
+        if not np.isfinite([low, high]).all():
+            raise ValueError("Legend endpoints must be finite")
+        count = min(1, cfg.tick_count) if low == high else cfg.tick_count
+        values = [(low + high) / 2] if count == 1 else np.linspace(low, high, count).tolist()
+        labels = [cfg.label_format.format(value) for value in values]
+        if cfg.label_format == LegendConfig.label_format and len(set(labels)) < len(values):
+            labels = [np.format_float_positional(value, trim="-") for value in values]
+        return [(value, label + cfg.label_suffix) for value, label in zip(values, labels, strict=True)]
 
-    def _render_gradient_bar(self) -> np.ndarray:
-        """Render the colormap gradient bar."""
+    def _render_gradient_bar(self, length: int | None = None) -> np.ndarray:
+        """Interpolate the linear colour stops, then encode the display strip once."""
         cfg = self.config
-        cmap = self.colormap_rgba
-        n_colors = len(cmap)
-        if cfg.orientation == "vertical":
-            bar = np.zeros((cfg.bar_height, cfg.bar_width, 4), dtype=np.uint8)
-            for y in range(cfg.bar_height):
-                t = 1.0 - (y / (cfg.bar_height - 1))
-                idx = int(t * (n_colors - 1))
-                idx = max(0, min(n_colors - 1, idx))
-                color = _rgba_linear_to_display_u8(cmap[idx])
-                bar[y, :] = color
-        else:
-            bar = np.zeros((cfg.bar_width, cfg.bar_height, 4), dtype=np.uint8)
-            for x in range(cfg.bar_height):
-                t = x / (cfg.bar_height - 1)
-                idx = int(t * (n_colors - 1))
-                idx = max(0, min(n_colors - 1, idx))
-                color = _rgba_linear_to_display_u8(cmap[idx])
-                bar[:, x] = color
-        return bar
+        length = cfg.bar_height if length is None else length
+        colours = np.asarray(self.colormap_rgba, dtype=np.float32)
+        if colours.ndim != 2 or colours.shape[1] != 4 or not len(colours) or not np.isfinite(colours).all():
+            raise ValueError("A legend needs a nonempty table of finite RGBA colours")
+        if min(length, cfg.bar_width, cfg.bar_height) < 1:
+            raise ValueError("Legend bar dimensions must be positive")
+        stops = np.linspace(0, 1, len(colours))
+        constant = length == 1 or self.domain[0] == self.domain[1]
+        t = np.full(length, 0.5) if constant else np.linspace(0, 1, length)
+        strip = np.column_stack([np.interp(t, stops, channel) for channel in colours.T])
+        strip[:, :3] = convert_rgb(strip[:, :3], "linear", "srgb")
+        pixels = np.rint(strip.clip(0, 1) * 255).astype(np.uint8)
+        bar = np.repeat(pixels[:, None, :], cfg.bar_width, axis=1)
+        return bar[::-1] if cfg.orientation == "vertical" else bar.transpose(1, 0, 2)
 
     @_captured_cpu_render("python.legend.render", "legend.cpu", draw_calls=1)
     def render(self, *, certificate: bool | str = False, cache: str | None = None) -> np.ndarray:
-        """Render geometry plus every label through packaged native text."""
+        """Fit the bar, title and tick labels using their measured outlines."""
         from ._cache_policy import report_cache_bypass
+        from ._map_scene_render import _draw_text, _text_anchor_for_visual_center, _text_outline_metrics
+
         report_cache_bypass(cache, "legend.render")
-        from ._map_scene_render import _draw_text, _text_outline_metrics
-
-        def extent(text: str, size: int) -> tuple[int, int]:
-            width, height, _bounds = _text_outline_metrics(text, float(size))
-            return width, max(height, max(1, int(np.ceil(size * 1.3))))
-
         cfg = self.config
-        bar = self._render_gradient_bar()
-        bar_h, bar_w = bar.shape[:2]
-        ticks = self.get_ticks()
-        label_extents = [extent(label, cfg.font_size) for _, label in ticks]
-        max_label_width = max((value[0] for value in label_extents), default=0)
-        label_height = max((value[1] for value in label_extents), default=0)
-        title_extent = extent(cfg.title, cfg.title_font_size) if cfg.title else (0, 0)
-        title_height = title_extent[1] + cfg.padding if cfg.title else 0
-        if cfg.orientation == "vertical":
-            total_width = cfg.padding + bar_w + cfg.tick_length + cfg.padding + max_label_width + cfg.padding
-            total_height = cfg.padding + title_height + bar_h + cfg.padding
-        else:
-            total_width = cfg.padding + bar_w + cfg.padding
-            total_height = cfg.padding + title_height + bar_h + cfg.tick_length + cfg.padding + label_height + cfg.padding
-        image = np.empty((total_height, total_width, 4), dtype=np.uint8)
-        image[...] = cfg.background
-        span = self.domain[1] - self.domain[0]
-        if cfg.orientation == "vertical":
-            bar_x = cfg.padding
-            bar_y = cfg.padding + title_height
-            image[bar_y : bar_y + bar_h, bar_x : bar_x + bar_w] = bar
-            for index, (value, label) in enumerate(ticks):
-                t = (value - self.domain[0]) / span if span else 0.5
-                y = bar_y + int((1.0 - t) * (bar_h - 1))
-                tick_x0 = bar_x + bar_w
-                tick_x1 = tick_x0 + cfg.tick_length
-                image[y : y + 1, tick_x0 : tick_x1 + 1] = cfg.tick_color
-                _lw, lh = label_extents[index]
-                label_x = tick_x1 + cfg.padding // 2
-                label_y = y - lh // 2
-                _draw_text(
-                    image,
-                    label,
-                    (label_x, label_y),
-                    color=cfg.label_color,
-                    halo=(0, 0, 0, 0),
-                    halo_width_px=0.0,
-                    font_size=float(cfg.font_size),
-                )
-        else:
-            bar_x = cfg.padding
-            bar_y = cfg.padding + title_height
-            image[bar_y : bar_y + bar_h, bar_x : bar_x + bar_w] = bar
-            for index, (value, label) in enumerate(ticks):
-                t = (value - self.domain[0]) / span if span else 0.5
-                x = bar_x + int(t * (bar_w - 1))
-                tick_y0 = bar_y + bar_h
-                tick_y1 = tick_y0 + cfg.tick_length
-                image[tick_y0 : tick_y1 + 1, x : x + 1] = cfg.tick_color
-                lw, _lh = label_extents[index]
-                label_x = x - lw // 2
-                label_y = tick_y1 + 2
-                _draw_text(
-                    image,
-                    label,
-                    (label_x, label_y),
-                    color=cfg.label_color,
-                    halo=(0, 0, 0, 0),
-                    halo_width_px=0.0,
-                    font_size=float(cfg.font_size),
-                )
+        vertical = cfg.orientation == "vertical"
+        labels = [label for _, label in self.get_ticks()]
+        metrics = [_text_outline_metrics(label, cfg.font_size) for label in labels]
+        lw = max((w for w, _, _ in metrics), default=0)
+        lh = max((h for _, h, _ in metrics), default=0)
+        tw, th, title_bounds = _text_outline_metrics(cfg.title or "", cfg.title_font_size)
+        pad = cfg.padding
+        gap = max(4, pad // 2)
+        title_space = th + gap * 2 if title_bounds else 0
+        # The end labels straddle the endpoints. Expand a crowded bar rather
+        # than dropping labels or changing their values.
+        step = (lh if vertical else lw) + gap
+        length = max(cfg.bar_height, 1 + (len(labels) - 1) * step)
+        if self.domain[0] == self.domain[1]:
+            length = cfg.bar_width
+        bar = self._render_gradient_bar(length)
+        bh, bw = bar.shape[:2]
+        marks = cfg.tick_length + gap if labels else 0
+        block_width = bw + lw + (marks if vertical else 0)
+        block_height = bh + lh + (0 if vertical else marks)
+        width = 2 * pad + max(tw, block_width)
+        height = 2 * pad + title_space + block_height
+        image = np.full((height, width, 4), cfg.background, dtype=np.uint8)
+        x = (width - block_width) // 2 + (0 if vertical else lw // 2)
+        y = pad + title_space + (lh // 2 if vertical else 0)
+        image[y:y + bh, x:x + bw] = bar
+
+        def draw(text: str, size: int, bounds: tuple[float, float, float, float] | None,
+                 cx: float, cy: float) -> None:
+            if bounds is not None:
+                anchor = _text_anchor_for_visual_center(cx, cy, size, bounds)
+                _draw_text(image, text, anchor, color=cfg.label_color, halo=(0, 0, 0, 0),
+                           halo_width_px=0, font_size=size)
+
+        for i, (label, (w, _, bounds)) in enumerate(zip(labels, metrics, strict=True)):
+            pos = round((length - 1) * (i / (len(labels) - 1) if len(labels) > 1 else 0.5))
+            if vertical:
+                tick = y + bh - 1 - pos
+                image[tick, x + bw:x + bw + cfg.tick_length] = cfg.tick_color
+                draw(label, cfg.font_size, bounds, x + bw + marks + w / 2, tick)
+            else:
+                tick = x + pos
+                image[y + bh:y + bh + cfg.tick_length, tick] = cfg.tick_color
+                draw(label, cfg.font_size, bounds, tick, y + bh + marks + lh / 2)
         if cfg.title:
-            _draw_text(
-                image,
-                cfg.title,
-                ((total_width - title_extent[0]) // 2, cfg.padding // 2),
-                color=cfg.label_color,
-                halo=(0, 0, 0, 0),
-                halo_width_px=0.0,
-                font_size=float(cfg.title_font_size),
-            )
+            draw(cfg.title, cfg.title_font_size, title_bounds, width / 2, pad + th / 2)
         return image

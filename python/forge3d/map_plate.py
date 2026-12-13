@@ -59,6 +59,11 @@ class MapPlateConfig:
     def __post_init__(self) -> None:
         validate_compositing_mode(self.compositing_mode)
 
+    @property
+    def _map_region(self) -> "PlateRegion":
+        top, right, bottom, left = self.margin
+        return PlateRegion(left, top, self.width - right, self.height - bottom)
+
 
 @dataclass
 class PlateRegion:
@@ -80,6 +85,26 @@ class PlateRegion:
     @property
     def rect(self) -> tuple[int, int, int, int]:
         return (self.x0, self.y0, self.x1, self.y1)
+
+    def _position(self, width: int, height: int, anchor: PositionAnchor, margin: int = 0) -> tuple[int, int]:
+        x = self.x0 + (self.width - width) // 2
+        y = self.y0 + (self.height - height) // 2
+        if "left" in anchor:
+            x = self.x0 + margin
+        elif "right" in anchor:
+            x = self.x1 - width - margin
+        if "top" in anchor:
+            y = self.y0 + margin
+        elif "bottom" in anchor:
+            y = self.y1 - height - margin
+        return x, y
+
+    def _fit(self, width: int, height: int) -> "PlateRegion":
+        """The exact rectangle used for both composition and scale checks."""
+        scale = min(self.width / width, self.height / height)
+        w, h = max(1, int(width * scale)), max(1, int(height * scale))
+        x, y = self._position(w, h, "center")
+        return PlateRegion(x, y, x + w, y + h)
 
 
 @dataclass
@@ -152,8 +177,8 @@ class MapPlate:
         self._insets: list[InsetElement] = []
         self.last_render_metadata: dict[str, str] | None = None
 
-    def set_map_region(self, image: np.ndarray, bbox: BBox) -> None:
-        """Set the main map image and its geographic bounds."""
+    def set_map_region(self, image: np.ndarray, bbox: BBox | None) -> None:
+        """Set the main image. Pass None for a view without known ground bounds."""
         if image.ndim == 2:
             image = np.stack([image] * 3 + [np.full_like(image, 255)], axis=-1)
         elif image.ndim == 3 and image.shape[2] == 3:
@@ -199,17 +224,6 @@ class MapPlate:
             border_width=border_width,
         ))
 
-    def _get_map_region(self) -> PlateRegion:
-        """Compute the region for the main map."""
-        cfg = self.config
-        top, right, bottom, left = cfg.margin
-        return PlateRegion(
-            x0=left,
-            y0=top,
-            x1=cfg.width - right,
-            y1=cfg.height - bottom,
-        )
-
     @staticmethod
     def _working_layer(image: np.ndarray) -> RgbaLayer:
         if image.shape[-1] == 3:
@@ -238,6 +252,8 @@ class MapPlate:
             dst_layer = canvas.region(slice(y0, y1), slice(x0, x1))
             dst_layer.data[...] = over(src_layer, dst_layer).data
             return
+        if isinstance(image, RgbaLayer):
+            image = to_srgb8(image).data
         self._blit_legacy(canvas, image[sy0:sy1, sx0:sx1], x0, y0, x1, y1)
 
     @staticmethod
@@ -257,18 +273,14 @@ class MapPlate:
         """Render title text through the packaged native shaping pipeline."""
         if self._title is None:
             return None
-        from ._map_scene_render import _draw_text, _text_font_chain
-        from .text import shape
+        from ._map_scene_render import _draw_text, _text_outline_metrics
 
         font_size = self._title.font_size
         padding = 10
-        shaped = shape(self._title.text, _text_font_chain(), float(font_size))
-        bounds = shaped.outline_bounds()
+        tw, th, bounds = _text_outline_metrics(self._title.text, font_size)
         if bounds is None:
             return np.zeros((padding * 2, padding * 2, 4), dtype=np.uint8)
-        x0, y0, x1, y1 = (float(value) for value in bounds)
-        tw = max(1, int(np.ceil(x1 - x0)))
-        th = max(1, int(np.ceil(y1 - y0)))
+        x0, y0, _, _ = bounds
         image = np.zeros((th + padding * 2 + 2, tw + padding * 2 + 2, 4), dtype=np.uint8)
         anchor = (
             int(round(padding - x0)),
@@ -286,104 +298,47 @@ class MapPlate:
         )
         return layer
 
-    def _position_element(
-        self,
-        element_size: tuple[int, int],
-        position: PositionAnchor,
-        region: PlateRegion,
-        margin: int = 10,
-    ) -> tuple[int, int]:
-        """Compute (x, y) for placing an element in a region."""
-        ew, eh = element_size
-        rx0, ry0, rx1, ry1 = region.rect
-        rw, rh = rx1 - rx0, ry1 - ry0
-        if position == "top":
-            return rx0 + (rw - ew) // 2, ry0 + margin
-        elif position == "bottom":
-            return rx0 + (rw - ew) // 2, ry1 - eh - margin
-        elif position == "left":
-            return rx0 + margin, ry0 + (rh - eh) // 2
-        elif position == "right":
-            return rx1 - ew - margin, ry0 + (rh - eh) // 2
-        elif position == "top-left":
-            return rx0 + margin, ry0 + margin
-        elif position == "top-right":
-            return rx1 - ew - margin, ry0 + margin
-        elif position == "bottom-left":
-            return rx0 + margin, ry1 - eh - margin
-        elif position == "bottom-right":
-            return rx1 - ew - margin, ry1 - eh - margin
-        elif position == "center":
-            return rx0 + (rw - ew) // 2, ry0 + (rh - eh) // 2
-        return rx0, ry0
-
     def compose(self) -> np.ndarray:
-        """Compose all elements into a final RGBA image.
+        """Compose the plate using the same map rectangle as its scale and insets.
 
-        Outside CENSOR's render-certificate scope: this composites images that
-        were themselves rendered under certificates (e.g. ``MapScene.render``);
-        no GPU render executes here, so there is no ``certificate=`` contract.
+        Outside CENSOR's render-certificate scope. This combines existing images.
         """
         cfg = self.config
         validate_compositing_mode(cfg.compositing_mode)
-        canvas = np.zeros((cfg.height, cfg.width, 4), dtype=np.uint8)
-        canvas[..., :] = cfg.background
-        if cfg.compositing_mode == "linear_light":
-            canvas = self._working_layer(canvas)
-        map_region = self._get_map_region()
+        background = np.full((cfg.height, cfg.width, 4), cfg.background, dtype=np.uint8)
+        canvas = self._working_layer(background) if cfg.compositing_mode == "linear_light" else background
+        region = cfg._map_region
         if self._map_image is not None:
             mh, mw = self._map_image.shape[:2]
-            rw, rh = map_region.width, map_region.height
-            scale = min(rw / mw, rh / mh)
-            new_w, new_h = max(1, int(mw * scale)), max(1, int(mh * scale))
-            resized = self._resize_layer(self._map_image, (new_w, new_h))
-            x = map_region.x0 + (rw - new_w) // 2
-            y = map_region.y0 + (rh - new_h) // 2
-            self._blit(canvas, resized, x, y)
-        if self._title is not None:
-            title_img = self._render_title()
-            if title_img is not None:
-                full_region = PlateRegion(0, 0, cfg.width, cfg.height)
-                tx, ty = self._position_element(
-                    (title_img.shape[1], title_img.shape[0]),
-                    self._title.position,
-                    full_region,
-                    margin=15,
-                )
-                self._blit(canvas, title_img, tx, ty)
+            drawn = region._fit(mw, mh)
+            resized = self._resize_layer(self._map_image, (drawn.width, drawn.height))
+            self._blit(canvas, resized, drawn.x0, drawn.y0)
+
+        def place(image: np.ndarray | RgbaLayer, area: PlateRegion, anchor: PositionAnchor, margin: int) -> None:
+            h, w = image.shape[:2]
+            self._blit(canvas, image, *area._position(w, h, anchor, margin))
+
+        title = self._render_title()
+        if title is not None and self._title is not None:
+            place(title, PlateRegion(0, 0, cfg.width, cfg.height), self._title.position, 15)
         if self._legend is not None:
-            leg_img = self._legend.rendered
-            leg_h, leg_w = leg_img.shape[:2]
-            legend_region = PlateRegion(
-                cfg.width - cfg.margin[1], cfg.margin[0],
-                cfg.width - 10, cfg.height - cfg.margin[2]
-            )
-            lx, ly = self._position_element(
-                (leg_w, leg_h), "center", legend_region, margin=5
-            )
-            self._blit(canvas, leg_img, lx, ly)
+            image, position = self._legend.rendered, self._legend.position
+            area = region
+            if position in ("left", "right"):
+                x0, x1 = (10, region.x0) if position == "left" else (region.x1, cfg.width - 10)
+                area = PlateRegion(x0, region.y0, x1, region.y1)
+                position = "center"
+            if image.shape[1] > area.width or image.shape[0] > area.height:
+                raise ValueError("The legend cannot fit. Increase the plate size or reserve a wider margin.")
+            place(image, area, position, 0)
         if self._scale_bar is not None:
-            sb_img = self._scale_bar.rendered
-            sb_h, sb_w = sb_img.shape[:2]
-            sx, sy = self._position_element(
-                (sb_w, sb_h), self._scale_bar.position, map_region, margin=20
-            )
-            self._blit(canvas, sb_img, sx, sy)
+            place(self._scale_bar.rendered, region, self._scale_bar.position, 20)
         if self._north_arrow is not None:
-            na_img = self._north_arrow.rendered
-            na_h, na_w = na_img.shape[:2]
-            nx, ny = self._position_element(
-                (na_w, na_h), self._north_arrow.position, map_region, margin=15
-            )
-            self._blit(canvas, na_img, nx, ny)
+            place(self._north_arrow.rendered, region, self._north_arrow.position, 15)
         for inset in self._insets:
-            inset_img = inset.image
-            if inset.size is not None:
-                inset_img = self._resize_layer(inset_img, inset.size)
+            inset_img = self._resize_layer(inset.image, inset.size) if inset.size else inset.image
             ih, iw = inset_img.shape[:2]
-            ix, iy = self._position_element(
-                (iw, ih), inset.position, map_region, margin=15
-            )
+            ix, iy = region._position(iw, ih, inset.position, 15)
             if inset.border_width > 0:
                 bw = inset.border_width
                 bc = inset.border_color

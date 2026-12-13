@@ -6,6 +6,7 @@ examples/c06_population_publication.py, never inferred from these fixtures.
 from dataclasses import replace
 import hashlib
 import os
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -19,25 +20,31 @@ from forge3d.publication import PublicationSource, PublicationExtent, Publicatio
 pytestmark = pytest.mark.usefixtures("pro_license")
 
 
-@pytest.mark.parametrize("fault", [None, "tampered", "native-failure"])
+@pytest.mark.parametrize("fault", [None, "tampered", "native-failure", "changed-scene", "wrong-map"])
 def test_flyover_cache_forwarding_and_failed_delivery(publication, fake_render, tmp_path, monkeypatch, fault):
     import json
     from types import SimpleNamespace
+    from unittest.mock import Mock
     from forge3d import _publication_flyover
     from forge3d import map_scene
     from forge3d._png import load_png_rgba
     from forge3d.map_scene import OrbitCamera
     from forge3d.publication import PublicationLayout
     recipe, page, _ = publication
+    read = Mock(wraps=gis.read_raster)
+    classify = Mock(wraps=gis.classify_raster)
+    monkeypatch.setattr(gis, "read_raster", read)
+    monkeypatch.setattr(gis, "classify_raster", classify)
     recipe.camera_mode = "flat-perspective"
     frame = replace(page, camera=OrbitCamera(distance=500,elevation_deg=30,azimuth_deg=270,fov_deg=35))
     cache_path = tmp_path / "cache"
     # This unit fixture already substitutes native frame execution. Supply its
     # matching camera projection without creating GPU-backed terrain parameters;
     # real camera geometry is exercised in test_publication_gpu.py.
-    def fixture_params(scene_recipe, heights, size):
+    def fixture_params(scene_recipe, heights, size, *, projection_only=False):
         assert scene_recipe.camera == frame.camera
         assert np.all(heights == 0)
+        assert projection_only, "Locating a camera must not rebuild any colour overlays"
         width, height = size
         return SimpleNamespace(project_terrain_points=lambda points: [
             (u * width, v * height, 0.5) for u, v, _height, _offset in points
@@ -53,6 +60,11 @@ def test_flyover_cache_forwarding_and_failed_delivery(publication, fake_render, 
         for i, scene in enumerate(scenes):
             path = out_dir / f"frame-{i}.png"
             scene.render(path, cache=cache)
+            if fault == "wrong-map":
+                # The manifest is accurate, but it describes the wrong image.
+                save_png(path, load_png_rgba(path)[::-1])
+            if fault == "changed-scene":
+                scene.recipe.camera = replace(frame.camera, azimuth_deg=10)
             record = {"frame_index":i,"image":path.name,"pixel_hash":hashlib.sha256(load_png_rgba(path).tobytes()).hexdigest(),
                       "camera_hash":"fixture","scene_hash":"fixture"}
             if fault == "tampered":
@@ -63,7 +75,9 @@ def test_flyover_cache_forwarding_and_failed_delivery(publication, fake_render, 
     monkeypatch.setattr(_publication_flyover,"render_flythrough",native)
     output = tmp_path / "delivery"
     if fault:
-        with pytest.raises((ValueError, RuntimeError), match="interruption|pixels differ"):
+        reason = {"tampered": "pixels differ", "native-failure": "interruption",
+                  "changed-scene": "scene changed", "wrong-map": "legend"}
+        with pytest.raises((ValueError, RuntimeError), match=reason[fault]):
             recipe.render_flyover([frame], output, layout=PublicationLayout(recipe.config), base_seed=17, cache=cache_path)
         assert not list(output.iterdir())
         assert not list(tmp_path.glob(".flyover-*"))
@@ -71,6 +85,9 @@ def test_flyover_cache_forwarding_and_failed_delivery(publication, fake_render, 
         result = recipe.render_flyover([frame], output, layout=PublicationLayout(recipe.config), base_seed=17, cache=cache_path)
         assert len(result["frames"]) == 1
         assert (output / "publication-flyover.json").is_file()
+        assert json.loads((output / "frames" / "city.json").read_text()) == result["frames"][0]
+        assert Path(result["frames"][0]["output"]["path"]) == output / "frames" / "city.png"
+        assert read.call_count == classify.call_count == 1
 
 
 def test_flyover_rejects_empty_sequence_and_unsupported_camera(publication, tmp_path):
@@ -208,13 +225,16 @@ def test_bookends_share_revision_and_final_frame_geometry(publication, fake_rend
 
 def test_time_series_consumes_c04_source_caption_and_missing_state(publication, fake_render, tmp_path):
     import json
+    from unittest.mock import patch
     from forge3d.observation_time import ObservationRecord, ObservationTrack
     recipe, page, _ = publication
     record = ObservationRecord("2024", "2024-01-01T00:00:00Z", "2024-01-01T00:00:00Z",
                                "2025-01-01T00:00:00Z", {"source": recipe.source.description()})
     times = ["2023-12-31T23:59:59Z", "2024-01-01T00:00:00Z", "2025-01-01T00:00:00Z"]
     track = ObservationTrack([record], "hold")
-    receipts = recipe.render_times(track, times, [page], tmp_path)
+    with patch.object(ObservationTrack, "select", wraps=track.select) as choose:
+        receipts = recipe.render_times(track, times, [page], tmp_path)
+        choose.assert_called_once()
     assert [r["selection"]["state"] for r in receipts] == ["missing", "observed", "held"]
     assert receipts[0]["map_rendered"] is False and receipts[0]["source"] is None
     assert "No observation" in receipts[0]["caption"]
@@ -339,8 +359,10 @@ def fake_render(monkeypatch):
     def render(scene, path, *, cache=None):
         assert scene.recipe.lighting.settings["unlit_albedo"] is True and not scene.recipe.output.aovs
         rgba = scene.recipe.layers[0].style.apply(scene.recipe.layers[0].data).rgba
-        yy = np.arange(scene.recipe.output.height) * rgba.shape[0] // scene.recipe.output.height
-        xx = np.arange(scene.recipe.output.width) * rgba.shape[1] // scene.recipe.output.width
+        # Native nearest sampling uses pixel centres, including on magnification.
+        height, width = scene.recipe.output.height, scene.recipe.output.width
+        yy = (2 * np.arange(height) + 1) * rgba.shape[0] // (2 * height)
+        xx = (2 * np.arange(width) + 1) * rgba.shape[1] // (2 * width)
         frame = rgba[yy[:, None], xx].copy()
         frame[..., :3] = np.rint(frame[..., :3] * observed.gain)
         save_png(path, frame)
@@ -412,6 +434,11 @@ def test_native_classifier_closure_palette_units_missing(publication):
         assert result.legend["units"] == recipe.source.units
         assert result.legend["entries"][0]["label"] == recipe.source.missing_label
         assert len(result.legend["entries"]) == 4
+        labels = [entry["label"] for entry in result.legend["entries"][1:]]
+        if right:
+            assert labels == ["Up to 100", ">100 to 300", "Above 300"]
+        else:
+            assert labels == ["Below 100", "100 to <300", "300 and above"]
         for entry in result.legend["entries"]:
             np.testing.assert_array_equal(result.rgba[classes == entry["class_id"]],
                 np.tile(entry["rgba"], (np.count_nonzero(classes == entry["class_id"]), 1)))
@@ -561,6 +588,119 @@ def test_displayed_map_colours_are_the_legend_colours(publication, fake_render, 
     assert np.abs(shown - expected).max() <= 1
 
 
+def test_correct_colours_in_wrong_cells_cannot_replace_a_publication(
+    publication, fake_render, tmp_path, monkeypatch
+):
+    from forge3d._png import load_png_rgba
+
+    recipe, page, _ = publication
+    original = MapScene.render
+    saved = tmp_path / "city.png"
+    saved.write_bytes(b"previous")
+
+    def swapped(scene, path, **kwargs):
+        original(scene, path, **kwargs)
+        if Path(path).name == "main.png":
+            pixels = load_png_rgba(path)
+            # The colours and their counts remain exactly right. The north
+            # and south halves are interchanged, including the missing cell.
+            save_png(path, pixels[::-1])
+
+    monkeypatch.setattr(MapScene, "render", swapped)
+    with pytest.raises(ValueError, match="legend"):
+        recipe.render_series([page], tmp_path)
+    assert saved.read_bytes() == b"previous"
+    assert not (tmp_path / "city.json").exists()
+
+
+def test_each_pixel_must_match_its_own_class_within_one_level(publication):
+    recipe, page, _ = publication
+    # A two-by-two grid with one class in each quadrant, including nodata.
+    classes = np.array([[0, 1], [2, 3]], dtype=np.uint16)
+    colours = np.array([recipe.missing_color, *recipe.palette], dtype=np.uint8)
+    from forge3d.raster_style import CategoricalRasterStyle
+    style = CategoricalRasterStyle(dict(enumerate(colours)))
+    scene = recipe._scene(classes, style, page.bounds, (128, 128), {})
+    expected = colours[classes]
+    pixels = expected.repeat(64, 0).repeat(64, 1)
+    assert recipe._check_pixels(scene, pixels, expected) == 0
+    pixels[0, 0, 0] += 1
+    assert recipe._check_pixels(scene, pixels, expected) == 1
+    for row, col in ((0, 0), (63, 63), (64, 64), (127, 127)):
+        wrong = pixels.copy()
+        wrong[row, col] = pixels[127 - row, 127 - col]
+        with pytest.raises(ValueError, match="legend"):
+            recipe._check_pixels(scene, wrong, expected)
+
+
+def test_downsampling_validates_the_sampled_cell_not_every_cell_under_the_pixel(publication):
+    from forge3d.raster_style import CategoricalRasterStyle
+
+    recipe, page, _ = publication
+    colours = np.array([recipe.missing_color, *recipe.palette], dtype=np.uint8)
+    style = CategoricalRasterStyle(dict(enumerate(colours)))
+    classes = np.tile(np.arange(96) % 4, (2, 1))
+    scene = recipe._scene(classes, style, page.bounds, (64, 64), {})
+    # Each pair of output pixels samples cells 0 and 2 of a three-cell block.
+    strip = colours[classes[0]].reshape(-1, 3, 4)[:, (0, 2)].reshape(64, 4)
+    pixels = np.tile(strip, (64, 1, 1))
+    assert recipe._check_pixels(scene, pixels, colours[classes]) == 0
+    pixels[0, 0] = colours[1]
+    with pytest.raises(ValueError, match="legend"):
+        recipe._check_pixels(scene, pixels, colours[classes])
+
+
+def test_magnification_rejects_the_wrong_side_of_a_noncentral_boundary(publication):
+    from forge3d.raster_style import CategoricalRasterStyle
+
+    recipe, page, _ = publication
+    colours = np.array([recipe.missing_color, *recipe.palette], dtype=np.uint8)
+    style = CategoricalRasterStyle(dict(enumerate(colours)))
+    classes = np.tile([0, 1, 2], (2, 1))
+    scene = recipe._scene(classes, style, page.bounds, (64, 64), {})
+    # The boundary crosses column 21 at 21 1/3. Its centre 21.5 lies in
+    # class 1. Looking at the upper left corner would pick class 0.
+    pixels = np.tile(np.repeat(colours[:3], [21, 22, 21], axis=0), (64, 1, 1))
+    assert recipe._check_pixels(scene, pixels, colours[classes]) == 0
+    pixels[0, 21] = colours[0]
+    with pytest.raises(ValueError, match="legend"):
+        recipe._check_pixels(scene, pixels, colours[classes])
+
+
+def test_projected_grid_boundary_allows_subpixel_rounding_only(publication):
+    from forge3d.raster_style import CategoricalRasterStyle
+
+    recipe, page, _ = publication
+    colours = np.array([recipe.missing_color, *recipe.palette], dtype=np.uint8)
+    classes = np.tile(np.arange(129) % 4, (2, 1))
+    style = CategoricalRasterStyle(dict(enumerate(colours)))
+    scene = recipe._scene(classes, style, page.bounds, (64, 64), {})
+    expected = colours[classes]
+    pixels = expected[:, 1::2].repeat(32, axis=0)
+    pixels[0, 0] = expected[0, 0]
+    # Two source cells per pixel. The projected centre is just on the
+    # other side of a boundary, within the rasterizer's subpixel grid.
+    transform = np.array([[2 / 129, 0, 0.002 / 129], [0, 1 / 64, 0], [0, 0, 1]])
+    assert recipe._check_pixels(scene, pixels, expected, transform) == 0
+    transform[0, 2] = 0.5 / 129
+    with pytest.raises(ValueError, match="legend"):
+        recipe._check_pixels(scene, pixels, expected, transform)
+
+
+def test_only_plan_views_need_the_geodesic_scale_transform(publication, monkeypatch):
+    from forge3d import crs
+
+    def unsupported(*args):
+        raise ValueError("unavailable scale transform")
+
+    monkeypatch.setattr(crs, "transform_coords", unsupported)
+    recipe, _, values = publication
+    with pytest.raises(ValueError, match="scale transform"):
+        recipe._read()
+    recipe.camera_mode = "flat-perspective"
+    assert recipe._read()[0].shape == values.shape
+
+
 def test_shaded_frame_or_absent_albedo_is_rejected(publication, fake_render, tmp_path):
     from forge3d.map_scene import OutputSpec, _unlit_albedo_rgba
     recipe, page, _ = publication
@@ -644,6 +784,23 @@ def test_short_scale_label_matches_independently_measured_bar(publication, fake_
     number, units = receipt["scale"]["bar_label"].split()
     assert units == "m"
     assert abs(float(number) - drawn_metres) <= mpp
+
+
+def test_receipt_describes_the_only_scale_drawn(publication, fake_render, tmp_path, monkeypatch):
+    from forge3d.scale_bar import ScaleBar
+
+    recipe, page, _ = publication
+    geometry = ScaleBar.render_geometry
+    labels = []
+
+    def record(self, **kwargs):
+        image, label, anchor = geometry(self, **kwargs)
+        labels.append(label)
+        return image, label, anchor
+
+    monkeypatch.setattr(ScaleBar, "render_geometry", record)
+    receipt, = recipe.render_series([page], tmp_path)
+    assert labels == [receipt["scale"]["bar_label"]]
 
 
 def test_wrong_scale_label_cannot_replace_a_page(publication, fake_render, tmp_path, monkeypatch):

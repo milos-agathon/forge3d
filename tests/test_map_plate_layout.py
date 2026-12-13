@@ -13,6 +13,133 @@ from forge3d.scale_bar import ScaleBar, ScaleBarConfig
 pytestmark = pytest.mark.usefixtures("pro_license")
 
 
+@pytest.mark.parametrize("metadata", [None, {"domain": (0, 4000), "meters_per_pixel": 30}])
+def test_interactive_plate_preserves_the_view_without_guessing_geography(
+    tmp_path, monkeypatch, capsys, metadata
+):
+    from forge3d import interactive
+    from forge3d._png import load_png_rgba, save_png
+
+    monkeypatch.chdir(tmp_path)
+    captures = []
+
+    def snapshot(sock, command):
+        assert command["cmd"] == "snapshot"
+        h, w = command["height"], command["width"]
+        rgba = np.full((h, w, 4), (30, 70, 90, 255), np.uint8)
+        rgba[:, w // 2:] = (230, 215, 170, 255)
+        captures.append(rgba)
+        save_png(command["path"], rgba)
+        return {"ok": True}
+
+    monkeypatch.setattr(interactive, "send_ipc", snapshot)
+    assert interactive.handle_map_plate_command(
+        None, 'view.png title="Two slopes" width=800 height=600', metadata
+    )
+    saved = load_png_rgba(tmp_path / "view.png")
+    assert saved.shape == (600, 800, 4)
+    frame, = captures
+    # Find the actual capture on the page, then check every pixel, including
+    # the corners where a guessed scale or north arrow used to obscure data.
+    y, x = np.argwhere(np.all(saved == frame[0, 0], axis=2))[0]
+    np.testing.assert_array_equal(saved[y:y + len(frame), x:x + frame.shape[1]], frame)
+    assert x == saved.shape[1] - x - frame.shape[1]
+    assert np.any(saved[:y, :, 0] < 100)  # Title
+    message = capsys.readouterr().out.lower()
+    assert all(word in message for word in ("legend", "scale", "north"))
+
+
+def test_interactive_plate_rejects_bad_size_and_preserves_a_previous_export(tmp_path, monkeypatch):
+    from pathlib import Path
+    from forge3d import interactive
+
+    monkeypatch.chdir(tmp_path)
+    saved = tmp_path / "existing.png"
+    saved.write_bytes(b"previous")
+    requests = []
+
+    def refused(sock, command):
+        requests.append(Path(command["path"]))
+        return {"ok": False, "error": "no terrain"}
+
+    monkeypatch.setattr(interactive, "send_ipc", refused)
+    assert interactive.handle_map_plate_command(None, "existing.png width=0")
+    assert not requests
+    assert interactive.handle_map_plate_command(None, "existing.png")
+    assert len(requests) == 1 and not requests[0].exists()
+    assert saved.read_bytes() == b"previous"
+
+
+def test_snapshot_callback_sees_a_finished_file_in_a_path_with_spaces(tmp_path, monkeypatch):
+    from pathlib import Path
+    from forge3d import interactive
+    from forge3d._png import save_png
+
+    monkeypatch.chdir(tmp_path)
+    callbacks = []
+
+    def snapshot(sock, command):
+        assert (command["width"], command["height"]) == (100, 80)
+        save_png(command["path"], np.full((80, 100, 4), 255, np.uint8))
+        return {"ok": True}
+
+    def finished(path: Path):
+        assert path.is_file()
+        callbacks.append(path)
+
+    monkeypatch.setattr(interactive, "send_ipc", snapshot)
+    assert interactive.handle_snapshot_command(None, '"view #1.png" 100x80', finished)
+    assert callbacks == [tmp_path / "view #1.png"]
+
+
+def test_viewer_loop_keeps_camera_sun_and_terrain_controls(monkeypatch):
+    from types import SimpleNamespace
+    from forge3d import interactive
+
+    commands = iter(["set phi=45 sun_az=135 bg=0.1,0.2,0.3", "cam 3 4 5 6", "sun 7 8 9",
+                     "pbr on", 'pbr shadows=pcss exposure=1.5 ibl=2 normal=3 msaa=4 shadow_res=512',
+                     "params", "q"])
+    sent = []
+
+    def receive(sock, message):
+        sent.append(message)
+        return {"ok": True}
+
+    monkeypatch.setattr("builtins.input", lambda _: next(commands))
+    monkeypatch.setattr(interactive, "send_ipc", receive)
+    interactive.run_interactive_loop(None, SimpleNamespace(poll=lambda: None))
+    assert sent == [
+        {"cmd": "set_terrain", "phi": 45, "sun_azimuth": 135, "background": [0.1, 0.2, 0.3]},
+        {"cmd": "set_terrain_camera", "phi_deg": 3, "theta_deg": 4, "radius": 5, "fov_deg": 6},
+        {"cmd": "set_terrain_sun", "azimuth_deg": 7, "elevation_deg": 8, "intensity": 9},
+        {"cmd": "set_terrain_pbr", "enabled": True},
+        {"cmd": "set_terrain_pbr", "shadow_technique": "pcss", "exposure": 1.5,
+         "ibl_intensity": 2, "normal_strength": 3, "msaa": 4, "shadow_map_res": 512},
+        {"cmd": "get_terrain_params"}, {"cmd": "close"},
+    ]
+
+
+def test_viewer_survives_bad_input_and_unlicensed_plate(monkeypatch, tmp_path, capsys):
+    from types import SimpleNamespace
+    from forge3d import interactive, map_plate
+    from forge3d._license import LicenseError
+
+    commands = iter(["set bg=1,bad,0", "pbr msaa=bad", "map_plate out.png", "quit"])
+    sent = []
+
+    def denied(feature):
+        raise LicenseError(feature)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(map_plate, "_check_pro_access", denied)
+    monkeypatch.setattr("builtins.input", lambda _: next(commands))
+    monkeypatch.setattr(interactive, "send_ipc", lambda sock, message: sent.append(message))
+    interactive.run_interactive_loop(None, SimpleNamespace(poll=lambda: None))
+    assert sent == [{"cmd": "close"}]
+    assert "Pro license" in capsys.readouterr().out
+    assert not (tmp_path / "out.png").exists()
+
+
 def test_linear_light_plate_keeps_resized_white_edges():
     from PIL import Image
 
@@ -103,6 +230,21 @@ class TestMapPlateConfig:
 
 
 class TestMapPlateLayout:
+    @pytest.mark.parametrize("side", ["left", "right"])
+    def test_legend_stays_in_the_requested_margin(self, side):
+        plate = MapPlate(MapPlateConfig(400, 200, (20, 100, 20, 100)))
+        plate.add_legend(np.full((80, 60, 4), (0, 40, 100, 255), np.uint8), position=side)
+        ys, xs = np.nonzero(plate.compose()[..., 0] == 0)
+        assert len(xs) == 80 * 60
+        assert (ys.min(), ys.max()) == (60, 139)
+        assert xs.max() < 100 if side == "left" else xs.min() >= 300
+
+    def test_oversized_legend_cannot_cover_the_map_or_run_off_the_page(self):
+        plate = MapPlate(MapPlateConfig(400, 200, (20, 100, 20, 100)))
+        plate.add_legend(np.full((80, 120, 4), 255, np.uint8))
+        with pytest.raises(ValueError, match="legend"):
+            plate.compose()
+
     def test_plate_dimensions(self):
         plate = MapPlate(MapPlateConfig(width=800, height=600))
         composed = plate.compose()
@@ -336,6 +478,62 @@ class TestLegendGeneration:
         assert int(bar[0, 0, 1]) == 137
         assert int(bar[0, 0, 2]) == 137
         assert int(bar[0, 0, 3]) == 255
+
+    def test_two_stop_gradient_has_the_same_linear_midpoint_in_both_directions(self):
+        colours = np.array([[0, 0, 0, 0], [1, 1, 1, 1]], dtype=np.float32)
+        cfg = LegendConfig(bar_height=5, bar_width=1)
+        legend = Legend(colours, (0, 100), cfg)
+        vertical = legend._render_gradient_bar()[:, 0]
+        cfg.orientation = "horizontal"
+        horizontal = legend._render_gradient_bar()[0]
+        np.testing.assert_array_equal(horizontal, vertical[::-1])
+        np.testing.assert_array_equal(horizontal[:, 0], [0, 137, 188, 225, 255])
+        np.testing.assert_array_equal(horizontal[:, 3], [0, 64, 128, 191, 255])
+
+    @pytest.mark.parametrize("orientation", ["vertical", "horizontal"])
+    def test_short_bar_keeps_every_label_and_the_title_visible(self, sample_colormap, orientation, monkeypatch):
+        from forge3d import _map_scene_render as text
+
+        draw = text._draw_text
+        boxes = []
+
+        def measure(image, label, anchor, **kwargs):
+            size = kwargs["font_size"]
+            x, y = anchor
+            x0, y0, x1, y1 = text._text_outline_metrics(label, size)[2]
+            rect = (x + x0, y + size + y0, x + x1, y + size + y1)
+            assert 0 <= rect[0] < rect[2] <= image.shape[1]
+            assert 0 <= rect[1] < rect[3] <= image.shape[0]
+            for left, top, right, bottom in boxes:
+                assert rect[0] >= right or rect[1] >= bottom or rect[2] <= left or rect[3] <= top
+            boxes.append(rect)
+            draw(image, label, anchor, **kwargs)
+
+        monkeypatch.setattr(text, "_draw_text", measure)
+        cfg = LegendConfig(orientation=orientation, bar_height=50, tick_count=5,
+                           title="Elevation above sea level", label_suffix=" metres", padding=3)
+        image = Legend(sample_colormap, (-1200, 4800), cfg).render()
+        assert len(boxes) == 6
+        assert not image[[0, -1], :, 3].any() and not image[:, [0, -1], 3].any()
+
+    def test_single_value_has_one_swatch_and_one_tick(self, sample_colormap):
+        legend = Legend(sample_colormap, (25, 25))
+        assert legend.get_ticks() == [(25, "25 m")]
+        gradient = legend._render_gradient_bar()
+        assert np.all(gradient == gradient[0, 0])
+
+    def test_fractional_ticks_keep_distinct_values(self, sample_colormap):
+        legend = Legend(sample_colormap, (0, 1), LegendConfig(label_suffix=""))
+        assert [label for _, label in legend.get_ticks()] == ["0", "0.25", "0.5", "0.75", "1"]
+        legend.domain = (0.25, 4.25)
+        assert [label for _, label in legend.get_ticks()] == ["0.25", "1.25", "2.25", "3.25", "4.25"]
+        legend.domain = (0.1, 0.5)
+        assert [label for _, label in legend.get_ticks()] == ["0.1", "0.2", "0.3", "0.4", "0.5"]
+
+    def test_explicit_tick_format_is_respected(self, sample_colormap):
+        cfg = LegendConfig(label_format="{:.0f}", label_suffix="")
+        ticks = Legend(sample_colormap, (0.25, 4.25), cfg).get_ticks()
+        assert [label for _, label in ticks] == ["0", "1", "2", "3", "4"]
 
 
 class TestScaleBarConfig:

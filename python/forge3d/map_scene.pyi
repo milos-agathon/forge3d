@@ -39,12 +39,23 @@ class VectorOverlay:
     def to_dict(self) -> dict[str, Any]: ...
 
 class FontFallbackRange:
+    name: str
+    start: int
+    end: int
+    font_family: str
     def __init__(self, name: str, start: int, end: int, font_family: str) -> None: ...
     def covers(self, char: str) -> bool: ...
     def to_dict(self) -> dict[str, Any]: ...
 
 class FontAtlas:
     glyphs: set[str]
+    font_size: int
+    line_height: int
+    baseline: int
+    coverage: Mapping[str, Any]
+    source_path: str | None
+    fallbacks: tuple[FontFallbackRange, ...]
+    diagnostics: list[Diagnostic]
     def __init__(self, glyphs: set[str] = ..., font_size: int = ..., line_height: int = ..., baseline: int = ..., coverage: Mapping[str, Any] | None = ..., source_path: str | None = ..., fallbacks: Sequence[FontFallbackRange | Mapping[str, Any]] = ..., diagnostics: Sequence[Diagnostic | Mapping[str, Any]] = ...) -> None: ...
     @classmethod
     def default_latin(cls, *, fallbacks: Sequence[FontFallbackRange | Mapping[str, Any]] | None = ...) -> FontAtlas: ...
@@ -104,6 +115,8 @@ class LightingPreset:
     def to_dict(self) -> dict[str, Any]: ...
 
 class OutputSpec:
+    width: int
+    height: int
     precise_vector_blend_mode: Literal["legacy", "linear_light"]
     compositing_mode: Literal["legacy", "linear_light"]
     def __init__(self, width: int, height: int, format: str = ..., path: PathLikeStr | None = ..., samples: int = ..., denoiser: str = ..., aovs: Sequence[str] = ..., hdr: bool = ..., bit_depth: int = ..., metadata: Mapping[str, Any] | None = ..., *, precise_vector_blend_mode: Literal["legacy", "linear_light"] = ..., compositing_mode: Literal["legacy", "linear_light"] = ...) -> None: ...
@@ -114,6 +127,7 @@ class ReproducibilityProfile:
     def to_dict(self) -> dict[str, Any]: ...
 
 class SceneRecipe:
+    output: OutputSpec | None
     pass_specs: Sequence[RenderPassSpec]
     pass_inputs: Mapping[str, RenderPassInput]
     def __init__(self, terrain: TerrainSource, camera: OrbitCamera, lighting: LightingPreset, layers: Sequence[Any] = ..., output: OutputSpec | None = ..., target_crs: str | None = ..., map_furniture: MapFurnitureLayer | None = ..., render_policy: str = ..., diagnostics_policy: Mapping[str, Any] | None = ..., reproducibility_profile: ReproducibilityProfile | None = ..., pass_specs: Sequence[RenderPassSpec] = ..., pass_inputs: Mapping[str, RenderPassInput] = ...) -> None: ...

@@ -1,19 +1,16 @@
-# Linked map publications (C06, partial)
+# Linked map publications
 
-`PublicationRecipe` builds native `MapScene` frames and composes them with
-`MapPlate`. One Python recipe produces PNG series by extent, subject or declared
-time, with a classification-derived legend, camera-footprint locator, source
-and observation-year captions, and qualified geographic scale. It accepts no
-pre-rendered map image. Map and locator pixels are the native unlit albedo, so
-every displayed colour is a legend colour.
+Use `PublicationRecipe` when a reader needs to look up a value by colour.
+Choose one source grid, a set of thresholds and a colour for each class.
+The main map, locator, insets and legend all use that classification. For
+a titled screenshot, use the [map plate tutorial](../tutorials/gis-track/03-build-a-map-plate.md).
 
-## Use
+## Make a page
 
-Requires the matching Forge3D Python source, its native extension, existing
-MapPlate Pro access, Pillow and pyproj. The CBS preparation example also uses
-real rasterio, pyogrio and their existing geospatial dependencies. No new
-production dependency is added. Import real rasterio before the example's
-repository import shim, which otherwise finds the partial test stub.
+Use a matching Forge3D package and native extension, MapPlate Pro access,
+Pillow and pyproj. This example illustrates the API. Substitute the file,
+source description and exact cell-edge extents for your data. The
+[CBS example](#real-cbs-demonstration) prepares a real set.
 
 ```python
 from forge3d import PublicationSource, PublicationExtent, PublicationRecipe, BBox
@@ -34,241 +31,161 @@ pages = [PublicationExtent("city", "City", BBox(600000, 5750000, 616000, 5766000
 receipts = recipe.render_series(pages, "publication", cache="native-publication-cache")
 ```
 
-The coordinates and filenames above illustrate the API. Use the executable
-CBS example below for the actual prepared extents and source files. All page
-and locator extents must fit the source and follow its exact cell edges. Edge
-comparison allows only float64 representational rounding: four ULPs of the
-largest coordinate, in cells. A larger offset is rejected as misaligned.
+With the default `right=False`, exactly 50 goes into the second class,
+labelled **50 to <150**. With `right=True`, 50 goes into **Up to 50**.
+The classifier returns the intervals that supply the labels. Zero is a
+value. File nodata, masked cells and non-finite samples share a separate
+key, even if a particular crop has none.
 
-## Dependency and rendering contract
+### What the checks prove
 
-### Reusable layouts, subjects and title/end frames
+A map with two colours swapped still contains both colours. Forge3D checks
+each map pixel against the **cell under that pixel**, before adding text,
+scale bars or locator outlines. This also applies to cached frames, insets
+and the locator. `main_render.max_legend_deviation_levels` in the page JSON
+is the largest remaining channel difference. An error above one 8-bit level
+stops that page and reports the pixel. All keys must be opaque and differ by
+more than one level in at least one channel.
 
-`PublicationLayout(config, insets)` carries page geometry and linked
-`PublicationInset(inset_id, title, bounds, rect)` declarations. An inset reads
-the same current source and classification as the main map; it is not an
-imported screenshot. `rect` gives absolute integer pixel edges. Reserve space
-in the left margin: overlaps with the main map, right sidebar, title, caption
-or another inset fail before rendering. Each inset gets its own native frame
-at the displayed size, title, source/classification identities and render
-receipt. Its scale is omitted. Source, encoding or inset revisions regenerate
-the linked view. Assign the same layout to multiple recipes to reuse it.
+The check uses the unlit colour buffer from `MapScene.render`. Lighting can
+change a class colour. If the buffer is missing, the render fails. Each
+pixel centre selects a source cell, including the native sampling step
+for small views. At a shared edge, rounding can put the sample on either
+side. On a mismatch the check tries offsets of one float32 epsilon in
+normalised plan coordinates, or 1/256 of a screen pixel in a flat perspective.
+This verifies how the renderer placed the classified grid. The author still
+has to verify the source values, units, dates and registration.
 
-`render_subjects(subjects, pages, directory)` uses that layout and those
-extents for each `PublicationSubject(subject_id, title, source, breaks,
-palette)`. Every subject declares its dataset and encoding; the method never
-silently changes class breaks or units. Outputs live in distinct subject
-directories. Case-colliding or unsafe subject IDs fail before rendering.
+### Input and geography
 
-`render_bookends(first, last, directory, layout=frame_layout)` produces
-`title.png` and `end.png` from a single source/style snapshot. The explicit
-frame layout controls their final pixel dimensions, linked insets and furniture.
-Changing the recipe regenerates both. This is a still-frame interface with no
-binding to a flyover. Layouts that cannot
-fit their contents raise instead of cutting labels or shrinking them silently.
+Use one band in a self-contained, north-up GeoTIFF with a projected coordinate
+system in metres. Decode any non-identity band scale and offset first. External
+`.aux.xml` metadata is unsupported. If present, the `observation_year` tag
+must match the source declaration. To change year, supply the new file and
+its provenance.
 
-`render_flyover(frames, directory, layout=frame_layout, base_seed=seed)` publishes
-an explicit sequence of flat-terrain perspective cameras through CHRONOS.
-Each `PublicationExtent` supplies a camera and a distinct frame ID; all frames
-share one registered terrain extent. Camera authoring belongs to C07, and C06
-does not interpolate cameras or observations. The native frame's pixel hash,
-camera hash, scene hash and retained CHRONOS manifest bind each composed page
-to its executed frame. The locator follows that camera's ground footprint.
-The title and end PNGs are byte-for-byte copies of the first and last composed
-frames, including their furniture. Perspective scale bars remain omitted.
+All bounds must fit the file and follow cell edges. The alignment allowance
+is four float64 steps at the largest coordinate, expressed in cells. Page
+and subject IDs use letters A–Z in either case, digits, underscores and hyphens, and must
+be unique ignoring case.
 
-The delivery requires a new or empty directory. Native frames and composed
-pages are staged before installation; the completion manifest is installed
-last. A failed render never publishes a completion manifest. This route emits
-a PNG sequence, not an encoded movie. Run `examples/c06_flyover_publication.py`
-with an executed oblique receipt and explicit frame count, duration, final
-azimuth and seed to author cameras with C07's `CameraAnimation`. The example
-regenerates the sequence after changing classification thresholds.
-`examples/c06_qgis_publication.py --sequence` consumes the resulting
-`publication-flyover.json` and renders each camera in independent QGIS layouts.
-Machine timings do not measure human setup effort or expertise.
+| View | What it shows | Where scale applies |
+| --- | --- | --- |
+| `screen` (default) | North-up crop, grid north | WGS84 ground distance along the horizontal centre line. The native coordinate transform must support the grid. |
+| `flat-perspective` | An explicit camera over a flat, square ground extent. The locator follows the four projected corners. | Distance varies with depth. No bar is drawn, so a geographic scale transform is unnecessary. |
 
-`render_times(track, presentation_times, pages, directory)` consumes
-[`forge3d.observation_time`](observation_time.md), owned by C04. Each observation
-payload contains `source: PublicationSource(...).description()`. C04 chooses
-the record and produces its time/age caption; C06 takes the year, dataset and
-provenance from that record. A held page visibly retains its age. A missing
-selection produces a notice page with no map, source or invented observation.
-`selection-table.json` retains all records, policy, selections and output
-directories after successful rendering; individual receipts retain the exact
-selection they display. Declared timezones remain visible and age is expressed
-in days. A source year must match C04's observation year in its declared timezone.
-Existing time folders or page files absent from the new selection table are
-refused before writing: use a fresh output directory for a shorter series.
-The table, missing-page PNGs and receipts are individually replaced atomically;
-the entire series is not transactional. One layout and classification span the time series.
+A perspective page needs a `PublicationExtent.camera` and full terrain
+coverage. If a corner misses the ground, the page fails. This route excludes
+non-flat terrain, offline sampling, clipmaps and effects. Use
+[statistical relief](value_faithful_raster.md) when height encodes a value.
+
+Pages default to 1600 × 1200 pixels. The plate fits the geographic aspect
+ratio and rejects resampling. The scale bar sits 20 pixels inside the actual
+map rectangle, at bottom left. The label must agree with the drawn distance
+within one output pixel. The receipt includes the bar rectangle, span,
+label and metres per pixel. Text must fit. Use characters supported by the
+bundled font, for example `people/km2`. Unsupported text raises
+`TextShapingError`.
+
+## Reuse a layout
+
+A `PublicationLayout(config, insets)` can serve multiple recipes.
+`PublicationInset(inset_id, title, bounds, rect)` adds a native view with
+its own receipt and no separate scale. Reserve room in the left margin.
+`rect` uses absolute pixel edges. Overlapping the main map, sidebar, title,
+caption or another inset fails before rendering.
+
+| Method | What changes across pages |
+| --- | --- |
+| `render_series(pages, directory)` | One source, different extents or explicit cameras. |
+| `render_subjects(subjects, pages, directory)` | A `PublicationSubject` supplies each source, title, breaks and palette. Each subject gets a directory. |
+| `render_bookends(first, last, directory, layout=layout)` | Two standalone pages named `title.png` and `end.png`. |
+| `render_flyover(frames, directory, layout=layout, base_seed=seed)` | A sequence of cameras over one fixed extent, with copies of the actual first and last pages as bookends. |
+| `render_times(track, presentation_times, pages, directory)` | Observations selected at declared times. Layout and classification stay fixed. |
+
+### Flyovers
+
+Pass explicit cameras and unique frame IDs in order. The recipe reads
+the raster and classifies it once for the sequence. CHRONOS renders the
+native frames. Each composed page records its frame, scene and camera
+identities. Keep the original data and scene for
+[replay](output_and_integration.md#snapshots-and-frame-sequences).
+
+Use a new or empty directory. The completion manifest
+`publication-flyover.json` is installed last. This produces PNGs. For camera
+interpolation see `examples/c06_flyover_publication.py`, which takes a
+rendered oblique receipt, frame count, duration, final azimuth and seed.
+`examples/c06_qgis_publication.py --sequence` uses the manifest to draw the
+same cameras in independent QGIS layouts.
+
+### Time series
+
+Each [observation](observation_time.md) supplies a
+`PublicationSource(...).description()` under `source`. The declared year must
+match the observation's local year. Held pages show age in days. Missing
+observations get a notice page without a map or source. Each receipt records
+the displayed selection. `selection-table.json` records the successful run,
+including policy and directories. Use a fresh directory for a shorter series
+to avoid mixing old and new pages.
 
 Run `python examples/c06_time_publication.py PREPARED_C06_DIRECTORY OUTPUT`
-against an executed population example to use the real prepared 2023/2024 CBS
-files. Their hashes must match the preparation receipts. The example uses
-CBS's [1 January population reference date](https://www.cbs.nl/nl-nl/longread/diversen/2025/statistische-gegevens-per-vierkant-en-postcode-2022-2023-2024/4-beschrijving-cijfers)
-(checked 1 November 2026). Midnight Netherlands time and annual validity are
-explicit authoring conventions; they are not archive release times or a claim
-that the January observation remains current throughout the year. This minimal
-C04 dependency leaves `MAP-OBSERVATION-TIME` and both C04/C06 capabilities open.
+with the prepared 2023 and 2024 CBS files. The example verifies their hashes
+and uses the [CBS 1 January reference date](https://www.cbs.nl/nl-nl/longread/diversen/2025/statistische-gegevens-per-vierkant-en-postcode-2022-2023-2024/4-beschrijving-cijfers)
+(checked 1 November 2026). Midnight Netherlands time and annual validity
+are example choices. They imply neither archive release time nor freshness.
+
+## Inspect the result
+
+Each page pairs a PNG with a JSON receipt. Check `source` for the file hash,
+grid and provenance, `classification` and `legend` for thresholds and keys,
+`map_rect` and `footprint` for placement, and `scale` for the measurement
+or its omission. `dependencies` explains what changed. A new crop can
+change the map and locator while leaving the legend identical.
+
+Each call rereads the source. Keep it unchanged during the run. With
+`cache=`, MapScene verifies the frame hash and keys by the full scene,
+including the raster and lighting. Without it, maps render fresh. A prior
+page file never acts as a cache hit. Native errors propagate as
+`MapSceneNativeUnavailable`. Files are staged before replacement. If a
+later page fails, earlier pages can remain. Check receipts before using
+a partially finished series.
 
 ### Output support by route
 
-`publication_output_support()` returns these declarations. Each publication
-receipt includes the declaration for its own route; it is not a visual or
-production qualification certificate.
+All three routes flatten the page, including its text. They provide no
+embedded geographic registration, editable text, PDF, SVG or print colour
+profile. The DPI setting alone cannot establish physical print size.
 
-| Route | Format / resolution | Colour / losses | PDF | SVG | Editable text | Print colour |
-| --- | --- | --- | --- | --- | --- | --- |
-| PublicationRecipe extent/subject/time pages, bookends and flyover frames | PNG, configured pixel dimensions; maps rendered at displayed size | sRGB RGBA8, flattened text/maps, no embedded geographic registration | Unsupported | Unsupported | Unsupported | Unsupported |
-| MapPlate.export_png | PNG, configured pixels; inputs can be resized nearest-neighbour | Caller-supplied RGBA8, no colour conversion; flattened text/maps | Unsupported | Unsupported | Unsupported | Unsupported |
-| MapPlate.export_jpeg | JPEG, configured pixels; inputs can be resized nearest-neighbour | RGB8, alpha discarded, lossy colours/edges; flattened text/maps | Unsupported | Unsupported | Unsupported | Unsupported |
+| Route | Output |
+| --- | --- |
+| Publication recipes | Display sRGB RGBA8 PNG at configured dimensions. Maps render at their displayed size. |
+| `MapPlate.export_png` | Caller-supplied RGBA8 images can be resized to fit. |
+| `MapPlate.export_jpeg` | Lossy RGB8 with alpha discarded. |
 
-These declarations concern the named composition routes. They do not qualify
-other exporters, physical prints, ICC conversion or press proofs. Existing
-product entitlement checks still apply.
+`publication_output_support()` describes these formats. Product entitlement
+checks still apply.
 
 ### Simple MapScene furniture
 
-The simple legend accepts style `entries` with `label` and explicit RGBA8
-`rgba` values, or existing `items` with `label` and `color`. It displays every
-entry, measures the text and rejects overflow.
-Legacy string `items`/`labels` remain text-only; their names never generate
-invented swatches. Automatic scale bars require a screen plan view and an
-explicit CRS and registered bounds. Bounds must transform to finite geographic
-coordinates; the map centre must lie in the CRS's published area of use, when
-one is defined. Edges may cross that area boundary, as national maps often do.
-This check cannot distinguish degree-valued bounds incorrectly labelled as
-Web Mercator from legitimate metre-valued coordinates near its origin; callers
-must keep bounds, raster registration and CRS consistent. Automatic scale is
-horizontal, along the map's centre line; it does not certify vertical scale.
-An explicit measured `meters_per_pixel` bypasses geographic scale inference.
-Geodesic scale calculation still requires a native-supported CRS transform.
-For unsupported transforms, explicitly choosing `geodesic=False` measures
-projected horizontal distance in the CRS's linear units; it is not geodesic
-ground-distance qualification.
-Perspective views must omit the bar or provide both an explicit
-`meters_per_pixel` and a visible `qualification` describing where it applies.
-The qualification must fit the bar image. A local perspective scale is the
-caller's measured value, not an automatic geographic guarantee.
+For manual legends, give `entries` a label and RGBA8 `rgba` per entry or
+use `items` with `label` and `color`. Plain strings stay text-only. Check
+that your keys describe the image you supplied.
 
-Every call rereads the GeoTIFF and hashes its bytes, registration and declared
-provenance. `gis.classify_raster` owns classification and interval closure.
-The recipe creates `CategoricalRasterStyle` labels from that actual class
-table, then uses its `RasterStyleResult.legend`, palette and units. File nodata,
-masked cells and non-finite values share the declared missing-data key; valid
-zero values remain classified values. The missing key is always displayed.
-
-Each page's JSON receipt exposes identities and dependencies:
-
-| Element | Inputs that affect it |
-| --- | --- |
-| Classification | Actual source bytes, breaks, bin closure, palette, units, missing rules |
-| Main map | Classification, exact extent, output viewport, native scene |
-| Legend | Class boundaries/closure, colours, units and missing-data key |
-| Caption | Source name, declared observation year (checked against the embedded tag when present), edition, URI and view qualification |
-| Locator | Its own native map and the main viewport's geographic footprint |
-| Scale | Extent, CRS and actual displayed map width |
-
-Changing extent leaves the legend unchanged when its semantics remain the
-same. Changing year does the same when the classification is intentionally
-shared. The underlying map and locator data still change. Replace the entire
-`PublicationSource` with the corresponding year's actual file; a year field
-does not download, select or manufacture another dataset.
-When the GeoTIFF has an embedded `observation_year` tag, it must match the
-declared year. Without that tag, verifying the observation year remains the
-caller's responsibility. Non-identity band scale/offset metadata is rejected:
-decode and verify such values before publishing. External GDAL metadata
-sidecars (`.aux.xml`) are unsupported; inputs must be self-contained GeoTIFFs.
-
-Every map passes through `MapScene.render`, including repeat calls. The lit
-beauty frame is shaded and ACES tone-mapped (measured: every class at about
-0.46× its sRGB palette value), so it cannot carry legend colours. The recipe
-therefore sets the lighting setting `unlit_albedo`. With it, the native terrain
-path encodes its albedo AOV to opaque sRGB RGBA8 and returns that as the frame
-itself. The setting supports one-shot `screen` views and the narrowly qualified
-flat-terrain perspective route described below, without effects. A missing AOV
-raises rather than falling back to the beauty frame.
-
-Because the albedo is the frame, it passes through `MapScene`'s ordinary keyed
-and hash-verified cache. Supplying `cache` reuses a frame only when the whole
-scene identity is unchanged, including raster content hashes and the lighting
-setting, so lit and unlit frames never share an entry. Without `cache`, maps
-render fresh. There is no separate publication image cache. Fresh or reused,
-every drawn colour must lie within one 8-bit level of a legend colour (the
-half-float store's rounding), or the page fails. Receipts record the measured
-deviation.
-
-Palette and missing colours must be fully opaque. A non-opaque key raises,
-because the opaque frame could not show it.
-
-Neither an existing final PNG nor a filename/mtime is evidence of a current
-frame. Receipts retain backend/cache metadata. A native failure propagates as
-`MapSceneNativeUnavailable`; previous files are never returned as a successful
-new result. Pages are composed in temporary storage before replacement. A
-series is not a transaction: if a later page fails, earlier completed pages
-remain, and each receipt identifies its own inputs. Concurrent source edits
-during one call are unsupported.
-
-## Qualified geography and output
-
-Flat, north-up `screen` views map the full cropped raster UV rectangle to the
-viewport. `camera_mode="flat-perspective"` additionally accepts an explicit
-`PublicationExtent.camera` and square ground extent. This is **flat-terrain
-oblique only**, not general oblique support. The native gate verifies the actual
-height samples are finite and constant. Offline rendering, effects, clipmap,
-non-flat terrain and other camera modes remain rejected.
-
-The perspective locator comes from ground-plane intersections of the actual
-native camera projection. A corner ray missing the ground or any viewport
-coverage outside terrain rejects the view; background never becomes a class or
-missing-data value. No perspective scale bar is drawn, and the receipt explains
-that ground distance per pixel varies across the view. Camera changes invalidate
-the normal scene cache. All pixels, including class edges, retain the one-level
-legend-colour tolerance. The GPU test independently reconstructs pinhole rays,
-checks every main-map pixel and checks the drawn locator against geographic
-coordinates; it does not reuse the publication footprint helper.
-
-Page IDs are compared with `casefold()` and must be distinct even on a
-case-insensitive filesystem. Legend colours, including the missing-data key,
-must differ by more than the renderer check's one-level RGBA8 tolerance in at
-least one channel; duplicate or indistinguishable keys are rejected.
-
-Input must be a single-band, north-up GeoTIFF in a projected metre CRS supported
-by the native CRS helper. Geographic, foot-based, rotated/skewed and unsupported
-CRSs fail explicitly. The scale preflights that helper and pyproj, avoiding
-`ScaleBar`'s legacy approximate fallback. Scale is WGS84 ground distance along
-the horizontal centre line, computed for the actual displayed map width. It
-is labelled as varying across the map; it is not a perspective or globally
-constant ground scale. Grid north is identified separately from true north.
-
-The default publication is **1600 × 1200 pixels**, inspected at 100% in a PNG
-viewer. MapPlate centres the geographic aspect inside its map region; the
-recipe rejects any layout in which MapPlate would resample the map, because the
-scale would no longer apply. Pixel rounding of width/height is recorded in the
-receipt. The scale bar is drawn 20 px inside the bottom-left of the *drawn* map
-rectangle (`map_rect`), not the wider region, and is rejected if it cannot fit
-on the map. Text that cannot fit is rejected. Output is existing display RGBA8
-PNG, with raster text. The `dpi` field inherited from MapPlate does not
-establish physical print size or a colour profile. No editable vector text,
-PDF/press-colour or new-format qualification is claimed. Scale-bar lengths are
-quantized to whole output pixels; receipts include the drawn pixel span, its
-rectangle and the actual label from the existing `ScaleBar` helper.
-Sub-kilometre scale labels use metres. Before publication, the label's ground
-distance must agree with the measured drawn bar to within one output pixel of
-ground distance, or the recipe raises without replacing that page.
-
-The bundled default font covers ASCII. Unsupported characters, including
-superscripts, currency signs and accented place names, raise `TextShapingError`;
-there is no fallback font. Use supported text (for example, `people/km2`) with
-this first delivery.
+Automatic horizontal scale requires a screen view and registered bounds in
+a declared coordinate system. The centre must lie within the published area
+of use if defined. The check cannot detect every mislabelled grid. For
+example, small degree values can also be plausible metres near the origin.
+`geodesic=False` measures projected distance in the grid's linear units.
+A manual `meters_per_pixel` is your measurement. Perspective views also
+require a visible `qualification` saying where that value applies.
 
 ## Real CBS demonstration
 
-With this source installed and existing dependencies available:
+With Forge3D, rasterio, pyogrio and the example dependencies installed,
+pass the two archives and an output path.
 
 ```powershell
-python examples/c06_population_publication.py artifacts/c06-publication `
+python examples/c06_population_publication.py path/to/publication `
   --cbs-2024 path/to/2026-cbs_vk100_2024_v2.zip `
   --cbs-2023 path/to/2026-cbs_vk100_2023_vol.zip
 ```

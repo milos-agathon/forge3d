@@ -1,6 +1,7 @@
 //! Octree data structures for point cloud LOD
 
 use glam::{DMat4, DVec3};
+use std::collections::HashMap;
 
 /// Octree node key (Morton code style: D-X-Y-Z)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -36,6 +37,15 @@ impl OctreeKey {
             y: cy,
             z: cz,
         }
+    }
+
+    pub(super) fn children_in<'a, T>(
+        &'a self,
+        hierarchy: &'a HashMap<Self, T>,
+    ) -> impl Iterator<Item = Self> + 'a {
+        (0..8)
+            .map(|child| self.child(child))
+            .filter(|key| hierarchy.contains_key(key))
     }
 
     /// Get parent key
@@ -85,6 +95,15 @@ impl OctreeBounds {
 
     pub fn center(&self) -> DVec3 {
         (self.min + self.max) * 0.5
+    }
+
+    pub(super) fn for_key(self, key: &OctreeKey) -> Self {
+        (0..key.depth).rev().fold(self, |bounds, shift| {
+            let octant = ((key.x >> shift) & 1)
+                | (((key.y >> shift) & 1) << 1)
+                | (((key.z >> shift) & 1) << 2);
+            bounds.child_bounds(octant as u8)
+        })
     }
 
     pub fn size(&self) -> DVec3 {
@@ -169,7 +188,7 @@ pub struct OctreeNode {
 
 impl OctreeNode {
     pub fn new(key: OctreeKey, bounds: OctreeBounds, point_count: u64) -> Self {
-        let spacing = (bounds.size().x / f64::from(1 << key.depth)) as f32;
+        let spacing = (bounds.size().x / 2f64.powi(key.depth as i32)) as f32;
         Self {
             key,
             bounds,

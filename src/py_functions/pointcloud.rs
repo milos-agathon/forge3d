@@ -1,39 +1,31 @@
 use super::super::*;
 
-/// Read a LAZ/LAS file and return (point_count, first_3_coords, has_rgb).
-///
-/// `first_3_coords` contains up to 3 XYZ triples from the first points.
-/// Uses the `las` crate's built-in LAZ decompression.
+#[cfg(feature = "extension-module")]
+fn las_sample(path: &str, limit: usize) -> PyResult<(u64, crate::pointcloud::PointData)> {
+    use las::{Read as LasRead, Reader};
+
+    let mut reader =
+        Reader::from_path(path).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+    let count = reader.header().number_of_points();
+    let mut data = crate::pointcloud::PointData::default();
+    for result in reader.points().take(limit) {
+        data.push_las(
+            result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?,
+        );
+    }
+    Ok((count, data))
+}
+
+/// Read the LAS/LAZ count, up to three XYZ triples and the presence of colour.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(name = "read_laz_points_info")]
 pub(crate) fn read_laz_points_info_py(path: &str) -> PyResult<(u64, Vec<f64>, bool)> {
-    use las::{Read as LasRead, Reader};
-
-    let mut reader = Reader::from_path(path)
-        .map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("{}", e)))?;
-
-    let point_count = reader.header().number_of_points();
-    let mut coords: Vec<f64> = Vec::with_capacity(9);
-    let mut has_rgb = false;
-
-    for result in reader.points().take(3) {
-        let pt = result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{}", e)))?;
-        coords.push(pt.x);
-        coords.push(pt.y);
-        coords.push(pt.z);
-        if pt.color.is_some() {
-            has_rgb = true;
-        }
-    }
-
-    Ok((point_count, coords, has_rgb))
+    let (count, data) = las_sample(path, 3)?;
+    Ok((count, data.positions, data.colors.is_some()))
 }
 
-/// Read a LAZ/LAS file and return sample point attributes.
-///
-/// This keeps the legacy `read_laz_points_info` tuple stable while exposing
-/// classification/intensity samples for point cloud pipelines that need them.
+/// Read up to sample_count LAS/LAZ points in file order, including RGB8 when present.
 #[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(name = "read_laz_point_attributes")]
@@ -43,35 +35,14 @@ pub(crate) fn read_laz_point_attributes_py(
     path: &str,
     sample_count: usize,
 ) -> PyResult<Py<PyDict>> {
-    use las::{Read as LasRead, Reader};
-
-    let mut reader = Reader::from_path(path)
-        .map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("{}", e)))?;
-
-    let point_count = reader.header().number_of_points();
-    let mut coords: Vec<f64> = Vec::with_capacity(sample_count.saturating_mul(3));
-    let mut intensities: Vec<u16> = Vec::with_capacity(sample_count);
-    let mut classifications: Vec<u8> = Vec::with_capacity(sample_count);
-    let mut has_rgb = false;
-
-    for result in reader.points().take(sample_count) {
-        let pt = result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{}", e)))?;
-        coords.push(pt.x);
-        coords.push(pt.y);
-        coords.push(pt.z);
-        intensities.push(pt.intensity);
-        classifications.push(u8::from(pt.classification));
-        if pt.color.is_some() {
-            has_rgb = true;
-        }
-    }
-
+    let (count, data) = las_sample(path, sample_count)?;
     let d = PyDict::new_bound(py);
-    d.set_item("point_count", point_count)?;
-    d.set_item("coords", coords)?;
-    d.set_item("has_rgb", has_rgb)?;
-    d.set_item("intensities", intensities)?;
-    d.set_item("classifications", classifications)?;
+    d.set_item("point_count", count)?;
+    d.set_item("coords", data.positions)?;
+    d.set_item("has_rgb", data.colors.is_some())?;
+    d.set_item("colors", data.colors)?;
+    d.set_item("intensities", data.intensities.unwrap_or_default())?;
+    d.set_item("classifications", data.classifications.unwrap_or_default())?;
     Ok(d.into())
 }
 

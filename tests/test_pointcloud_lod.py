@@ -85,6 +85,43 @@ def equivalent_datasets(tmp_path):
 
 
 class TestFormatHierarchies:
+    @pytest.mark.parametrize("suffix", [".las", ".laz", ".copc.laz"])
+    def test_truncated_las_header_is_a_file_error(self, tmp_path, suffix):
+        path = tmp_path / ("cut" + suffix)
+        path.write_bytes(b"LASF")
+        with pytest.raises(ValueError, match="Truncated LAS header"):
+            open_pointcloud(path)
+
+    def test_damaged_copc_is_not_reinterpreted_as_plain_laz(self, tmp_path):
+        path = tmp_path / "damaged.copc.laz"
+        _write_copc_hierarchy(path, HIERARCHY_COUNTS)
+        with path.open("r+b") as stream:
+            stream.truncate(path.stat().st_size - 1)
+        with pytest.raises(ValueError, match="hierarchy page extent"):
+            open_pointcloud(path)
+
+    @pytest.mark.parametrize("minor, size", [(2, 227), (3, 235), (4, 375)])
+    def test_las_version_bounds_and_counts(self, tmp_path, minor, size):
+        from forge3d.pointcloud import open_copc
+
+        header = bytearray(size)
+        header[:4] = b"LASF"
+        header[24:26] = bytes((1, minor))
+        struct.pack_into("<HI", header, 94, size, size)
+        struct.pack_into("<BHI", header, 104, 0, 20, 42)
+        struct.pack_into("<12d", header, 131, .1, .2, .3, -1, 2, 3, 4, -5, 6, -7, 8, -9)
+        if minor == 4:
+            struct.pack_into("<Q", header, 247, 2**32 + 3)
+        path = tmp_path / "cloud.las"
+        path.write_bytes(header)
+        data = open_copc(path)
+        assert isinstance(data, LazDataset)
+        assert data.version == f"1.{minor}"
+        assert data.total_points == (2**32 + 3 if minor == 4 else 42)
+        assert data.bounds == OctreeBounds((-5, -7, -9), (4, 6, 8))
+        assert data._header["scale"] == [.1, .2, .3]
+        assert data._header["offset"] == [-1, 2, 3]
+
     def test_equivalent_bounds_and_octant_order(self, equivalent_datasets):
         copc, ept = equivalent_datasets
         assert isinstance(copc, CopcDataset)

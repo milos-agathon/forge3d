@@ -2,9 +2,9 @@
 
 Every frame is compiled once by the native ``compile_frame`` into a canonical,
 hash-validated payload (seed, frozen labels/alpha, clipmap ring morphs,
-required VT residency). Rendering is a pure reader of that payload, and
-``FlythroughManifest.replay_frame`` reproduces any frame's raw RGBA SHA-256
-from the stored compiled data alone.
+required VT residency). Replay validates the supplied
+scene and its sources against the frozen inputs, then checks the raw RGBA
+SHA-256 of the new render.
 """
 
 from __future__ import annotations
@@ -15,12 +15,17 @@ import math
 import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 
 from ._canonical_json import canonical_json_bytes
+from ._map_scene_common import _terrain_render_size
 from .map_scene import (
+    CompiledScenePlan,
     MapScene,
+    RasterOverlay,
     ReproducibilityProfile,
+    SceneRecipe,
     _mapscene_clipmap_config,
     _mapscene_effective_camera_mode,
     _mapscene_vt_config,
@@ -100,11 +105,15 @@ def _prepare_frame_scene(
 
 
 def _accepted_labels(frame_scene: MapScene) -> dict[tuple[str, str], Any]:
-    accepted: dict[tuple[str, str], Any] = {}
-    for layer_id, plan in frame_scene._compiled_plan_for_current_recipe().label_plans.items():
-        for label in getattr(plan, "accepted", ()) or ():
-            accepted[(str(layer_id), str(label.label_id))] = label
-    return accepted
+    return _plan_labels(frame_scene._compiled_plan_for_current_recipe())
+
+
+def _plan_labels(plan: CompiledScenePlan) -> dict[tuple[str, str], Any]:
+    return {
+        (str(layer_id), str(label.label_id)): label
+        for layer_id, decisions in plan.label_plans.items()
+        for label in decisions.accepted
+    }
 
 
 def _label_timeline_events(
@@ -254,11 +263,6 @@ def _vt_descriptor(recipe: Any, render_size: tuple[int, int]) -> dict[str, Any] 
     }
 
 
-def _render_size(recipe: Any) -> tuple[int, int]:
-    output = recipe.output
-    return (max(64, int(output.width)), max(64, int(output.height)))
-
-
 def _validate_label_fade_frames(label_fade_frames: Any) -> int:
     if isinstance(label_fade_frames, bool) or not isinstance(label_fade_frames, int):
         raise TypeError("render_flythrough label_fade_frames= must be an int")
@@ -269,12 +273,20 @@ def _validate_label_fade_frames(label_fade_frames: Any) -> int:
     return int(label_fade_frames)
 
 
+def _is_observation(recipe: SceneRecipe) -> bool:
+    furniture = recipe.map_furniture
+    return furniture is not None and "observation_map" in (furniture.metadata or {})
+
+
 def _scene_json(
     frame_scene: MapScene,
     label_records: list[dict[str, Any]],
     label_fade_frames: int = _DEFAULT_LABEL_FADE_FRAMES,
+    *,
+    embed_rasters: bool = False,
 ) -> str:
     from ._map_scene_rasters import raster_content_hashes
+    from .raster_style import BivariateRasterStyle
 
     recipe_dict = frame_scene.recipe.to_dict()
     output_dict = recipe_dict.get("output")
@@ -286,12 +298,22 @@ def _scene_json(
         "labels": label_records,
         "label_fade_frames": int(label_fade_frames),
         "clipmap": _clipmap_descriptor(frame_scene.recipe),
-        "virtual_texture": _vt_descriptor(frame_scene.recipe, _render_size(frame_scene.recipe)),
+        "virtual_texture": _vt_descriptor(frame_scene.recipe, _terrain_render_size(frame_scene.recipe.output)),
         "scene": recipe_dict,
     }
     raster_content = raster_content_hashes(frame_scene.recipe)
     if raster_content:
         scene_value["raster_content"] = raster_content
+        # replay_frame requires the source scene. Its inline grids are already
+        # bound by the content hashes, including masks, types and registration.
+        # Observation replay reconstructs the scene itself and needs the values.
+        if not embed_rasters and not _is_observation(frame_scene.recipe):
+            for layer, entry in zip(frame_scene.recipe.layers, recipe_dict["layers"], strict=True):
+                if type(layer) is RasterOverlay:
+                    if layer.data is not None:
+                        del entry["values"]
+                    if isinstance(layer.style, BivariateRasterStyle) and layer.secondary_data is not None:
+                        del entry["secondary_values"]
     return _canonical_json_text(scene_value, "chronos scene")
 
 
@@ -325,15 +347,24 @@ def _prepare_frozen_frame(
     def events_for(layer_id: str, label_id: str, _visible: bool):
         return label_events[(layer_id, label_id)]
 
-    label_records = _label_records(
-        tuple(label_events), _accepted_labels(frame_scene), events_for
-    )
+    plan = frame_scene._compiled_plan_for_current_recipe()
+    label_records = _label_records(tuple(label_events), _plan_labels(plan), events_for)
+    # Older manifests carried the full arrays too. Recreate their exact bytes
+    # from the current inputs, never from values copied out of the manifest.
+    embedded = False
+    if stored_canonical is not None:
+        recipe = json.loads(stored_canonical)["scene"].get("scene", {})
+        embedded = any(
+            layer.get("kind") == "raster_overlay"
+            and (layer.get("values") is not None or layer.get("secondary_values") is not None)
+            for layer in recipe.get("layers", ())
+        )
     compiled = f3d.compile_frame(
         int(frame_index),
         base_seed,
         samples,
         _camera_json(frame_scene),
-        _scene_json(frame_scene, label_records, label_fade_frames),
+        _scene_json(frame_scene, label_records, label_fade_frames, embed_rasters=embedded),
     )
     if stored is not None:
         if compiled.to_json() != stored_canonical:
@@ -342,7 +373,7 @@ def _prepare_frozen_frame(
                 f"for frame_index {frame_index}"
             )
         compiled = stored
-    frame_scene.compiled_plan = replace(frame_scene.compiled_plan, frame=compiled)
+    frame_scene.compiled_plan = replace(plan, frame=compiled)
     return compiled
 
 
@@ -482,7 +513,7 @@ class FlythroughManifest:
                 f3d.CompiledFrame.from_json(str(record["compiled_frame"]))
                 for record in frames
             )
-        for record, compiled in zip(frames, compiled_frames):
+        for record, compiled in zip(frames, compiled_frames, strict=True):
             index = int(record["frame_index"])
             if compiled.to_json() != str(record["compiled_frame"]):
                 raise ValueError(
@@ -684,20 +715,19 @@ def render_flythrough(
             source, index, base_seed, samples, out_dir / _frame_png_name(index)
         )
         frame_scenes[index] = frame_scene
-        per_frame_keys[index] = set(_accepted_labels(frame_scene))
+        # _prepare_frame_scene just compiled this exact recipe.
+        assert frame_scene.compiled_plan is not None
+        per_frame_keys[index] = set(_plan_labels(frame_scene.compiled_plan))
 
     events = _label_timeline_events(per_frame_keys, sorted_indices)
-    all_keys = sorted({key for keys in per_frame_keys.values() for key in keys})
 
     compiled_by_index: dict[int, Any] = {}
     for index in sorted_indices:
-        furniture = frame_scenes[index].recipe.map_furniture
-        observation = furniture is not None and "observation_map" in (furniture.metadata or {})
         # Observation frames are independently addressable. Keep even their
         # static map labels independent of the selected render subset.
         label_events = (
-            dict.fromkeys(per_frame_keys[index], (None, None)) if observation else
-            {key: events[key].get(index, (None, None)) for key in all_keys}
+            dict.fromkeys(per_frame_keys[index], (None, None)) if _is_observation(frame_scenes[index].recipe) else
+            {key: timeline.get(index, (None, None)) for key, timeline in events.items()}
         )
         compiled_by_index[index] = _prepare_frozen_frame(
             frame_scenes[index],

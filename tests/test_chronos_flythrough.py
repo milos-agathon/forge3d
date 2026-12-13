@@ -1481,6 +1481,42 @@ def test_reused_compiled_frames_include_current_raster_bytes(monkeypatch, tmp_pa
     assert json.loads(contexts[-1]) == {"0": frame.to_json()}
 
 
+def test_flythrough_binds_inline_cells_once_and_replays_older_frames():
+    from forge3d.chronos import _camera_json, _prepare_frozen_frame, _scene_json
+    from test_raster_styles import bivariate
+
+    scene = _synthetic_scene()
+    axes = [np.full((64, 64), value, np.float32) for value in (1, 21)]
+    scene.recipe.layers = [f3d.RasterOverlay(
+        "thematic", style=bivariate(), crs="EPSG:32610", data=axes[0], secondary_data=axes[1],
+    )]
+    original = scene.recipe.to_dict()
+    scene.compile_plan()
+    frozen = _scene_json(scene, [])
+    payload = json.loads(frozen)
+    assert [r["source"] for r in payload["raster_content"]] == ["primary", "secondary"]
+    # Rebuild the previous on-disk representation, including both grids.
+    payload["scene"]["layers"] = original["layers"]
+    legacy = f3d.compile_frame(0, 7, 1, _camera_json(scene), json.dumps(payload)).to_json()
+    current = f3d.compile_frame(0, 7, 1, _camera_json(scene), frozen).to_json()
+    def replay(saved):
+        return _prepare_frozen_frame(scene, 0, 7, 1, label_events={}, stored_canonical=saved)
+
+    for saved in (legacy, current):
+        assert replay(saved).to_json() == saved
+        for axis in axes:
+            axis[-1, -1] += 1
+            with pytest.raises(ValueError, match="replay inputs"):
+                replay(saved)
+            axis[-1, -1] -= 1
+    assert scene.recipe.to_dict() == original
+    assert len(current) + sum(axis.nbytes for axis in axes) < len(legacy)
+
+    # Observation replay takes no scene argument and needs every original cell.
+    scene.recipe.map_furniture = f3d.MapFurnitureLayer(metadata={"observation_map": {}})
+    assert json.loads(_scene_json(scene, []))["scene"]["layers"] == original["layers"]
+
+
 @pytest.mark.parametrize("axis", ("primary", "secondary"))
 @pytest.mark.parametrize("storage", ("file", "inline"))
 def test_styled_source_edits_invalidate_reused_chronos_cache(monkeypatch, tmp_path, axis, storage):

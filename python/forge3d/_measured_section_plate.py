@@ -1,9 +1,11 @@
 """C02 encodings and C06 plate composition for a measured transect."""
 
 from dataclasses import asdict
+from itertools import pairwise
 from math import ceil, floor, log10
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TypedDict
 
 import numpy as np
 
@@ -14,7 +16,7 @@ from ._png import load_png_rgba, save_png
 from .bundle import _compute_sha256
 from .map_plate import BBox, MapPlate, MapPlateConfig
 from .measured_sections import MeasuredSection, _read_grid
-from .publication import _check_frame_palette, _drawn_map_rect, _publication_scene
+from .publication import PublicationRecipe, _class_labels, _drawn_map_rect, _publication_scene
 from .raster_style import CategoricalRasterStyle
 
 INK = (33, 44, 48, 255)
@@ -24,14 +26,19 @@ GAP = (229, 232, 231, 255)
 PAPER = (249, 249, 245, 255)
 WHITE = (255, 255, 255, 255)
 BREAKS = (-2500, -1500, -750, -250, 0, 350, 800)
-BANDS = ("Below -2500", "-2500 to -1500", "-1500 to -750", "-750 to -250",
-         "-250 to 0", "0 to 350", "350 to 800", "800 and above")
 PALETTE = ((221, 225, 222, 255), (24, 54, 83, 255), (42, 80, 109, 255),
            (64, 113, 140, 255), (95, 150, 169, 255), (161, 201, 209, 255),
            (228, 225, 186, 255), (184, 184, 130, 255), (135, 132, 86, 255))
 PLATE_SIZE = (1500, 1130)
 MAP_REGION = (45, 114, 981, 738)
 PROFILE = (134, 842, 1454, 1010)
+
+
+class _Anchor(TypedDict):
+    label: str
+    sample_index: int
+    map_pixel: list[float] | None
+    profile_pixel: list[float | None] | None
 
 
 def _text(image, message, x, y, size, *, align="left", color=INK, halo=False):
@@ -132,7 +139,7 @@ def _draw_profile(canvas, section, axes, anchors):
     for tick in axes["distance_ticks_m"]:
         draw.line((x(tick), y0, x(tick), y1), fill=GRID)
     draw.line((x0, y0, x0, y1, x1, y1), fill=INK)
-    for (ax, ay), (bx, by) in zip(points, points[1:]):
+    for (ax, ay), (bx, by) in pairwise(points):
         if ay is not None and by is not None:
             draw.line((ax, ay, bx, by), fill=ACCENT, width=3)
     for i, (px, py) in enumerate(points):
@@ -174,10 +181,11 @@ def render_section_plate(section: MeasuredSection, path: Path, directory: Path, 
     cfg = MapPlateConfig(width=width, height=height, margin=(top, width - right, height - bottom, left),
                          background=PAPER)
     plate = MapPlate(cfg)
-    classes = gis.classify_raster(values.data, bins=BREAKS, right=False,
-                                  valid_mask=~values.mask)["array"][0]
-    labels = ("No raster data", *BANDS)
-    style = CategoricalRasterStyle(dict(enumerate(PALETTE)), dict(enumerate(labels)),
+    classified = gis.classify_raster(values.data, bins=BREAKS, right=False,
+                                     valid_mask=~np.ma.getmaskarray(values))
+    classes = classified["array"][0]
+    labels = _class_labels(classified["class_table"], "No raster data")
+    style = CategoricalRasterStyle(dict(enumerate(PALETTE)), labels,
                                    units=f"Elevation (m) / {grid.vertical_reference}")
     scene = _publication_scene(classes, style, bbox, size, grid.source_id)
     directory.parent.mkdir(parents=True, exist_ok=True)
@@ -187,15 +195,17 @@ def render_section_plate(section: MeasuredSection, path: Path, directory: Path, 
         map_path = output / "map.png"
         scene.render(str(map_path), certificate=certificate, cache=cache)
         pixels = load_png_rgba(map_path)
-        deviation = _check_frame_palette(pixels, style.palette.values())
+        deviation = PublicationRecipe._check_pixels(scene, pixels, style.apply(classes).rgba)
         map_rect = _drawn_map_rect(cfg, size)
         indices = [0, len(section.samples) - 1]
         names = ["A", "C"]
         if len(section.samples) > 2:
             indices.insert(1, len(section.samples) // 2)
             names.insert(1, "B")
-        anchors = [{"label": label, "sample_index": index, "map_pixel": None}
-                   for label, index in zip(names, indices)]
+        anchors: list[_Anchor] = [
+            {"label": label, "sample_index": index, "map_pixel": None, "profile_pixel": None}
+            for label, index in zip(names, indices, strict=True)
+        ]
         plate.set_map_region(_map_trace(pixels, section, bbox, anchors), bbox)
         for anchor in anchors:
             if anchor["map_pixel"] is not None:

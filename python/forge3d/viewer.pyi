@@ -27,6 +27,10 @@ class LabelOperationResult:
 
 class ViewerError(Exception): ...
 
+def _wait_for_snapshot(
+    path: Path, *, timeout: float, previous_mtime_ns: int | None, poll_interval: float = ...
+) -> None: ...
+
 
 class ViewerHandle:
     def __init__(

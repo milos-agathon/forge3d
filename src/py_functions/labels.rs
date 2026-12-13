@@ -565,7 +565,6 @@ pub(crate) fn layout_label_candidates_py(
 }
 
 pub(crate) use crate::labels::py_text::{
-    bake_msdf_atlas_py, bake_msdf_atlas_shaped_py, compiled_label_svg_path_py,
-    rasterize_shaped_run_py, rasterize_svg_path_py,
-    text_shape_py,
+    bake_msdf_atlas_py, bake_msdf_atlas_shaped_py, compiled_label_svg_path_py, font_characters_py,
+    rasterize_shaped_run_py, rasterize_svg_path_py, text_shape_py,
 };

@@ -1570,7 +1570,8 @@ def test_gpu_backend_uses_tileset_json_pnts_content_as_oit_points(tmp_path, monk
     monkeypatch.setattr(tiles3d_mod, "decode_pnts", fake_decode_pnts)
     monkeypatch.setattr(f3d, "vector_render_oit_py", fake_vector_render)
 
-    report = scene.render(str(tmp_path / "tileset-pnts.png"))
+    with pytest.warns(RuntimeWarning, match=r"points-tileset.*mesh\.b3dm"):
+        report = scene.render(str(tmp_path / "tileset-pnts.png"))
 
     assert calls["tileset_path"] == tileset_path
     assert calls["traverse"] == ((1.0, 2.0, 3.0), 8.0, 32)
@@ -1585,6 +1586,7 @@ def test_gpu_backend_uses_tileset_json_pnts_content_as_oit_points(tmp_path, monk
     assert calls["vector"]["point_size"] == [3.0, 3.0]
     assert report.supported_features["tiles3d.mapscene_render"] == "supported"
     assert scene.last_render_metadata["tiles3d_source_bytes"] == 2 * 3 * 8
+    assert scene.last_render_metadata["tiles3d_omitted"] == 1
 
 
 def test_gpu_backend_uses_b3dm_tiles3d_layer_as_oit_wireframe(tmp_path, monkeypatch):

@@ -1,18 +1,27 @@
 impl Scene {
-    fn fast_softlight_only(&self) -> bool {
-        self.width >= 1920
-            && self.height >= 1080
-            && self.soft_light_radius_enabled
-            && !self.point_spot_lights_enabled
-            && !self.ibl_enabled
-            && !self.clouds_enabled
-            && !self.cloud_shadows_enabled
-            && !self.reflections_enabled
-            && !self.ssao_enabled
-            && !self.ssgi_enabled
-            && !self.ssr_enabled
-            && !self.bloom_enabled
-            && !self.dof_enabled
+    /// Both public outputs capture exactly one draw, including CPU post-processing.
+    fn render_pixels(&mut self, entry_point: &str, readback_label: &str) -> PyResult<Vec<u8>> {
+        #[cfg(feature = "extension-module")]
+        self.ensure_legacy_scene_atmosphere_unconfigured()?;
+        let (certificate, _allocation_scope) = self.begin_certificate_capture(entry_point);
+        let mut timing = self.take_render_timing();
+        let g = self.gpu_generation.checked_lease()?;
+        let mut pixels = g.run_on_live_device(|| {
+            let mut encoder = g
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("scene-encoder"),
+                });
+            self.encode_rgba_frame(&mut encoder, &mut timing)?;
+            g.queue.submit(Some(encoder.finish()));
+            let pixels = self.readback_color_pixels(readback_label, &mut timing)?;
+            self.record_render_timings(&mut timing);
+            Ok::<_, PyErr>(pixels)
+        })?;
+        self.store_render_timing(timing);
+        self.finish_certificate_capture(certificate)?;
+        self.apply_runtime_postfx_cpu(&mut pixels);
+        Ok(pixels)
     }
 
     /// Copy the color target to a mappable buffer and read it back to RGBA
@@ -25,7 +34,6 @@ impl Scene {
     fn readback_color_pixels(
         &self,
         readback_label: &str,
-        copy_label: &str,
         timing: &mut Option<crate::core::gpu_timing::GpuTimingManager>,
     ) -> PyResult<Vec<u8>> {
         let g = self.gpu_generation.checked_lease()?;
@@ -45,7 +53,7 @@ impl Scene {
         let mut enc = g
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some(copy_label),
+                label: Some("copy-encoder"),
             });
         let copy_scope = scene_ts_begin(timing, &mut enc, "scene.readback_copy");
         enc.copy_texture_to_buffer(

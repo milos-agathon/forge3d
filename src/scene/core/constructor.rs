@@ -214,7 +214,6 @@ impl Scene {
             water_surface_renderer: None,
             water_surface_enabled: false,
             soft_light_radius_renderer: None,
-            soft_light_radius_enabled: false,
             point_spot_lights_renderer: None,
             point_spot_lights_enabled: false,
             ltc_area_lights_renderer: None,

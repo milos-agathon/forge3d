@@ -13,7 +13,7 @@ native extension, the existing MapPlate Pro entitlement, real rasterio,
 pyogrio, pyproj, Pillow and ffmpeg. Pass the corrected v2 archive explicitly.
 
 ```powershell
-python examples/c02_amsterdam_value_faithful.py D:/forge3d/data/cbs_vk100/2026-cbs_vk100_2024_v2.zip D:/forge3d/artifacts/c02-value-faithful/publication
+python examples/c02_amsterdam_value_faithful.py path/to/2026-cbs_vk100_2024_v2.zip path/to/publication
 ```
 
 Use `--plate-only` for the plate and four revised plates. The full run writes a
@@ -70,8 +70,16 @@ in camera or crop leaves the domain and palette fixed. The camera target uses
 east and north offsets from the extent centre and statistical metres above the
 zero baseline. With the native Z-up camera, zero degrees looks straight down.
 The camera must frame the full extent and declared height range inside its
-viewport and clip planes. `near` and `far` can override the native defaults
-for a statistical surface. Invalid or empty views raise before writing a page.
+viewport and clip planes. The default near plane uses the space between the
+camera and the surface to preserve depth precision. An explicit `near` or
+`far` overrides its default. A very small near distance can lose enough
+precision to fail verification.
+
+Each visible pixel is traced back to a source cell using depth from the
+same draw. At cell boundaries the check allows 1/256 of a source cell in
+either direction. The inset uses the [plan check](linked_publication.md#what-the-checks-prove).
+An invalid view, empty surface or colour error above one 8-bit level
+stops that page before replacement.
 
 `count` displays the published count per cell. `density` divides that count
 by the full projected cell area in square kilometres, including any land or

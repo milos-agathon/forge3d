@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import platform
+import struct
 import subprocess
 import sys
 import threading
@@ -19,10 +20,11 @@ import time
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
+from types import FrameType
+from typing import TYPE_CHECKING, Any, Literal
+from collections.abc import Mapping, Sequence
 
 from ._map_scene_common import (
-    _has_explicit_crs_policy,
     _json_safe,
     _layer_id,
     _metadata,
@@ -30,6 +32,7 @@ from ._map_scene_common import (
     _same_crs,
     _sequence,
     _stable_hash,
+    _terrain_render_size,
 )
 from ._map_scene_compiler import _FrozenLabelPlans, _SceneCompiler
 from ._rgba_composite import (
@@ -38,13 +41,10 @@ from ._rgba_composite import (
 )
 from ._material_preparation import material_preparation_context, scoped_material_preparation
 from ._map_scene_labels import (
-    _atlas_glyph_set,
-    _diagnostic_for_layer,
     _feature_geometry,
     _feature_id,
     _feature_properties,
     _has_labels_or_plan,
-    _label_plan_from_layer,
     _label_text_from_expression,
     _sample_label_geometry,
     _style_text_expression,
@@ -82,49 +82,18 @@ from ._map_scene_render import (
 from ._map_scene_validation import (
     diagnostic_block,
     required_native_symbols,
-    _BUILDING_ASSET_EXTENSIONS,
-    _POINT_CLOUD_ASSET_EXTENSIONS,
-    _RASTER_ASSET_EXTENSIONS,
-    _TERRAIN_ASSET_EXTENSIONS,
-    _asset_path_diagnostics,
-    _diagnostic_codes_for_layer,
-    _dimension_memory_bytes,
-    _explicit_memory_bytes,
-    _geometry_memory_bytes,
-    _has_identity_path_or_metadata,
-    _large_scene_resource_summary,
-    _merge_report,
-    _missing_crs_diagnostic,
-    _missing_renderable_data_diagnostic,
-    _missing_source_identity_diagnostic,
-    _output_memory_bytes,
-    _p2_building_texture_diagnostics,
-    _p2_resource_availability_diagnostics,
-    _point_cloud_memory_bytes,
-    _source_kind,
     _source_path,
     _unsupported_feature_diagnostic,
-    _unsupported_layer_type_diagnostic,
-    _unsupported_output_format_diagnostic,
 )
 from .diagnostics import (
     Diagnostic,
-    LayerSummary,
     RenderFailurePolicy,
     ValidationReport,
-    crs_mismatch_diagnostic,
-    estimated_gpu_memory_diagnostic,
-    experimental_feature_diagnostic,
     missing_external_asset_diagnostic,
     missing_label_field_diagnostic,
     placeholder_fallback_diagnostic,
-    pro_gated_path_diagnostic,
-    python_public_3dtiles_incomplete_diagnostic,
     unicode_coverage_gap_diagnostic,
     unavailable_terrain_sampler_diagnostic,
-    unsupported_tile_feature_diagnostic,
-    unsupported_tile_format_diagnostic,
-    validate_label_support,
 )
 from .render_pass import RenderPassInput, RenderPassSpec, compile_passes, decode_passes, execute_passes
 
@@ -135,6 +104,10 @@ if TYPE_CHECKING:
 
 def _path_to_str(value: Any | None) -> str | None:
     return None if value is None else str(value)
+
+
+def _mapping(value: object) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
 
 
 class MapSceneNativeUnavailable(RuntimeError):
@@ -313,7 +286,7 @@ def _raster_grid_from_path(path: Path, *, target_crs: str | None = None) -> dict
                 "registration": geotiff_registration(src),
                 "registered_raster": True,
             }
-    except (OSError, rasterio.errors.RasterioIOError):
+    except OSError:
         return None
 
 
@@ -442,6 +415,8 @@ def _mapscene_output_grid(recipe: "SceneRecipe") -> Any | None:
 
 
 def _require_mapscene_geotiff_grid(recipe: "SceneRecipe") -> Any:
+    if recipe.output is None:
+        raise ValueError("MapScene GeoTIFF requires an OutputSpec")
     if recipe.output.hdr or recipe.output.bit_depth != 8:
         raise ValueError("MapScene GeoTIFF beauty uses the native 8-bit RGBA frame")
     grid = _mapscene_output_grid(recipe)
@@ -574,6 +549,8 @@ def _styled_raster_result(
     from .raster_registration import geotiff_registration, pixel_registration, require_compatible_registration
     from .raster_style import BivariateRasterStyle, CategoricalRasterStyle
 
+    if layer.style is None:
+        raise ValueError("A thematic overlay requires a raster style")
     target = terrain_grid["registration"] if terrain_grid is not None else target_registration
     if isinstance(layer.style, CategoricalRasterStyle):
         from ._map_scene_rasters import categorical_overlay_indices
@@ -590,8 +567,8 @@ def _styled_raster_result(
             from .alignment import _require_rasterio, resample_raster_to_grid
 
             with _require_rasterio().open(path) as dataset:
-                stored = geotiff_registration(dataset)
-            if declared is not None and pixel_registration(declared) != stored:
+                file_registration = geotiff_registration(dataset)
+            if declared is not None and pixel_registration(declared) != file_registration:
                 raise ValueError("thematic raster registration differs from its declaration")
             aligned = resample_raster_to_grid(
                 path, dict(terrain_grid, nodata=None), resampling="nearest",
@@ -1094,21 +1071,20 @@ def _native_ibl_path(recipe: "SceneRecipe") -> tuple[str, bool]:
     import tempfile
 
     settings = _metadata_dict(recipe.lighting.settings)
-    ibl = settings.get("ibl") if isinstance(settings.get("ibl"), Mapping) else {}
+    ibl = _mapping(settings.get("ibl"))
     for key in ("path", "hdr_path", "environment_path"):
-        value = ibl.get(key) if isinstance(ibl, Mapping) else None
+        value = ibl.get(key)
         if value and Path(str(value)).exists():
             return str(value), False
-    builtin = ibl.get("builtin") if isinstance(ibl, Mapping) else None
+    builtin = ibl.get("builtin")
     if builtin:
         from .terrain_demo import _builtin_ibl_path
 
         builtin_path = _builtin_ibl_path(builtin, prefer_local_assets=False)
         if builtin_path is not None:
             return str(builtin_path), False
-    handle = tempfile.NamedTemporaryFile(suffix=".hdr", delete=False)
-    hdr_path = Path(handle.name)
-    handle.close()
+    with tempfile.NamedTemporaryFile(suffix=".hdr", delete=False) as handle:
+        hdr_path = Path(handle.name)
     _write_minimal_hdr(hdr_path)
     return str(hdr_path), True
 
@@ -1171,7 +1147,7 @@ def _unlit_albedo_rgba(aov_frame: Any, output: "OutputSpec", *, pixel_centres: b
 def _mapscene_denoise_settings(output: "OutputSpec" | None) -> Any | None:
     from .terrain_params import DenoiseSettings
 
-    if not _mapscene_denoise_enabled(output):
+    if output is None or not _mapscene_denoise_enabled(output):
         return DenoiseSettings(enabled=False, method="none")
     return DenoiseSettings(enabled=True, method=str(output.denoiser).lower())
 
@@ -1227,7 +1203,7 @@ def _mapscene_pom_settings(settings: Mapping[str, Any]) -> Any | None:
         return None
     from .terrain_params import PomSettings
 
-    fields = {
+    fields: dict[str, Any] = {
         "enabled": True,
         "mode": "Occlusion",
         "scale": 0.04,
@@ -1312,7 +1288,7 @@ def _mapscene_water_mask(recipe: "SceneRecipe", heightmap: Any) -> Any | None:
         from ._png import load_png_rgba
 
         rgba = load_png_rgba(path)
-        return np.ascontiguousarray((rgba[..., 0].astype(np.float32) / 255.0))
+        return np.ascontiguousarray(rgba[..., 0].astype(np.float32) / 255.0)
     if settings.auto_mask:
         from .gis import derive_water_mask
 
@@ -1805,8 +1781,8 @@ def _mapscene_register_vt_sources(renderer: Any, recipe: "SceneRecipe") -> None:
 
 def _mapscene_effective_camera_mode(recipe: "SceneRecipe") -> str:
     settings = _metadata_dict(recipe.lighting.settings)
-    camera = settings.get("camera") if isinstance(settings.get("camera"), Mapping) else {}
-    cli_params = settings.get("cli_params") if isinstance(settings.get("cli_params"), Mapping) else {}
+    camera = _mapping(settings.get("camera"))
+    cli_params = _mapping(settings.get("cli_params"))
     camera_mode = str(cli_params.get("camera_mode") or camera.get("camera_mode") or "screen")
     if camera_mode == "screen":
         camera_mode = _mapscene_clipmap_camera_mode(_mapscene_clipmap_config(recipe)) or camera_mode
@@ -1963,8 +1939,8 @@ def _build_mapscene_terrain_params(
     azimuth = azimuth - 90.0
     renderer_config_data = settings.get("renderer_config") if isinstance(settings.get("renderer_config"), Mapping) else None
     renderer_config = load_renderer_config(renderer_config_data)
-    ibl = settings.get("ibl") if isinstance(settings.get("ibl"), Mapping) else {}
-    sun = settings.get("sun") if isinstance(settings.get("sun"), Mapping) else {}
+    ibl = _mapping(settings.get("ibl"))
+    sun = _mapping(settings.get("sun"))
     layout_bounds = _uses_layout_bounds(recipe)
     camera_mode = _mapscene_effective_camera_mode(recipe)
     screen_class_raster = (
@@ -1972,6 +1948,7 @@ def _build_mapscene_terrain_params(
         and camera_mode.split(":", 1)[0] == "screen"
         and _mapscene_unlit_albedo(recipe)
         and all(isinstance(layer, RasterOverlay) for layer in recipe.layers)
+        and output is not None
         and all(aov == "class_id" for aov in output.aovs)
         and statistical_domain is None
     )
@@ -1983,10 +1960,17 @@ def _build_mapscene_terrain_params(
     else:
         terrain_span, clip = _terrain_render_span_and_clip(recipe)
     if statistical_domain is not None:
-        # Statistical publications gate the author's camera against this base
-        # clip; widening it by camera distance would let a clipped view pass.
-        clip = (recipe.camera.near if recipe.camera.near is not None else clip[0],
-                recipe.camera.far if recipe.camera.far is not None else clip[1])
+        # A centimetre-scale near plane loses whole cells of depth precision
+        # at kilometre distances. Keep it in the empty space before the
+        # sphere enclosing the relief, without widening the far plane.
+        near = recipe.camera.near
+        far = recipe.camera.far if recipe.camera.far is not None else clip[1]
+        if near is None:
+            x, y, z = _mapscene_camera_target(recipe)
+            half_height = domain[1] * abs(float(settings.get("exaggeration") or 1.0)) / 2
+            radius = math.hypot(abs(x) + terrain_span / 2, abs(y) + terrain_span / 2, abs(z) + half_height)
+            near = max(clip[0], min(far, recipe.camera.distance - radius) / 2)
+        clip = (near, far)
     else:
         # The far plane must clear the camera orbit and the *exaggerated*
         # clamp domain the native shader actually renders.
@@ -2027,13 +2011,13 @@ def _build_mapscene_terrain_params(
     grid = _terrain_alignment_grid(recipe.terrain, fallback_shape=heightmap.shape)
     if grid is not None and grid["registered_raster"]:
         camera_mode += ":registered-raster"
-    cli_params = settings.get("cli_params") if isinstance(settings.get("cli_params"), Mapping) else {}
+    cli_params = _mapping(settings.get("cli_params"))
     ignored_sampling = [name for name in ("msaa_samples", "render_scale") if name in cli_params]
     if ignored_sampling:
         # Rendering and projection can reach this helper through different
         # internal stacks. Attribute the warning to the external caller.
         stacklevel = 2
-        caller = sys._getframe(1)
+        caller: FrameType | None = sys._getframe(1)
         while caller is not None and (
             caller.f_globals.get("__name__") == "forge3d"
             or caller.f_globals.get("__name__", "").startswith("forge3d.")
@@ -2102,11 +2086,12 @@ def _build_mapscene_terrain_params(
         pom=_mapscene_pom_settings(settings),
         vt=_mapscene_vt_settings(recipe, categorical_shape=categorical_stream_shape),
     )
-    from ._map_scene_projection import needs_frame_visibility
+    from ._map_scene_projection import needs_building_identity, needs_frame_visibility
+    # TerrainRenderParams.__post_init__ fills both defaults.
+    assert config.aov is not None and config.materials is not None
     if needs_frame_visibility(recipe):
         config.aov.enabled = True
         config.debug_mode = 0
-    from ._map_scene_projection import needs_building_identity
     if needs_building_identity(recipe):
         config.aov.building_id = True
     if albedo_path is not None:
@@ -2423,10 +2408,8 @@ def _terrain_resources_for_recipe(recipe: "SceneRecipe") -> tuple[Any, Any]:
         raise
     finally:
         if delete_hdr:
-            try:
+            with contextlib.suppress(OSError):
                 Path(hdr_path).unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 @contextlib.contextmanager
@@ -2455,9 +2438,7 @@ def _mapscene_native_effects(recipe: "SceneRecipe") -> tuple[str, ...]:
     screen = _mapscene_screen_space_settings(recipe)
     effects: list[str] = []
     if screen is not None:
-        for name in ("ssao", "ssgi", "ssr", "taa"):
-            if bool(getattr(screen, f"{name}_enabled")):
-                effects.append(name)
+        effects.extend(name for name in ("ssao", "ssgi", "ssr", "taa") if getattr(screen, f"{name}_enabled"))
     clouds = _mapscene_cloud_settings(recipe)
     if clouds is not None and clouds.enabled and clouds.shadows_enabled:
         effects.append("cloud_shadows")
@@ -2505,8 +2486,7 @@ def _render_terrain_renderer_result(
             native_label_batches=native_label_batches,
             native_vector_batches=native_vector_batches, native_furniture_batches=native_furniture_batches,
             native_point_batches=native_point_batches,
-            **({"resident_raster": resident_raster} if resident_raster is not None else {}),
-            **({"categorical_history": categorical_history} if categorical_history is not None else {}),
+            resident_raster=resident_raster, categorical_history=categorical_history,
         )
         if result is not None:
             from ._map_scene_materials import physical_vector
@@ -2583,9 +2563,10 @@ def _render_terrain_renderer_result_impl(
             f"64x64 pixels; requested {output.width}x{output.height}",
         )
     render_size = ((int(output.width), int(output.height)) if requested_effects or categorical is not None
-                   else (max(64, int(output.width)), max(64, int(output.height))))
+                   else _terrain_render_size(output))
     categorical_evidence = categorical_sampling_evidence(categorical) if categorical is not None else None
     if categorical_history is not None:
+        assert categorical_evidence is not None
         categorical_evidence["temporal_history"] = {
             "rule": "retain the previous screen-pixel class if its source cell was valid and it still "
                     "wins at a minifying level no coarser than the footprint level",
@@ -2602,9 +2583,9 @@ def _render_terrain_renderer_result_impl(
         nodata_height_below=nodata_height_below,
         chronos_frame_json=chronos_frame_json,
         albedo_path=albedo_path,
-        **({"categorical_evidence": categorical_evidence} if categorical_evidence is not None else {}),
-        **({"categorical_history": categorical_history} if categorical_history is not None else {}),
-        **({"resident_raster": resident_raster} if resident_raster is not None else {}),
+        categorical_evidence=categorical_evidence,
+        categorical_history=categorical_history,
+        resident_raster=resident_raster,
     )
     if params is None:
         return None
@@ -2645,8 +2626,8 @@ def _render_terrain_renderer_result_impl(
             if needs_offline or requested_effects or mode not in {"screen", "mesh:zup:north"}:
                 raise ValueError("unlit_albedo supports only one-shot screen or mesh:zup:north views without effects")
             if mode == "mesh:zup:north" and recipe.terrain.style is None:
-                from ._map_scene_projection import flat_ground_footprint_uv
-                flat_ground_footprint_uv(recipe, heightmap, params)
+                from ._map_scene_projection import flat_ground_projection
+                flat_ground_projection(recipe, heightmap, params)
         needs_aov = (bool(output.aovs) or emit_provenance or unlit_albedo or visibility_required
                      or categorical_history is not None)
         if requested_effects and int(output.bit_depth)!=8:
@@ -2777,8 +2758,8 @@ def _render_terrain_renderer_result_impl(
                 _mapscene_pipeline_block(requested_effects,"requested GPU resources performed an intermediate image transfer")
             if pipeline.get("output_size") != [int(output.width),int(output.height)]:
                 _mapscene_pipeline_block(requested_effects,"native output resolution differs from the cartographic viewport")
-            from . import _forge3d as native
-            execution = json.loads(native.render_execution_report())
+            from ._native import require_native_module
+            execution = json.loads(require_native_module().render_execution_report())
             labels = {item["label"] for item in execution.get("passes", ())}
             required_pass = {"ssao": "concordia.ao", "ssgi": "concordia.ssgi",
                              "ssr": "concordia.ssr", "taa": "concordia.temporal",
@@ -2894,7 +2875,7 @@ def _replayed_terrain_params(recipe: "SceneRecipe", compiled: "CompiledScenePlan
     output = recipe.output
     exact_size = bool(_mapscene_native_effects(recipe)) or area_majority_layer(recipe) is not None
     render_size = ((int(output.width), int(output.height)) if exact_size
-                   else (max(64, int(output.width)), max(64, int(output.height))))
+                   else _terrain_render_size(output))
     return _build_mapscene_terrain_params(
         recipe, heightmap, render_size,
         nodata_height_below=nodata_height_below,
@@ -2917,7 +2898,7 @@ def _rgba01(color: tuple[int, int, int, int]) -> tuple[float, float, float, floa
     )
 
 
-def _pixel_to_ndc(point: tuple[int, int], width: int, height: int) -> tuple[float, float]:
+def _pixel_to_ndc(point: tuple[float, float], width: int, height: int) -> tuple[float, float]:
     if getattr(point, "terrain_projected", False):
         # Native terrain pixels use the viewport extent, not width/height - 1.
         return (float(point[0]) * 2.0 / width - 1.0,
@@ -2965,14 +2946,15 @@ def _vector_layer_requires_precise_raster(layer: "VectorOverlay") -> bool:
         if not isinstance(geometry, Mapping):
             continue
         geometry_type = str(geometry.get("type", "")).lower()
-        if "polygon" in geometry_type and line_join != "round":
-            if any(getattr(point, "terrain_projected", False)
-                   for polygon in _render_geometry_polygon_rings(geometry)
-                   for ring in polygon for point in ring):
-                return True
-        if "polygon" not in geometry_type and (line_join != "round" or "line-miter-limit" in line_layout):
-            if len(_render_geometry_points(geometry)) > 2:
-                return True
+        if "polygon" in geometry_type and line_join != "round" and any(
+            getattr(point, "terrain_projected", False)
+            for polygon in _render_geometry_polygon_rings(geometry)
+            for ring in polygon for point in ring
+        ):
+            return True
+        if ("polygon" not in geometry_type and (line_join != "round" or "line-miter-limit" in line_layout)
+                and len(_render_geometry_points(geometry)) > 2):
+            return True
     return False
 
 
@@ -3015,9 +2997,42 @@ def _vector_has_fill_only_style(layer: "VectorOverlay") -> bool:
     )
 
 
-def _native_vector_payload_for_layer(
-    layer: "VectorOverlay", width: int, height: int, *, linear_light: bool = False,
-) -> tuple[list[Any], list[Any], list[Any], list[Any], list[Any], list[Any]] | None:
+_ScreenPoint = tuple[float, float]
+_Paint = tuple[float, float, float, float]
+
+
+@dataclass
+class _OverlayGeometry:
+    """One draw call. Keep positions, colours and sizes together until upload."""
+
+    points: list[_ScreenPoint] = field(default_factory=list)
+    colors: list[_Paint] = field(default_factory=list)
+    sizes: list[float] = field(default_factory=list)
+    lines: list[list[_ScreenPoint]] = field(default_factory=list)
+    strokes: list[_Paint] = field(default_factory=list)
+    widths: list[float] = field(default_factory=list)
+
+    def point(self, xy: _ScreenPoint, color: _Paint, size: float) -> None:
+        self.points.append(xy)
+        self.colors.append(color)
+        self.sizes.append(size)
+
+    def line(self, path: list[_ScreenPoint], color: _Paint, width: float) -> None:
+        self.lines.append(path)
+        self.strokes.append(color)
+        self.widths.append(width)
+
+    def draw(self, render, width: int, height: int, **options: Any):
+        return render(
+            width, height, points_xy=self.points or None, point_rgba=self.colors or None,
+            point_size=self.sizes or None, polylines=self.lines or None,
+            polyline_rgba=self.strokes or None, stroke_width=self.widths or None, **options,
+        )
+
+
+def _add_vector_geometry(
+    batch: _OverlayGeometry, layer: VectorOverlay, width: int, height: int, *, linear_light: bool,
+) -> None:
     line_paint = _render_paint(layer, "line")
     from .style import evaluate_color_expr, evaluate_number_expr
 
@@ -3049,34 +3064,26 @@ def _native_vector_payload_for_layer(
     line_width = max(1.0, 2.0 if isinstance(line_width_value, list) else _render_number(line_width_value, 2.0))
     dash_array = getattr(layer, "dash_array", None) or line_paint.get("line-dasharray")
 
-    points_xy: list[tuple[float, float]] = []
-    point_rgba_values: list[tuple[float, float, float, float]] = []
-    point_sizes: list[float] = []
-    polylines: list[list[tuple[float, float]]] = []
-    polyline_rgba: list[tuple[float, float, float, float]] = []
-    stroke_width: list[float] = []
-
     def append_line(points, rgba, stroke):
         # The native OIT bridge counts polylines as draw instances. A projected
         # path is densified along the DEM, so give each segment its own instance
         # to ensure the complete path is drawn. Legacy screen payloads stay intact.
-        paths = (zip(points, points[1:]) if any(
+        paths = (itertools.pairwise(points) if any(
             getattr(point, "terrain_projected", False) for point in points) else (points,))
         for path in paths:
-            polylines.append([_pixel_to_ndc(point, width, height) for point in path])
-            polyline_rgba.append(rgba)
-            stroke_width.append(stroke)
+            batch.line([_pixel_to_ndc(point, width, height) for point in path], rgba, stroke)
 
     for feature in layer.features or ():
         geometry = feature.get("geometry") if isinstance(feature, Mapping) else None
         if not isinstance(geometry, Mapping):
             continue
-        properties = feature.get("properties") if isinstance(feature.get("properties"), Mapping) else {}
+        properties = _mapping(feature.get("properties"))
         feature_rgba = line_rgba
         if "line-color" in line_paint:
             evaluated = evaluate_color_expr(line_paint.get("line-color"), dict(properties))
             if evaluated is not None:
-                feature_rgba = tuple(float(value) for value in evaluated)
+                red, green, blue, alpha = map(float, evaluated)
+                feature_rgba = (red, green, blue, alpha)
         if "line-opacity" in line_paint:
             opacity = evaluate_number_expr(line_paint.get("line-opacity"), dict(properties))
             if opacity is not None:
@@ -3106,9 +3113,7 @@ def _native_vector_payload_for_layer(
             continue
         points = [_vector_point_to_pixel(point, layer, width, height) for point in _render_geometry_points(geometry)]
         if geometry_type == "point" and points:
-            points_xy.append(_pixel_to_ndc(points[0], width, height))
-            point_rgba_values.append(feature_rgba)
-            point_sizes.append(feature_width)
+            batch.point(_pixel_to_ndc(points[0], width, height), feature_rgba, feature_width)
             continue
         if len(points) < 2:
             continue
@@ -3118,7 +3123,6 @@ def _native_vector_payload_for_layer(
                 continue
             append_line(segment, feature_rgba, feature_width)
 
-    return points_xy, point_rgba_values, point_sizes, polylines, polyline_rgba, stroke_width
 
 
 def _native_polygon_payload_for_layers(
@@ -3156,7 +3160,7 @@ def _native_polygon_payload_for_layers(
             geometry_type = str(geometry.get("type", "")).lower()
             if "polygon" not in geometry_type:
                 continue
-            properties = feature.get("properties") if isinstance(feature.get("properties"), Mapping) else {}
+            properties = _mapping(feature.get("properties"))
             feature_fill_color = _render_feature_color(fill_color_value, properties, fill_color)
             feature_fill_opacity = _render_feature_number(fill_opacity_value, properties, fill_opacity)
             if linear_light:
@@ -3200,6 +3204,7 @@ def _composite_python_precise_vector_layers(
     import numpy as np
 
     tagged_base = isinstance(base, RgbaLayer)
+    out: RgbaLayer | np.ndarray
     if linear_light:
         if tagged_base:
             working = to_linear_premultiplied(base)
@@ -3210,9 +3215,14 @@ def _composite_python_precise_vector_layers(
     else:
         out = np.ascontiguousarray(base.copy())
 
-    def style_alpha(opacity: float) -> float:
+    def feature_color(
+        paint: Mapping[str, Any], kind: str, properties: Mapping[str, Any],
+        fallback: tuple[int, int, int, int],
+    ) -> tuple[int, int, int, float]:
+        r, g, b, a = _render_feature_color(paint.get(f"{kind}-color"), properties, fallback)
+        opacity = _render_feature_number(paint.get(f"{kind}-opacity"), properties, a / 255.0)
         value = opacity * 255.0
-        return max(0, min(255, value if linear_light else int(round(value))))
+        return r, g, b, max(0, min(255, value if linear_light else round(value)))
 
     height, width = out.shape[:2]
     for layer in vector_layers:
@@ -3220,24 +3230,6 @@ def _composite_python_precise_vector_layers(
         line_layout = _render_layout(layer, "line")
         fill_paint = _render_paint(layer, "fill")
         layer_rgb = fallback_rgb if fallback_rgb is not None else _render_rgb(layer.to_dict(), salt="vector")
-        line_color_value = line_paint.get("line-color")
-        line_color = (
-            (*layer_rgb, 255)
-            if _render_is_style_expression(line_color_value)
-            else _render_color(line_color_value, (*layer_rgb, 255))
-        )
-        line_opacity_value = line_paint.get("line-opacity")
-        line_opacity = (
-            line_color[3] / 255.0
-            if _render_is_style_expression(line_opacity_value)
-            else _render_number(line_opacity_value, line_color[3] / 255.0)
-        )
-        line_color = (
-            line_color[0],
-            line_color[1],
-            line_color[2],
-            style_alpha(line_opacity),
-        )
         line_width = _render_resolve_line_width_px(layer, line_paint, recipe, width, height)
         line_cap = str(
             line_layout.get("line-cap") or getattr(layer, "line_cap", "butt") or "butt"
@@ -3247,41 +3239,12 @@ def _composite_python_precise_vector_layers(
         ).lower()
         miter_limit = _render_number(line_layout.get("line-miter-limit"), 4.0)
         dash_array = getattr(layer, "dash_array", None) or line_paint.get("line-dasharray")
-        fill_color_value = fill_paint.get("fill-color")
-        fill_color = (
-            (*layer_rgb, 160)
-            if _render_is_style_expression(fill_color_value)
-            else _render_color(fill_color_value, (*layer_rgb, 160))
-        )
-        fill_opacity_value = fill_paint.get("fill-opacity")
-        fill_opacity = (
-            fill_color[3] / 255.0
-            if _render_is_style_expression(fill_opacity_value)
-            else _render_number(fill_opacity_value, fill_color[3] / 255.0)
-        )
-        fill_color = (
-            fill_color[0],
-            fill_color[1],
-            fill_color[2],
-            style_alpha(fill_opacity),
-        )
         for feature in layer.features or ():
             geometry = feature.get("geometry") if isinstance(feature, Mapping) else None
             if not isinstance(geometry, Mapping):
                 continue
             properties = _render_properties(feature)
-            feature_line_color = _render_feature_color(
-                line_color_value, properties, line_color
-            )
-            feature_line_opacity = _render_feature_number(
-                line_opacity_value, properties, feature_line_color[3] / 255.0
-            )
-            feature_line_color = (
-                feature_line_color[0],
-                feature_line_color[1],
-                feature_line_color[2],
-                style_alpha(feature_line_opacity),
-            )
+            feature_line_color = feature_color(line_paint, "line", properties, (*layer_rgb, 255))
             feature_line_width = feature.get("_projected_width_px", line_width)
             if "_projected_width_px" not in feature and getattr(layer, "width_px", None) is None and _render_is_style_expression(
                 line_paint.get("line-width")
@@ -3292,20 +3255,9 @@ def _composite_python_precise_vector_layers(
                         line_paint.get("line-width"), properties, line_width
                     ),
                 )
-            feature_fill_color = _render_feature_color(
-                fill_color_value, properties, fill_color
-            )
-            feature_fill_opacity = _render_feature_number(
-                fill_opacity_value, properties, feature_fill_color[3] / 255.0
-            )
-            feature_fill_color = (
-                feature_fill_color[0],
-                feature_fill_color[1],
-                feature_fill_color[2],
-                style_alpha(feature_fill_opacity),
-            )
             geometry_type = str(geometry.get("type", "")).lower()
             if geometry_type in {"polygon", "multipolygon"}:
+                feature_fill_color = feature_color(fill_paint, "fill", properties, (*layer_rgb, 160))
                 for polygon_rings in _render_geometry_polygon_rings(geometry):
                     pixel_rings = [
                         [_vector_point_to_pixel(point, layer, width, height) for point in ring]
@@ -3357,7 +3309,7 @@ def _composite_python_precise_vector_layers(
                     miter_limit=miter_limit,
                     clip_to_geometry=clip_to_geometry,
                 )
-    return (to_srgb8(out).data if linear_light and not tagged_base else out), True
+    return (to_srgb8(out).data if isinstance(out, RgbaLayer) and not tagged_base else out), True
 
 
 def _composite_native_vector_layers(base: Any, recipe: "SceneRecipe", *, linear_light: bool | None = None) -> tuple[Any, bool]:
@@ -3405,7 +3357,6 @@ def _composite_native_vector_layers(base: Any, recipe: "SceneRecipe", *, linear_
             return destination, drawn
         return (working if tagged_base else to_srgb8(working).data), drawn
 
-
     polygon_payload = _native_polygon_payload_for_layers(
         vector_layers, int(width), int(height), linear_light=linear_native,
     )
@@ -3427,41 +3378,12 @@ def _composite_native_vector_layers(base: Any, recipe: "SceneRecipe", *, linear_
     if vector_render is None:
         return finish(base, composited)
 
-    points_xy: list[tuple[float, float]] = []
-    point_rgba: list[tuple[float, float, float, float]] = []
-    point_size: list[float] = []
-    polylines: list[list[tuple[float, float]]] = []
-    polyline_rgba: list[tuple[float, float, float, float]] = []
-    stroke_width: list[float] = []
-
+    batch = _OverlayGeometry()
     for layer in vector_layers:
-        payload = _native_vector_payload_for_layer(
-            layer, int(width), int(height), linear_light=linear_native,
-        )
-        if payload is None:
-            return base, False
-        layer_points, layer_point_rgba, layer_point_size, layer_lines, layer_line_rgba, layer_widths = payload
-        points_xy.extend(layer_points)
-        point_rgba.extend(layer_point_rgba)
-        point_size.extend(layer_point_size)
-        polylines.extend(layer_lines)
-        polyline_rgba.extend(layer_line_rgba)
-        stroke_width.extend(layer_widths)
-
-    if not points_xy and not polylines:
+        _add_vector_geometry(batch, layer, width, height, linear_light=linear_native)
+    if not batch.points and not batch.lines:
         return finish(base, composited)
-
-    overlay = vector_render(
-        int(width),
-        int(height),
-        points_xy=points_xy or None,
-        point_rgba=point_rgba or None,
-        point_size=point_size or None,
-        polylines=polylines or None,
-        polyline_rgba=polyline_rgba or None,
-        stroke_width=stroke_width or None,
-        **native_options,
-    )
+    overlay = batch.draw(vector_render, width, height, **native_options)
     return finish(composite(base, overlay, "straight"), True)
 
 
@@ -3469,17 +3391,31 @@ def _pointcloud_payload_for_layer(
     layer: "PointCloudLayer",
     width: int,
     height: int,
-) -> tuple[list[tuple[float, float]], list[tuple[float, float, float, float]], list[float]] | None:
+) -> tuple[list[tuple[float, float]], list[tuple[float, float, float, float]], list[float]]:
     metadata = _metadata_dict(layer.metadata)
-    return _point_payload(
-        metadata.get("positions"),
-        metadata.get("colors"),
-        metadata,
-        width,
-        height,
-        path=Path(layer.path) if layer.path is not None else None,
-        point_count=layer.point_count,
-    )
+    positions, colors = metadata.get("positions"), metadata.get("colors")
+    try:
+        if positions is None and layer.path:
+            from . import pointcloud as pc
+
+            dataset = pc.open_pointcloud(layer.path)
+            budget = int(metadata.get("point_budget", layer.point_count or 100_000))
+            data = pc._sample_points(dataset, budget)
+            positions = data.positions
+            if data.colors is not None:
+                colors = data.colors
+            bounds = dataset.bounds
+            if metadata.get("bounds") is None and bounds is not None:
+                metadata["bounds"] = (*bounds.min[:2], *bounds.max[:2])
+        payload = _point_payload(positions, colors, metadata, width, height)
+        if payload is None:
+            raise ValueError("no finite point positions")
+        return payload
+    except (OSError, ValueError, RuntimeError, TypeError, OverflowError, struct.error) as error:
+        raise MapSceneNativeUnavailable(diagnostic_block(
+            layer=layer.layer_id, reason=f"Cannot prepare point cloud: {error}",
+            required_native="readable XYZ points for point-cloud compositing",
+        )) from error
 
 
 def _edl_settings(metadata: Mapping[str, Any] | None) -> tuple[bool, float, float]:
@@ -3490,53 +3426,44 @@ def _edl_settings(metadata: Mapping[str, Any] | None) -> tuple[bool, float, floa
     return enabled, strength, radius
 
 
+def _point_style(
+    metadata: Mapping[str, Any], colors: Any, count: int,
+) -> tuple[_Paint, Any, float]:
+    """Use one style contract for screen-space and depth-tested point clouds."""
+    import numpy as np
+
+    base = _rgba01(_render_color(metadata.get("color"), (255, 255, 255, 220)))
+    if colors is not None:
+        colors = np.asarray(colors)
+        if colors.shape != (count, 3):
+            raise ValueError("point colors must match XYZ count with three byte channels")
+        if (colors.dtype.kind not in "iuf" or not np.isfinite(colors).all()
+                or np.any(colors < 0) or np.any(colors > 255)):
+            raise ValueError("point colors must contain finite byte channels")
+    size = float(metadata.get("point_size", 4.0))
+    if not math.isfinite(size) or size <= 0:
+        raise ValueError("point_size must be positive and finite")
+    return base, colors, size
+
+
 def _point_payload(
-    positions: Any,
-    colors: Any,
-    metadata: dict[str, Any],
-    width: int,
-    height: int,
-    *,
-    path: Path | None = None,
-    point_count: int | None = None,
-) -> tuple[list[tuple[float, float]], list[tuple[float, float, float, float]], list[float]] | None:
+    positions: Any, colors: Any, metadata: dict[str, Any], width: int, height: int,
+) -> tuple[list[_ScreenPoint], list[_Paint], list[float]] | None:
     import numpy as np
 
     if positions is None:
-        if path is None:
-            return None
-        try:
-            from . import pointcloud as pointcloud_mod
-
-            dataset = pointcloud_mod.open_pointcloud(path)
-            budget = int(metadata.get("point_budget", point_count or 100_000))
-            data = dataset.read_points(budget=budget)
-            positions = data.positions
-            colors = data.colors
-            if metadata.get("bounds") is None and getattr(dataset, "bounds", None) is not None:
-                bounds_obj = dataset.bounds
-                metadata["bounds"] = (
-                    bounds_obj.min[0],
-                    bounds_obj.min[1],
-                    bounds_obj.max[0],
-                    bounds_obj.max[1],
-                )
-        except Exception:
-            return None
-    points = np.asarray(positions, dtype=np.float64).reshape((-1, 3))
-    if points.size == 0:
         return None
-    points_xy = _project_world_xy(points, metadata, width, height)
-    if points_xy is None:
+    xy = _project_world_xy(positions, metadata, width, height)
+    if xy is None:
         return None
-    color = _rgba01(_render_color(metadata.get("color"), (255, 255, 255, 220)))
     if colors is not None:
-        color_arr = np.asarray(colors, dtype=np.uint8).reshape((-1, 3))
-        point_rgba = [(float(r) / 255.0, float(g) / 255.0, float(b) / 255.0, color[3]) for r, g, b in color_arr[: len(points_xy)]]
+        colors = np.asarray(colors).reshape((-1, 3))
+    base, colors, size = _point_style(metadata, colors, len(xy))
+    if colors is None:
+        rgba = [base] * len(xy)
     else:
-        point_rgba = [color] * len(points_xy)
-    size = max(1.0, _render_number(metadata.get("point_size"), 4.0))
-    return points_xy, point_rgba, [size] * len(points_xy)
+        rgba = [(float(r) / 255, float(g) / 255, float(b) / 255, base[3]) for r, g, b in colors]
+    return xy, rgba, [max(1.0, size)] * len(xy)
 
 
 def _project_world_xy(
@@ -3631,7 +3558,7 @@ def _project_tiles3d_perspective(
     ndc_y = camera_y * focal / safe_z
     return [
         (float(x), float(y)) if is_visible else (float("nan"), float("nan"))
-        for x, y, is_visible in zip(ndc_x, ndc_y, visible)
+        for x, y, is_visible in zip(ndc_x, ndc_y, visible, strict=True)
     ]
 
 
@@ -3666,340 +3593,162 @@ def _tiles3d_layer_has_native_geometry(layer: "Tiles3DLayer") -> bool:
     return bool(path and str(path).lower().endswith((".pnts", ".b3dm", "tileset.json")))
 
 
-def _decoded_pnts_payload(
-    decoded: Mapping[str, Any],
-    metadata: dict[str, Any],
-    width: int,
-    height: int,
-) -> tuple[list[tuple[float, float]], list[tuple[float, float, float, float]], list[float]] | None:
-    return _point_payload(
-        decoded.get("positions"),
-        decoded.get("colors"),
-        metadata,
-        width,
-        height,
-        point_count=int(decoded.get("point_count", 0)),
-    )
-
-
-def _tiles3d_position_source_bytes(positions: Any) -> int:
+def _add_tiles(
+    batch: _OverlayGeometry, layer: Tiles3DLayer, width: int, height: int,
+) -> tuple[int, int]:
+    """Decode selected content once. Project all tiles through the same camera."""
     import numpy as np
+    from . import tiles3d
 
-    return int(np.asarray(positions, dtype=np.float64).reshape((-1, 3)).nbytes)
-
-
-def _decoded_b3dm_payload(
-    decoded: Mapping[str, Any],
-    metadata: dict[str, Any],
-    width: int,
-    height: int,
-) -> tuple[list[list[tuple[float, float]]], list[tuple[float, float, float, float]], list[float]] | None:
-    import numpy as np
-
-    positions = decoded.get("positions")
-    if positions is None:
-        return None
-    mesh_metadata = dict(metadata)
-    mesh_metadata["color"] = metadata.get("mesh_color", metadata.get("color", "#f8fafc"))
-    point_payload = _point_payload(positions, None, mesh_metadata, width, height)
-    if point_payload is None:
-        return None
-    vertices = point_payload[0]
-    raw_indices = decoded.get("indices")
-    if raw_indices is None:
-        indices = np.arange(len(vertices), dtype=np.int64)
-    else:
-        indices = np.asarray(raw_indices, dtype=np.int64).reshape((-1,))
-    if len(indices) < 3:
-        return None
-    triangles = indices[: (len(indices) // 3) * 3].reshape((-1, 3))
-    color = _rgba01(_render_color(mesh_metadata.get("color"), (248, 250, 252, 230)))
-    width_px = max(1.0, _render_number(metadata.get("mesh_width", metadata.get("line_width", 2.0)), 2.0))
-    polylines: list[list[tuple[float, float]]] = []
-    for a, b, c in triangles:
-        if min(a, b, c) < 0 or max(a, b, c) >= len(vertices):
-            continue
-        polylines.append([vertices[int(a)], vertices[int(b)], vertices[int(c)], vertices[int(a)]])
-    if not polylines:
-        return None
-    return polylines, [color] * len(polylines), [width_px] * len(polylines)
-
-
-def _tiles3d_payload_for_content(
-    path: Path,
-    metadata: dict[str, Any],
-    width: int,
-    height: int,
-    tiles3d: Any,
-) -> tuple[
-    list[tuple[float, float]],
-    list[tuple[float, float, float, float]],
-    list[float],
-    list[list[tuple[float, float]]],
-    list[tuple[float, float, float, float]],
-    list[float],
-    bool,
-    bool,
-    int,
-] | None:
-    suffix = str(path).lower()
-    if suffix.endswith(".pnts"):
-        decoded = tiles3d.decode_pnts(path.read_bytes())
-        payload = _decoded_pnts_payload(decoded, metadata, width, height)
-        if payload is None:
-            return None
-        points, rgba, sizes = payload
-        return points, rgba, sizes, [], [], [], True, True, _tiles3d_position_source_bytes(decoded.get("positions"))
-    if suffix.endswith(".b3dm"):
-        decoded = tiles3d.decode_b3dm(path.read_bytes())
-        payload = _decoded_b3dm_payload(decoded, metadata, width, height)
-        if payload is None:
-            return None
-        polylines, rgba, widths = payload
-        return [], [], [], polylines, rgba, widths, False, True, _tiles3d_position_source_bytes(decoded.get("positions"))
-    return None
-
-
-def _tiles3d_render_payload_for_layer(
-    layer: "Tiles3DLayer",
-    width: int,
-    height: int,
-) -> tuple[
-    list[tuple[float, float]],
-    list[tuple[float, float, float, float]],
-    list[float],
-    list[list[tuple[float, float]]],
-    list[tuple[float, float, float, float]],
-    list[float],
-    bool,
-    bool,
-    int,
-] | None:
-    path = _source_path(layer.source)
-    if not path or not str(path).lower().endswith((".pnts", ".b3dm", "tileset.json")):
-        return None
     metadata = _metadata_dict(layer.metadata)
-    try:
-        from . import tiles3d
-    except Exception:
-        return None
-    if str(path).lower().endswith((".pnts", ".b3dm")):
-        try:
-            return _tiles3d_payload_for_content(Path(path), metadata, width, height, tiles3d)
-        except Exception:
-            return None
-
-    try:
+    path = str(_source_path(layer.source))
+    is_tileset = path.lower().endswith("tileset.json")
+    if is_tileset:
         dataset = tiles3d.Tiles3dDataset.from_tileset_json(path)
-        camera = metadata.get("camera_position", (0.0, 0.0, 0.0))
+        x, y, z = map(float, metadata.get("camera_position", (0, 0, 0)))
         visible = dataset.traverse(
-            tuple(float(value) for value in camera),
+            (x, y, z),
             sse_threshold=float(metadata.get("sse_threshold", 16.0)),
             max_depth=int(metadata.get("max_depth", 32)),
         )
-    except Exception:
-        return None
+    else:
+        visible = [{"resolved_path": path}]
 
-    import numpy as np
-
-    point_chunks: list[tuple[Any, Any]] = []
-    mesh_chunks: list[tuple[Any, Any]] = []
-    source_bytes = 0
+    # Standalone content uses its own extent. A tileset may mix meshes and
+    # points and must keep their relative world positions and draw order.
+    point_chunks: list[tuple[np.ndarray, Any]] = []
+    mesh_chunks: list[tuple[np.ndarray, np.ndarray]] = []
+    omitted: list[str] = []
     for tile in visible:
-        tile_path = str(tile.get("resolved_path") or tile.get("uri") or "")
-        if not tile_path.lower().endswith((".pnts", ".b3dm")):
+        source = Path(tile.get("resolved_path") or tile.get("uri") or "")
+        suffix = source.suffix.lower()
+        if suffix not in (".pnts", ".b3dm"):
             continue
         try:
-            transform = tile.get("world_transform") or np.eye(4, dtype=np.float64).reshape(16, order="F")
-            raw = Path(tile_path).read_bytes()
-            if tile_path.lower().endswith(".pnts"):
-                decoded = tiles3d.decode_pnts(raw)
-                positions = _transform_tiles3d_positions(decoded.get("positions"), transform)
-                source_bytes += _tiles3d_position_source_bytes(positions)
+            decode = tiles3d.decode_pnts if suffix == ".pnts" else tiles3d.decode_b3dm
+            decoded = decode(source.read_bytes())
+            xyz = np.asarray(decoded["positions"], dtype=np.float64).reshape(-1, 3)
+            if tile.get("world_transform") is not None:
+                xyz = _transform_tiles3d_positions(xyz, tile["world_transform"])
+            if not len(xyz) or not np.isfinite(xyz).all():
+                raise ValueError("no finite XYZ data")
+            if suffix == ".pnts":
                 colors = decoded.get("colors")
                 if colors is None and decoded.get("colors_rgba") is not None:
-                    colors = np.asarray(decoded["colors_rgba"], dtype=np.uint8).reshape((-1, 4))[:, :3]
-                point_chunks.append((positions, colors))
+                    colors = np.asarray(decoded["colors_rgba"]).reshape(-1, 4)[:, :3]
+                if colors is not None:
+                    colors = np.asarray(colors).reshape(-1, 3)
+                point_chunks.append((xyz, colors))
             else:
-                decoded = tiles3d.decode_b3dm(raw)
-                positions = _transform_tiles3d_positions(decoded.get("positions"), transform)
-                source_bytes += _tiles3d_position_source_bytes(positions)
-                indices = np.asarray(decoded.get("indices"), dtype=np.int64).reshape((-1,))
-                mesh_chunks.append((positions, indices))
-        except Exception:
-            continue
+                indices = decoded.get("indices")
+                if indices is None:
+                    indices = np.arange(len(xyz))
+                triangles = np.asarray(indices, dtype=np.int64).reshape(-1, 3)
+                if not len(triangles) or triangles.min() < 0 or triangles.max() >= len(xyz):
+                    raise ValueError("invalid triangle indices")
+                mesh_chunks.append((xyz, triangles))
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
+            if not is_tileset:
+                raise
+            omitted.append(f"{source.name} ({error})")
     if not point_chunks and not mesh_chunks:
-        return None
+        raise ValueError(omitted[0] if omitted else "no readable point or mesh tiles")
+    if omitted:
+        warnings.warn(
+            f"{layer.layer_id} omitted {len(omitted)} tiles. First failure in {omitted[0]}",
+            RuntimeWarning, stacklevel=3,
+        )
 
-    # One scene-wide projection preserves the relative placement of every tile.
-    world_chunks = [chunk[0] for chunk in point_chunks] + [chunk[0] for chunk in mesh_chunks]
-    world_positions = np.concatenate(world_chunks, axis=0)
-    projected = _project_tiles3d_perspective(world_positions, metadata, width, height)
+    chunks = [xyz for xyz, _ in itertools.chain(point_chunks, mesh_chunks)]
+    world = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+    project = _project_tiles3d_perspective if is_tileset else _project_world_xy
+    projected = project(world, metadata, width, height)
     if projected is None:
-        return None
+        raise ValueError("could not project tile geometry")
 
-    point_color_default = _rgba01(_render_color(metadata.get("color"), (255, 255, 255, 220)))
-    mesh_color = _rgba01(
-        _render_color(metadata.get("mesh_color", metadata.get("color")), (248, 250, 252, 230))
-    )
-    point_size = max(1.0, _render_number(metadata.get("point_size"), 4.0))
-    mesh_width = max(1.0, _render_number(metadata.get("mesh_width", metadata.get("line_width", 2.0)), 2.0))
-    all_points: list[tuple[float, float]] = []
-    all_rgba: list[tuple[float, float, float, float]] = []
-    all_sizes: list[float] = []
-    all_lines: list[list[tuple[float, float]]] = []
+    def onscreen(point: _ScreenPoint) -> bool:
+        return abs(point[0]) <= 1.0 and abs(point[1]) <= 1.0
+
     offset = 0
-    for positions, colors in point_chunks:
-        count = len(positions)
-        chunk_projected = projected[offset:offset + count]
-        visible_indices = [
-            index
-            for index, (x, y) in enumerate(chunk_projected)
-            if np.isfinite(x) and np.isfinite(y) and abs(x) <= 1.0 and abs(y) <= 1.0
-        ]
-        all_points.extend(chunk_projected[index] for index in visible_indices)
-        if colors is None:
-            all_rgba.extend([point_color_default] * len(visible_indices))
-        else:
-            rgb = np.asarray(colors, dtype=np.uint8).reshape((-1, 3))
-            all_rgba.extend(
-                (
-                    float(rgb[index, 0]) / 255.0,
-                    float(rgb[index, 1]) / 255.0,
-                    float(rgb[index, 2]) / 255.0,
-                    point_color_default[3],
-                )
-                for index in visible_indices
-            )
-        all_sizes.extend([point_size] * len(visible_indices))
-        offset += count
-    for positions, indices in mesh_chunks:
-        count = len(positions)
-        vertices = projected[offset:offset + count]
-        offset += count
-        for triangle in indices[: (len(indices) // 3) * 3].reshape((-1, 3)):
-            a, b, c = (int(value) for value in triangle)
-            if min(a, b, c) < 0 or max(a, b, c) >= count:
-                continue
-            if not all(
-                np.isfinite(vertices[index][0])
-                and np.isfinite(vertices[index][1])
-                and abs(vertices[index][0]) <= 1.0
-                and abs(vertices[index][1]) <= 1.0
-                for index in (a, b, c)
-            ):
-                continue
-            all_lines.append([vertices[a], vertices[b], vertices[c], vertices[a]])
-    return (
-        all_points,
-        all_rgba,
-        all_sizes,
-        all_lines,
-        [mesh_color] * len(all_lines),
-        [mesh_width] * len(all_lines),
-        bool(point_chunks),
-        True,
-        source_bytes,
-    )
+    for xyz, colors in point_chunks:
+        base, colors, size = _point_style(metadata, colors, len(xyz))
+        for index in range(len(xyz)):
+            xy = projected[offset + index]
+            if onscreen(xy):
+                color = base
+                if colors is not None:
+                    r, g, b = colors[index]
+                    color = (float(r) / 255, float(g) / 255, float(b) / 255, base[3])
+                batch.point(xy, color, max(1.0, size))
+        offset += len(xyz)
+
+    mesh_color = _rgba01(_render_color(
+        metadata.get("mesh_color", metadata.get("color")), (248, 250, 252, 230),
+    ))
+    mesh_width = max(1.0, _render_number(metadata.get("mesh_width", metadata.get("line_width")), 2.0))
+    for xyz, triangles in mesh_chunks:
+        for indices in triangles:
+            triangle = [projected[offset + index] for index in indices]
+            if all(map(onscreen, triangle)):
+                batch.line([*triangle, triangle[0]], mesh_color, mesh_width)
+        offset += len(xyz)
+    return int(world.nbytes), len(omitted)
 
 
 def _composite_native_point_cloud_layers(base: Any, recipe: "SceneRecipe") -> tuple[Any, bool, dict[str, Any]]:
     layers = [layer for layer in recipe.layers if isinstance(layer, (PointCloudLayer, Tiles3DLayer))]
     if not layers:
         return base, False, {}
-    try:
-        import forge3d as f3d
-        import numpy as np
-    except Exception:
-        return base, False, {}
-    edl_requested = False
-    edl_strength = 1.5
-    edl_radius = 1.0
-    for layer in layers:
-        enabled, strength, radius = _edl_settings(getattr(layer, "metadata", None))
-        if enabled:
-            edl_requested = True
-            edl_strength = strength
-            edl_radius = radius
-            break
-    vector_render = getattr(f3d, "vector_render_oit_edl_py", None) if edl_requested else getattr(f3d, "vector_render_oit_py", None)
-    if vector_render is None:
-        return base, False, {}
+    import forge3d as f3d
+    import numpy as np
+
+    batch = _OverlayGeometry()
     height, width = base.shape[:2]
-    points_xy: list[tuple[float, float]] = []
-    point_rgba: list[tuple[float, float, float, float]] = []
-    point_size: list[float] = []
-    polylines: list[list[tuple[float, float]]] = []
-    polyline_rgba: list[tuple[float, float, float, float]] = []
-    stroke_width: list[float] = []
-    has_point_clouds = False
-    has_tiles = False
-    tiles3d_source_bytes = 0
+    metadata: dict[str, Any] = {}
+    source_bytes = omitted = 0
+    options: dict[str, Any] = {}
     for layer in layers:
+        enabled, strength, radius = _edl_settings(layer.metadata)
+        if enabled and not options:
+            options = {"edl_strength": strength, "edl_radius_px": radius}
         if isinstance(layer, PointCloudLayer):
-            payload = _pointcloud_payload_for_layer(layer, int(width), int(height))
-            if payload is not None:
-                layer_points, layer_rgba, layer_sizes = payload
-                points_xy.extend(layer_points)
-                point_rgba.extend(layer_rgba)
-                point_size.extend(layer_sizes)
-                has_point_clouds = True
-        else:
-            tiles_payload = _tiles3d_render_payload_for_layer(layer, int(width), int(height))
-            if tiles_payload is None:
-                continue
-            (
-                layer_points,
-                layer_rgba,
-                layer_sizes,
-                layer_lines,
-                layer_line_rgba,
-                layer_widths,
-                payload_has_points,
-                payload_has_tiles,
-                payload_source_bytes,
-            ) = tiles_payload
-            points_xy.extend(layer_points)
-            point_rgba.extend(layer_rgba)
-            point_size.extend(layer_sizes)
-            polylines.extend(layer_lines)
-            polyline_rgba.extend(layer_line_rgba)
-            stroke_width.extend(layer_widths)
-            has_point_clouds = has_point_clouds or payload_has_points
-            has_tiles = has_tiles or payload_has_tiles
-            tiles3d_source_bytes += int(payload_source_bytes)
-    if not points_xy and not polylines:
+            points, colors, sizes = _pointcloud_payload_for_layer(layer, width, height)
+            batch.points.extend(points)
+            batch.colors.extend(colors)
+            batch.sizes.extend(sizes)
+            metadata["point_cloud_backend"] = "native_oit_points"
+        elif _tiles3d_layer_has_native_geometry(layer):
+            try:
+                size, skipped = _add_tiles(batch, layer, width, height)
+            except (OSError, KeyError, ValueError, RuntimeError, TypeError, OverflowError) as error:
+                raise MapSceneNativeUnavailable(diagnostic_block(
+                    layer=layer.layer_id, reason=f"Cannot prepare 3D Tiles: {error}",
+                    required_native="readable .pnts or .b3dm geometry",
+                )) from error
+            source_bytes += size
+            omitted += skipped
+    if not batch.points and not batch.lines:
         return base, False, {}
-    render_kwargs = {
-        "points_xy": points_xy or None,
-        "point_rgba": point_rgba or None,
-        "point_size": point_size or None,
-        "polylines": polylines or None,
-        "polyline_rgba": polyline_rgba or None,
-        "stroke_width": stroke_width or None,
-    }
-    if edl_requested:
-        render_kwargs["edl_strength"] = edl_strength
-        render_kwargs["edl_radius_px"] = edl_radius
+    if source_bytes:
+        metadata.update(tiles3d_backend="native_oit_geometry", tiles3d_source_bytes=source_bytes)
+    if omitted:
+        metadata["tiles3d_omitted"] = omitted
+    if options:
+        metadata["point_cloud_edl_backend"] = "weighted_oit_depth_edl"
+    render = getattr(f3d, "vector_render_oit_edl_py" if options else "vector_render_oit_py", None)
+    if render is None:
+        return base, False, {}
     linear_light = _uses_linear_compositing(recipe)
     if linear_light:
-        render_kwargs["linear_light"] = True
-    overlay = vector_render(int(width), int(height), **render_kwargs)
-    metadata: dict[str, Any] = {}
-    if has_point_clouds:
-        metadata["point_cloud_backend"] = "native_oit_points"
-    if has_tiles:
-        metadata["tiles3d_backend"] = "native_oit_geometry"
-        metadata["tiles3d_source_bytes"] = tiles3d_source_bytes
-    if edl_requested:
-        metadata["point_cloud_edl_backend"] = "weighted_oit_depth_edl"
+        options["linear_light"] = True
+    overlay = batch.draw(render, width, height, **options)
     if linear_light:
         source = np.asarray(overlay)
         if source.shape != base.shape or source.dtype != np.float32:
             raise RuntimeError("linear native point-cloud compositor must return float32 RGBA")
         backdrop = display_working_layer(base)
-        layer = to_linear_premultiplied(RgbaLayer(source, "linear", "straight"))
-        rgba = display_result(over(layer, backdrop), base)
+        foreground = to_linear_premultiplied(RgbaLayer(source, "linear", "straight"))
+        rgba = display_result(over(foreground, backdrop), base)
     else:
         rgba = _alpha_composite_rgba(base, overlay)
     return rgba, True, metadata
@@ -4173,6 +3922,7 @@ def _mapscene_native_label_batches(
             atlas_sources[layer_id] if atlas_sources is not None else _label_atlas_paths(layer)
         )
 
+        metrics: Mapping[str, Any]
         try:
             if atlas_data is None:
                 metrics = load_atlas_metrics(atlas_json)
@@ -4303,7 +4053,7 @@ def _mapscene_native_label_batches(
                     u1 = (glyph_x + glyph_w) / float(atlas_w)
                     v1 = (glyph_y + glyph_h) / float(atlas_h)
                     halo_width_px = float(halo_width)
-                    rect = (
+                    rect: tuple[float, ...] = (
                         x,
                         y,
                         w,
@@ -4347,7 +4097,7 @@ def _mapscene_native_label_batches(
                 "object_id": None,
             })
         for alpha, run in itertools.groupby(pending_text_rects, key=lambda item: item[0]):
-            rects = []
+            rects: list[tuple[float, ...]] = []
             label_starts = []
             previous_label = None
             for _, label_id, rect in run:
@@ -4377,14 +4127,15 @@ def _composite_native_label_layers(
     if linear_light:
         from ._native import get_native_symbol
 
-        prepare_linear = get_native_symbol("_anamnesis_prepare_label_scene")
-        if prepare_linear is None:
+        make_scene = get_native_symbol("_anamnesis_prepare_label_scene")
+    else:
+        make_scene = _native_scene_class()
+    if make_scene is None:
+        if linear_light:
             raise MapSceneNativeUnavailable(diagnostic_block(
                 layer="labels", reason="linear-light label compositor requires rebuilt native bindings",
                 required_native="_anamnesis_prepare_label_scene(linear_light=True)",
             ))
-    scene_cls = _native_scene_class()
-    if scene_cls is None and not linear_light:
         return base, False
     import numpy as np
 
@@ -4397,15 +4148,15 @@ def _composite_native_label_layers(
     for batch in _mapscene_native_label_batches(recipe, plans, int(width), int(height),
                                                atlas_sources=atlas_sources, atlas_data=atlas_data):
         if linear_light:
-            native_scene = prepare_linear(int(width), int(height), linear_light=True)
+            native_scene = make_scene(int(width), int(height), linear_light=True)
             if not hasattr(native_scene, "_render_rgba_linear"):
                 raise MapSceneNativeUnavailable(diagnostic_block(
                     layer="labels", reason="linear-light label compositor requires float RGBA readback",
                     required_native="_LabelCompositor._render_rgba_linear",
                 ))
         else:
-            native_scene = (scene_cls(int(width), int(height)) if scene_factory is None else
-                            scene_factory(scene_cls, int(width), int(height)))
+            native_scene = (make_scene(int(width), int(height)) if scene_factory is None else
+                            scene_factory(make_scene, int(width), int(height)))
         if not all(hasattr(native_scene, name) for name in required):
             break
         if hasattr(native_scene, "disable_terrain"):
@@ -4461,7 +4212,7 @@ def _building_scene_bounds(layers: Sequence["BuildingLayer"]) -> tuple[float, fl
     ys: list[float] = []
     for layer in layers:
         for feature in _render_building_features(layer):
-            geometry = feature.get("geometry") if isinstance(feature.get("geometry"), Mapping) else {}
+            geometry = _mapping(feature.get("geometry"))
             for ring in _render_building_rings(geometry):
                 for point in ring:
                     if isinstance(point, Sequence) and len(point) >= 2:
@@ -4480,7 +4231,7 @@ def _building_scene_bounds(layers: Sequence["BuildingLayer"]) -> tuple[float, fl
 
 def _building_point_to_scene(
     point: Sequence[Any],
-    bounds: tuple[float, float, float, float],
+    bounds: Sequence[float],
     transform: Any = None,
     shape: Sequence[int] | None = None,
     registration: str | None = None,
@@ -4561,7 +4312,7 @@ def _append_roof_geometry(
     ]
     if roof_type == "pyramidal":
         apex = [cx, y1, cz]
-        for left, right in zip(corners, [*corners[1:], corners[0]]):
+        for left, right in itertools.pairwise([*corners, corners[0]]):
             _append_roof_triangle(positions, normals, indices, left, right, apex)
     elif roof_type == "hipped":
         if (max_x - min_x) >= (max_z - min_z):
@@ -4621,17 +4372,15 @@ def _terrain_grid_frame(
         span = None
     explicit_span = span is not None
 
-    missing_width = metadata.get("width") is None and metadata.get("cols") is None
-    missing_height = metadata.get("height") is None and metadata.get("rows") is None
     width_value = metadata.get("width") if metadata.get("width") is not None else metadata.get("cols")
     height_value = metadata.get("height") if metadata.get("height") is not None else metadata.get("rows")
-    width = 1.0 if missing_width else float(width_value)
-    height = 1.0 if missing_height else float(height_value)
+    width = 1.0 if width_value is None else float(width_value)
+    height = 1.0 if height_value is None else float(height_value)
     array_shape = getattr(terrain.data, "shape", None)
     if array_shape is not None and len(array_shape) >= 2:
-        if missing_width:
+        if width_value is None:
             width = float(array_shape[1])
-        if missing_height:
+        if height_value is None:
             height = float(array_shape[0])
     transform = None
     shape: tuple[int, int] | None = None
@@ -4641,15 +4390,12 @@ def _terrain_grid_frame(
         terrain, target_crs=crs, fallback_shape=(int(height), int(width))
     )
     path_grid = None
-    if terrain.path and (missing_width or missing_height):
+    if terrain.path and (width_value is None or height_value is None):
         path_grid = _raster_grid_from_path(Path(str(terrain.path)), target_crs=crs)
         if path_grid is not None:
-            if grid is None:
-                grid = dict(path_grid)
-            else:
-                grid = dict(grid)
-            grid["width"] = int(path_grid["width"] if missing_width else width)
-            grid["height"] = int(path_grid["height"] if missing_height else height)
+            grid = dict(path_grid if grid is None else grid)
+            grid["width"] = int(path_grid["width"] if width_value is None else width)
+            grid["height"] = int(path_grid["height"] if height_value is None else height)
     if grid is not None:
         if crs is None:
             crs = str(grid.get("crs") or "") or None
@@ -4690,9 +4436,9 @@ def _terrain_grid_frame(
             except Exception:
                 # Native CRS metadata covers the engine's own projection set;
                 # a full Rasterio install covers the remaining PROJ database.
-                import rasterio
+                from .alignment import _require_rasterio
 
-                raster_crs = rasterio.crs.CRS.from_user_input(crs)
+                raster_crs = _require_rasterio().crs.CRS.from_user_input(crs)
                 kind = "projected" if raster_crs.is_projected else "geographic" if raster_crs.is_geographic else ""
                 factor = float(raster_crs.linear_units_factor[1]) if kind == "projected" else 1.0
             if kind == "projected":
@@ -4729,11 +4475,8 @@ def _terrain_grid_frame(
                 )
             ) from error
     if span is not None:
-        if not math.isfinite(span) or span <= 0.0:
-            span = None
-        else:
-            # Renderer, buildings and preset cameras must share one scale.
-            span = max(1.0, span)
+        # Renderer, buildings and preset cameras must share one scale.
+        span = max(1.0, span) if math.isfinite(span) and span > 0 else None
     return bounds, crs, span, transform, shape
 
 
@@ -4886,10 +4629,8 @@ def _native_building_mesh_batches_for_layers(
             frame = (None, None, None)
         for feature in _render_building_features(layer):
             feature_counter += 1
-            geometry = feature.get("geometry") if isinstance(feature.get("geometry"), Mapping) else {}
+            geometry = _mapping(feature.get("geometry"))
             properties = _render_building_properties(feature)
-            if not properties and isinstance(feature.get("properties"), Mapping):
-                properties = feature["properties"]  # type: ignore[assignment]
             fill = _render_building_fill_color(properties)
             color = (fill[0] / 255.0, fill[1] / 255.0, fill[2] / 255.0, fill[3] / 255.0)
             if isinstance(properties.get("forge3d:material"), Mapping):
@@ -4897,7 +4638,8 @@ def _native_building_mesh_batches_for_layers(
                 # C01 declares palette/albedo colours as sRGB bytes. Native
                 # lighting multiplies linear surface factors; legacy palettes
                 # retain their established interpretation.
-                color = (*tuple(float(value) for value in _linear(np.asarray(fill[:3]) / 255.0)), fill[3] / 255.0)
+                red, green, blue = map(float, _linear(np.asarray(fill[:3]) / 255.0))
+                color = (red, green, blue, fill[3] / 255.0)
             height_metres = _render_building_height(properties)
             scaled_height = height_metres * units_per_extent
             # Synthetic scenes have no measured span: keep the old city-scale
@@ -5317,7 +5059,7 @@ def _composite_native_building_layers(base: Any, recipe: "SceneRecipe") -> tuple
         "building_shadow_model": "projected_native_shadow_mesh",
     }
     if working is not None:
-        out = display_result(RgbaLayer(out, "linear", "premultiplied"), base)
+        return display_result(RgbaLayer(out, "linear", "premultiplied"), base), True, metadata
     return out, True, metadata
 
 
@@ -5358,10 +5100,10 @@ def _building_gltf_path(layer: "BuildingLayer") -> str | None:
 
 
 def _screen_rect_pixels(rect: Sequence[float] | None, *, width: int, height: int) -> tuple[int, int, int, int]:
-    values = list(rect or (0.30, 0.18, 0.70, 0.72))
-    while len(values) < 4:
-        values.append(values[-1] if values else 0.0)
-    x0, y0, x1, y1 = (float(value) for value in values[:4])
+    values = (0.30, 0.18, 0.70, 0.72) if rect is None else rect
+    if isinstance(values, (str, bytes)) or len(values) != 4 or not all(math.isfinite(float(x)) for x in values):
+        raise ValueError("cartographic landmark rectangle must be four finite coordinates")
+    x0, y0, x1, y1 = map(float, values)
     if max(abs(x0), abs(y0), abs(x1), abs(y1)) <= 1.0:
         x0, x1 = x0 * width, x1 * width
         y0, y1 = y0 * height, y1 * height
@@ -5373,82 +5115,28 @@ def _screen_rect_pixels(rect: Sequence[float] | None, *, width: int, height: int
 
 
 def _composite_textured_landmark_layers(base: Any, recipe: "SceneRecipe") -> tuple[Any, bool, dict[str, Any]]:
-    building_layers = [layer for layer in recipe.layers if isinstance(layer, BuildingLayer)]
-    if not building_layers:
-        return base, False, {}
-
     import numpy as np
+    from ._map_scene_native_inputs import is_cartographic_landmark, prepare_landmarks
 
-    working = display_working_layer(base) if _uses_linear_compositing(recipe) else None
-    out = None if working is not None else np.ascontiguousarray(base, dtype=np.uint8).copy()
-    height, width = base.shape[:2]
-    rendered = 0
-    material_count = 0
-    primitive_count = 0
-    asset_ids: list[str] = []
-    for layer in building_layers:
-        intents = _building_textured_material_intents(layer)
-        if not intents:
-            continue
-        gltf_path = _building_gltf_path(layer)
-        if not gltf_path:
-            continue
-        try:
-            from . import io
+    if not any(map(is_cartographic_landmark, recipe.layers)):
+        return base, False, {}
+    out = display_working_layer(base) if _uses_linear_compositing(recipe) else np.array(base, dtype=np.uint8)
 
-            mesh, materials, primitive_materials = io.import_gltf(gltf_path, with_materials=True)
-        except Exception:
-            continue
-        texture_path = intents[0].get("albedo_texture") or intents[0].get("texture_path")
-        if not texture_path:
-            continue
-        try:
-            from ._png import load_png_rgba
-
-            texture = np.asarray(load_png_rgba(texture_path), dtype=np.uint8)
-        except Exception:
-            continue
-        if texture.ndim != 3 or texture.shape[2] != 4 or texture.shape[0] == 0 or texture.shape[1] == 0:
-            continue
-        rect = _metadata_dict(layer.metadata).get("screen_rect") or _metadata_dict(layer.metadata).get("landmark_screen_rect")
-        rect_values = rect if isinstance(rect, Sequence) and not isinstance(rect, (str, bytes)) else None
-        left, top, right, bottom = _screen_rect_pixels(rect_values, width=width, height=height)
-        target_h = bottom - top
-        target_w = right - left
-        shade = np.linspace(1.08, 0.78, target_h, dtype=np.float32)[:, None]
-        opacity = float(intents[0].get("opacity", 1.0))
-        if working is None:
-            _composite_landmark_texture_legacy(out[top:bottom, left:right], texture, shade, opacity)
+    def composite(_layer, rect, image, opacity):
+        if isinstance(out, RgbaLayer):
+            target = out.region(*rect)
+            target.data[...] = over(image, target).data
         else:
-            sampled = _prepare_landmark_texture_linear(texture, (target_w, target_h), shade, opacity)
-            target = working.region(slice(top, bottom), slice(left, right))
-            target.data[...] = over(sampled, target).data
-        rendered += 1
-        material_count += len(materials)
-        primitive_count += len(primitive_materials) if primitive_materials else int(np.asarray(mesh.indices).reshape(-1, 3).shape[0])
-        asset_ids.append(str(_metadata_dict(layer.metadata).get("source_id") or Path(gltf_path).stem))
+            _composite_landmark_texture_legacy(out[rect], image, opacity)
 
-    if rendered == 0:
-        return base, False, {}
-    if working is not None:
-        out = display_result(working, base)
-    return out, True, {
-        "gltf_textured_backend": "mapscene_textured_landmark",
-        "gltf_textured_layer_count": rendered,
-        "gltf_material_count": material_count,
-        "gltf_primitive_count": primitive_count,
-        "gltf_asset_ids": asset_ids,
-    }
+    metadata = prepare_landmarks(recipe, base.shape[1], base.shape[0], composite)
+    metadata["gltf_textured_backend"] = "mapscene_textured_landmark"
+    return display_result(out, base) if isinstance(out, RgbaLayer) else out, True, metadata
 
 
-def _composite_landmark_texture_legacy(destination: Any, texture: Any, shade: Any, opacity: float) -> None:
+def _composite_landmark_texture_legacy(destination: Any, sampled: Any, opacity: float) -> None:
     import numpy as np
 
-    height, width = destination.shape[:2]
-    yy = np.linspace(0, texture.shape[0] - 1, height).astype(np.int32)
-    xx = np.linspace(0, texture.shape[1] - 1, width).astype(np.int32)
-    sampled = texture[np.ix_(yy, xx)].astype(np.float32)
-    sampled[..., :3] *= shade[..., None]
     alpha = (sampled[..., 3:4] / 255.0) * opacity
     region = destination[..., :3].astype(np.float32)
     region = region * (1.0 - alpha) + sampled[..., :3] * alpha
@@ -5743,7 +5431,7 @@ def _render_native_offscreen_result(
         result.metadata.update(landmark_metadata)
         if result.aov_frame is not None:
             protected = np.zeros(result.rgba.shape[:2], dtype=bool)
-            visibility = frame_visibility(recipe, result.aov_frame)
+            visibility = frame_visibility(recipe, result.aov_frame, result.terrain_params)
             base = _mapscene_paint_protected_surface(result.rgba.copy(), recipe, visibility, result.metadata, protected)
             result.metadata["surface_visibility"] = "native_same_frame_depth32_and_gbuffer_ownership"
             result.metadata["class_boundary_rule"] = "pixel-centre cell; no blending; shared G-buffer surface ownership"
@@ -5760,7 +5448,9 @@ def _render_native_offscreen_result(
     if rgba.dtype != np.uint8:
         rgba = rgba.astype(np.uint8)
     base = np.ascontiguousarray(rgba.copy())
-    visibility = frame_visibility(recipe, result.aov_frame) if needs_frame_visibility(recipe) else None
+    visibility = None
+    if needs_frame_visibility(recipe):
+        visibility = frame_visibility(recipe, result.aov_frame, result.terrain_params)
     protected_mask = np.zeros(base.shape[:2], dtype=bool)
     if visibility is not None:
         base = _mapscene_paint_protected_surface(base, recipe, visibility, result.metadata, protected_mask)
@@ -5768,9 +5458,9 @@ def _render_native_offscreen_result(
     paint_rgba = base.copy()
     display_allocation = None
     if _uses_linear_compositing(recipe):
-        from ._native import get_native_module
+        from ._native import require_native_module
 
-        display_allocation = get_native_module()._reserve_label_depth_host_allocation(
+        display_allocation = require_native_module()._reserve_label_depth_host_allocation(
             base.size * np.dtype(np.float64).itemsize, "mapscene.display_composite",
         )
     try:
@@ -5956,15 +5646,18 @@ class RasterOverlay:
             "kind": "raster_overlay",
             "layer_id": str(self.layer_id),
             "path": _path_to_str(self.path),
-            "crs": self.crs,
+            "crs": _json_safe(self.crs),
             "opacity": float(self.opacity),
             "metadata": _metadata(self.metadata),
         }
         if self.style is not None:
             from .raster_style import CategoricalRasterStyle, raster_values_to_dict
-            result.update(style=self.style.to_dict(), values=raster_values_to_dict(
-                              self.data, exact_integers=isinstance(self.style, CategoricalRasterStyle)),
-                          secondary_path=_path_to_str(self.secondary_path), secondary_values=raster_values_to_dict(self.secondary_data))
+            result.update(
+                style=_json_safe(self.style),
+                values=raster_values_to_dict(self.data, exact_integers=isinstance(self.style, CategoricalRasterStyle)),
+                secondary_path=_path_to_str(self.secondary_path),
+                secondary_values=raster_values_to_dict(self.secondary_data),
+            )
         return result
 
 
@@ -6034,6 +5727,12 @@ class FontFallbackRange:
         if int(self.end) < int(self.start):
             raise ValueError("FontFallbackRange end must be greater than or equal to start")
 
+    @classmethod
+    def _parse(cls, value: FontFallbackRange | Mapping[str, Any]) -> FontFallbackRange:
+        if isinstance(value, FontFallbackRange):
+            return value
+        return cls(str(value["name"]), int(value["start"]), int(value["end"]), str(value["font_family"]))
+
     def covers(self, char: str) -> bool:
         if not char:
             return False
@@ -6063,18 +5762,9 @@ class FontAtlas:
     def __post_init__(self) -> None:
         self.glyphs = {str(glyph) for glyph in self.glyphs}
         self.coverage = _metadata(self.coverage)
-        self.fallbacks = tuple(
-            fallback
-            if isinstance(fallback, FontFallbackRange)
-            else FontFallbackRange(
-                str(fallback["name"]),
-                int(fallback["start"]),
-                int(fallback["end"]),
-                str(fallback["font_family"]),
-            )
-            for fallback in self.fallbacks
-        )
-        self.fallbacks = tuple(sorted(self.fallbacks, key=lambda item: (item.start, item.end, item.name)))
+        ranges = [FontFallbackRange._parse(item) for item in self.fallbacks]
+        ranges.sort(key=lambda item: (item.start, item.end, item.name))
+        self.fallbacks = tuple(ranges)
         self.diagnostics = [
             diagnostic if isinstance(diagnostic, Diagnostic) else Diagnostic.from_dict(diagnostic)
             for diagnostic in self.diagnostics
@@ -6122,48 +5812,33 @@ class FontAtlas:
         font_size: int = 24,
         line_height: int | None = None,
     ) -> "FontAtlas":
+        """Read the face's Unicode coverage. Optional ranges restrict that set."""
+        from ._native import require_native_module
+
         font_path = Path(path)
-        if not font_path.exists():
-            return cls(
-                font_size=font_size,
-                line_height=line_height or int(round(font_size * 4 / 3)),
-                baseline=font_size,
-                source_path=str(font_path),
-                fallbacks=ranges or (),
-                diagnostics=[
-                    missing_external_asset_diagnostic(
-                        "font_atlas",
-                        object_id=str(path),
-                        path=str(font_path),
-                    )
-                ],
-            )
-        glyphs: set[str] = set()
-        for fallback in ranges or ():
-            item = fallback if isinstance(fallback, FontFallbackRange) else FontFallbackRange(
-                str(fallback["name"]),
-                int(fallback["start"]),
-                int(fallback["end"]),
-                str(fallback["font_family"]),
-            )
-            glyphs.update(chr(codepoint) for codepoint in range(item.start, item.end + 1))
-        if not glyphs:
-            glyphs = set("".join(chr(codepoint) for codepoint in range(32, 128)))
-        return cls(
-            glyphs=glyphs,
+        atlas = cls(
             font_size=font_size,
             line_height=line_height or int(round(font_size * 4 / 3)),
             baseline=font_size,
-            coverage={"source": "font_file", "path": str(font_path)},
             source_path=str(font_path),
             fallbacks=ranges or (),
         )
+        if not font_path.is_file():
+            atlas.diagnostics = [
+                missing_external_asset_diagnostic("font_atlas", object_id=str(path), path=str(font_path))
+            ]
+            return atlas
+        characters = require_native_module()._font_characters(str(font_path))
+        atlas.glyphs = {char for char in characters if not ranges or atlas.fallback_for(char) is not None}
+        atlas.coverage = {"source": "font_file", "path": str(font_path)}
+        return atlas
 
     def covers(self, char: str) -> bool:
-        return str(char) in self.glyphs or self.fallback_for(str(char)) is not None
+        """A declared fallback family does not prove that the glyph exists."""
+        return str(char) in self.glyphs
 
     def fallback_for(self, char: str) -> FontFallbackRange | None:
-        for fallback in self.fallbacks:
+        for fallback in map(FontFallbackRange._parse, self.fallbacks):
             if fallback.covers(char):
                 return fallback
         return None
@@ -6182,8 +5857,8 @@ class FontAtlas:
             "baseline": int(self.baseline),
             "coverage": _metadata(self.coverage),
             "source_path": self.source_path,
-            "fallbacks": [fallback.to_dict() for fallback in self.fallbacks],
-            "diagnostics": [diagnostic.to_dict() for diagnostic in self.diagnostics],
+            "fallbacks": _json_safe(self.fallbacks),
+            "diagnostics": _json_safe(self.diagnostics),
         }
 
 
@@ -6427,10 +6102,7 @@ class LabelLayer:
                 if str(key) != "geometry"
             }
             geometry = row.get("geometry") if hasattr(row, "get") else getattr(row, "geometry", None)
-            if hasattr(geometry, "__geo_interface__"):
-                geometry_payload = geometry.__geo_interface__
-            else:
-                geometry_payload = geometry
+            geometry_payload = getattr(geometry, "__geo_interface__", geometry)
             features.append(
                 {
                     "type": "Feature",
@@ -6913,7 +6585,10 @@ class SceneRecipe:
             "terrain": _json_safe(self.terrain),
             "camera": _json_safe(self.camera),
             "lighting": _json_safe(self.lighting),
-            "layers": _sequence(self.layers),
+            # RasterOverlay already normalizes its metadata and numeric grids.
+            # Other layers (including subclasses) can return arbitrary objects.
+            "layers": [layer.to_dict() if type(layer) is RasterOverlay else _json_safe(layer)
+                       for layer in self.layers],
             "output": _json_safe(self.output) if self.output is not None else None,
             "target_crs": self.target_crs,
             "map_furniture": _json_safe(self.map_furniture) if self.map_furniture is not None else None,
@@ -6989,7 +6664,7 @@ def _lighting_from_preset(current: LightingPreset, preset_data: Mapping[str, Any
         current.settings,
     )
     if current.overrides:
-        settings["preset_overrides"] = sorted(str(key) for key in current.overrides.keys())
+        settings["preset_overrides"] = sorted(str(key) for key in current.overrides)
 
     return LightingPreset(
         name=str(current.name),
@@ -7268,7 +6943,7 @@ def _preset_override_diagnostic(lighting: LightingPreset) -> Diagnostic | None:
         remediation="Review LightingPreset.overrides if the resolved camera or lighting differs from the named preset.",
         support_level="supported",
         layer_id="scene",
-        details={"preset": str(lighting.name), "fields": sorted(str(key) for key in lighting.overrides.keys())},
+        details={"preset": str(lighting.name), "fields": sorted(str(key) for key in lighting.overrides)},
     )
 
 
@@ -7670,13 +7345,13 @@ class MapScene:
         return self._compiler.current(self.recipe)
 
     def _report_with_feature(self, report: ValidationReport, feature: str, support_level: str) -> ValidationReport:
+        return self._report_with_features(report, {feature: support_level})
+
+    def _report_with_features(self, report: ValidationReport, features: Mapping[str, str]) -> ValidationReport:
         from dataclasses import replace
-        # Keep the previous independent snapshot, without repeatedly encoding
-        # and decoding every material/class array in already validated details.
-        snapshot = copy.deepcopy(report)
-        supported = dict(snapshot.supported_features or {})
-        supported[feature] = support_level
-        updated = replace(snapshot, supported_features=supported)
+        # A published report owns one snapshot, independent of the frozen plan.
+        supported = {**(report.supported_features or {}), **features}
+        updated = replace(copy.deepcopy(report), supported_features=supported)
         self.last_validation_report = updated
         return updated
 
@@ -7744,33 +7419,19 @@ class MapScene:
         target = path or (output.path if output is not None else None)
         bypass_reason = None
         if cache is not None:
-            bypass_reason = next((reason for disabled, reason in (
-                (not target, "scene_output_missing"),
-                (emit_provenance, "scene_provenance"),
-                (provenance_signing_key is not None, "scene_provenance_signing"),
-                (bool(certificate), "certificate"),
-                (output is None, "scene_output_missing"),
-                (output is not None and str(output.format).lower() != "png", "scene_output_format"),
-                (output is not None and int(output.bit_depth) != 8, "scene_output_bit_depth"),
-                (output is not None and bool(output.aovs), "scene_aov"),
-                (output is not None and bool(output.hdr), "scene_hdr"),
-            ) if disabled), None)
-        cache_eligible = bool(
-            cache is not None
-            and target
-            and not emit_provenance
-            and provenance_signing_key is None
-            and not certificate
-            and output is not None
-            and str(output.format).lower() == "png"
-            and int(output.bit_depth) == 8
-            and not output.aovs
-            and not output.hdr
-            # A temporal frame depends on live renderer history, which is not
-            # part of the path-free scene cache key. Always execute it.
-            and not bool(getattr(_mapscene_screen_space_settings(self.recipe), "taa_enabled", False))
-        )
-        if cache_eligible:
+            from ._cache_policy import scene_output_bypass_reason
+            if not target:
+                bypass_reason = "scene_output_missing"
+            elif emit_provenance:
+                bypass_reason = "scene_provenance"
+            elif provenance_signing_key is not None:
+                bypass_reason = "scene_provenance_signing"
+            elif certificate:
+                bypass_reason = "certificate"
+            else:
+                bypass_reason = scene_output_bypass_reason(self.recipe)
+        if cache is not None and bypass_reason is None:
+            assert output is not None and target
             from .anamnesis import render_sequence
             from ._canonical_json import canonical_json_bytes
 
@@ -7779,7 +7440,7 @@ class MapScene:
             # This path-free discriminator isolates previous manifests for
             # different scenes. It is not the pixel identity: the shared scene
             # adapter keys owned height samples, IBL/resources and raster bytes.
-            key_scene = copy.deepcopy(self.to_dict())
+            key_scene = self.to_dict()
             raster_content = raster_content_hashes(self.recipe)
             if raster_content:
                 key_scene["raster_content"] = raster_content
@@ -7838,8 +7499,7 @@ class MapScene:
                 path,
                 emit_provenance=emit_provenance,
                 provenance_signing_key=provenance_signing_key,
-                **({"raster_recipe": raster_recipe} if raster_recipe is not None else {}),
-                **({"categorical_history": history} if history is not None else {}),
+                raster_recipe=raster_recipe, categorical_history=history,
             )
         if certificate:
             evidence = (self.last_render_metadata or {}).get("categorical_sampling")
@@ -7847,6 +7507,7 @@ class MapScene:
                 certificate, **({"categorical_sampling": evidence} if evidence is not None else {}),
             )
             if sha is not None:
+                assert self.last_render_metadata is not None
                 self.last_render_metadata["certificate_payload_sha256"] = sha
         if cache is not None:
             self.last_render_metadata = dict(self.last_render_metadata or {})
@@ -7961,7 +7622,7 @@ class MapScene:
         if raster_recipe is None:
             native_result = _render_native_offscreen_result(
                 self.recipe, compiled, emit_provenance=emit_provenance,
-                **({"categorical_history": categorical_history} if categorical_history is not None else {}),
+                categorical_history=categorical_history,
             )
         else:
             with raster_recipe._for_render(self.recipe) as resident:
@@ -8101,8 +7762,8 @@ class MapScene:
             save_png_deterministic(target_path, rgba, bit_depth=bit_depth)
             self.last_render_path = str(target_path)
         self.last_render_backend = backend
-        provenance_paths: dict[str, str] = {}
         if emit_provenance:
+            assert provenance_signing_key is not None
             # VERITAS: seal the frame's provenance and write the sibling
             # artifacts next to the rendered image. No silent fallback â€” a
             # render that could not produce the source map already raised.
@@ -8135,11 +7796,7 @@ class MapScene:
             manifest_path = target_path.with_name(f"{target_path.stem}.provenance.json")
             np.save(source_map_path, native_result.source_map)
             manifest_path.write_bytes(manifest_bytes)
-            provenance_paths = {
-                "source_map": str(source_map_path),
-                "manifest": str(manifest_path),
-            }
-        metadata = {
+        metadata: dict[str, Any] = {
             "samples_used": int(native_metadata.get("samples_used", 1)),
             "compositing_mode": output.compositing_mode if output is not None else "legacy",
             "target_samples": int(native_metadata.get("target_samples", sample_count)),
@@ -8152,10 +7809,8 @@ class MapScene:
         }
         if output_grid is not None:
             metadata["georeference"] = output_grid.to_dict()
-        for key in ("final_p95_delta", "converged_ratio", "adaptive"):
-            if key in native_metadata:
-                metadata[key] = native_metadata[key]
         for key in (
+            "final_p95_delta", "converged_ratio", "adaptive",
             "native_pipeline",
             "building_backend",
             "building_coordinate_space",
@@ -8205,6 +7860,7 @@ class MapScene:
             "point_cloud_edl_backend",
             "tiles3d_backend",
             "tiles3d_source_bytes",
+            "tiles3d_omitted",
             "cloud_shadow_backend",
             "cloud_shadow_coverage",
             "cloud_shadow_strength",
@@ -8223,65 +7879,47 @@ class MapScene:
             if key in native_metadata:
                 metadata[key] = native_metadata[key]
         self.last_render_metadata = metadata
-        report = self._report_with_feature(report, "mapscene.render_backend", "supported")
-        water_settings = _mapscene_water_settings(self.recipe)
-        if water_settings is not None and bool(water_settings.enabled):
-            report = self._report_with_feature(report, "mapscene.water_mask", "supported")
-        if int(metadata["samples_used"]) > 1 or sample_count > 1:
-            report = self._report_with_feature(report, "mapscene.offline_accumulation", "supported")
-        if aov_paths:
-            report = self._report_with_feature(report, "mapscene.aov_export", "supported")
-        if output_format == "exr" or bool(output.hdr if output is not None else False):
-            report = self._report_with_feature(report, "mapscene.hdr_output", "supported")
-        if bit_depth == 16 and output_format == "png":
-            report = self._report_with_feature(report, "mapscene.render_png_16bit", "supported")
-        if any(isinstance(layer, VectorOverlay) for layer in self.recipe.layers):
-            report = self._report_with_feature(report, "mapscene.vector_composite", "supported")
-        if metadata.get("raster_overlay_backend") == "native_terrain_uv":
-            report = self._report_with_feature(report, "mapscene.raster_overlay_composite", "supported")
-        if metadata.get("vector_backend") == "python_precise_raster":
-            report = self._report_with_feature(report, "mapscene.vector_precise_raster_composite", "supported")
-        if any(isinstance(layer, LabelLayer) for layer in self.recipe.layers):
-            report = self._report_with_feature(report, "mapscene.label_composite", "supported")
-        if any(isinstance(layer, BuildingLayer) for layer in self.recipe.layers):
-            report = self._report_with_feature(report, "mapscene.building_composite", "supported")
-        if metadata.get("building_backend") in {"native_instanced_mesh", "terrain_scatter_instanced_mesh"}:
-            report = self._report_with_feature(report, "mapscene.building_gpu_mesh_composite", "supported")
-        if metadata.get("gltf_textured_backend") == "mapscene_textured_landmark":
-            report = self._report_with_feature(report, "gltf.textured_mapscene_render", "supported")
-            report = self._report_with_feature(report, "buildings.textured_pbr", "underdeveloped")
-        if metadata.get("gltf_textured_backend") == "native_cartographic_landmark":
-            report = self._report_with_feature(report, "gltf.textured_mapscene_render", "supported")
-            report = self._report_with_feature(report, "buildings.textured_pbr", "underdeveloped")
+        water = _mapscene_water_settings(self.recipe)
+        pipeline = metadata.get("native_pipeline", {})
+        executed = bool(pipeline.get("execution_report"))
+        effects = set(metadata.get("screen_space_effects") or ()) if executed else set()
+        features = {
+            "mapscene.render_backend": "supported",
+            f"mapscene.render_{output_format}": "supported",
+        }
+        for feature, observed in (
+            ("mapscene.water_mask", water is not None and water.enabled),
+            ("mapscene.offline_accumulation", metadata["samples_used"] > 1 or sample_count > 1),
+            ("mapscene.aov_export", aov_paths),
+            ("mapscene.hdr_output", output_format == "exr" or metadata["hdr"]),
+            ("mapscene.render_png_16bit", bit_depth == 16 and output_format == "png"),
+            ("mapscene.vector_composite", any(isinstance(layer, VectorOverlay) for layer in self.recipe.layers)),
+            ("mapscene.raster_overlay_composite", metadata.get("raster_overlay_backend") == "native_terrain_uv"),
+            ("mapscene.vector_precise_raster_composite", metadata.get("vector_backend") == "python_precise_raster"),
+            ("mapscene.label_composite", any(isinstance(layer, LabelLayer) for layer in self.recipe.layers)),
+            ("mapscene.building_composite", any(isinstance(layer, BuildingLayer) for layer in self.recipe.layers)),
+            ("mapscene.building_gpu_mesh_composite", metadata.get("building_backend") in
+             {"native_instanced_mesh", "terrain_scatter_instanced_mesh"}),
+            ("point_cloud.mapscene_render", metadata.get("point_cloud_backend") == "native_oit_points"),
+            ("point_cloud.edl", metadata.get("point_cloud_edl_backend") == "weighted_oit_depth_edl"),
+            ("tiles3d.mapscene_render", metadata.get("tiles3d_backend") == "native_oit_geometry"),
+            ("mapscene.cloud_shadows", executed and metadata.get("cloud_shadow_backend") == "native_concordia"),
+            ("mapscene.screen_space", effects),
+            ("mapscene.furniture_composite", self.recipe.map_furniture is not None),
+        ):
+            if observed:
+                features[feature] = "supported"
+        if metadata.get("gltf_textured_backend") in {"mapscene_textured_landmark", "native_cartographic_landmark"}:
+            features["gltf.textured_mapscene_render"] = "supported"
+            features["buildings.textured_pbr"] = "underdeveloped"
         if metadata.get("terrain_geometry_backend") == "clipmap_indexed_pbr":
-            report = self._report_with_feature(report, "terrain.clipmap_indexed", "supported")
-            report = self._report_with_feature(report, "terrain.clipmap_planner", "supported")
-            report = self._report_with_feature(report, "terrain.clipmap_bounded_memory", "supported")
-        if metadata.get("point_cloud_backend") == "native_oit_points":
-            report = self._report_with_feature(report, "point_cloud.mapscene_render", "supported")
-        if metadata.get("point_cloud_edl_backend") == "weighted_oit_depth_edl":
-            report = self._report_with_feature(report, "point_cloud.edl", "supported")
-        if metadata.get("tiles3d_backend") == "native_oit_geometry":
-            report = self._report_with_feature(report, "tiles3d.mapscene_render", "supported")
-        if metadata.get("native_pipeline", {}).get("execution_report") and metadata.get("cloud_shadow_backend") == "native_concordia":
-            report = self._report_with_feature(report, "mapscene.cloud_shadows", "supported")
-        screen_space_effects = (set(metadata.get("screen_space_effects") or ())
-            if metadata.get("native_pipeline", {}).get("execution_report") else set())
-        if screen_space_effects:
-            report = self._report_with_feature(report, "mapscene.screen_space", "supported")
-        if "ssao" in screen_space_effects:
-            report = self._report_with_feature(report, "mapscene.ssao", "supported")
-        if "ssgi" in screen_space_effects:
-            report = self._report_with_feature(report, "mapscene.ssgi", "supported")
-        if "ssr" in screen_space_effects:
-            report = self._report_with_feature(report, "mapscene.ssr", "supported")
-        if "taa" in screen_space_effects:
-            report = self._report_with_feature(report, "mapscene.taa",
-                "supported" if metadata.get("native_pipeline", {}).get("temporal_history_used",False) else "underdeveloped")
-        if self.recipe.map_furniture is not None:
-            report = self._report_with_feature(report, "mapscene.furniture_composite", "supported")
-        render_feature = f"mapscene.render_{output_format}"
-        report = self._report_with_feature(report, render_feature, "supported")
+            for name in ("terrain.clipmap_indexed", "terrain.clipmap_planner", "terrain.clipmap_bounded_memory"):
+                features[name] = "supported"
+        for effect in effects & {"ssao", "ssgi", "ssr"}:
+            features[f"mapscene.{effect}"] = "supported"
+        if "taa" in effects:
+            features["mapscene.taa"] = "supported" if pipeline.get("temporal_history_used") else "underdeveloped"
+        report = self._report_with_features(report, features)
         # Last step: the frame describes a render whose outputs all published.
         self._publish_frame(rgba, frame_planes, native_result, backend)
         return report

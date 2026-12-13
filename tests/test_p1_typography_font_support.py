@@ -1,5 +1,33 @@
 from __future__ import annotations
 
+import pytest
+
+
+def test_from_font_checks_the_file_instead_of_granting_requested_characters(tmp_path):
+    from forge3d.map_scene import FontAtlas
+    from forge3d.text_atlas import _default_font_path
+
+    latin = _default_font_path()
+    greek = {"name": "Greek", "start": 0x370, "end": 0x3FF, "font_family": "requested"}
+    atlas = FontAtlas.from_font(latin, ranges=[
+        greek, {"name": "Latin", "start": 65, "end": 66, "font_family": "packaged"},
+    ])
+    assert atlas.covers("A") and atlas.covers("B") and not atlas.covers("C")
+    assert atlas.fallback_for("Ω").font_family == "requested"
+    assert not atlas.covers("Ω")
+    assert atlas.validate_text("AΩ")[0].details["missing_glyphs"] == ["Ω"]
+    assert "Ω" not in atlas.to_dict()["glyphs"]
+    assert not FontAtlas.from_font(tmp_path / "absent.ttf", ranges=[greek]).covers("Ω")
+
+
+def test_invalid_file_cannot_supply_a_font_atlas(tmp_path):
+    from forge3d.map_scene import FontAtlas
+
+    path = tmp_path / "not-a-font.ttf"
+    path.write_text("A B C")
+    with pytest.raises(ValueError, match="invalid font"):
+        FontAtlas.from_font(path)
+
 
 def test_default_latin_font_atlas_loads_bundled_ascii_coverage():
     from forge3d.map_scene import FontAtlas

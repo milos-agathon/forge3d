@@ -1,11 +1,16 @@
 # Output And Integration
 
-forge3d does not stop at a viewer window. This guide covers how the repo turns
-scene state into files, notebooks, and downstream products.
+Use a viewer snapshot for the current view. For an offscreen `Scene`,
+`render_rgba()` returns the same pixels that `render_png(path)` saves for
+an unchanged, static scene. Both include overlays and post-processing.
+
+`Scene.enable_soft_light_radius()` lights the visible terrain in world
+coordinates. The outer radius is the cutoff. Edge softness changes how the
+light falls off inside it. The light adds colour before overlays and casts
+no shadows. It has no effect when terrain is disabled. To keep measured
+colours intact, use an [unlit publication map](linked_publication.md).
 
 ## Snapshots And Frame Sequences
-
-The simplest output path is a viewer snapshot:
 
 ```python
 with f3d.open_viewer_async(terrain_path=f3d.fetch_dem("rainier")) as viewer:
@@ -18,6 +23,13 @@ write frames to disk. That is the basic pattern in:
 - `camera_animation_demo.py`
 - `terrain_camera_rigs_demo.py`
 - `pnoa_river_showcase_video.py`
+
+For a CHRONOS flythrough, keep the original scene and its data alongside
+the manifest. `manifest.replay_frame(scene, index, out_path)` checks the
+scene before drawing and verifies the raw pixel hash afterwards. Ordinary
+frames store raster content hashes in place of repeated cell arrays. Replay
+also accepts older frames with embedded cells. [Observation maps](observation_maps.md)
+retain their replay recipe and require their referenced assets.
 
 For lower-level helper functions, see the top-level re-exports from
 `forge3d.helpers.offscreen` and `forge3d.helpers.frame_dump`.
@@ -140,25 +152,11 @@ or video assembly.
 
 ## Map Plates And Cartographic Furniture
 
-The map-plate workflow is the main packaged-output layer on top of viewer
-snapshots.
-
-Core APIs:
-
-- `MapPlate`
-- `MapPlateConfig`
-- `Legend` and `LegendConfig`
-- `ScaleBar` and `ScaleBarConfig`
-- `NorthArrow` and `NorthArrowConfig`
-
-Use this workflow when you need titles, legends, scale bars, north arrows, and
-panel layouts around a rendered map image.
-
-See:
-
-- `examples/notebooks/map_plate.ipynb`
-- GIS tutorial 03
-- gallery entry 10
+Use [MapPlate](../tutorials/gis-track/03-build-a-map-plate.md) to compose a
+title and supplied images. `Legend`, `ScaleBar` and `NorthArrow` draw the
+values and directions you provide. A snapshot alone cannot establish them.
+For a GeoTIFF with a linked legend, locator and measured plan scale, use
+[PublicationRecipe](linked_publication.md).
 
 ## Vector Export
 

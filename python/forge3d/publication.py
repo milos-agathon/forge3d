@@ -6,6 +6,7 @@ its frame is the native unlit albedo, so displayed colours are legend colours.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import hashlib
@@ -13,11 +14,12 @@ import json
 from pathlib import Path
 import re
 import tempfile
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from . import gis
+from ._map_scene_common import _terrain_render_size
 from ._png import load_png_rgba, save_png
 from .map_plate import BBox, MapPlate, MapPlateConfig
 from .map_scene import LightingPreset, MapScene, OrbitCamera, OutputSpec, RasterOverlay, TerrainSource
@@ -25,9 +27,47 @@ from .raster_style import CategoricalRasterStyle, RasterStyleResult
 from .scale_bar import ScaleBar, ScaleBarConfig
 from .observation_time import ObservationSelection, ObservationTrack
 
+if TYPE_CHECKING:
+    from ._publication_flyover import _Flyover, _NativeFrame
+
 __all__ = ["PublicationSource", "PublicationExtent", "PublicationRecipe",
            "PublicationInset", "PublicationLayout", "PublicationSubject", "publication_output_support"]
 _LEGEND_TOLERANCE = 1  # RGBA8 levels allowed by the native albedo check.
+
+
+def _number(value: float) -> str:
+    return np.format_float_positional(float(value), unique=True, trim="-")
+
+
+def _interval_label(lo: float | None, hi: float | None, *, include_left: bool, include_right: bool) -> str:
+    if lo is None:
+        if hi is None:
+            return "All valid values"
+        return f"{'Up to' if include_right else 'Below'} {_number(hi)}"
+    if hi is None:
+        return f"{_number(lo)} and above" if include_left else f"Above {_number(lo)}"
+    lower = _number(lo) if include_left else f">{_number(lo)}"
+    upper = _number(hi) if include_right else f"<{_number(hi)}"
+    return f"{lower} to {upper}"
+
+
+def _class_labels(table: Sequence[dict], missing: str) -> dict[int, str]:
+    """Describe the exact intervals returned by the native classifier."""
+    labels = {0: missing}
+    for row in table[1:]:
+        right = row["right_inclusive"]
+        labels[row["class_id"]] = _interval_label(row["left"], row["right"], include_left=not right,
+                                                  include_right=right)
+    return labels
+
+
+def _check_keys(palette: Iterable[Sequence[int]]) -> None:
+    colours = np.array(list(palette), np.int16)
+    if np.any(colours[:, 3] != 255):
+        raise ValueError("Publication palette and missing colour must be fully opaque")
+    for index, colour in enumerate(colours[:-1]):
+        if np.any(np.max(np.abs(colours[index + 1:] - colour), axis=1) <= _LEGEND_TOLERANCE):
+            raise ValueError("Publication legend keys must be distinguishable beyond the frame colour tolerance")
 
 
 def _identity(value: Any) -> str:
@@ -228,11 +268,11 @@ class PublicationRecipe:
         selected = track.select(times)
         sources = [None if s.record is None else PublicationSource(**s.record.to_dict()["payload"]["source"])
                    for s in selected]
-        for selection, source in zip(selected, sources):
+        for selection, source in zip(selected, sources, strict=True):
             if source is not None:
-                self._check_selection_source(source, selection)
+                _check_observation_source(source, selection)
         output = Path(directory)
-        table = track.selection_table(times)
+        table = track._selection_table(selected)
         table["outputs"] = [{"directory": f"time-{i}", "page_ids": [p.page_id for p in pages]}
                             for i in range(len(selected))]
         expected = {row["directory"] for row in table["outputs"]}
@@ -246,7 +286,7 @@ class PublicationRecipe:
                              + ", ".join(str(p) for p in sorted(stale)))
         output.mkdir(parents=True, exist_ok=True)
         receipts = []
-        for index, (selection, source) in enumerate(zip(selected, sources)):
+        for index, (selection, source) in enumerate(zip(selected, sources, strict=True)):
             destination = output / f"time-{index}"
             if source is None:
                 receipts.extend(self._missing_pages(pages, destination, selection))
@@ -258,10 +298,6 @@ class PublicationRecipe:
             table_path.write_text(json.dumps(table, indent=2, allow_nan=False), encoding="utf8")
             table_path.replace(output / "selection-table.json")
         return receipts
-
-    @staticmethod
-    def _check_selection_source(source, selection):
-        _check_observation_source(source, selection)
 
     def _missing_pages(self, pages, directory, selection):
         cfg = self.layout.config if self.layout is not None else self.config
@@ -277,16 +313,9 @@ class PublicationRecipe:
             png = directory / f"{page.page_id}.png"
             receipt = {"page_id": page.page_id, "source": None, "selection": selection.to_dict(),
                        "caption": selection.caption, "map_rendered": False,
-                       "output_support": publication_output_support()["publication_png"],
-                       "output": {"path": str(png), "size": [cfg.width, cfg.height], "format": "RGBA8 PNG",
-                                  "pixel_sha256": hashlib.sha256(image.tobytes()).hexdigest()}}
+                       "output_support": publication_output_support()["publication_png"]}
             with tempfile.TemporaryDirectory(prefix=".missing-", dir=directory) as staging:
-                temp = Path(staging)
-                save_png(temp / "page.png", image)
-                (temp / "page.json").write_text(json.dumps(receipt, indent=2, allow_nan=False), encoding="utf8")
-                (temp / "page.png").replace(png)
-                (temp / "page.json").replace(png.with_suffix(".json"))
-            receipts.append(receipt)
+                receipts.append(_write_page(Path(staging), png, image, receipt))
         return receipts
 
     def render_bookends(self, first: PublicationExtent, last: PublicationExtent, directory: str | Path,
@@ -315,7 +344,7 @@ class PublicationRecipe:
         return receipts
 
     def _read(self):
-        return _read_publication_source(self.source)
+        return _read_publication_source(self.source, require_scale=self.camera_mode == "screen")
 
     @staticmethod
     def _window(bounds, grid, resolution, shape):
@@ -334,7 +363,7 @@ class PublicationRecipe:
         tolerance = (ulps / dx, ulps / dy, ulps / dx, ulps / dy)
         if max(tolerance) >= 0.5:
             raise ValueError("Publication grid is too fine for its coordinates to identify cell edges")
-        if any(abs(v - round(v)) > t for v, t in zip(indices, tolerance)):
+        if any(abs(v - round(v)) > t for v, t in zip(indices, tolerance, strict=True)):
             raise ValueError("Publication extents must follow source cell edges")
         c0, r0, c1, r1 = map(round, indices)
         if not (0 <= c0 < c1 <= shape[1] and 0 <= r0 < r1 <= shape[0]):
@@ -349,26 +378,9 @@ class PublicationRecipe:
         table = classified["class_table"]
         if len(self.palette) != len(table) - 1:
             raise ValueError("Publication palette must contain one colour per classified interval")
-        labels = {0: self.source.missing_label}
-        for row in table[1:]:
-            lo, hi = row["left"], row["right"]
-            number = lambda v: np.format_float_positional(float(v), unique=True, trim="-")
-            if lo is None:
-                label = f"{'<=' if self.right else '<'} {number(hi)}" if hi is not None else "All valid values"
-            elif hi is None:
-                label = f"{number(lo)} {'<' if self.right else '<='} value"
-            else:
-                label = f"{number(lo)} {'<' if self.right else '<='} value {'<=' if self.right else '<'} {number(hi)}"
-            labels[row["class_id"]] = label
         style = CategoricalRasterStyle({0: self.missing_color, **dict(enumerate(self.palette, 1))},
-                                       labels=labels, units=self.source.units)
-        # The published frame is opaque. A transparent key could not be shown.
-        if any(rgba[3] != 255 for rgba in style.palette.values()):
-            raise ValueError("Publication palette and missing colour must be fully opaque")
-        colours = np.array(list(style.palette.values()), np.int16)
-        for index, colour in enumerate(colours[:-1]):
-            if np.any(np.max(np.abs(colours[index + 1:] - colour), axis=1) <= _LEGEND_TOLERANCE):
-                raise ValueError("Publication legend keys must be distinguishable beyond the frame colour tolerance")
+                                       labels=_class_labels(table, self.source.missing_label), units=self.source.units)
+        _check_keys(style.palette.values())
         classes = np.asarray(classified["array"])[0]
         result = style.apply(classes)
         return classes, style, result, table
@@ -378,39 +390,59 @@ class PublicationRecipe:
         factor = min(available[0] / bounds.width, available[1] / bounds.height)
         return max(1, round(bounds.width * factor)), max(1, round(bounds.height * factor))
 
-    def _scene(self, classes, style, bounds, size, description):
-        return _publication_scene(classes, style, bounds, size, description, record_dimensions=False)
-
-    def _page_scene(self, classes, style, page, size, description):
-        scene = self._scene(classes, style, page.bounds, size, description)
-        uv = None
-        if self.camera_mode == "flat-perspective":
-            if page.camera is None or page.bounds.width != page.bounds.height:
-                raise ValueError("Flat perspective requires an explicit camera and square ground extent")
-            from ._map_scene_projection import flat_ground_footprint_uv
-            scene.recipe.camera = page.camera
-            scene.recipe.terrain.metadata = {**scene.recipe.terrain.metadata,
-                "width": classes.shape[1], "height": classes.shape[0]}
-            scene.recipe.lighting.settings = {"unlit_albedo": True, "cli_params": {"camera_mode": "mesh:zup"}}
-            uv = flat_ground_footprint_uv(scene.recipe)
-        return scene, uv
+    @staticmethod
+    def _scene(classes, style, bounds, size, description, *, camera=None):
+        return _publication_scene(classes, style, bounds, size, description, camera=camera,
+                                  camera_mode="screen" if camera is None else "mesh:zup",
+                                  record_dimensions=camera is not None)
 
     @staticmethod
-    def _render(scene, path, *, cache, style):
-        scene.render(str(path), cache=cache)
+    def _render(scene, path, *, cache, expected, screen_to_uv=None, frame: _NativeFrame | None = None):
+        if frame is None:
+            scene.render(str(path), cache=cache)
+            backend, metadata = scene.last_render_backend, scene.last_render_metadata
+        else:
+            path, metadata = frame.path, frame.binding
+            backend = "chronos_mapscene"
         pixels = load_png_rgba(path)
-        deviation = PublicationRecipe._check_pixels(scene, pixels, style)
-        return pixels, {"backend": scene.last_render_backend, "metadata": scene.last_render_metadata,
-                        "map_pixels": "native unlit albedo frame, sRGB-encoded RGBA8",
+        if frame is not None and hashlib.sha256(pixels.tobytes()).hexdigest() != metadata["native_pixel_hash"]:
+            raise ValueError("CHRONOS frame pixels differ from their retained manifest")
+        deviation = PublicationRecipe._check_pixels(scene, pixels, expected, screen_to_uv)
+        source = "CHRONOS " if frame is not None else ""
+        return pixels, {"backend": backend, "metadata": metadata,
+                        "map_pixels": source + "native unlit albedo frame, sRGB-encoded RGBA8",
                         "max_legend_deviation_levels": deviation}
 
     @staticmethod
-    def _check_pixels(scene, pixels, style):
-        if pixels.shape != (scene.recipe.output.height, scene.recipe.output.width, 4):
+    def _check_pixels(scene: MapScene, pixels: np.ndarray, expected: np.ndarray,
+                      screen_to_uv: np.ndarray | None = None) -> int:
+        """Check each native sample against the classified cells under that pixel."""
+        output = scene.recipe.output
+        if output is None or pixels.shape != (output.height, output.width, 4):
             raise ValueError("Native publication frame dimensions do not match the requested viewport")
-        # Fresh or reused, every drawn colour must be a legend colour, up to the
-        # 8-bit rounding of the native half-float albedo; otherwise the legend lies.
-        return _check_frame_palette(pixels, style.palette.values())
+        width, height = _terrain_render_size(output)
+        # MapScene downsamples small frames after rasterization. Address the
+        # actual native pixel selected for each output pixel.
+        xs = np.arange(output.width) * width // output.width + 0.5
+        ys = np.arange(output.height) * height // output.height + 0.5
+
+        def sample(row: np.ndarray, col: np.ndarray, dx: int, dy: int) -> np.ndarray:
+            x, y = xs[col], ys[row]
+            if screen_to_uv is None:
+                # A pixel centre exactly on an edge can round either way in float32.
+                eps = float(np.finfo(np.float32).eps)
+                u, v = x / width + dx * eps, y / height + dy * eps
+            else:
+                # Projected vertices snap to a subpixel grid. Match the CPU
+                # reference rasterizer in terrain/renderer/visibility_buffer.rs.
+                x, y = x + dx / 256, y + dy / 256
+                a, b, c = screen_to_uv
+                w = c[0] * x + c[1] * y + c[2]
+                u = (a[0] * x + a[1] * y + a[2]) / w
+                v = (b[0] * x + b[1] * y + b[2]) / w
+            return _cell_colours(expected, u, v)
+
+        return _check_samples(pixels, sample)
 
     def render_series(self, pages: Sequence[PublicationExtent], directory: str | Path,
                       *, cache: str | Path | None = None,
@@ -425,14 +457,14 @@ class PublicationRecipe:
         if self.camera_mode not in {"screen", "flat-perspective"}:
             raise ValueError("Unsupported publication camera footprint: use screen or flat-perspective")
         if selection is not None:
-            self._check_selection_source(self.source, selection)
+            _check_observation_source(self.source, selection)
         if self.layout is not None:
             # Resolve reusable geometry without mutating the caller's recipe.
             return replace(self, config=self.layout.config, layout=None)._render_layout_series(
                 pages, directory, cache=cache, insets=tuple(self.layout.insets), selection=selection)
         return self._render_layout_series(pages, directory, cache=cache, insets=(), selection=selection)
 
-    def _render_layout_series(self, pages, directory, *, cache, insets, selection, flyover_frames=None):
+    def _render_layout_series(self, pages, directory, *, cache, insets, selection, flyover: _Flyover | None = None):
         pages = tuple(pages)
         if not pages or len({p.page_id.casefold() for p in pages}) != len(pages):
             raise ValueError("Publication requires nonempty, distinct page IDs")
@@ -458,12 +490,13 @@ class PublicationRecipe:
         classes, style, styled, table = self._classify(values, valid)
         cfg = self.config
         top, right, bottom, left = cfg.margin
-        map_area = cfg.width - right - left, cfg.height - top - bottom
+        region = cfg._map_region
+        map_area = region.width, region.height
         if min(*map_area, right - 40, bottom - 30, top - 30) <= 0:
             raise ValueError("Publication margins leave no room for its contents")
         if insets:
             _distinct_ids([i.inset_id for i in insets])
-            occupied = [(left, top, cfg.width - right, cfg.height - bottom),
+            occupied = [region.rect,
                         (cfg.width - right, top, cfg.width, cfg.height - bottom),
                         (0, 0, cfg.width, top), (0, cfg.height - bottom, cfg.width, cfg.height)]
             for inset in insets:
@@ -488,10 +521,11 @@ class PublicationRecipe:
             locator_size = self._size(self.locator_bounds, (right - 60, map_area[1] // 2))
             locator_scene = self._scene(classes[locator_window], style, self.locator_bounds,
                                         locator_size, description)
-            locator, locator_render = self._render(locator_scene, temp / "locator.png", cache=cache, style=style)
+            locator, locator_render = self._render(locator_scene, temp / "locator.png", cache=cache,
+                                                   expected=styled.rgba[locator_window])
             locator_id = _identity(locator_scene.to_dict())
             linked_insets = []
-            for inset, window in zip(insets, inset_windows):
+            for inset, window in zip(insets, inset_windows, strict=True):
                 x0, y0, x1, y1 = inset.rect
                 panel = np.full((y1 - y0, x1 - x0, 4), 255, np.uint8)
                 heading = _text_block(panel, inset.title, (0, 0), x1 - x0, y1 - y0, 22)
@@ -500,7 +534,8 @@ class PublicationRecipe:
                     raise ValueError("Inset rectangle leaves no space for its map")
                 inset_size = self._size(inset.bounds, available)
                 inset_scene = self._scene(classes[window], style, inset.bounds, inset_size, description)
-                pixels, render = self._render(inset_scene, temp / "inset.png", cache=cache, style=style)
+                pixels, render = self._render(inset_scene, temp / "inset.png", cache=cache,
+                                              expected=styled.rgba[window])
                 iy = heading + (available[1] - inset_size[1]) // 2
                 ix = (available[0] - inset_size[0]) // 2
                 panel[iy:iy + inset_size[1], ix:ix + inset_size[0]] = pixels
@@ -510,101 +545,89 @@ class PublicationRecipe:
                     "id": _identity([inset_scene.to_dict(), asdict(inset)]), "render": render,
                     "scale": "omitted", "source_id": source_id, "classification_id": classification_id,
                 }))
-            for page, window in zip(pages, windows):
-                size = self._size(page.bounds, map_area)
-                scene, uv = self._page_scene(classes[window], style, page, size, description)
-                if flyover_frames is None:
-                    main, rendered = self._render(scene, temp / "main.png", cache=cache, style=style)
-                else:
-                    frame = flyover_frames[page.page_id]
-                    if frame["scene_id"] != _identity(scene.to_dict()):
-                        raise ValueError("Publication scene changed after its CHRONOS frame was rendered")
-                    main = load_png_rgba(frame["path"])
-                    if hashlib.sha256(main.tobytes()).hexdigest() != frame["pixel_hash"]:
-                        raise ValueError("CHRONOS frame pixels differ from their retained manifest")
-                    deviation = self._check_pixels(scene, main, style)
-                    rendered = {"backend": "chronos_mapscene", "metadata": frame["binding"],
-                                "map_pixels": "CHRONOS native unlit albedo frame, sRGB-encoded RGBA8",
-                                "max_legend_deviation_levels": deviation}
-                footprint = [[page.bounds.west, page.bounds.north], [page.bounds.east, page.bounds.north],
-                             [page.bounds.east, page.bounds.south], [page.bounds.west, page.bounds.south]]
-                if self.camera_mode == "flat-perspective":
-                    footprint = [[page.bounds.west + u * page.bounds.width,
-                                  page.bounds.north - v * page.bounds.height] for u, v in uv]
-                # Screen mode maps the complete UV rectangle to the viewport.
-                # This is its actual footprint, not an oblique-camera bbox.
+            sizes = [self._size(p.bounds, map_area) for p in pages]
+            scenes: Iterable[MapScene] = (
+                self._scene(classes[window], style, page.bounds, size, description, camera=page.camera)
+                for page, window, size in zip(pages, windows, sizes, strict=True)
+            )
+            frames: Sequence[_NativeFrame | None]
+            if flyover is None:
+                frames = [None] * len(pages)
+            else:
+                # Only CHRONOS needs all the cameras at once. Compose those
+                # same scenes, without reopening or reclassifying the file.
+                scenes = tuple(scenes)
+                frames = flyover.execute(scenes, output.parent / "native", cache)
+            for page, window, size, scene, frame in zip(pages, windows, sizes, scenes, frames, strict=True):
+                uv: Sequence[Sequence[float]] = ((0, 0), (1, 0), (1, 1), (0, 1))
+                screen_to_uv = None
+                if page.camera is not None:
+                    from ._map_scene_projection import flat_ground_projection
+                    ground, screen_to_uv = flat_ground_projection(scene.recipe)
+                    uv = ground.tolist()
+                main, rendered = self._render(scene, temp / "main.png", cache=cache,
+                                              expected=styled.rgba[window], screen_to_uv=screen_to_uv,
+                                              frame=frame)
+                footprint = [[page.bounds.west + u * page.bounds.width,
+                              page.bounds.north - v * page.bounds.height] for u, v in uv]
                 pixel_footprint = [[(x - self.locator_bounds.west) / self.locator_bounds.width * locator_size[0],
                                     (self.locator_bounds.north - y) / self.locator_bounds.height * locator_size[1]]
                                    for x, y in footprint]
-                mpp = ScaleBar.compute_meters_per_pixel(page.bounds, size[0]) if self.camera_mode == "screen" else None
-                if mpp is not None and (not np.isfinite(mpp) or mpp <= 0):
-                    raise ValueError("Publication ground scale is unavailable for this extent")
-                caption = (f"{self.source.name} | {self.source.year} | {self.source.edition}\n"
-                           f"{self.source.uri}\n"
-                           "Flat plan view / grid north up. Scale: WGS84 ground distance along the map centre line; varies across the map.")
-                if self.camera_mode == "flat-perspective":
-                    caption = (f"{self.source.name} | {self.source.year} | {self.source.edition}\n"
-                               f"{self.source.uri}\nFlat-terrain perspective. Scale omitted: ground distance per pixel varies across the view.")
-                if selection is not None:
-                    caption += "\n" + selection.caption
                 plate = MapPlate(cfg)
                 plate.set_map_region(main, page.bounds)
                 plate.add_title(f"{page.title} / {self.source.year}", font_size=38)
                 sidebar, locator_rect = _sidebar(styled.legend, locator, pixel_footprint, right - 30, map_area[1])
                 plate.add_legend(sidebar)
                 map_rect = _drawn_map_rect(cfg, size)
-                scale_label = scale_span = scale_rect = None
-                if self.camera_mode == "screen":
-                    scale_bar = ScaleBar(mpp, ScaleBarConfig(width_px=250, height_px=30,
-                                             font_size=20, padding=12))
-                    scale_image = scale_bar.render()
-                    _, scale_label, _ = scale_bar.render_geometry()
-                    border = np.flatnonzero(np.all(scale_image[scale_bar.config.padding, :, :3] ==
-                                                   scale_bar.config.border_color[:3], axis=1))
-                    scale_span = int(border[-1] - border[0] + 1)  # Pixel-edge span, not centre-to-centre.
-                    number, unit = scale_label.split()
-                    if unit not in {"m", "km"}:
-                        raise ValueError("Publication scale bar label has unsupported units")
-                    labelled_metres = float(number) * {"m": 1, "km": 1000}[unit]
-                    if (not np.isfinite(labelled_metres) or labelled_metres <= 0
-                            or abs(labelled_metres - scale_span * mpp) > mpp):
-                        raise ValueError("Publication scale bar label differs from its drawn distance by more than one pixel")
-                    # MapPlate centres the map inside its region and anchors furniture
-                    # to the region, not the image. Place the bar on the drawn map,
-                    # whose pixels must be the unresampled frame the scale describes.
-                    sh, sw = scale_image.shape[:2]
-                    scale_rect = [map_rect[0] + 20, map_rect[3] - 20 - sh, map_rect[0] + 20 + sw, map_rect[3] - 20]
-                    if scale_rect[2] > map_rect[2] or scale_rect[1] < map_rect[1]:
-                        raise ValueError("Publication scale bar cannot fit on the map; increase the publication size")
                 image = plate.compose()
                 for inset, panel, _ in linked_insets:
                     plate._blit(image, panel, inset.rect[0], inset.rect[1])
-                if self.camera_mode == "screen":
-                    plate._blit(image, scale_image, scale_rect[0], scale_rect[1])
+
+                if page.camera is None:
+                    scale = _draw_plan_scale(plate, image, map_rect, page.bounds)
+                    scale_dependency = {"id": _identity([asdict(page.bounds), size, scale["meters_per_pixel"]]),
+                                        "depends_on": ["extent", "display viewport", "CRS", "WGS84"]}
+                    view = ("Flat plan view / grid north up. Scale: WGS84 ground distance along the map centre line; "
+                            "varies across the map.")
+                    footprint_kind = "flat_screen_viewport"
+                    footprint_source = "actual screen footprint"
+                    limitations = ["Flat north-up plan views only", "Grid-aligned extents only",
+                                   "One classified source; file mask is the missing-data rule",
+                                   "No perspective scale, moving frames, vector text or press-colour qualification"]
+                else:
+                    scale = {"omitted": True, "reason": "Perspective ground distance per pixel varies across the view"}
+                    scale_dependency = {"id": _identity(scale), "depends_on": ["view qualification"]}
+                    view = "Flat-terrain perspective. Scale omitted: ground distance per pixel varies across the view."
+                    footprint_kind = "flat_terrain_perspective_ground_intersection"
+                    footprint_source = "actual camera ground footprint"
+                    limitations = ["Flat terrain only; square ground extent", "Fully covered perspective viewport only",
+                                   "No effects, offline sampling or clipmap", "Scale omitted",
+                                   "No vector text or press-colour qualification"]
+                caption = (f"{self.source.name} | {self.source.year} | {self.source.edition}\n"
+                           f"{self.source.uri}\n{view}")
+                if selection is not None:
+                    caption += "\n" + selection.caption
                 _text_block(image, caption, (left, cfg.height - bottom + 20), cfg.width - left - 30,
                             bottom - 30, 20)
-                main_id = _identity(scene.to_dict())
+                main_id = frame.scene_id if frame else _identity(scene.to_dict())
                 dependencies = {
                     "source": {"id": source_id, "depends_on": ["file bytes", "provenance", "registration"]},
                     "classification": {"id": classification_id, "depends_on": [source_id, "breaks", "palette", "units", "missing rules"]},
                     "map": {"id": main_id, "depends_on": [classification_id, "extent", "viewport", "scene"]},
                     "legend": {"id": _identity(styled.legend), "depends_on": ["classification semantics", "palette", "units", "missing rules"]},
                     "caption": {"id": _identity(caption), "depends_on": ["source name", "edition", "year", "URI", "view qualification"]},
-                    "locator": {"id": _identity([locator_id, footprint]), "depends_on": [locator_id, "actual screen footprint"]},
-                    "scale": {"id": _identity([asdict(page.bounds), size, mpp]), "depends_on": ["extent", "display viewport", "CRS", "WGS84"]},
+                    "locator": {"id": _identity([locator_id, footprint]), "depends_on": [locator_id, footprint_source]},
+                    "scale": scale_dependency,
                 }
                 if linked_insets:
                     dependencies["insets"] = {"id": _identity([r["id"] for _, _, r in linked_insets]),
                                               "depends_on": [source_id, classification_id, "layout inset views"]}
                 png = output / f"{page.page_id}.png"
-                receipt = {"page_id": page.page_id, "title": page.title, "source": description,
+                receipt: dict[str, Any] = {"page_id": page.page_id, "title": page.title, "source": description,
                            "dependencies": dependencies, "legend": styled.legend, "classification": table,
-                           "caption": caption, "footprint": {"kind": "flat_screen_viewport", "crs": grid.crs,
+                           "caption": caption, "footprint": {"kind": footprint_kind, "crs": grid.crs,
                            "coordinates": footprint, "locator_pixels": pixel_footprint},
-                           "scale": {"meters_per_pixel": mpp, "applies_to": "horizontal map centre line",
-                                     "bar_label": scale_label, "bar_pixel_span": scale_span,
-                                     "bar_rect": scale_rect},
-                           "map_rect": map_rect,
+                           "scale": scale, "map_rect": map_rect,
                            "map_bounds": asdict(page.bounds),
                            "main_viewport": list(size), "locator_viewport": list(locator_size),
                            "locator_rect": [cfg.width - right + 10 + locator_rect[0], top + locator_rect[1],
@@ -612,30 +635,31 @@ class PublicationRecipe:
                            "main_render": rendered, "locator_render": locator_render,
                            "insets": [r for _, _, r in linked_insets],
                            "output_support": publication_output_support()["publication_png"],
-                           "output": {"path": str(png), "size": [cfg.width, cfg.height], "format": "RGBA8 PNG",
-                                      "pixel_sha256": hashlib.sha256(image.tobytes()).hexdigest()},
-                           "limitations": ["Flat north-up plan views only", "Grid-aligned extents only",
-                               "One classified source; file mask is the missing-data rule",
-                               "No perspective scale, moving frames, vector text or press-colour qualification"]}
+                           "limitations": limitations}
                 if selection is not None:
                     receipt["selection"] = selection.to_dict()
-                if flyover_frames is not None:
-                    receipt["flyover"] = flyover_frames[page.page_id]["binding"]
-                if self.camera_mode == "flat-perspective":
-                    receipt["footprint"]["kind"] = "flat_terrain_perspective_ground_intersection"
-                    receipt["dependencies"]["locator"]["depends_on"] = [locator_id, "actual camera ground footprint"]
-                    receipt["scale"] = {"omitted": True, "reason": "Perspective ground distance per pixel varies across the view"}
-                    receipt["dependencies"]["scale"] = {"id": _identity(receipt["scale"]), "depends_on": ["view qualification"]}
+                if frame is not None:
+                    receipt["flyover"] = rendered["metadata"]
+                if page.camera is not None:
                     receipt["camera"] = page.camera.to_dict()
-                    receipt["limitations"] = ["Flat terrain only; square ground extent", "Fully covered perspective viewport only",
-                        "No effects, offline sampling or clipmap", "Scale omitted", "No vector text or press-colour qualification"]
-                # Compose and validate everything before replacing this page.
-                save_png(temp / "page.png", image)
-                (temp / "page.json").write_text(json.dumps(receipt, indent=2, allow_nan=False), encoding="utf8")
-                (temp / "page.png").replace(png)
-                (temp / "page.json").replace(output / f"{page.page_id}.json")
-                receipts.append(receipt)
+                destination = flyover.destination / png.name if flyover else png
+                receipts.append(_write_page(temp, png, image, receipt, destination=destination))
         return receipts
+
+
+def _write_page(temp: Path, png: Path, image: np.ndarray, receipt: dict[str, Any],
+                *, destination: Path | None = None) -> dict[str, Any]:
+    """Finish both files before replacing either. Flyovers move into place as a series."""
+    h, w = image.shape[:2]
+    output = {"path": str(destination or png), "size": [w, h], "format": "RGBA8 PNG",
+              "pixel_sha256": hashlib.sha256(image.tobytes()).hexdigest()}
+    page = {**receipt, "output": output}
+    staged, record = temp / "page.png", temp / "page.json"
+    save_png(staged, image)
+    record.write_text(json.dumps(page, indent=2, allow_nan=False), encoding="utf8")
+    staged.replace(png)
+    record.replace(png.with_suffix(".json"))
+    return page
 
 
 def _read_publication_source(source, *, require_scale=True, expected_tags=None):
@@ -666,13 +690,10 @@ def _read_publication_source(source, *, require_scale=True, expected_tags=None):
     _bbox(bounds)
     if require_scale:
         from .crs import transform_coords
-        from pyproj import Geod
 
-        # Preflight the same transform used by ScaleBar, which has a legacy
-        # approximate fallback. Unsupported CRSs fail here.
+        # Reject unsupported plan-view transforms before any GPU work.
         transform_coords(np.array([[bounds.west, bounds.center_lat],
                                    [bounds.east, bounds.center_lat]]), crs, "EPSG:4326")
-        Geod(ellps="WGS84")
     description.update(sha256=source_sha, grid=asdict(bounds), transform=list(info["transform"]))
     if expected_tags:
         description["nodata"] = info.get("nodata_per_band")
@@ -698,13 +719,31 @@ def _publication_scene(classes, style, bounds, size, description, *, values=None
         output=OutputSpec(width=size[0], height=size[1], aovs=aovs))
 
 
-def _check_frame_palette(pixels, palette):
-    palette = np.array(list(palette), np.int16)
-    colours = np.unique(pixels.reshape(-1, 4), axis=0).astype(np.int16)
-    deviation = int(np.abs(colours[:, None] - palette[None]).max(axis=2).min(axis=1).max())
-    if deviation > _LEGEND_TOLERANCE:
-        raise ValueError(f"Native map colours differ from the legend by {deviation} levels")
-    return deviation
+def _cell_colours(grid: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    rows, cols = grid.shape[:2]
+    return grid[(v * rows).astype(int).clip(0, rows - 1), (u * cols).astype(int).clip(0, cols - 1)]
+
+
+def _check_samples(pixels: np.ndarray,
+                   sample: Callable[[np.ndarray, np.ndarray, int, int], np.ndarray]) -> int:
+    """Check every pixel. Only try opposite sides of a rounding tie on a mismatch."""
+    worst = 0
+    cols = np.arange(pixels.shape[1])
+    for start in range(0, len(pixels), 128):
+        actual = pixels[start:start + 128].astype(np.int16)
+        rows = np.arange(start, start + len(actual))[:, None]
+        error = np.abs(actual - sample(rows, cols, 0, 0)).max(axis=2)
+        i, j = np.nonzero(error > _LEGEND_TOLERANCE)
+        if i.size:
+            for dx, dy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                nearby = sample(start + i, j, dx, dy)
+                error[i, j] = np.minimum(error[i, j], np.abs(actual[i, j] - nearby).max(axis=1))
+            if error.max() > _LEGEND_TOLERANCE:
+                row, col = np.unravel_index(error.argmax(), error.shape)
+                raise ValueError(f"Native map colours differ from the legend by {error[row, col]} "
+                                 f"levels at pixel ({col}, {start + row})")
+        worst = max(worst, int(error.max()))
+    return worst
 
 
 def _distinct_ids(values):
@@ -713,15 +752,40 @@ def _distinct_ids(values):
         raise ValueError("Publication requires nonempty, distinct safe IDs")
 
 
-def _drawn_map_rect(cfg, size):
+def _draw_plan_scale(plate: MapPlate, image: np.ndarray, rect: list[int], bounds: BBox) -> dict[str, Any]:
+    """Measure the bar on the final, unresampled map using its actual label."""
+    x0, y0, x1, y1 = rect
+    mpp = ScaleBar.compute_meters_per_pixel(bounds, x1 - x0)
+    if not np.isfinite(mpp) or mpp <= 0:
+        raise ValueError("Publication ground scale is unavailable for this extent")
+    cfg = ScaleBarConfig(width_px=250, font_size=20, padding=12)
+    bar, label = ScaleBar(mpp, cfg)._render_with_label()
+    h, w = bar.shape[:2]
+    x, y = x0 + 20, y1 - 20 - h
+    if x + w > x1 or y < y0:
+        raise ValueError("Publication scale bar cannot fit on the map; increase the publication size")
+    plate._blit(image, bar, x, y)
+    line = image[y + cfg.padding, x:x + w, :3]
+    border = np.flatnonzero(np.all(line == cfg.border_color[:3], axis=1))
+    if not border.size:
+        raise ValueError("Publication scale bar is missing from the page")
+    span = int(border[-1] - border[0] + 1)
+    number, unit = label.split()
+    if unit not in {"m", "km"}:
+        raise ValueError("Publication scale bar label has unsupported units")
+    metres = float(number) * (1000 if unit == "km" else 1)
+    if not np.isfinite(metres) or metres <= 0 or abs(metres - span * mpp) > mpp:
+        raise ValueError("Publication scale bar label differs from its drawn distance by more than one pixel")
+    return {"meters_per_pixel": mpp, "applies_to": "horizontal map centre line",
+            "bar_label": label, "bar_pixel_span": span, "bar_rect": [x, y, x + w, y + h]}
+
+
+def _drawn_map_rect(cfg: MapPlateConfig, size: tuple[int, int]) -> list[int]:
     """Return MapPlate's drawn map rectangle [x0, y0, x1, y1]; reject resampling."""
-    top, right, bottom, left = cfg.margin
-    rw, rh = cfg.width - right - left, cfg.height - top - bottom
-    scale = min(rw / size[0], rh / size[1])
-    if (max(1, int(size[0] * scale)), max(1, int(size[1] * scale))) != tuple(size):
+    drawn = cfg._map_region._fit(*size)
+    if (drawn.width, drawn.height) != size:
         raise ValueError("Publication map would be resampled by the plate; scale would not apply")
-    x, y = left + (rw - size[0]) // 2, top + (rh - size[1]) // 2
-    return [x, y, x + size[0], y + size[1]]
+    return list(drawn.rect)
 
 
 def _text_block(image, text, origin, width, height, font_size):
