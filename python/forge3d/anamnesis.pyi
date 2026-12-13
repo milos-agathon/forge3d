@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from os import PathLike
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -12,6 +14,8 @@ class CacheReport:
     def to_dict(self) -> dict[str, Any]: ...
 
 class SequenceResult:
+    _scene_native_results: dict[int, Any] | None
+    _scene_render_records: dict[int, tuple[str | None, dict[str, Any], Any]]
     frame_hashes: list[str]
     frame_blobs: list[bytes]
     cache_report: CacheReport
@@ -24,6 +28,8 @@ class SequenceResult:
     @property
     def prediction_matches(self) -> bool: ...
 
+def _signature_executor() -> ThreadPoolExecutor: ...
+def _preload_packed_store(root: str | PathLike[str] | None) -> AbstractContextManager[None]: ...
 def leaf_key(content: bytes | bytearray | memoryview) -> str: ...
 def pass_key(label: str, pipeline_descriptor: bytes, uniform_bytes: bytes, input_keys: Sequence[str | tuple[str, str]], capability_fingerprint_bytes: bytes, engine_fingerprint_bytes: bytes) -> str: ...
 def engine_fingerprint() -> bytes: ...

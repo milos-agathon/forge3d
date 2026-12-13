@@ -94,6 +94,22 @@ def test_flyover_uses_executed_frames_and_tracks_moving_furniture(recipe, tmp_pa
         recipe.render_flyover(frames, output, layout=PublicationLayout(recipe.config), base_seed=7)
 
 
+def test_close_view_can_leave_an_unused_terrain_corner_behind_camera(recipe, tmp_path):
+    from dataclasses import replace
+    from forge3d.map_scene import OrbitCamera
+
+    # The nearest outer corner of this 1 km tile is behind the camera
+    # (500 * sqrt(2) * sin(30 degrees) > 300). The image sees its middle.
+    recipe.camera_mode = "flat-perspective"
+    page = replace(PAGE, bounds=replace(PAGE.bounds, south=5819000),
+                   camera=OrbitCamera(distance=300, elevation_deg=30, azimuth_deg=45, fov_deg=29))
+    result, = recipe.render_series([page], tmp_path)
+    x, y = np.array(result["footprint"]["coordinates"]).T
+    assert np.all(np.abs(x - (page.bounds.west + 500)) < 200)
+    assert np.all(np.abs(y - (page.bounds.south + 500)) < 200)
+    assert result["main_render"]["max_legend_deviation_levels"] <= 1
+
+
 def test_flat_perspective_colour_camera_cache_and_ground_coverage(recipe, tmp_path):
     from dataclasses import replace
     from forge3d.map_scene import OrbitCamera

@@ -3,35 +3,7 @@ impl Scene {
         &mut self,
         py: pyo3::Python<'py>,
     ) -> PyResult<Bound<'py, numpy::PyArray3<u8>>> {
-        #[cfg(feature = "extension-module")]
-        self.ensure_legacy_scene_atmosphere_unconfigured()?;
-        let (certificate_capture, _allocation_scope) =
-            self.begin_certificate_capture("scene.render_rgba");
-        let mut timing = self.take_render_timing();
-
-        let g = self.gpu_generation.checked_lease()?;
-        let mut pixels = g.run_on_live_device(|| {
-            let mut encoder = g
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("scene-encoder-rgba"),
-                });
-            self.encode_rgba_frame(&mut encoder, &mut timing)?;
-            g.queue.submit(Some(encoder.finish()));
-
-            let pixels =
-                self.readback_color_pixels("scene-readback-rgba", "copy-encoder-rgba", &mut timing)?;
-
-            // Read back live GPU-pass timings, record each into the certificate,
-            // and freeze this render's capture (one render = one capture).
-            self.record_render_timings(&mut timing);
-            Ok::<_, PyErr>(pixels)
-        })?;
-        self.store_render_timing(timing);
-        self.finish_certificate_capture(certificate_capture)?;
-
-        self.apply_runtime_postfx_cpu(&mut pixels);
-
+        let pixels = self.render_pixels("scene.render_rgba", "scene-readback-rgba")?;
         let arr = Array3::from_shape_vec((self.height as usize, self.width as usize, 4), pixels)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         Ok(arr.into_pyarray_bound(py))
@@ -43,78 +15,6 @@ impl Scene {
         timing: &mut Option<crate::core::gpu_timing::GpuTimingManager>,
     ) -> PyResult<()> {
         let g = self.gpu_generation.checked_lease()?;
-        if self.fast_softlight_only() {
-            let (target_view, resolve_target) = if self.sample_count > 1 {
-                (
-                    self.msaa_view
-                        .as_ref()
-                        .expect("MSAA view missing when sample_count > 1"),
-                    Some(&self.color_view),
-                )
-            } else {
-                (&self.color_view, None)
-            };
-            let (normal_target, normal_resolve) = if self.sample_count > 1 {
-                (
-                    self.msaa_normal_view
-                        .as_ref()
-                        .expect("MSAA normal view missing when sample_count > 1"),
-                    Some(&self.normal_view),
-                )
-            } else {
-                (&self.normal_view, None)
-            };
-            let depth_attachment =
-                self.depth_view
-                    .as_ref()
-                    .map(|view| wgpu::RenderPassDepthStencilAttachment {
-                        view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Discard,
-                        }),
-                        stencil_ops: None,
-                    });
-            let fast_scope = scene_ts_begin(timing, encoder, "scene.main");
-            {
-                let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("scene-rp-fast-clear"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: target_view,
-                            resolve_target,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: 0.02,
-                                    g: 0.02,
-                                    b: 0.03,
-                                    a: 1.0,
-                                }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: normal_target,
-                            resolve_target: normal_resolve,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: 0.0,
-                                    g: 0.0,
-                                    b: 0.0,
-                                    a: 0.0,
-                                }),
-                                store: wgpu::StoreOp::Discard,
-                            },
-                        }),
-                    ],
-                    depth_stencil_attachment: depth_attachment,
-                    ..Default::default()
-                });
-            }
-            scene_ts_end(timing, encoder, fast_scope, 1);
-            return Ok(());
-        }
-
         let refl_scope = if self.reflections_enabled {
             scene_ts_begin(timing, encoder, "scene.reflections")
         } else {
@@ -138,40 +38,31 @@ impl Scene {
             }
         }
 
+        // The resolved normal target carries linear terrain depth in alpha.
+        let light = self
+            .soft_light_radius_renderer
+            .as_ref()
+            .filter(|_| self.terrain_enabled);
+        let store_normals = self.sample_count == 1 && (light.is_some() || self.ssao_enabled);
+        // Keep terrain and forward draws on the same colour target. A later
+        // MSAA resolve would otherwise erase light added to the resolved view.
+        let (target_view, resolve_target) = scene_target(&self.color_view, self.msaa_view.as_ref());
+        let (normal_target, normal_resolve) =
+            scene_target(&self.normal_view, self.msaa_normal_view.as_ref());
+        let depth_attachment = || {
+            self.depth_view
+                .as_ref()
+                .map(|view| wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                })
+        };
         let main_scope = scene_ts_begin(timing, encoder, "scene.main");
         {
-            let (target_view, resolve_target) = if self.sample_count > 1 {
-                (
-                    self.msaa_view
-                        .as_ref()
-                        .expect("MSAA view missing when sample_count > 1"),
-                    Some(&self.color_view),
-                )
-            } else {
-                (&self.color_view, None)
-            };
-            let (normal_target, normal_resolve) = if self.sample_count > 1 {
-                (
-                    self.msaa_normal_view
-                        .as_ref()
-                        .expect("MSAA normal view missing when sample_count > 1"),
-                    Some(&self.normal_view),
-                )
-            } else {
-                (&self.normal_view, None)
-            };
-            let depth_attachment =
-                self.depth_view
-                    .as_ref()
-                    .map(|view| wgpu::RenderPassDepthStencilAttachment {
-                        view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Discard,
-                        }),
-                        stencil_ops: None,
-                    });
-
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene-rp-rgba"),
                 color_attachments: &[
@@ -198,11 +89,15 @@ impl Scene {
                                 b: 0.0,
                                 a: 0.0,
                             }),
-                            store: wgpu::StoreOp::Discard,
+                            store: if store_normals {
+                                wgpu::StoreOp::Store
+                            } else {
+                                wgpu::StoreOp::Discard
+                            },
                         },
                     }),
                 ],
-                depth_stencil_attachment: depth_attachment,
+                depth_stencil_attachment: depth_attachment(),
                 ..Default::default()
             });
 
@@ -223,14 +118,6 @@ impl Scene {
                     water_renderer.set_camera(view_proj);
                     water_renderer.upload_uniforms(&g.queue);
                     water_renderer.render(&mut rp);
-                }
-            }
-
-            if self.soft_light_radius_enabled {
-                if let Some(ref soft_light_renderer) = self.soft_light_radius_renderer {
-                    crate::core::shader_registry::record_shader_use("soft_light_radius_shader");
-                    soft_light_renderer.update_uniforms(&g.queue);
-                    soft_light_renderer.render(&mut rp, false);
                 }
             }
 
@@ -257,8 +144,6 @@ impl Scene {
                         .as_ref()
                         .unwrap_or(&self.bg4_dummy_cloud_shadows);
                     rp.set_bind_group(4, cloud_bg, &[]);
-                }
-                if max_groups >= 6 {
                     if let Some(ref renderer) = self.reflection_renderer {
                         if let Some(reflection_bg) = renderer.bind_group() {
                             rp.set_bind_group(5, reflection_bg, &[]);
@@ -279,31 +164,8 @@ impl Scene {
         #[cfg(not(feature = "enable-gpu-instancing"))]
         let has_instanced_batches = false;
 
-        if has_instanced_batches || self.text3d_enabled {
-            let (target_view, resolve_target) = if self.sample_count > 1 {
-                (
-                    self.msaa_view
-                        .as_ref()
-                        .expect("MSAA view missing when sample_count > 1"),
-                    Some(&self.color_view),
-                )
-            } else {
-                (&self.color_view, None)
-            };
-            let depth_attachment = if self.sample_count > 1 {
-                self.depth_view
-                    .as_ref()
-                    .map(|view| wgpu::RenderPassDepthStencilAttachment {
-                        view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Discard,
-                        }),
-                        stencil_ops: None,
-                    })
-            } else {
-                None
-            };
+        if light.is_some() || has_instanced_batches || self.text3d_enabled {
+            let scope = scene_ts_begin(timing, encoder, "scene.forward");
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene-rp-rgba-forward"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -314,9 +176,14 @@ impl Scene {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: depth_attachment,
+                depth_stencil_attachment: depth_attachment(),
                 ..Default::default()
             });
+
+            if let Some(light) = light {
+                light.update_uniforms(&g.queue);
+                light.render(&mut rp, false);
+            }
 
             #[cfg(feature = "enable-gpu-instancing")]
             {
@@ -375,6 +242,8 @@ impl Scene {
                     }
                 }
             }
+            drop(rp);
+            scene_ts_end(timing, encoder, scope, 1);
         }
 
         if self.overlay_renderer.is_some() || self.text_overlay_enabled {
@@ -405,8 +274,7 @@ impl Scene {
                     tr.set_enabled(true);
                     tr.set_label_starts(&self.text_label_starts);
                     if !self.text_instances.is_empty() {
-                        let inst = self.text_instances.clone();
-                        tr.upload_instances(&g.device, &g.queue, &inst)?;
+                        tr.upload_instances(&g.device, &g.queue, &self.text_instances)?;
                     }
                     tr.upload_uniforms(&g.queue);
                     tr.render(&mut rp);
@@ -452,5 +320,15 @@ impl Scene {
         self.render_dof(encoder).map_err(dof_err)?;
         scene_ts_end(timing, encoder, dof_scope, 0);
         Ok(())
+    }
+}
+
+fn scene_target<'a>(
+    view: &'a wgpu::TextureView,
+    msaa: Option<&'a wgpu::TextureView>,
+) -> (&'a wgpu::TextureView, Option<&'a wgpu::TextureView>) {
+    match msaa {
+        Some(target) => (target, Some(view)),
+        None => (view, None),
     }
 }

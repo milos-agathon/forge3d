@@ -145,7 +145,6 @@ pub struct Scene {
 
     // B12: Soft Light Radius (Raster)
     soft_light_radius_renderer: Option<crate::core::soft_light_radius::SoftLightRadiusRenderer>,
-    soft_light_radius_enabled: bool,
 
     // B13: Point & Spot Lights (Realtime)
     point_spot_lights_renderer: Option<crate::core::point_spot_lights::PointSpotLightRenderer>,

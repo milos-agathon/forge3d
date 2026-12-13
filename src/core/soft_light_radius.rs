@@ -167,59 +167,66 @@ pub struct SoftLightRadiusRenderer {
 
 impl SoftLightRadiusRenderer {
     pub fn new(device: &wgpu::Device) -> RenderResult<Self> {
-        // Load shader
+        Self::build(
+            device,
+            "fs_main",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            1,
+            SoftLightRadiusUniforms::default(),
+        )
+    }
+
+    #[cfg(feature = "extension-module")]
+    pub(crate) fn for_scene(
+        device: &wgpu::Device,
+        normal: &wgpu::TextureView,
+        camera: &wgpu::Buffer,
+        sample_count: u32,
+        uniforms: SoftLightRadiusUniforms,
+    ) -> RenderResult<Self> {
+        let mut light = Self::build(
+            device,
+            "fs_scene",
+            wgpu::TextureFormat::Rgba8Unorm,
+            sample_count,
+            uniforms,
+        )?;
+        light.bind_depth(
+            device,
+            normal,
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: camera.as_entire_binding(),
+            },
+        );
+        Ok(light)
+    }
+
+    fn build(
+        device: &wgpu::Device,
+        fragment: &str,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+        uniforms: SoftLightRadiusUniforms,
+    ) -> RenderResult<Self> {
         let shader = crate::core::shader_registry::create_labeled_shader_module(
             device,
             "soft_light_radius_shader",
             include_str!("../shaders/soft_light_radius.wgsl"),
         );
 
-        // Create bind group layout
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("soft_light_radius_bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
-        // Create pipeline layout
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("soft_light_radius_pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        // Create render pipeline for single light
+        // Each entry point uses the light, a texture and either the
+        // standalone sampler or the Scene camera. Derive its exact layout.
+        let add = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
         let pipeline = crate::core::shader_registry::create_render_pipeline_scoped(
             device,
             &wgpu::RenderPipelineDescriptor {
                 label: Some("soft_light_radius_pipeline"),
-                layout: Some(&pipeline_layout),
+                layout: None,
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: "vs_main",
@@ -227,41 +234,34 @@ impl SoftLightRadiusRenderer {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "fs_main",
+                    entry_point: fragment,
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                        format,
                         blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
+                            color: add,
+                            alpha: add,
                         }),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: (sample_count > 1).then_some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: false,
+                    depth_compare: wgpu::CompareFunction::Always,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    ..Default::default()
                 },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
                 multiview: None,
             },
         );
 
+        let bind_group_layout = pipeline.get_bind_group_layout(0);
         // Create uniforms buffer
-        let uniforms = SoftLightRadiusUniforms::default();
         let uniforms_buffer = tracked_create_buffer_init(
             device,
             &wgpu::util::BufferInitDescriptor {
@@ -351,6 +351,22 @@ impl SoftLightRadiusRenderer {
         depth_texture: &wgpu::TextureView,
         depth_sampler: &wgpu::Sampler,
     ) {
+        self.bind_depth(
+            device,
+            depth_texture,
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(depth_sampler),
+            },
+        );
+    }
+
+    fn bind_depth(
+        &mut self,
+        device: &wgpu::Device,
+        depth_texture: &wgpu::TextureView,
+        input: wgpu::BindGroupEntry<'_>,
+    ) {
         self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("soft_light_radius_bind_group"),
             layout: &self.bind_group_layout,
@@ -363,10 +379,7 @@ impl SoftLightRadiusRenderer {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(depth_texture),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(depth_sampler),
-                },
+                input,
             ],
         }));
     }
@@ -375,6 +388,7 @@ impl SoftLightRadiusRenderer {
     pub fn render<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>, use_soft_shadows: bool) {
         let _ = use_soft_shadows;
         if let Some(bind_group) = &self.bind_group {
+            crate::core::shader_registry::record_shader_use("soft_light_radius_shader");
             render_pass.set_pipeline(&self.pipeline);
             render_pass.set_bind_group(0, bind_group, &[]);
             render_pass.draw(0..3, 0..1); // Full-screen triangle
@@ -386,9 +400,9 @@ impl SoftLightRadiusRenderer {
         &self.uniforms
     }
 
-    /// Calculate effective light range
+    /// The shader cuts off at the outer radius. Softness changes the falloff inside it.
     pub fn effective_range(&self) -> f32 {
-        self.uniforms.outer_radius + self.uniforms.edge_softness
+        self.uniforms.outer_radius
     }
 
     /// Check if point is within light influence
@@ -398,6 +412,6 @@ impl SoftLightRadiusRenderer {
         let dz = point[2] - self.uniforms.light_position[2];
         let distance_sq = dx * dx + dy * dy + dz * dz;
         let range = self.effective_range();
-        distance_sq <= range * range
+        distance_sq < range * range
     }
 }

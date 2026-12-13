@@ -3,10 +3,9 @@
 use glam::DVec3;
 use std::collections::HashMap;
 
-use super::copc::{CopcDataset, PointData as CopcPointData};
-use super::ept::{EptDataset, PointData as EptPointData};
 use super::error::PointCloudResult;
 use super::traversal::{PointCloudTraverser, TraversalParams, VisibleNode};
+use super::{CopcDataset, EptDataset, OctreeKey, PointData};
 
 /// Point buffer ready for GPU upload
 #[derive(Debug)]
@@ -32,6 +31,18 @@ impl PointBuffer {
 
     pub fn byte_size(&self) -> usize {
         self.positions.len() * 8 + self.colors.as_ref().map_or(0, |c| c.len())
+    }
+
+    fn append(&mut self, other: &Self) {
+        if let Some(colors) = &other.colors {
+            self.colors
+                .get_or_insert_with(|| vec![255; self.positions.len()])
+                .extend(colors);
+        } else if let Some(colors) = &mut self.colors {
+            colors.resize(colors.len() + other.positions.len(), 255);
+        }
+        self.positions.extend(&other.positions);
+        self.point_count += other.point_count;
     }
 
     /// Create interleaved GPU vertex data: [x, y, z, r, g, b] per point.
@@ -190,7 +201,7 @@ pub struct MemoryReport {
 
 /// Point cloud renderer
 pub struct PointCloudRenderer {
-    cache: HashMap<String, CacheEntry>,
+    cache: HashMap<(usize, OctreeKey), CacheEntry>,
     cache_budget: usize,
     cache_used: usize,
     traverser: PointCloudTraverser,
@@ -246,9 +257,7 @@ impl PointCloudRenderer {
         dataset: &CopcDataset,
         visible: &[VisibleNode],
     ) -> PointCloudResult<PointBuffer> {
-        self.load_points("copc", visible, |key| {
-            dataset.read_points(key).map(copc_to_buffer)
-        })
+        self.load_points(dataset.id, visible, |key| dataset.read_points(key))
     }
 
     /// Load points for visible nodes from EPT.
@@ -257,67 +266,46 @@ impl PointCloudRenderer {
         dataset: &EptDataset,
         visible: &[VisibleNode],
     ) -> PointCloudResult<PointBuffer> {
-        self.load_points("ept", visible, |key| {
-            dataset.read_points(key).map(ept_to_buffer)
-        })
+        self.load_points(dataset.id, visible, |key| dataset.read_points(key))
     }
 
-    fn load_points<F>(
+    fn load_points(
         &mut self,
-        prefix: &str,
+        dataset: usize,
         visible: &[VisibleNode],
-        read_fn: F,
-    ) -> PointCloudResult<PointBuffer>
-    where
-        F: Fn(&super::octree::OctreeKey) -> PointCloudResult<PointBuffer>,
-    {
+        read: impl Fn(&OctreeKey) -> PointCloudResult<PointData>,
+    ) -> PointCloudResult<PointBuffer> {
         self.stats = RenderStats::default();
         let mut combined = PointBuffer::new();
-        let mut has_colors = false;
-
         for node in visible {
-            let cache_key = format!("{}:{}", prefix, node.key.to_string());
-
-            if let Some(entry) = self.cache.get_mut(&cache_key) {
+            let key = (dataset, node.key.clone());
+            if let Some(entry) = self.cache.get_mut(&key) {
                 entry.last_used = std::time::Instant::now();
                 self.stats.cache_hits += 1;
-
-                combined.positions.extend(&entry.buffer.positions);
-                if let Some(ref cols) = entry.buffer.colors {
-                    has_colors = true;
-                    combined.colors.get_or_insert_with(Vec::new).extend(cols);
-                }
-                combined.point_count += entry.buffer.point_count;
-            } else {
-                self.stats.cache_misses += 1;
-
-                match read_fn(&node.key) {
-                    Ok(buffer) => {
-                        let byte_size = buffer.byte_size();
-                        combined.positions.extend(&buffer.positions);
-                        if let Some(ref cols) = buffer.colors {
-                            has_colors = true;
-                            combined.colors.get_or_insert_with(Vec::new).extend(cols);
-                        }
-                        combined.point_count += buffer.point_count;
-
-                        self.ensure_cache_space(byte_size);
-                        self.cache.insert(
-                            cache_key,
-                            CacheEntry {
-                                buffer,
-                                last_used: std::time::Instant::now(),
-                            },
-                        );
-                        self.cache_used += byte_size;
-                    }
-                    Err(_) => continue,
-                }
+                combined.append(&entry.buffer);
+                continue;
             }
-        }
 
-        if !has_colors {
-            combined.colors = None;
+            self.stats.cache_misses += 1;
+            let data = read(&node.key)?;
+            let buffer = PointBuffer {
+                point_count: data.positions.len() / 3,
+                positions: data.positions,
+                colors: data.colors,
+            };
+            combined.append(&buffer);
+            let bytes = buffer.byte_size();
+            if bytes > 0 && bytes <= self.cache_budget {
+                self.ensure_cache_space(bytes);
+                self.cache.insert(
+                    key,
+                    CacheEntry {
+                        buffer,
+                        last_used: std::time::Instant::now(),
+                    },
+                );
+                self.cache_used += bytes;
+            }
         }
         self.stats.nodes_rendered = visible.len();
         self.stats.points_rendered = combined.point_count as u64;
@@ -375,27 +363,67 @@ impl PointCloudRenderer {
     }
 }
 
-fn copc_to_buffer(data: CopcPointData) -> PointBuffer {
-    let point_count = data.positions.len() / 3;
-    PointBuffer {
-        positions: data.positions,
-        colors: data.colors,
-        point_count,
-    }
-}
-
-fn ept_to_buffer(data: EptPointData) -> PointBuffer {
-    let point_count = data.positions.len() / 3;
-    PointBuffer {
-        positions: data.positions,
-        colors: data.colors,
-        point_count,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn copc(relative: &str) -> CopcDataset {
+        CopcDataset::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)).unwrap()
+    }
+
+    #[test]
+    fn a_cached_node_belongs_to_one_file_and_respects_the_budget() {
+        let a = copc("tests/fixtures/splat_fusion/swath.copc.laz");
+        let b = copc("tests/data/copc/hierarchy-pages.copc.laz");
+        let mut renderer = PointCloudRenderer::new();
+        let root = a.root_node();
+        let mut visible = [VisibleNode {
+            key: root.key,
+            bounds: root.bounds,
+            point_count: root.point_count,
+            spacing: root.spacing,
+            priority: 1.0,
+        }];
+        for hits in [0, 1] {
+            let points = renderer.load_copc_points(&a, &visible).unwrap();
+            assert_eq!(points.point_count, 344);
+            assert_eq!(renderer.stats().cache_hits, hits);
+        }
+        assert_eq!(
+            renderer.load_copc_points(&b, &visible).unwrap().point_count,
+            0
+        );
+        assert_eq!(renderer.stats().cache_hits, 0);
+        let mut small = PointCloudRenderer::with_cache_budget(1);
+        assert_eq!(
+            small.load_copc_points(&a, &visible).unwrap().point_count,
+            344
+        );
+        assert_eq!(small.cache_used(), 0);
+        visible[0].key = visible[0].key.child(7);
+        assert!(renderer.load_copc_points(&a, &visible).is_err());
+        assert_eq!(renderer.stats().nodes_rendered, 0);
+    }
+
+    #[cfg(feature = "copc_laz")]
+    #[test]
+    fn traversal_finds_a_compressed_leaf_below_two_empty_levels() {
+        let cloud = copc("tests/data/copc/hierarchy-pages.copc.laz");
+        let mut renderer = PointCloudRenderer::new();
+        let visible = renderer.get_visible_copc(&cloud, DVec3::splat(0.5));
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].key.depth, 2);
+        let points = renderer.load_copc_points(&cloud, &visible).unwrap();
+        assert_eq!(points.point_count, 50);
+        assert!(points.colors.is_none());
+        for (i, p) in points.positions.chunks_exact(3).enumerate() {
+            assert_eq!(p, [i as f64 * 0.01; 3]);
+        }
+        renderer.set_point_budget(49);
+        assert!(renderer
+            .get_visible_copc(&cloud, DVec3::splat(0.5))
+            .is_empty());
+    }
 
     #[test]
     fn anchored_gpu_buffer_preserves_earth_scale_point_offset() {

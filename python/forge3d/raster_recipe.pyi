@@ -1,9 +1,11 @@
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from .map_scene import SceneRecipe
 from .observation_time import ObservationRecord
 from .preparation import PreparationGrid
 
@@ -32,6 +34,7 @@ class RasterRecipeSource:
     def from_dict(cls, data: Mapping[str, Any]) -> RasterRecipeSource: ...
 
 class RasterRecipe:
+    def _for_render(self, recipe: SceneRecipe) -> AbstractContextManager[tuple[Any, dict[str, Any], str]]: ...
     def __init__(
         self,
         a: RasterRecipeSource,

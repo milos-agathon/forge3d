@@ -7,6 +7,8 @@ import numpy as np
 
 DEFAULT_LATIN_CHARSET: str
 
+def _load_atlas_image(path: Path, metrics: Mapping[str, Any]) -> np.ndarray: ...
+
 class BakedAtlas:
     image: np.ndarray
     metrics: dict[str, Any]

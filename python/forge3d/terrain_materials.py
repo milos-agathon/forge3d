@@ -8,11 +8,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 import json
 import math
 
 import numpy as np
+
+from ._rgba_composite import convert_rgb
 
 __all__ = ["MaterialGrid", "MaterialTexture", "MaterialMask", "TerrainMaterialLayer",
            "TerrainMaterialRecipe", "PreparedTerrainMaterial", "TerrainMaterialStyle"]
@@ -37,16 +40,16 @@ def _unit(value: Any, name: str) -> float:
 def _color(value: Sequence[int]) -> tuple[int, int, int]:
     if len(value) != 3 or any(isinstance(v, bool) or not isinstance(v, (int, np.integer)) or not 0 <= v <= 255 for v in value):
         raise ValueError("albedo must be three sRGB uint8 channels")
-    return tuple(int(v) for v in value)
+    return int(value[0]), int(value[1]), int(value[2])
 
 
 def _linear(rgb: np.ndarray) -> np.ndarray:
-    return np.where(rgb <= .04045, rgb / 12.92, ((rgb + .055) / 1.055) ** 2.4)
+    return convert_rgb(rgb, "srgb", "linear")
 
 
 def _display(rgb: np.ndarray) -> np.ndarray:
-    from .legend import _linear_to_srgb
-    return np.rint(np.clip(_linear_to_srgb(np.clip(rgb, 0, 1)), 0, 1) * 255).astype(np.uint8)
+    encoded = convert_rgb(rgb, "linear", "srgb")
+    return np.rint(encoded.clip(0, 1) * 255).astype(np.uint8)
 
 
 def _material_classes(values: np.ndarray, categorical: Any) -> np.ndarray:
@@ -153,8 +156,8 @@ class MaterialTexture:
             raise ValueError("variation_seed must be an integer or None for periodic baseline sampling")
 
     def to_dict(self) -> dict[str, Any]:
-        values = {"path": self.path, "repeat_m": list(self.repeat_m), "color_space": self.color_space,
-                  "channel": self.channel, "anchor": list(self.anchor)}
+        values: dict[str, Any] = {"path": self.path, "repeat_m": list(self.repeat_m), "color_space": self.color_space,
+                                  "channel": self.channel, "anchor": list(self.anchor)}
         if self.variation_seed is not None:
             values["variation_seed"] = self.variation_seed
         if self.normal_convention is not None:
@@ -203,7 +206,7 @@ class MaterialTexture:
             integral = np.pad(pixels.cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0), (0, 0)))
             du, dv = footprint_m[0] / self.repeat_m[0] * w, footprint_m[1] / self.repeat_m[1] * h
 
-        def prefix(u, v):
+        def prefix(integral: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
             # Exact integral of piecewise-constant source texels, extended
             # periodically. Interpolating the summed-area table integrates
             # fractional edge texels as well as footprints larger than a tile.
@@ -222,8 +225,8 @@ class MaterialTexture:
         def sample_phase(u, v):
             u, v = np.remainder(u, 1) * w, np.remainder(v, 1) * h
             if integral is not None:
-                return (prefix(u+du/2, v+dv/2) - prefix(u-du/2, v+dv/2)
-                        - prefix(u+du/2, v-dv/2) + prefix(u-du/2, v-dv/2)) / (du*dv)
+                return (prefix(integral, u+du/2, v+dv/2) - prefix(integral, u-du/2, v+dv/2)
+                        - prefix(integral, u+du/2, v-dv/2) + prefix(integral, u-du/2, v-dv/2)) / (du*dv)
             u, v = u-.5, v-.5
             ix, iy = np.floor(u).astype(np.int64), np.floor(v).astype(np.int64)
             fx, fy = (u-ix)[..., None], (v-iy)[..., None]
@@ -340,12 +343,13 @@ class MaterialMask:
                 raise ValueError("class mask needs an aligned categorical input")
             return np.isin(classes, self.class_ids) & valid
         if self.operation in {"range", "ramp"}:
-            if self.field not in fields:
+            if self.field is None or self.field not in fields:
                 raise ValueError(f"mask field {self.field!r} is missing")
             values, units = fields[self.field]
             if units != self.units:
                 raise ValueError(f"mask field {self.field!r} has units {units!r}, expected {self.units!r}")
             if self.operation == "ramp":
+                assert self.lower is not None and self.upper is not None
                 t = np.clip((values - self.lower) / (self.upper - self.lower), 0, 1)
                 return np.where(valid & np.isfinite(values), t * t * (3 - 2 * t), 0)
             if self.lower is not None and self.upper is not None and self.lower > self.upper:
@@ -455,9 +459,9 @@ class TerrainMaterialRecipe:
             raise ValueError("categorical must be a CategoricalRasterStyle")
         if self.categorical is not None and any(rgba[3] != 255 for rgba in self.categorical.palette.values()):
             raise ValueError("authoritative categorical swatches must be opaque")
-        if any(layer.roughness is not None or layer.roughness_texture is not None for layer in self.layers):
-            if any(layer.roughness is None and layer.roughness_texture is None for layer in self.layers):
-                raise ValueError("composed roughness requires a scalar or texture on every layer")
+        roughness = [layer.roughness is not None or layer.roughness_texture is not None for layer in self.layers]
+        if any(roughness) and not all(roughness):
+            raise ValueError("composed roughness requires a scalar or texture on every layer")
         if self.presentation == "physical" and self.relief_strength:
             raise ValueError("physical presentation uses renderer lighting; cartographic relief would double-shade")
 
@@ -476,7 +480,7 @@ class TerrainMaterialRecipe:
     def land_cover(cls, categorical: Any, *, albedo: Sequence[int], texture: MaterialTexture | None = None,
                    relief_strength: float = 0.0) -> TerrainMaterialRecipe:
         """Approachable preset using the same composable recipe contract."""
-        return cls((TerrainMaterialLayer("ground", tuple(albedo), texture=texture),),
+        return cls((TerrainMaterialLayer("ground", _color(albedo), texture=texture),),
                    categorical=categorical, relief_strength=relief_strength)
 
     @classmethod
@@ -539,17 +543,19 @@ class TerrainMaterialRecipe:
         # A loaded relative reference belongs to its source directory. Saving
         # in another directory must retain the asset, rather than point at an
         # unrelated or missing destination-side file with the same name.
-        for layer, serialized in zip(self.layers, values["layers"]):
+        parent = destination.resolve().parent
+        for layer, serialized in zip(self.layers, values["layers"], strict=True):
             for name in ("texture", "normal", "roughness_texture"):
                 texture = getattr(layer, name)
-                if texture is not None and texture._source_directory and not Path(texture.path).is_absolute():
-                    if Path(texture._source_directory).resolve() != destination.resolve().parent:
-                        import os
-                        try:
-                            reference = os.path.relpath(texture.resolved_path, destination.resolve().parent)
-                        except ValueError:
-                            reference = str(texture.resolved_path.resolve())
-                        serialized[name]["path"] = reference
+                if (texture is None or not texture._source_directory or Path(texture.path).is_absolute()
+                        or Path(texture._source_directory).resolve() == parent):
+                    continue
+                import os
+                try:
+                    reference = os.path.relpath(texture.resolved_path, parent)
+                except ValueError:
+                    reference = str(texture.resolved_path.resolve())
+                serialized[name]["path"] = reference
         destination.write_text(json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
         return destination
 
@@ -585,6 +591,7 @@ class TerrainMaterialRecipe:
                 normals = direction * alpha[..., None] + normals * (1 - alpha[..., None])
             if roughness is not None:
                 value = layer.roughness if layer.roughness_texture is None else texture_sampler(layer.roughness_texture)[0][..., 0]
+                assert value is not None  # The recipe checks every contributing layer.
                 roughness = value * alpha + roughness * (1 - alpha)
             rgb = color * alpha[..., None] + rgb * (1 - alpha[..., None])
             coverage = alpha + coverage * (1 - alpha)
@@ -813,7 +820,7 @@ class TerrainMaterialStyle:
         return {"kind": "terrain_material", "recipe": self.recipe.to_dict(), "grid": self.grid.to_dict(),
                 "classes": raster_values_to_dict(self.classes), "derivative_halo": raster_values_to_dict(self.derivative_halo), "fields": {
                     name: {"values": raster_values_to_dict(values), "units": units}
-                    for name, (values, units) in self.fields.items()}}
+                    for name, (values, units) in (self.fields or {}).items()}}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TerrainMaterialStyle:

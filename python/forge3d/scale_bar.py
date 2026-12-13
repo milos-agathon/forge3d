@@ -37,8 +37,8 @@ class ScaleBarConfig:
 UNIT_FACTORS = {
     "m": 1.0,
     "km": 0.001,
-    "mi": 0.000621371,
-    "ft": 3.28084,
+    "mi": 1 / 1609.344,
+    "ft": 1 / 0.3048,
 }
 
 UNIT_LABELS = {
@@ -47,8 +47,6 @@ UNIT_LABELS = {
     "mi": "mi",
     "ft": "ft",
 }
-
-NICE_INTERVALS = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000]
 
 
 class ScaleBar:
@@ -65,79 +63,62 @@ class ScaleBar:
 
     @staticmethod
     def compute_meters_per_pixel(bbox: BBox, image_width: int, *, geodesic: bool = True) -> float:
-        """Compute meters per pixel from geographic bounds.
+        """Measure the horizontal centre line with Forge3D's WGS84 solver.
 
-        Uses WGS84 geodesic distance along the bounding-box center latitude by
-        default, falling back to a cosine approximation when a geodesic backend
-        is unavailable.
+        With geodesic=False, use projected grid units or the local cosine
+        approximation for a geographic grid. Never apply it to projected metres.
         """
         if image_width <= 0:
             raise ValueError("image_width must be positive")
-        crs_name = str(getattr(bbox, "crs", "EPSG:4326"))
-        if crs_name.upper() not in {"EPSG:4326", "WGS84", "WGS 84"}:
+        crs = str(bbox.crs)
+        wgs84 = crs.upper() in {"EPSG:4326", "WGS84", "WGS 84"}
+        if geodesic:
+            from .crs import geodesic_inverse, transform_coords
+
+            endpoints = np.array([[bbox.west, bbox.center_lat], [bbox.east, bbox.center_lat]], dtype=np.float64)
+            if not wgs84:
+                try:
+                    endpoints = transform_coords(endpoints, crs, "EPSG:4326")
+                except (ValueError, RuntimeError, ImportError) as exc:
+                    raise ValueError(f"Unknown CRS or unavailable scale-bar transform: {crs}") from exc
+            (lon1, lat1), (lon2, lat2) = endpoints
+            distance = geodesic_inverse(lat1, lon1, lat2, lon2)["s12"]
+            return distance / image_width
+
+        if not wgs84:
             try:
                 from pyproj import CRS
             except ImportError:
+                from .gis import _crs_metadata
+
                 try:
-                    from .gis import _crs_metadata
-                    info = _crs_metadata(crs_name)
+                    info = _crs_metadata(crs)
                 except (ValueError, RuntimeError, ImportError) as exc:
-                    raise ValueError(f"Unknown CRS kind or unit for scale bar: {crs_name}") from exc
-                kind, unit = info["kind"], info["linear_unit_to_meters"]
+                    raise ValueError(f"Unknown CRS kind or unit for scale bar: {crs}") from exc
+                if info["kind"] == "projected":
+                    return abs(bbox.width) * info["linear_unit_to_meters"] / image_width
+                geographic = info["kind"] == "geographic"
             else:
                 try:
-                    crs = CRS.from_user_input(crs_name)
+                    metadata = CRS.from_user_input(crs)
                 except Exception as exc:
-                    raise ValueError(f"Unknown CRS kind or unit for scale bar: {crs_name}") from exc
-                kind = "projected" if crs.is_projected else "geographic" if crs.is_geographic else "unknown"
-                unit = crs.axis_info[0].unit_conversion_factor if crs.is_projected else None
-            if kind == "projected" and not geodesic:
-                return abs(float(bbox.width)) * unit / image_width
-            if kind not in {"geographic", "projected"}:
+                    raise ValueError(f"Unknown CRS kind or unit for scale bar: {crs}") from exc
+                if metadata.is_projected:
+                    return abs(bbox.width) * metadata.axis_info[0].unit_conversion_factor / image_width
+                geographic = metadata.is_geographic
+            if not geographic:
                 raise ValueError("Scale bar requires a geographic or projected CRS")
-        if geodesic:
-            endpoints = ((float(bbox.west), float(bbox.center_lat)), (float(bbox.east), float(bbox.center_lat)))
-            if str(getattr(bbox, "crs", "EPSG:4326")).upper() not in {"EPSG:4326", "WGS84", "WGS 84"}:
-                try:
-                    import numpy as np
-
-                    from .crs import transform_coords
-
-                    transformed = transform_coords(np.asarray(endpoints, dtype=np.float64), str(bbox.crs), "EPSG:4326")
-                    endpoints = ((float(transformed[0, 0]), float(transformed[0, 1])), (float(transformed[1, 0]), float(transformed[1, 1])))
-                except Exception as exc:
-                    raise ValueError(f"Cannot transform scale-bar CRS to geographic coordinates: {crs_name}") from exc
-            try:
-                from pyproj import Geod
-
-                geod = Geod(ellps="WGS84")
-                _az12, _az21, distance = geod.inv(endpoints[0][0], endpoints[0][1], endpoints[1][0], endpoints[1][1])
-                return abs(float(distance)) / float(image_width)
-            except Exception:
-                pass
-        lat_rad = math.radians(bbox.center_lat)
-        meters_per_deg_lon = 111320.0 * math.cos(lat_rad)
-        total_meters = bbox.width * meters_per_deg_lon
-        return abs(total_meters) / image_width
-
-    def _choose_nice_distance(self, max_distance: float) -> float:
-        """Choose a nice round distance that fits within max_distance."""
-        cfg = self.config
-        unit_factor = UNIT_FACTORS[cfg.units]
-        max_display = max_distance * unit_factor
-        nice = NICE_INTERVALS[0]
-        for interval in NICE_INTERVALS:
-            if interval <= max_display:
-                nice = interval
-            else:
-                break
-        return nice / unit_factor
+        return abs(bbox.width * 111320.0 * math.cos(math.radians(bbox.center_lat))) / image_width
 
     @_captured_cpu_render("python.scale_bar.render", "scale_bar.cpu", draw_calls=1)
     def render(self, *, certificate: bool | str = False, cache: str | None = None) -> np.ndarray:
         """Render geometry and its label through the shared native text engine."""
         from ._cache_policy import report_cache_bypass
         report_cache_bypass(cache, "scale_bar.render")
+        return self._render_with_label()[0]
+
+    def _render_with_label(self) -> tuple[np.ndarray, str]:
+        """Return the pixels and the exact label painted into them."""
         from ._map_scene_render import _draw_text
 
         image, label, anchor = self.render_geometry()
@@ -151,7 +132,7 @@ class ScaleBar:
             halo_width_px=0.0,
             font_size=float(cfg.font_size),
         )
-        return image
+        return image, label
 
     def render_geometry(
         self, *, cache: str | os.PathLike[str] | None = None
@@ -163,18 +144,21 @@ class ScaleBar:
 
         cfg = self.config
         bar_width = cfg.width_px - 2 * cfg.padding
-        max_distance = bar_width * self.meters_per_pixel
-        nice_distance = self._choose_nice_distance(max_distance)
-        actual_bar_px = int(nice_distance / self.meters_per_pixel)
-        actual_bar_px = min(actual_bar_px, bar_width)
-        unit_factor = UNIT_FACTORS[cfg.units]
-        unit_label = UNIT_LABELS[cfg.units]
-        display_distance = nice_distance * unit_factor
-        if cfg.units == "km" and nice_distance < 1000:
-            display_distance, unit_label = nice_distance, "m"
-        # Nice intervals may be fractional. Never round 0.05 km to 0.1 km,
-        # or truncate a fractional distance above one in another unit.
-        label = f"{display_distance:g} {unit_label}"
+        if bar_width < 1:
+            raise ValueError("Scale bar width must leave room between the margins")
+        # Choose a 1, 2 or 5 step in the displayed unit at any zoom.
+        per_pixel = self.meters_per_pixel * UNIT_FACTORS[cfg.units]
+        limit = bar_width * per_pixel
+        if not math.isfinite(limit) or limit <= 0:
+            raise ValueError("meters_per_pixel must give a finite positive scale")
+        decade = 10.0 ** math.floor(math.log10(limit))
+        distance = decade * (5 if limit >= 5 * decade else 2 if limit >= 2 * decade else 1)
+        actual_bar_px = max(1, round(distance / per_pixel))
+        unit = cfg.units
+        if unit == "km" and distance < 1:
+            distance, unit = distance * 1000, "m"
+        number = np.format_float_positional(distance, precision=2, fractional=False, trim="-")
+        label = f"{number} {UNIT_LABELS[unit]}"
         label_width, outline_height, bounds = _text_outline_metrics(label, float(cfg.font_size))
         label_height = max(outline_height, max(1, int(math.ceil(cfg.font_size * 1.25))))
         total_width = max(actual_bar_px + 2 * cfg.padding, label_width + 2 * cfg.padding)

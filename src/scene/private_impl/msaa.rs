@@ -29,6 +29,18 @@ impl Scene {
         self.color_view = color_view;
         self.normal = normal;
         self.normal_view = normal_view;
+        if let Some(light) = &self.soft_light_radius_renderer {
+            self.soft_light_radius_renderer = Some(
+                crate::core::soft_light_radius::SoftLightRadiusRenderer::for_scene(
+                    &g.device,
+                    &self.normal_view,
+                    &self.ubo,
+                    self.sample_count,
+                    *light.uniforms(),
+                )
+                .map_err(|e| e.to_string())?,
+            );
+        }
         self.msaa_color = msaa_color;
         self.msaa_view = msaa_view;
         self.msaa_normal = msaa_normal;

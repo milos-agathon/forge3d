@@ -9,7 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Literal
+from collections.abc import Mapping, Sequence
 
 __all__ = ["ObservationRecord", "ObservationSelection", "ObservationTrack"]
 
@@ -26,8 +27,8 @@ def _utc(value: datetime | str) -> datetime:
     return _aware(value).astimezone(timezone.utc)
 
 
-def _stamp(value: datetime) -> str:
-    return value.isoformat().replace("+00:00", "Z")
+def _stamp(value: datetime | str) -> str:
+    return _aware(value).isoformat().replace("+00:00", "Z")
 
 
 @dataclass(frozen=True)
@@ -53,7 +54,7 @@ class ObservationRecord:
     @property
     def observation_year(self) -> str:
         """Calendar year in the observation's declared timezone."""
-        return str(self.observed_at.year)
+        return str(_aware(self.observed_at).year)
 
     def to_dict(self) -> dict[str, Any]:
         return {"record_id": self.record_id, "observed_at": _stamp(_utc(self.observed_at)),
@@ -76,11 +77,12 @@ class ObservationSelection:
     @property
     def caption(self) -> str:
         prefix = f"Time {_stamp(self.presentation_time)}"
-        if self.record is None:
+        seconds = self.age_seconds
+        if self.record is None or seconds is None:
             return f"{prefix} | No observation"
         state = "Held observation" if self.state == "held" else "Observation"
         # Preserve sub-day ages without displaying a false zero after rounding.
-        age = format(self.age_seconds / 86400, ".12g")
+        age = format(seconds / 86400, ".12g")
         return f"{prefix} | {state} {_stamp(self.record.observed_at)} | Age {age} days"
 
     def to_dict(self) -> dict[str, Any]:
@@ -108,7 +110,8 @@ class ObservationTrack:
     def select(self, presentation_times: Sequence[datetime | str]) -> list[ObservationSelection]:
         result = []
         for value in presentation_times:
-            declared_time, time = _aware(value), _utc(value)
+            declared_time = _aware(value)
+            time = _utc(declared_time)
             available = [r for r in self.records if _utc(r.observed_at) <= time and _utc(r.valid_from) <= time]
             active = [r for r in available if time < _utc(r.valid_until)]
             candidates = active or (available if self.policy == "hold" else [])
@@ -123,7 +126,10 @@ class ObservationTrack:
         return result
 
     def selection_table(self, presentation_times: Sequence[datetime | str]) -> dict[str, Any]:
+        return self._selection_table(self.select(presentation_times))
+
+    def _selection_table(self, selections: Sequence[ObservationSelection]) -> dict[str, Any]:
         return {"policy": self.policy, "interval": "[valid_from, valid_until)",
                 "overlap": "latest available acquisition; ties rejected",
                 "records": [r.to_dict() for r in self.records],
-                "selections": [s.to_dict() for s in self.select(presentation_times)]}
+                "selections": [s.to_dict() for s in selections]}

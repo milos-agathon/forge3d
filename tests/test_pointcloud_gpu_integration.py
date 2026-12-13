@@ -37,6 +37,110 @@ def _fixture_path() -> str:
     )
 
 
+@pytest.mark.parametrize("fixture", [
+    "assets/lidar/MtStHelens.laz",
+    "tests/data/copc/hierarchy-pages.copc.laz",
+    "tests/fixtures/splat_fusion/swath.copc.laz",
+])
+def test_real_file_points_reach_the_screen_compositor(fixture):
+    from pathlib import Path
+    from forge3d import map_scene as ms, pointcloud as pc
+
+    path = Path(__file__).parents[1] / fixture
+    dataset = pc.open_pointcloud(path)
+    sample = pc.read_laz_point_attributes(path, 3)
+    layer = ms.PointCloudLayer("cloud", path=path, metadata={"point_budget": 3, "point_size": 5})
+    xy, colors, sizes = ms._pointcloud_payload_for_layer(layer, 80, 60)
+    assert sizes == [5, 5, 5]
+    lo, hi = np.array([dataset.bounds.min[:2], dataset.bounds.max[:2]])
+    uv = (sample["coords"][:, :2] - lo) / (hi - lo)
+    np.testing.assert_allclose(xy, (uv * 2 - 1) * (1, -1), atol=1e-12)
+    if sample["has_rgb"]:
+        np.testing.assert_allclose(np.array(colors)[:, :3], dataset.read_points(budget=3).colors / 255)
+    else:
+        assert colors == [(1, 1, 1, 220 / 255)] * 3
+
+
+def test_one_valid_cloud_cannot_hide_a_broken_second_layer(tmp_path, monkeypatch):
+    import forge3d as f3d
+    from forge3d import map_scene as ms
+
+    invalid = tmp_path / "broken.laz"
+    invalid.write_bytes(b"LASF")
+    layers = [ms.PointCloudLayer("working", metadata={"positions": [[0, 0, 0]]}),
+              ms.PointCloudLayer("missing", path=invalid)]
+    scene = ms.MapScene(terrain=ms.TerrainSource(data=np.zeros((8, 8))), lighting=ms.LightingPreset(),
+                        output=ms.OutputSpec(64, 64), layers=layers)
+    base = np.zeros((64, 64, 4), dtype=np.uint8)
+    monkeypatch.setattr(f3d, "vector_render_oit_py", lambda *a, **kw: np.zeros_like(base, dtype=np.float32))
+    with pytest.raises(ms.MapSceneNativeUnavailable, match="missing"):
+        ms._composite_native_point_cloud_layers(base, scene.recipe)
+
+
+@pytest.mark.parametrize("metadata", [
+    {"colors": [[0, 0, 0]]},
+    {"colors": [[0, 0, 0], [1, 2, 3], [4, 5, 6]]},
+    {"colors": [[0, 0, 0], [1, np.nan, 3]]},
+    {"point_size": -1},
+    {"point_size": np.inf},
+])
+def test_invalid_point_style_names_the_layer(metadata):
+    from forge3d import map_scene as ms
+
+    layer = ms.PointCloudLayer("survey", metadata={"positions": [[0, 0, 0], [1, 2, 3]], **metadata})
+    with pytest.raises(ms.MapSceneNativeUnavailable, match="survey"):
+        ms._pointcloud_payload_for_layer(layer, 80, 60)
+
+
+def test_cloud_budget_can_cross_the_root_with_colours():
+    from pathlib import Path
+    from forge3d import map_scene as ms, pointcloud as pc
+
+    path = Path(__file__).parent / "fixtures" / "splat_fusion" / "swath.copc.laz"
+    dataset = pc.open_copc(path)
+    root = dataset.read_points()
+    assert 0 < root.point_count < dataset.total_points
+    for budget in (root.point_count + 1, dataset.total_points + 1):
+        layer = ms.PointCloudLayer("cloud", path=path, metadata={"point_budget": budget})
+        xy, colors, sizes = ms._pointcloud_payload_for_layer(layer, 80, 60)
+        assert len(xy) == len(colors) == len(sizes) == min(budget, dataset.total_points)
+        # Compare the same points decoded independently by key and as a LAS stream.
+        np.testing.assert_array_equal(np.array(colors[:root.point_count])[:, :3] * 255, root.colors)
+
+
+def test_las_sample_keeps_rgb_and_legacy_results():
+    from pathlib import Path
+    from forge3d import pointcloud as pc
+
+    path = Path(__file__).parent / "fixtures" / "splat_fusion" / "swath.copc.laz"
+    count, coords, has_rgb = _native.read_laz_points_info(str(path))
+    sample = pc.read_laz_point_attributes(path)
+    assert has_rgb and sample["has_rgb"] and sample["point_count"] == count
+    np.testing.assert_array_equal(sample["coords"].ravel(), coords)
+    np.testing.assert_array_equal(sample["colors"], pc.open_copc(path).read_points(budget=3).colors)
+    assert pc.read_laz_point_attributes(_fixture_path())["colors"] is None
+
+
+def test_compressed_leaf_matches_sequential_las_even_at_low_resolution():
+    from pathlib import Path
+    from forge3d import pointcloud as pc
+
+    path = Path(__file__).parent / "data" / "copc" / "hierarchy-pages.copc.laz"
+    dataset = pc.open_copc(path)
+    sample = pc.read_laz_point_attributes(path, 50)
+    leaf = pc.OctreeKey(2, 0, 0, 0)
+    decoded = dataset.read_points(leaf)
+    assert decoded.point_count == 50 and decoded.colors is None
+    np.testing.assert_array_equal(decoded.positions, sample["coords"])
+    np.testing.assert_array_equal(decoded.intensities, sample["intensities"])
+    np.testing.assert_array_equal(decoded.classifications, sample["classifications"])
+    renderer = pc.PointCloudRenderer(point_budget=50, viewport_height=1)
+    camera = (1000.0, 1000.0, 1000.0)
+    assert [n.key for n in renderer.get_visible_nodes(dataset, camera)] == [leaf]
+    renderer.set_point_budget(49)
+    assert renderer.get_visible_nodes(dataset, camera) == []
+
+
 def _write_tiny_copc(path: str) -> None:
     header = bytearray(375)
     header[0:4] = b"LASF"

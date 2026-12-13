@@ -101,45 +101,33 @@ impl PointCloudTraverser {
                 continue;
             }
 
-            // Check if we can add this node within budget
-            if total_points + node.point_count > self.params.point_budget {
-                // Over budget - only add if high priority
-                if priority < 1.0 {
-                    continue;
+            // Empty parents link to data even when their screen coverage is small.
+            if node.key.depth < self.params.max_depth
+                && node.has_children()
+                && (node.point_count == 0
+                    || self.compute_screen_size(&node.bounds, camera_pos) > 1.0)
+            {
+                for child in get_children(&node.key) {
+                    let priority = self.compute_priority(&child.bounds, camera_pos);
+                    // pop() takes the last element, so keep the highest priority there.
+                    let pos = candidates.partition_point(|(_, p)| *p < priority);
+                    candidates.insert(pos, (child, priority));
                 }
+                continue;
             }
-
-            // Check spacing threshold
-            let screen_size = self.compute_screen_size(&node.bounds, camera_pos);
-            let should_refine = screen_size > 1.0 && node.has_children();
-
-            if should_refine && node.key.depth < self.params.max_depth {
-                // Refine - add children to candidates
-                let children = get_children(&node.key);
-                for child in children {
-                    let child_priority = self.compute_priority(&child.bounds, camera_pos);
-                    // Insert sorted by priority (higher first)
-                    let pos = candidates
-                        .iter()
-                        .position(|(_, p)| *p < child_priority)
-                        .unwrap_or(candidates.len());
-                    candidates.insert(pos, (child, child_priority));
-                }
-            } else {
-                // Accept this node
-                total_points += node.point_count;
-                result.push(VisibleNode {
-                    key: node.key.clone(),
-                    bounds: node.bounds,
-                    point_count: node.point_count,
-                    spacing: node.spacing,
-                    priority,
-                });
-
-                // Check if we've reached budget
-                if total_points >= self.params.point_budget {
-                    break;
-                }
+            if node.point_count == 0 || node.point_count > self.params.point_budget - total_points {
+                continue;
+            }
+            total_points += node.point_count;
+            result.push(VisibleNode {
+                key: node.key,
+                bounds: node.bounds,
+                point_count: node.point_count,
+                spacing: node.spacing,
+                priority,
+            });
+            if total_points == self.params.point_budget {
+                break;
             }
         }
 

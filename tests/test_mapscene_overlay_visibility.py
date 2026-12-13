@@ -67,6 +67,39 @@ def test_mixed_elevation_path_preserves_explicit_endpoints(coords):
     assert all(len(point)==3 for point in world[:-1])
 
 
+def test_projecting_geometry_does_not_prepare_render_colours(monkeypatch):
+    def unexpected_colours(*args, **kwargs):
+        pytest.fail("Only a render can need a colour overlay")
+
+    scene = _scene(np.zeros((N, N), np.float32), camera_mode="mesh:zup")
+    scene.recipe.layers = [_vector([[-10, 0], [10, 0]])]
+    monkeypatch.setattr(f3d, "Colormap1D", type("Colormap", (), {"from_stops": unexpected_colours}))
+    projected = project_vector_recipe(scene.recipe)
+    assert projected.layers[0].features[0]["geometry"]["coordinates"]
+
+
+def test_stroke_positions_and_widths_use_the_same_terrain_samples(monkeypatch):
+    from copy import deepcopy
+    from unittest.mock import Mock
+
+    layer = _vector([], width_world=4)
+    paths = [[[-8, -8], [-8, 8]], [[10, 10], [10, -10]]]
+    layer.features = [{"type": "Feature", "geometry": {"type": "MultiLineString", "coordinates": paths}}]
+    scene = _scene(np.zeros((N, N), np.float32), layers=[layer])
+    projector = TerrainProjector(scene.recipe)
+    expected = [projector.path(path) for path in paths]
+    original = deepcopy(layer.features)
+    sample = Mock(wraps=projector.world_path)
+    monkeypatch.setattr(projector, "world_path", sample)
+    projected, = project_vector_recipe(scene.recipe, projector=projector).layers
+    assert layer.features == original
+    assert sample.call_count == len(paths)
+    assert [feature["geometry"]["coordinates"] for feature in projected.features] == [
+        [start, end] for path in expected for start, end in zip(path[:-1], path[1:], strict=True)
+    ]
+    assert all(feature["_projected_width_px"] > 0 for feature in projected.features)
+
+
 def test_world_label_layers_share_one_depth_compilation(monkeypatch):
     scene=_scene(np.zeros((N,N),np.float32))
     scene.recipe.layers=[f3d.LabelLayer(layer_id=name,occlusion="terrain",

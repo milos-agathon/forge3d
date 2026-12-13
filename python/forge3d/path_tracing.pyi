@@ -13,7 +13,6 @@ from . import AtmosphereLutHandle
 from .atmosphere import AtmosphereSettings
 from .preparation import PreparationGrid
 from .raster_style import CategoricalRasterStyle
-import numpy as np
 
 class ExperimentalSyntheticOutput(RuntimeError): ...
 
@@ -123,8 +122,8 @@ def hybrid_render_terrain_reference(
     min_frames: int = ...,
     variance_threshold: float = ...,
     seed: int = ...,
-    certificate: bool | str | PathLikeStr | None = ...,
-    cache: str | PathLikeStr | None = ...,
+    certificate: bool | str | PathLike[str] | None = ...,
+    cache: str | PathLike[str] | None = ...,
     observer_latitude_deg: float | None = ...,
     observer_longitude_deg: float | None = ...,
     earth_model: str = ...,
@@ -151,8 +150,8 @@ def render_registered_terrain(
     centre: tuple[float, float] | None = ...,
     drape: tuple[np.ndarray, PreparationGrid] | None = ...,
     world_mesh: tuple[np.ndarray, np.ndarray] | None = ...,
-    certificate: bool | str | PathLikeStr | None = ...,
-    cache: str | PathLikeStr | None = ...,
+    certificate: bool | str | PathLike[str] | None = ...,
+    cache: str | PathLike[str] | None = ...,
     **render_options: Any,
 ) -> dict: ...
 

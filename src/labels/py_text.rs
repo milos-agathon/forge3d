@@ -476,6 +476,41 @@ fn load_fonts(py: Python<'_>, font_chain: Vec<String>) -> PyResult<Arc<FontColle
     Ok(fonts)
 }
 
+/// Return Unicode characters with a real, non-.notdef glyph in the same face
+/// the text shaper loads. This tests coverage, not script or layout support.
+#[pyfunction]
+#[pyo3(name = "_font_characters")]
+pub(crate) fn font_characters_py(py: Python<'_>, path: String) -> PyResult<String> {
+    let fonts = load_fonts(py, vec![path])?;
+    let face = fonts.face(0).map_err(|error| {
+        exception_with_diagnostic::<PyValueError>(
+            py,
+            error.to_string(),
+            font_error_diagnostic(py, &error),
+        )
+    })?;
+    let mut characters = BTreeSet::new();
+    if let Some(cmap) = face.tables().cmap {
+        for table in cmap
+            .subtables
+            .into_iter()
+            .filter(|table| table.is_unicode())
+        {
+            table.codepoints(|code| {
+                if let Some(ch) = char::from_u32(code) {
+                    if face
+                        .glyph_index(ch)
+                        .is_some_and(|id| id.0 != 0 && id.0 < face.number_of_glyphs())
+                    {
+                        characters.insert(ch);
+                    }
+                }
+            });
+        }
+    }
+    Ok(characters.into_iter().collect())
+}
+
 #[pyfunction]
 #[pyo3(name = "text_shape")]
 #[pyo3(signature = (text, font_chain, size, script = None, language = None, features = None))]

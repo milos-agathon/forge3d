@@ -1,6 +1,6 @@
 //! COPC (Cloud Optimized Point Cloud) format support
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -9,6 +9,7 @@ use glam::DVec3;
 use super::copc_decode::decode_chunk;
 use super::error::{PointCloudError, PointCloudResult};
 use super::octree::{OctreeBounds, OctreeKey, OctreeNode};
+use super::PointData;
 
 /// COPC file header info
 #[derive(Debug, Clone)]
@@ -36,15 +37,6 @@ pub struct CopcInfo {
     pub gpstime_maximum: f64,
 }
 
-/// Decoded point data
-#[derive(Debug)]
-pub struct PointData {
-    pub positions: Vec<f64>,
-    pub colors: Option<Vec<u8>>,
-    pub intensities: Option<Vec<u16>>,
-    pub classifications: Option<Vec<u8>>,
-}
-
 /// Result of scanning all VLRs in a COPC file
 struct VlrScanResult {
     copc_info: CopcInfo,
@@ -53,6 +45,7 @@ struct VlrScanResult {
 
 /// COPC dataset handle
 pub struct CopcDataset {
+    pub(super) id: usize,
     path: std::path::PathBuf,
     pub header: CopcHeader,
     pub info: CopcInfo,
@@ -93,6 +86,7 @@ impl CopcDataset {
         );
 
         let mut dataset = Self {
+            id: super::next_dataset_id(),
             path,
             header,
             info,
@@ -101,7 +95,7 @@ impl CopcDataset {
             laz_vlr_data: vlr_result.laz_vlr_data,
         };
 
-        dataset.load_root_hierarchy()?;
+        dataset.load_hierarchy(&mut file)?;
         Ok(dataset)
     }
 
@@ -110,128 +104,95 @@ impl CopcDataset {
         self.laz_vlr_data.is_some()
     }
 
-    fn load_root_hierarchy(&mut self) -> PointCloudResult<()> {
-        let mut file = std::fs::File::open(&self.path)?;
-        file.seek(SeekFrom::Start(self.info.root_hier_offset))?;
-
-        let mut buf = vec![0u8; self.info.root_hier_size as usize];
-        file.read_exact(&mut buf)?;
-
-        self.parse_hierarchy_page(&buf)?;
-        Ok(())
-    }
-
-    fn parse_hierarchy_page(&mut self, data: &[u8]) -> PointCloudResult<()> {
-        let entry_size = 32;
-        let count = data.len() / entry_size;
-
-        for i in 0..count {
-            let off = i * entry_size;
-            let d = i32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
-            let x =
-                i32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]);
-            let y =
-                i32::from_le_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]]);
-            let z = i32::from_le_bytes([
-                data[off + 12],
-                data[off + 13],
-                data[off + 14],
-                data[off + 15],
-            ]);
-            let file_offset = u64::from_le_bytes([
-                data[off + 16],
-                data[off + 17],
-                data[off + 18],
-                data[off + 19],
-                data[off + 20],
-                data[off + 21],
-                data[off + 22],
-                data[off + 23],
-            ]);
-            let byte_size = i32::from_le_bytes([
-                data[off + 24],
-                data[off + 25],
-                data[off + 26],
-                data[off + 27],
-            ]);
-            let point_count = i32::from_le_bytes([
-                data[off + 28],
-                data[off + 29],
-                data[off + 30],
-                data[off + 31],
-            ]);
-
-            if d >= 0 && point_count > 0 {
-                let key = OctreeKey::new(d as u32, x as u32, y as u32, z as u32);
-                self.hierarchy.insert(
-                    key,
-                    HierarchyEntry {
-                        offset: file_offset,
-                        byte_size: byte_size as u32,
-                        point_count: point_count as u32,
-                    },
-                );
+    fn load_hierarchy(&mut self, file: &mut std::fs::File) -> PointCloudResult<()> {
+        let length = file.metadata()?.len();
+        let mut pending = vec![(self.info.root_hier_offset, self.info.root_hier_size)];
+        let mut visited = HashSet::new();
+        let invalid = |reason: &str| PointCloudError::InvalidCopc(reason.into());
+        while let Some((start, size)) = pending.pop() {
+            if size == 0 || size % 32 != 0 || start > length || size > length - start {
+                return Err(invalid("Invalid COPC hierarchy page extent"));
             }
-        }
-        Ok(())
-    }
-
-    /// Get root node
-    pub fn root_node(&self) -> OctreeNode {
-        let key = OctreeKey::root();
-        let entry = self.hierarchy.get(&key);
-        let point_count = entry.map_or(0, |e| e.point_count as u64);
-        OctreeNode::new(key, self.root_bounds, point_count)
-    }
-
-    /// Get child nodes for a key
-    pub fn children(&self, key: &OctreeKey) -> Vec<OctreeNode> {
-        let mut children = Vec::new();
-        for octant in 0..8 {
-            let child_key = key.child(octant);
-            if let Some(entry) = self.hierarchy.get(&child_key) {
-                let bounds = self.bounds_for_key(&child_key);
-                let mut node = OctreeNode::new(child_key, bounds, entry.point_count as u64);
-                for o in 0..8 {
-                    let grandchild = node.key.child(o);
-                    if self.hierarchy.contains_key(&grandchild) {
-                        node.children.push(grandchild);
+            if !visited.insert(start) {
+                return Err(invalid("Duplicate or cyclic COPC hierarchy page"));
+            }
+            file.seek(SeekFrom::Start(start))?;
+            let mut page = std::io::BufReader::new(file.take(size));
+            for _ in 0..size / 32 {
+                let mut entry = [0; 32];
+                page.read_exact(&mut entry)?;
+                let word = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().unwrap());
+                let key = OctreeKey::new(word(0), word(4), word(8), word(12));
+                let offset = u64::from_le_bytes(entry[16..24].try_into().unwrap());
+                let byte_size = word(24);
+                let count = word(28) as i32;
+                if key.depth > 31
+                    || key.x.max(key.y).max(key.z) >= 1u32 << key.depth
+                    || byte_size > i32::MAX as u32
+                    || count < -1
+                    || offset > length
+                    || u64::from(byte_size) > length - offset
+                {
+                    return Err(invalid("Invalid COPC hierarchy entry"));
+                }
+                if count == -1 {
+                    pending.push((offset, u64::from(byte_size)));
+                } else {
+                    // Empty nodes still link the parent to populated descendants.
+                    let node = HierarchyEntry {
+                        offset,
+                        byte_size,
+                        point_count: count as u32,
+                    };
+                    if self.hierarchy.insert(key, node).is_some() {
+                        return Err(invalid("Duplicate COPC hierarchy node"));
                     }
                 }
-                children.push(node);
             }
         }
-        children
+        Ok(())
     }
 
-    /// Every octree node that holds points, with its cell bounds. Unlike a
-    /// `children` walk this also reaches nodes whose ancestors are empty.
-    pub fn nodes(&self) -> Vec<OctreeNode> {
-        self.hierarchy
-            .iter()
-            .map(|(key, entry)| {
-                OctreeNode::new(
-                    key.clone(),
-                    self.bounds_for_key(key),
-                    entry.point_count as u64,
-                )
-            })
+    fn node(&self, key: OctreeKey) -> OctreeNode {
+        let count = self
+            .hierarchy
+            .get(&key)
+            .map_or(0, |entry| entry.point_count);
+        let mut node = OctreeNode::new(
+            key.clone(),
+            self.root_bounds.for_key(&key),
+            u64::from(count),
+        );
+        node.spacing = (self.info.spacing / 2f64.powi(key.depth as i32)) as f32;
+        node.children = key.children_in(&self.hierarchy).collect();
+        node
+    }
+
+    /// Get root node.
+    pub fn root_node(&self) -> OctreeNode {
+        self.node(OctreeKey::root())
+    }
+
+    /// Get child nodes for a key.
+    pub fn children(&self, key: &OctreeKey) -> Vec<OctreeNode> {
+        key.children_in(&self.hierarchy)
+            .map(|child| self.node(child))
             .collect()
     }
 
-    fn bounds_for_key(&self, key: &OctreeKey) -> OctreeBounds {
-        let mut bounds = self.root_bounds;
-        let mut current = OctreeKey::root();
-
-        for d in 0..key.depth {
-            let shift = key.depth - d - 1;
-            let octant = (((key.x >> shift) & 1)
-                | (((key.y >> shift) & 1) << 1)
-                | (((key.z >> shift) & 1) << 2)) as u8;
-            bounds = bounds.child_bounds(octant);
-            current = current.child(octant);
-        }
-        bounds
+    /// Every node holding points, including nodes with empty ancestors.
+    pub fn nodes(&self) -> Vec<OctreeNode> {
+        self.hierarchy
+            .iter()
+            .filter(|(_, entry)| entry.point_count > 0)
+            .map(|(key, entry)| {
+                OctreeNode::new(
+                    key.clone(),
+                    self.root_bounds.for_key(key),
+                    u64::from(entry.point_count),
+                )
+            })
+            .collect()
     }
 
     /// Read points for a node
@@ -241,6 +202,9 @@ impl CopcDataset {
             .get(key)
             .ok_or_else(|| PointCloudError::InvalidCopc("Node not in hierarchy".into()))?;
 
+        if entry.point_count == 0 {
+            return Ok(PointData::default());
+        }
         let mut file = std::fs::File::open(&self.path)?;
         file.seek(SeekFrom::Start(entry.offset))?;
 
@@ -251,7 +215,7 @@ impl CopcDataset {
             &chunk_data,
             entry.point_count,
             &self.header,
-            &self.laz_vlr_data,
+            self.laz_vlr_data.as_deref(),
         )
     }
 

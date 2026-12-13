@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from itertools import pairwise
 import math
 import sys
 import warnings
@@ -171,10 +172,7 @@ class ShadowSettings:
         depth_bytes = pixels * 4  # Depth32Float
         # All moment techniques use an Rgba16Float atlas and an equally-sized
         # persistent intermediate for the separable blur.
-        if self.technique in {"VSM", "EVSM", "MSM"}:
-            moment_bytes = pixels * 16  # atlas (8) + blur intermediate (8)
-        else:
-            moment_bytes = 0
+        moment_bytes = pixels * 16 if self.technique in {"VSM", "EVSM", "MSM"} else 0
         return depth_bytes + moment_bytes
 
     def validate_for_terrain(self) -> None:
@@ -305,7 +303,8 @@ class WaterOpticsSettings:
             color = np.asarray(self.color, dtype=np.float32)
             if color.shape != (3,) or not np.isfinite(color).all() or np.any((color < 0) | (color > 1)):
                 raise ValueError("water color must contain three finite linear RGB values in [0, 1]")
-            self.color = tuple(float(v) for v in color)
+            r, g, b = map(float, color)
+            self.color = r, g, b
         for name, ndim in (("surface_height", 2), ("surface_normals", 3)):
             value = getattr(self, name)
             if value is None:
@@ -313,13 +312,12 @@ class WaterOpticsSettings:
             array = np.asarray(value, dtype=np.float32)
             if array.ndim != ndim or min(array.shape[:2]) < 2 or not np.isfinite(array).all():
                 raise ValueError(f"water {name} must be a finite grid with at least two rows and columns")
-            if ndim == 3:
-                if array.shape[2] != 3 or np.any(array[..., 2] <= 0):
-                    raise ValueError("water surface_normals must have three components and positive Z for a heightfield")
+            if ndim == 3 and (array.shape[2] != 3 or np.any(array[..., 2] <= 0)):
+                raise ValueError("water surface_normals must have three components and positive Z for a heightfield")
             setattr(self, name, _WaterSurfaceGrid(array))
-        if self.surface_height is not None and self.surface_normals is not None:
-            if np.shape(self.surface_height) != np.shape(self.surface_normals)[:2]:
-                raise ValueError("water height and normal grids must have the same shape")
+        if (self.surface_height is not None and self.surface_normals is not None
+                and np.shape(self.surface_height) != np.shape(self.surface_normals)[:2]):
+            raise ValueError("water height and normal grids must have the same shape")
 
 
 @dataclass
@@ -1232,11 +1230,11 @@ class DensityVolumeSettings:
         if len(self.wind) != 3:
             raise ValueError("wind must be (x, y, z)")
 
-        for axis, value in zip(("x", "y", "z"), self.size):
+        for axis, value in zip("xyz", self.size, strict=True):
             if value <= 0.0:
                 raise ValueError(f"size.{axis} must be > 0")
 
-        for axis, value in zip(("x", "y", "z"), self.resolution):
+        for axis, value in zip("xyz", self.resolution, strict=True):
             if not 8 <= int(value) <= self.MAX_RESOLUTION_AXIS:
                 raise ValueError(
                     f"resolution.{axis} must be in [8, {self.MAX_RESOLUTION_AXIS}]"
@@ -1706,16 +1704,13 @@ def validate_terrain_vt_support(
     from .diagnostics import LayerSummary, ValidationReport
 
     effective_layer_id = layer_id or "terrain.vt"
-    diagnostics = []
     families = sorted(layer.family for layer in settings.layers)
     return ValidationReport(
-        diagnostics=diagnostics,
         layer_summaries=[
             LayerSummary(
                 layer_id=effective_layer_id,
                 layer_type="terrain.virtual_texture",
                 support_level="supported",
-                diagnostic_codes=[diag.code for diag in diagnostics],
                 details={
                     "enabled": settings.enabled,
                     "families": families,
@@ -1724,7 +1719,6 @@ def validate_terrain_vt_support(
             )
         ],
         supported_features={f"vt.{family}": "supported" for family in families},
-        unsupported_features={},
     )
 
 
@@ -2252,6 +2246,9 @@ class TerrainRenderParams:
     # Optional caller-provided terrain revision/checksum used for cache invalidation.
     # When set, terrain probe prep can reuse this key instead of hashing every DEM sample.
     terrain_data_revision: Optional[int] = None
+    if TYPE_CHECKING:
+        # Attached only to frozen frames, outside the serialized settings.
+        chronos_frame_json: str = field(init=False)
     # Slope/elevation hue rotation. 0.0 preserves the pre-lighting albedo palette.
     hue_variation_strength: float = 0.08
     # Canonical NEPHELE participating medium. None preserves the legacy path.
@@ -2380,7 +2377,7 @@ class TerrainRenderParams:
                 raise ValueError(
                     "material_layer_centers values must be finite and within [0, 1]"
                 )
-            if any(later <= earlier for earlier, later in zip(centers, centers[1:])):
+            if any(later <= earlier for earlier, later in pairwise(centers)):
                 raise ValueError("material_layer_centers must be strictly increasing")
             self.material_layer_centers = centers
         if self.nodata_height_below is not None:
@@ -2468,7 +2465,7 @@ def load_height_curve_lut(path: str | Path) -> np.ndarray:
         try:
             data = np.loadtxt(p)
         except Exception as exc:
-            raise ValueError(f"Failed to load height curve LUT from {p}: {exc}")
+            raise ValueError(f"Failed to load height curve LUT from {p}: {exc}") from exc
 
     data = np.asarray(data, dtype=np.float32).reshape(-1)
     if data.shape[0] != 256:
@@ -2698,7 +2695,7 @@ def make_terrain_params_config(
         camera_mode=str(camera_mode),
         culling=str(culling),
         shading=str(shading),
-        terrain_shading_model=str(terrain_shading_model),
+        terrain_shading_model=terrain_shading_model,
         vt_store=vt_store,
         prefetch_horizon_ms=float(prefetch_horizon_ms),
         vt_upload_budget_bytes=int(vt_upload_budget_bytes),

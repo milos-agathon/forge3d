@@ -375,6 +375,9 @@ def normalize_raster(
 ) -> dict[str, Any]: ...
 
 
+def derive_water_mask(heightmap: Any, *, level: float | None = ..., quantile: float = ...,
+                      slope_threshold: float = ...) -> np.ndarray: ...
+
 def classify_raster(
     source: os.PathLike[str] | str | np.ndarray | dict[str, Any],
     *,

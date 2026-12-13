@@ -4,6 +4,8 @@ import numpy as np
 from .map_scene import SceneRecipe
 from .raster_style import CategoricalRasterStyle, RasterStyleResult
 
+def _material_classes(values: np.ndarray, categorical: CategoricalRasterStyle) -> np.ndarray: ...
+
 class MaterialGrid:
     crs: str
     origin: tuple[float, float]

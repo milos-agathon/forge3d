@@ -403,6 +403,7 @@ class TestNativeModuleSymbols:
         "estimate_local_utm",
         # LITTERA: native text pipeline registration seam
         "text_shape",
+        "_font_characters",
         "rasterize_shaped_run",
         "rasterize_svg_path",
         "_compiled_label_svg_path",

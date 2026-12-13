@@ -1,10 +1,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from os import PathLike
 from typing import Literal, overload
 import numpy as np
 from numpy.typing import NDArray
 from .geo import SolarTime
+
+@dataclass(frozen=True)
+class VTStore:
+    path: str
+    def __fspath__(self) -> str: ...
+
+def open_vt_store(path: str | PathLike[str]) -> VTStore: ...
 
 # Model contract for every HELIOS function below: ``earth_model="flat"``
 # requires ``refraction_model="none"``; unsupported names or pairs raise

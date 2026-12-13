@@ -7,10 +7,12 @@ import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Iterator, Mapping
+from typing import TYPE_CHECKING, Any
+from collections.abc import Iterator, Mapping
 
 from ._map_scene_common import (
     _has_explicit_crs_policy,
+    _json_hash,
     _layer_id,
     _metadata,
     _metadata_dict,
@@ -194,7 +196,7 @@ class _SceneCompiler:
         return plan if plan is not None and plan.recipe_hash == recipe_hash else None
 
     def validate(self, recipe: SceneRecipe) -> ValidationReport:
-        recipe_hash = _stable_hash(recipe.to_dict(include_pass_data=False))
+        recipe_hash = _json_hash(recipe.to_dict(include_pass_data=False))
         plan = self._matching_plan(recipe_hash)
         report, label_plans = _validate_scene_recipe(
             recipe, frozen_label_plans=plan.label_plans if plan is not None else None
@@ -210,7 +212,7 @@ class _SceneCompiler:
 
         report, label_plans = _validate_scene_recipe(recipe)
         recipe_payload = recipe.to_dict(include_pass_data=False)
-        recipe_hash = _stable_hash(recipe_payload)
+        recipe_hash = _json_hash(recipe_payload)
         camera_terrain_key = _stable_hash(
             {
                 "camera": recipe.camera.to_dict(),
@@ -319,7 +321,8 @@ class _SceneCompiler:
         from .map_scene import CompiledScenePlan
         from .recipe_manifest import manifest_to_json
 
-        recipe_hash = _stable_hash(recipe.to_dict(include_pass_data=False))
+        recipe_payload = recipe.to_dict(include_pass_data=False)
+        recipe_hash = _json_hash(recipe_payload)
         if manifest.recipe_id != f"mapscene-compiled-{recipe_hash[:16]}":
             raise ValueError("Compiled plan recipe identity does not match the current recipe")
         manifest_to_json(manifest)
@@ -332,11 +335,11 @@ class _SceneCompiler:
         # label/depth decisions while loading a v3 manifest.
         report, _ = _validate_scene_recipe(recipe, frozen_label_plans=label_plans)
         depth_cull = dict(manifest.depth_cull or {})
-        pass_payload = recipe.to_dict(include_pass_data=False).get("render_passes") or {}
+        pass_payload = recipe_payload.get("render_passes") or {}
         if manifest.compiled_render_passes != pass_payload:
             raise ValueError("compiled render passes do not match the bundle recipe")
         compiled = CompiledScenePlan(
-            recipe_hash=_stable_hash(recipe.to_dict(include_pass_data=False)),
+            recipe_hash=recipe_hash,
             camera_terrain_key=str(depth_cull.get("camera_terrain_key") or ""),
             label_plans=MappingProxyType(label_plans),
             manifest=manifest,
@@ -349,8 +352,10 @@ class _SceneCompiler:
         return compiled
 
     def current(self, recipe: SceneRecipe) -> CompiledScenePlan:
-        plan = self._matching_plan(_stable_hash(recipe.to_dict(include_pass_data=False)))
-        return plan if plan is not None else self.compile(recipe)
+        plan = self.plan
+        if plan is not None and plan.recipe_hash == _json_hash(recipe.to_dict(include_pass_data=False)):
+            return plan
+        return self.compile(recipe)
 
 
 def _validate_scene_recipe(
@@ -386,7 +391,6 @@ def _validate_with_projection(
         _load_native_heightmap,
         _load_raw_heightmap,
         _mapscene_thematic_surface,
-        _styled_raster_result,
         _mapscene_effective_camera_mode,
         _mapscene_vt_settings,
         _metadata_resolution,
@@ -534,7 +538,7 @@ def _validate_with_projection(
         terrain_asset_diagnostics = _asset_path_diagnostics(
             "terrain_source",
             layer_id="terrain",
-            path=terrain.path,
+            path=_path_to_str(terrain.path),
             metadata=terrain.metadata,
             supported_extensions=_TERRAIN_ASSET_EXTENSIONS,
         )
@@ -630,8 +634,12 @@ def _validate_with_projection(
             layer_memory = _dimension_memory_bytes(layer.metadata)
             details = {"style": layer.style.to_dict(), "opacity": layer.opacity}
             try:
-                terrain_shape = _load_native_heightmap(terrain).shape
-                styled = _mapscene_thematic_surface(recipe, terrain_shape)
+                heights = _load_native_heightmap(terrain)
+                if heights is None:
+                    raise ValueError("A styled raster needs a readable terrain grid")
+                styled = _mapscene_thematic_surface(recipe, heights.shape)
+                if styled is None:
+                    raise ValueError("The styled raster did not produce a thematic surface")
                 details["legend"] = styled.legend
                 supported_features["raster.thematic_style"] = "supported"
             except (ValueError, TypeError, RuntimeError, AttributeError) as exc:
@@ -658,7 +666,7 @@ def _validate_with_projection(
                     _asset_path_diagnostics(
                         layer_type,
                         layer_id=layer_id,
-                        path=layer.path,
+                        path=_path_to_str(layer.path),
                         metadata=layer.metadata,
                         supported_extensions=_RASTER_ASSET_EXTENSIONS,
                     )
@@ -721,11 +729,10 @@ def _validate_with_projection(
                 for style_layer in (layer.style.get("layers", ()) if isinstance(layer.style, Mapping) else ()):
                     if not isinstance(style_layer, Mapping) or str(style_layer.get("type", "")).lower() != "line":
                         continue
-                    paint = style_layer.get("paint") if isinstance(style_layer.get("paint"), Mapping) else {}
-                    layout = style_layer.get("layout") if isinstance(style_layer.get("layout"), Mapping) else {}
-                    if paint.get("line-dasharray"):
+                    paint, layout = style_layer.get("paint"), style_layer.get("layout")
+                    if isinstance(paint, Mapping) and paint.get("line-dasharray"):
                         supported_features["vector.stroke.dashes"] = "supported"
-                    if layout.get("line-cap") or layout.get("line-join"):
+                    if isinstance(layout, Mapping) and (layout.get("line-cap") or layout.get("line-join")):
                         supported_features["vector.stroke.joins_caps"] = "supported"
                 from .style import validate_style_support
 
@@ -853,7 +860,7 @@ def _validate_with_projection(
                     _asset_path_diagnostics(
                         layer_type,
                         layer_id=layer_id,
-                        path=layer.path,
+                        path=_path_to_str(layer.path),
                         metadata=layer.metadata,
                         supported_extensions=_POINT_CLOUD_ASSET_EXTENSIONS,
                     )

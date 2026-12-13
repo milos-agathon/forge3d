@@ -2,12 +2,15 @@
 from __future__ import annotations
 import copy
 from collections.abc import Mapping
+from itertools import pairwise
 import math
 import numpy as np
 
+from ._map_scene_common import _terrain_render_size
 
-def flat_ground_footprint_uv(recipe, heightmap=None, params=None):
-    """Intersect viewport corner rays with the actual native flat terrain plane.
+
+def flat_ground_projection(recipe, heightmap=None, params=None) -> tuple[np.ndarray, np.ndarray]:
+    """Return ground corners and the native pixel-to-ground transform.
 
     A plane's projective transform is recovered from native camera projections,
     then inverted at pixel edges. No orbit-camera formula is duplicated here.
@@ -20,23 +23,28 @@ def flat_ground_footprint_uv(recipe, heightmap=None, params=None):
     heights = np.asarray(ms._load_native_heightmap(recipe.terrain) if heightmap is None else heightmap)
     if heights.ndim != 2 or min(heights.shape) < 2 or not np.isfinite(heights).all() or not np.all(heights == heights.flat[0]):
         raise ValueError("Flat perspective publication requires actual finite constant terrain heights")
-    size = (max(64, recipe.output.width), max(64, recipe.output.height))
+    size = _terrain_render_size(recipe.output)
     if params is None:
-        params = ms._build_mapscene_terrain_params(recipe, heights, size)
+        params = ms._build_mapscene_terrain_params(recipe, heights, size, projection_only=True)
     if params is None:
         raise ValueError("Native terrain camera projection is unavailable")
-    uv = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=float)
+    # Fit the plane using interior points. A close camera can see a fully
+    # covered viewport even when a distant corner of the source is behind it.
+    # The four actual viewport edges are tested against the full grid below.
+    uv = ((0.25, 0.25), (0.75, 0.25), (0.75, 0.75), (0.25, 0.75))
     samples = params.project_terrain_points([[u, v, float(heights.flat[0]), 0] for u, v in uv])
     if any(p is None for p in samples):
         raise ValueError("Flat perspective ground projection crosses the camera horizon")
-    equations, rhs = [], []
-    for (u, v), (x, y, _) in zip(uv, samples):
+    equations: list[list[float]] = []
+    rhs: list[float] = []
+    for (u, v), (x, y, _) in zip(uv, samples, strict=True):
         equations.extend(([u, v, 1, 0, 0, 0, -x*u, -x*v], [0, 0, 0, u, v, 1, -y*u, -y*v]))
         rhs.extend((x, y))
     try:
         homography = np.append(np.linalg.solve(equations, rhs), 1).reshape(3, 3)
         corners = np.array([[0, 0, 1], [size[0], 0, 1], [size[0], size[1], 1], [0, size[1], 1]])
-        ground = corners @ np.linalg.inv(homography).T
+        screen_to_uv = np.linalg.inv(homography)
+        ground = corners @ screen_to_uv.T
         if np.any(ground[:, 2] == 0):
             raise ValueError("Perspective corner rays miss the ground at the horizon")
         ground = ground[:, :2] / ground[:, 2:3]
@@ -47,7 +55,7 @@ def flat_ground_footprint_uv(recipe, heightmap=None, params=None):
     projected = params.project_terrain_points([[u, v, float(heights.flat[0]), 0] for u, v in ground])
     if any(p is None or not 0 <= p[2] <= 1 for p in projected):
         raise ValueError("Perspective corner rays miss the ground within the camera clip planes")
-    return ground
+    return ground, screen_to_uv
 
 
 class TerrainPixel(tuple):
@@ -69,18 +77,19 @@ class TerrainProjector:
         target_crs = recipe.target_crs or recipe.terrain.crs
         if crs is not None and not _same_crs(crs, target_crs):
             raise ValueError('world overlay CRS must match the compiled terrain CRS')
-        self.heightmap = ms._load_native_heightmap(recipe.terrain)
-        if self.heightmap is None:
+        heightmap = ms._load_native_heightmap(recipe.terrain)
+        if heightmap is None:
             raise ValueError('world projection requires a terrain heightmap')
-        self.heightmap, self.nodata_height_below = ms._mapscene_nodata_heightmap(self.heightmap)
-        self.heightmap = np.asarray(self.heightmap, dtype=np.float32)
-        size = (max(64,recipe.output.width),max(64,recipe.output.height))
+        heightmap, self.nodata_height_below = ms._mapscene_nodata_heightmap(heightmap)
+        self.heightmap = np.asarray(heightmap, dtype=np.float32)
+        size = _terrain_render_size(recipe.output)
         # Only the interactive route uses the shared camera and building depth.
         # Preserve the legacy projection/terrain-only proxy with effects off.
         self.shared_frame = bool(ms._mapscene_native_effects(recipe)) or ms._registered_screen_grid(recipe) is not None
-        self.params = ms._build_mapscene_terrain_params(recipe,self.heightmap,size)
-        if self.params is None or not callable(getattr(self.params, 'project_terrain_points', None)):
+        params = ms._build_mapscene_terrain_params(recipe, self.heightmap, size, projection_only=True)
+        if params is None or not callable(getattr(params, 'project_terrain_points', None)):
             raise ValueError('native terrain camera projection is unavailable; rebuild the bindings')
+        self.params = params
         self.span = max(1.0, ms._terrain_scene_diagonal(recipe.terrain))
         self.grid = ms._terrain_alignment_grid(recipe.terrain, target_crs=target_crs,
                                               fallback_shape=self.heightmap.shape)
@@ -169,7 +178,7 @@ class TerrainProjector:
         if not self._three_dimensional and self._pixel_area_grid:
             return [list(point) for point in points]
         result = []
-        for start, end in zip(points, points[1:]):
+        for start, end in pairwise(points):
             uv_a, uv_b = self.uv(start), self.uv(end)
             cells = max(abs(uv_b[0]-uv_a[0])*(self.heightmap.shape[1]-1),
                         abs(uv_b[1]-uv_a[1])*(self.heightmap.shape[0]-1))
@@ -204,7 +213,7 @@ class TerrainProjector:
             center = list(start)
         else:
             dx, dy = float(end[0])-float(start[0]), float(end[1])-float(start[1])
-            center = [(float(a)+float(b))*0.5 for a,b in zip(start,end)]
+            center = [(float(a)+float(b))*0.5 for a,b in zip(start, end, strict=False)]
         length = math.hypot(dx,dy)
         if length == 0.0:
             dx,dy,length = 0.0,1.0,1.0
@@ -247,12 +256,75 @@ def _world_space_vector(layer):
     return metadata.get("coordinate_space") == "world" or bool(metadata.get("preparation_grid"))
 
 
+def _on_ground(coordinates):
+    if coordinates and hasattr(coordinates[0], "__len__"):
+        return all(_on_ground(part) for part in coordinates)
+    return len(coordinates) == 2
+
+
+def _project_feature(projector, source, layer_id, width, drape):
+    """Project one GeoJSON feature. Measure strokes from the very same samples."""
+    if not isinstance(source, Mapping) or not isinstance(source.get("geometry"), Mapping):
+        raise ValueError("world vectors require GeoJSON feature geometries")
+    feature = copy.deepcopy(dict(source))
+    geometry = feature["geometry"]
+    kind = geometry.get("type", "")
+    coords = geometry.get("coordinates", [])
+    if kind != "Point" and not coords:
+        raise ValueError("world vector geometry must not be empty")
+    if drape:
+        feature["_terrain_draped"] = _on_ground(coords)
+
+    strokes = []
+
+    def path(points):
+        if len(points) < (4 if "Polygon" in kind else 2):
+            raise ValueError("world vector geometry has too few coordinates")
+        if width is None:
+            return projector.path(points)
+        world = projector.world_path(points)
+        pixels = [projector.project(point) for point in world]
+        for (start, end), (a, b) in zip(pairwise(world), pairwise(pixels), strict=True):
+            strokes.append({**feature, "geometry": {"type": "LineString", "coordinates": [a, b]},
+                            "_projected_width_px": projector.stroke_width(start, end, width)})
+        return pixels
+
+    if kind in ("Point", "MultiPoint"):
+        points = [coords] if kind == "Point" else coords
+        if width is not None:
+            return [{**feature, "geometry": {"type": "Point", "coordinates": projector.project(point)},
+                     "_projected_width_px": projector.stroke_width(point, None, width)} for point in points]
+        pixels = [projector.project(point) for point in points]
+        geometry["coordinates"] = pixels[0] if kind == "Point" else pixels
+    elif kind in ("LineString", "MultiLineString"):
+        geometry["coordinates"] = path(coords) if kind == "LineString" else [path(line) for line in coords]
+        if width is not None:
+            return strokes
+    elif kind in ("Polygon", "MultiPolygon"):
+        polygons = [coords] if kind == "Polygon" else coords
+        uv = [[[projector.uv(point) for point in ring] for ring in polygon] for polygon in polygons]
+        if kind == "Polygon":
+            feature["_terrain_rings_uv"] = uv[0]
+        else:
+            feature["_terrain_polygons_uv"] = uv
+        projected = [[path(ring) for ring in polygon] for polygon in polygons]
+        geometry["coordinates"] = projected[0] if kind == "Polygon" else projected
+        if width is not None:
+            feature["_terrain_fill_only"] = True
+            return [feature, *strokes]
+    else:
+        raise ValueError(f"unsupported world vector geometry {kind!r}")
+
+    if kind in ("MultiPoint", "MultiLineString"):
+        return [{**feature, "id": f"{feature.get('id', layer_id)}:{index}",
+                 "geometry": {**geometry, "type": kind.removeprefix("Multi"), "coordinates": part}}
+                for index, part in enumerate(geometry["coordinates"])]
+    return [feature]
+
+
 def project_vector_recipe(recipe, *, projector=None):
     from . import map_scene as ms
-    def ground(coordinates):
-        if coordinates and hasattr(coordinates[0], '__len__'):
-            return all(ground(part) for part in coordinates)
-        return len(coordinates) == 2
+    from ._map_scene_materials import physical_vector
     screen_grid = ms._registered_screen_grid(recipe)
     three_dimensional = ms._is_3d_camera_mode(ms._mapscene_effective_camera_mode(recipe))
     if screen_grid is None and not three_dimensional and not any(
@@ -264,7 +336,6 @@ def project_vector_recipe(recipe, *, projector=None):
     projected = copy.copy(recipe)
     layers = []
     for layer in recipe.layers:
-        from ._map_scene_materials import physical_vector
         if isinstance(layer, ms.VectorOverlay) and physical_vector(layer):
             continue
         if not isinstance(layer, ms.VectorOverlay):
@@ -286,93 +357,14 @@ def project_vector_recipe(recipe, *, projector=None):
                 raise ValueError('world stroke width must be finite and positive')
             projector = projector or TerrainProjector(recipe, layer_id=layer.layer_id, crs=layer.crs)
             clone = copy.copy(layer)
-            # Projection rewrites geometry in place. A recipe may reuse one
-            # authored geometry in multiple features with different styles.
-            clone.features = tuple(copy.deepcopy(feature) for feature in layer.features)
-            for feature in clone.features or ():
-                if not isinstance(feature, Mapping) or not isinstance(feature.get('geometry'), Mapping):
-                    raise ValueError('world vectors require GeoJSON feature geometries')
-                geometry = feature['geometry']
-                kind, coords = geometry.get('type', ''), geometry.get('coordinates', [])
-                if ms._mapscene_native_effects(recipe):
-                    feature['_terrain_draped'] = ground(coords)
-                paths = ([coords] if kind == 'LineString' else coords if kind in ('MultiLineString','Polygon')
-                         else [ring for polygon in coords for ring in polygon] if kind == 'MultiPolygon' else [])
-                minimum = 4 if 'Polygon' in kind else 2
-                if kind != 'Point' and not coords:
-                    raise ValueError('world vector geometry must not be empty')
-                if any(len(path)<minimum for path in paths):
-                    raise ValueError('world vector geometry has too few coordinates')
-                if kind == 'Polygon':
-                    feature['_terrain_rings_uv'] = [[projector.uv(point) for point in ring] for ring in coords]
-                elif kind == 'MultiPolygon':
-                    feature['_terrain_polygons_uv'] = [
-                        [[projector.uv(point) for point in ring] for ring in polygon] for polygon in coords]
-                if kind == 'Point':
-                    geometry['coordinates'] = projector.project(coords)
-                elif kind == 'MultiPoint':
-                    geometry['coordinates'] = [projector.project(point) for point in coords]
-                elif kind == 'LineString':
-                    geometry['coordinates'] = projector.path(coords)
-                elif kind in ('MultiLineString', 'Polygon'):
-                    geometry['coordinates'] = [projector.path(path) for path in coords]
-                elif kind == 'MultiPolygon':
-                    geometry['coordinates'] = [[projector.path(path) for path in polygon] for polygon in coords]
-                else:
-                    raise ValueError(f'unsupported world vector geometry {kind!r}')
-            expanded = []
-            for feature in clone.features or ():
-                geometry = feature.get('geometry', {})
-                kind, coords = geometry.get('type'), geometry.get('coordinates', [])
-                if kind in ('MultiPoint', 'MultiLineString'):
-                    for index, primitive in enumerate(coords):
-                        item = dict(feature)
-                        item['id'] = str(feature.get('id', layer.layer_id)) + ':' + str(index)
-                        item['geometry'] = dict(geometry, type='Point' if kind == 'MultiPoint' else 'LineString', coordinates=primitive)
-                        expanded.append(item)
-                else:
-                    expanded.append(feature)
-            if layer.width_world is not None and layer.width_px is None:
-                widened = []
-                def append_stroke(feature, source, projected_path):
-                    world_path = projector.world_path(source)
-                    for index,(a,b) in enumerate(zip(projected_path,projected_path[1:])):
-                        item = copy.copy(feature)
-                        item['geometry'] = dict(type='LineString',coordinates=[a,b])
-                        item['_projected_width_px'] = projector.stroke_width(
-                            world_path[index],world_path[index+1],layer.width_world)
-                        widened.append(item)
-                for original, feature in zip(layer.features, clone.features):
-                    geometry = feature['geometry']
-                    kind,coords = geometry['type'],geometry['coordinates']
-                    source = original['geometry']['coordinates']
-                    if kind == 'LineString':
-                        append_stroke(feature,source,coords)
-                    elif kind == 'MultiLineString':
-                        for world_path,screen_path in zip(source,coords):
-                            append_stroke(feature,world_path,screen_path)
-                    elif kind in ('Polygon','MultiPolygon'):
-                        feature['_terrain_fill_only'] = True
-                        widened.append(feature)
-                        world_polygons = [source] if kind == 'Polygon' else source
-                        screen_polygons = [coords] if kind == 'Polygon' else coords
-                        for world_polygon,screen_polygon in zip(world_polygons,screen_polygons):
-                            for world_ring,screen_ring in zip(world_polygon,screen_polygon):
-                                outline = copy.copy(feature)
-                                outline.pop('_terrain_fill_only',None)
-                                append_stroke(outline,world_ring,screen_ring)
-                    elif kind in ('Point','MultiPoint'):
-                        world_points = [source] if kind == 'Point' else source
-                        screen_points = [coords] if kind == 'Point' else coords
-                        for world_point,screen_point in zip(world_points,screen_points):
-                            item = copy.copy(feature)
-                            item['geometry'] = dict(type='Point',coordinates=screen_point)
-                            item['_projected_width_px'] = projector.stroke_width(world_point,None,layer.width_world)
-                            widened.append(item)
-                clone.features = widened
+            width = layer.width_world if layer.width_px is None else None
+            drape = bool(ms._mapscene_native_effects(recipe))
+            clone.features = [
+                part for feature in layer.features
+                for part in _project_feature(projector, feature, layer.layer_id, width, drape)
+            ]
+            if width is not None:
                 clone.width_world = None
-            else:
-                clone.features = expanded
             layers.append(clone)
         except (ValueError, TypeError, RuntimeError) as exc:
             from ._map_scene_validation import diagnostic_block
@@ -435,7 +427,7 @@ def composite_protected_buildings(base, aov_frame, metadata, *, paint_mask):
     return base
 
 
-def frame_visibility(recipe, aov_frame):
+def frame_visibility(recipe, aov_frame, params=None):
     """Identify terrain from identical 32-bit depths in the actual beauty draw.
 
     The ordinary 3D path uses strict Less, so terrain wins exact depth ties.
@@ -465,7 +457,9 @@ def frame_visibility(recipe, aov_frame):
             raise RuntimeError('native building identity must share the beauty depth viewport')
         terrain &= identities == 0
     if ms._is_3d_camera_mode(ms._mapscene_effective_camera_mode(recipe)):
-        uv = TerrainProjector(recipe).params.unproject_terrain_depth(terrain_depth)
+        if params is None:
+            params = TerrainProjector(recipe).params
+        uv = params.unproject_terrain_depth(terrain_depth)
     else:
         # Native fullscreen raster cells reconstruct row-zero-north UVs from
         # their fixed XY quad. Perspective depth unprojection is inapplicable.
@@ -513,6 +507,8 @@ def composite_protected_material(base, recipe, visibility, *, paint_mask=None):
     for palette in palettes:
         height, width = palette.valid_mask.shape
         thematic = ms._mapscene_thematic_surface(recipe, palette.valid_mask.shape)
+        if thematic is None:
+            raise RuntimeError("Protected colours require a registered thematic surface")
         col = np.minimum((uv[yy, xx, 0] * width).astype(np.intp), width - 1)
         row = np.minimum((uv[yy, xx, 1] * height).astype(np.intp), height - 1)
         valid = palette.valid_mask[row, col] & thematic.valid_mask[row, col]
@@ -522,6 +518,53 @@ def composite_protected_material(base, recipe, visibility, *, paint_mask=None):
     return base
 
 
+def _polygon_contains(feature, uv: np.ndarray) -> np.ndarray:
+    """Test visible terrain points against all polygon parts, excluding holes."""
+    from ._map_scene_render import _ring_contains
+
+    polygons = feature.get("_terrain_polygons_uv")
+    if polygons is None:
+        polygons = [feature["_terrain_rings_uv"]]
+    u, v = uv.T
+    covered = np.zeros(len(uv), dtype=bool)
+    for outline, *holes in polygons:
+        inside = _ring_contains(outline, u, v)
+        for hole in holes:
+            inside &= ~_ring_contains(hole, u, v)
+        covered |= inside
+    return covered
+
+
+def _stroke_samples(geometry, xx: np.ndarray, yy: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Depth and signed pixel offset to the nearest projected segment or point."""
+    from ._map_scene_render import _geometry_polygon_rings
+
+    if geometry["type"] in ("Polygon", "MultiPolygon"):
+        paths = [ring for polygon in _geometry_polygon_rings(geometry) for ring in polygon]
+    else:
+        coords = geometry["coordinates"]
+        paths = [[coords]] if geometry["type"] == "Point" else [coords]
+    best = np.full(len(xx), np.inf)
+    depth = np.ones(len(xx))
+    offset_x, offset_y = np.zeros(len(xx)), np.zeros(len(xx))
+    px, py = xx + 0.5, yy + 0.5
+    for path in paths:
+        segments = pairwise(path) if len(path) > 1 else [(path[0], path[0])]
+        for a, b in segments:
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            length2 = dx * dx + dy * dy
+            x, y = px - a[0], py - a[1]
+            t = np.clip((x * dx + y * dy) / length2, 0, 1) if length2 else np.zeros(len(xx))
+            x -= t * dx
+            y -= t * dy
+            distance = x**2 + y**2
+            nearer = distance < best
+            best[nearer] = distance[nearer]
+            offset_x[nearer], offset_y[nearer] = x[nearer], y[nearer]
+            depth[nearer] = a[2] + t[nearer] * (b[2] - a[2])
+    return depth, offset_x, offset_y
+
+
 def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, paint_mask=None):
     """Depth-test both vector compositors before any changed pixel is retained.
 
@@ -529,8 +572,8 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
     frontmost terrain UV, so a hidden footprint cannot paint an occluding ridge.
     """
     from . import map_scene as ms
-    from ._map_scene_render import _ring_contains
-    from ._native import get_native_module
+    from ._map_scene_render import _paint, _resolve_line_width_px
+    from ._native import require_native_module
     from ._rgba_composite import RgbaLayer, display_result, display_working_layer, to_linear_premultiplied
     layers = [layer for layer in projected_recipe.layers if isinstance(layer, ms.VectorOverlay)]
     if not layers:
@@ -555,13 +598,14 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
 
     # Depth and UV remain covered by the ledger for the compositor's lifetime.
     float_buffers = 1 if isinstance(base, RgbaLayer) else 2
-    reservation = get_native_module()._reserve_label_depth_host_allocation(
+    reservation = require_native_module()._reserve_label_depth_host_allocation(
         width * height * (4 + 8 + (float_buffers * 4 * np.dtype(np.float64).itemsize if linear_light else 0)),
         'mapscene.vector_visibility')
     try:
         if linear_light:
             base = display_working_layer(base)
-        registered_projector = registered_depth = registered_uv = None
+        registered = None
+        registered_uv = None
         composited = False
         for layer in layers:
             exact = (layer.metadata or {}).get('material_presentation') == 'protected feature paint'
@@ -575,30 +619,22 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
             if registered_world and not exact:
                 # Registered orthographic overlays keep the terrain projection
                 # depth used by ordinary vectors on this route.
-                if registered_projector is None:
-                    registered_projector = TerrainProjector(recipe)
-                    registered_depth = registered_projector.depth_image()
-                depth, surface_uv = registered_depth, registered_uv
+                if registered is None:
+                    projector = TerrainProjector(recipe)
+                    registered = (projector, projector.depth_image())
+                depth, surface_uv = registered[1], registered_uv
             else:
                 depth, surface_uv, terrain = visibility
             for feature in layer.features or ():
                 geometry = feature['geometry']
-                kind, coords = geometry['type'], geometry['coordinates']
-                if exact and kind in ('Polygon', 'MultiPolygon') and (
+                polygon = geometry['type'] in ('Polygon', 'MultiPolygon')
+                if exact and polygon and (
                         feature.get('_terrain_fill_only') or
                         not (layer.metadata or {}).get('material_polygon_outline', True)):
                     # A categorical footprint owns visible terrain UV centres;
                     # it needs neither screen-space triangulation nor AA paint.
-                    yy, xx = np.nonzero(terrain & np.isfinite(surface_uv).all(axis=-1))
-                    uv = surface_uv[yy, xx]
-                    polygons = (feature.get('_terrain_polygons_uv') if kind == 'MultiPolygon'
-                                else [feature['_terrain_rings_uv']])
-                    visible = np.zeros(len(xx), bool)
-                    for rings in polygons:
-                        inside = _ring_contains(rings[0], uv[:, 0], uv[:, 1])
-                        for ring in rings[1:]:
-                            inside &= ~_ring_contains(ring, uv[:, 0], uv[:, 1])
-                        visible |= inside
+                    yy, xx = np.nonzero(terrain & np.isfinite(visibility[1]).all(axis=-1))
+                    visible = _polygon_contains(feature, visibility[1][yy, xx])
                     write_swatch(yy[visible], xx[visible], feature['properties']['forge3d:material']['rgba'])
                     composited = True
                     continue
@@ -625,50 +661,25 @@ def composite_projected_vectors(base, projected_recipe, recipe, *, visibility, p
                     yy, xx = np.nonzero(np.any(paint_pixels != base_pixels, axis=2))
                 if not len(xx):
                     continue
-                visible = np.zeros(len(xx), dtype=bool)
-                if kind in ('Polygon', 'MultiPolygon'):
+                if polygon:
                     if surface_uv is None:
-                        registered_uv = registered_projector.params.unproject_terrain_depth(
-                            depth, shared_frame=registered_projector.shared_frame,
-                        )
+                        if registered is None:
+                            raise RuntimeError("Projected polygons require terrain visibility")
+                        projector = registered[0]
+                        registered_uv = projector.params.unproject_terrain_depth(depth, shared_frame=projector.shared_frame)
                         surface_uv = registered_uv
-                    uv = surface_uv[yy, xx]
-                    polygons = (feature.get('_terrain_polygons_uv') if kind == 'MultiPolygon'
-                                else [feature['_terrain_rings_uv']])
-                    for rings in polygons:
-                        inside = _ring_contains(rings[0], uv[:, 0], uv[:, 1])
-                        for ring in rings[1:]:
-                            inside &= ~_ring_contains(ring, uv[:, 0], uv[:, 1])
-                        visible |= inside
-                    paths = [ring for polygon in ms._render_geometry_polygon_rings(geometry) for ring in polygon]
-                else:
-                    paths = [[coords]] if kind == 'Point' else [coords]
-                # For pixels on a stroke/cap/join choose the nearest projected
-                # segment's depth. Keeping NDC depth until here closes the old
-                # _pixel_to_ndc information loss for both drawing backends.
-                distance = np.full(len(xx), np.inf)
-                stroke_depth = np.ones(len(xx))
-                px, py = xx + 0.5, yy + 0.5
-                for path in paths:
-                    segments = zip(path, path[1:]) if len(path) > 1 else [(path[0], path[0])]
-                    for a, b in segments:
-                        dx, dy = b[0]-a[0], b[1]-a[1]
-                        length2 = dx*dx + dy*dy
-                        t = np.clip(((px-a[0])*dx+(py-a[1])*dy)/length2, 0, 1) if length2 else np.zeros(len(xx))
-                        d = (px-a[0]-t*dx)**2 + (py-a[1]-t*dy)**2
-                        nearest = d < distance
-                        distance[nearest] = d[nearest]
-                        stroke_depth[nearest] = a[2]+t[nearest]*(b[2]-a[2])
-                stroke_visible = stroke_depth <= np.nextafter(depth[yy, xx], np.float32(np.inf))
-                if kind in ('Polygon', 'MultiPolygon'):
-                    # Fills are grounded by frontmost UV; outlines may extend
-                    # outside that footprint by their declared pixel width.
-                    line_width = feature.get('_projected_width_px', ms._render_resolve_line_width_px(
-                        layer, ms._render_paint(layer, 'line'), recipe, width, height))
-                    if not feature.get('_terrain_fill_only'):
-                        visible |= stroke_visible & (distance <= (line_width * 0.5)**2)
-                else:
-                    visible = stroke_visible
+                    visible = _polygon_contains(feature, surface_uv[yy, xx])
+                if not polygon or not feature.get("_terrain_fill_only"):
+                    stroke_depth, dx, dy = _stroke_samples(geometry, xx, yy)
+                    stroke = stroke_depth <= np.nextafter(depth[yy, xx], np.float32(np.inf))
+                    if polygon:
+                        # Outlines can extend beyond the footprint by half a stroke.
+                        line_width = feature.get("_projected_width_px")
+                        if line_width is None:
+                            line_width = _resolve_line_width_px(layer, _paint(layer, "line"), recipe, width, height)
+                        visible |= stroke & (dx**2 + dy**2 <= (line_width * 0.5)**2)
+                    else:
+                        visible = stroke
                 if exact and not three_dimensional:
                     visible &= terrain[yy, xx]
                 if exact:

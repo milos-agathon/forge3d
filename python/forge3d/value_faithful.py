@@ -2,19 +2,18 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
-import hashlib
-from itertools import product
+from itertools import pairwise, product
 from math import atan2, degrees
-import json
 from pathlib import Path
 import re
 import tempfile
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 
 from . import gis
-from ._png import load_png_rgba, save_png
+from ._map_scene_projection import frame_visibility
+from ._png import load_png_rgba
 from .map_plate import BBox, MapPlate, MapPlateConfig
 from .map_scene import (
     OrbitCamera, _build_mapscene_terrain_params, _load_native_heightmap,
@@ -22,9 +21,9 @@ from .map_scene import (
 )
 from .north_arrow import NorthArrow, NorthArrowConfig
 from .publication import (
-    PublicationExtent, PublicationRecipe, PublicationSource, _LEGEND_TOLERANCE,
-    _check_frame_palette, _drawn_map_rect, _legend_block, _publication_scene,
-    _read_publication_source, _text_block,
+    PublicationExtent, PublicationRecipe, PublicationSource, _cell_colours, _check_keys,
+    _check_samples, _distinct_ids, _drawn_map_rect, _interval_label, _legend_block, _number, _publication_scene,
+    _read_publication_source, _text_block, _write_page,
 )
 from .raster_style import CategoricalRasterStyle, RasterHeightSurfaceStyle, _finite, _rgba
 
@@ -70,7 +69,7 @@ class ValueFaithfulRasterBinding:
         if scale <= 0:
             raise ValueError("height_scale must be positive")
         edges = tuple(_finite(x, "colour edge") for x in self.colour_edges)
-        if len(edges) < 2 or edges[0] != 0 or any(a >= b for a, b in zip(edges, edges[1:])):
+        if len(edges) < 2 or edges[0] != 0 or any(a >= b for a, b in pairwise(edges)):
             raise ValueError("Colour edges must increase from zero to a finite maximum")
         maximum_height = edges[-1] * scale
         # The native linear geometry shader floors its denominator at 1e-6.
@@ -78,12 +77,9 @@ class ValueFaithfulRasterBinding:
             raise ValueError("Declared height domain is outside the native linear geometry range")
         palette = tuple(_rgba(colour) for colour in self.palette)
         # Zero, positive intervals, withheld and missing, in legend order.
-        if len(palette) != len(edges) + 2 or any(c[3] != 255 for c in palette):
+        if len(palette) != len(edges) + 2:
             raise ValueError("Supply opaque colours for zero, each positive interval, withheld and missing")
-        colours = np.asarray((*palette, (0, 0, 0, 255)), np.int16)
-        for i, colour in enumerate(colours[:-1]):
-            if np.any(np.max(np.abs(colours[i + 1:] - colour), axis=1) <= _LEGEND_TOLERANCE):
-                raise ValueError("Legend keys must differ from each other and from the empty frame background")
+        _check_keys((*palette, (0, 0, 0, 255)))
         object.__setattr__(self, "height_scale", scale)
         object.__setattr__(self, "colour_edges", edges)
         object.__setattr__(self, "palette", palette)
@@ -153,16 +149,16 @@ class ValueFaithfulRasterBinding:
         classes[~valid] = len(edges) + 2
 
         labels = ["0"]
-        for i, (lo, hi) in enumerate(zip(edges, edges[1:])):
-            lower = ">0" if i == 0 else _number(lo)
-            upper = _number(hi) if i == len(edges) - 2 else f"<{_number(hi)}"
-            labels.append(f"{lower} to {upper}")
+        for lo, hi in pairwise(edges):
+            labels.append(_interval_label(lo, hi, include_left=lo > 0, include_right=hi == edges[-1]))
         labels.extend(("Withheld / unavailable", self.source.missing_label))
         legend_style = CategoricalRasterStyle(dict(enumerate(self.palette, 1)),
                                              dict(enumerate(labels, 1)), units=units)
         height_style = RasterHeightSurfaceStyle(self.height_scale, units)
         # Validate the renderable height range before producing any publication.
         heights = height_style.apply(values).heights
+        if heights is None:
+            raise ValueError("The statistical height style produced no heights")
         if np.any((values[known] > 0) & (heights[known] == 0)):
             raise ValueError("Positive statistical heights underflow float32")
         contributors = int(known.sum())
@@ -189,10 +185,6 @@ class ValueFaithfulRasterBinding:
         MapPlate's existing Pro gate applies.
         """
         return self._resolve().render_series(cameras, Path(directory), config)
-
-
-def _number(value: float) -> str:
-    return np.format_float_positional(value, unique=True, trim="-")
 
 
 def _height_reference(edges, scale):
@@ -272,11 +264,31 @@ class _BoundRaster:
         return _publication_scene(self.classes, self.legend_style, self.binding.extent.bounds,
                                   size, self.description)
 
+    @staticmethod
+    def _check_relief(scene, pixels: np.ndarray, expected: np.ndarray) -> tuple[int, np.ndarray]:
+        """Address the cell on the visible surface using this draw's depth."""
+        _, uv, visible = frame_visibility(scene.recipe, scene.last_aov_frame, scene.last_terrain_params)
+        if pixels.shape != (*visible.shape, 4):
+            raise ValueError("Native relief dimensions do not match its depth frame")
+        if not visible.any() or not np.isfinite(uv[visible]).all():
+            raise ValueError("Native statistical relief has no verifiable visible cells")
+        uv[~visible] = 0
+
+        def sample(row: np.ndarray, col: np.ndarray, dx: int, dy: int) -> np.ndarray:
+            # Depth is float32. Bound disagreement at a cell edge to 1/256
+            # of a source cell, regardless of how large it appears on screen.
+            point = uv[row, col]
+            u = point[..., 0] + dx / (256 * expected.shape[1])
+            v = point[..., 1] + dy / (256 * expected.shape[0])
+            colours = _cell_colours(expected, u, v)
+            colours[~visible[row, col]] = (0, 0, 0, 255)
+            return colours
+
+        return _check_samples(pixels, sample), visible
+
     def render_series(self, cameras, directory, config):
         cameras = tuple(cameras.items())
-        if (not cameras or any(not re.fullmatch(r"[A-Za-z0-9_-]+", key) for key, _ in cameras)
-                or len({key.casefold() for key, _ in cameras}) != len(cameras)):
-            raise ValueError("Publication requires nonempty, distinct, safe frame IDs")
+        _distinct_ids([key for key, _ in cameras])
         if any(not isinstance(camera, OrbitCamera) for _, camera in cameras):
             raise TypeError("Statistical relief requires OrbitCamera views")
         cfg = config or MapPlateConfig(width=1600, height=1200, margin=(100, 480, 200, 50))
@@ -310,25 +322,24 @@ class _BoundRaster:
         _text_block(footer, caption, (left, 10), cfg.width - left - 30, bottom - 20, 22)
         directory.mkdir(parents=True, exist_ok=True)
         receipts = []
-        with tempfile.TemporaryDirectory(prefix="forge3d-relief-", dir=directory) as temp, _shared_terrain_render_context():
-            temp = Path(temp)
+        with tempfile.TemporaryDirectory(prefix="forge3d-relief-", dir=directory) as staging, _shared_terrain_render_context():
+            temp = Path(staging)
+            expected = self.legend_style.apply(self.classes).rgba
             inset, inset_render = PublicationRecipe._render(
-                self.inset_scene(inset_size), temp / "inset.png", cache=None, style=self.legend_style)
+                self.inset_scene(inset_size), temp / "inset.png", cache=None,
+                expected=expected)
+            # Withheld and missing are inset-only keys. An opaque fragment
+            # cannot match their transparent relief samples.
+            expected[~np.isfinite(self.values)] = 0
             sidebar[y:y + inset_side, 15:15 + inset_side] = inset
             plate.add_legend(sidebar)
-            colours = [*self.legend_style.palette.values(), (0, 0, 0, 255)]
             for key, camera in cameras:
                 scene = self.scene(camera, size)
                 rotation = self._check_camera(scene, size)
                 scene.render(str(temp / "relief.png"))
                 relief = load_png_rgba(temp / "relief.png")
-                deviation = _check_frame_palette(relief, colours)
-                # C06's opaque albedo encodes empty pixels as black. Replace
-                # the validated background only; black cannot be a data key.
-                empty = np.all(relief[..., :3] == 0, axis=-1)
-                if empty.all():
-                    raise ValueError("Native statistical relief rendered no visible data cells")
-                relief[empty] = (22, 31, 40, 255)
+                deviation, visible = self._check_relief(scene, relief, expected)
+                relief[~visible] = (22, 31, 40, 255)
                 plate.set_map_region(relief, self.binding.extent.bounds)
                 image = plate.compose()
                 image[-bottom:] = footer
@@ -354,14 +365,8 @@ class _BoundRaster:
                         "backend": scene.last_render_backend, "metadata": scene.last_render_metadata,
                         "max_legend_deviation_levels": deviation,
                     },
-                    "output": {"path": str(png), "size": [cfg.width, cfg.height],
-                               "pixel_sha256": hashlib.sha256(image.tobytes()).hexdigest()},
                 }
-                save_png(temp / "page.png", image)
-                (temp / "page.json").write_text(json.dumps(receipt, indent=2, allow_nan=False), encoding="utf8")
-                (temp / "page.png").replace(png)
-                (temp / "page.json").replace(png.with_suffix(".json"))
-                receipts.append(receipt)
+                receipts.append(_write_page(temp, png, image, receipt))
         return receipts
 
     def _caption(self):

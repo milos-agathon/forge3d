@@ -2,6 +2,7 @@
 
 use super::error::{PointCloudError, PointCloudResult};
 use super::octree::{OctreeBounds, OctreeKey, OctreeNode};
+use super::PointData;
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -42,6 +43,7 @@ pub struct EptInfo {
 
 /// EPT dataset handle
 pub struct EptDataset {
+    pub(super) id: usize,
     base_path: PathBuf,
     pub info: EptInfo,
     hierarchy: HashMap<OctreeKey, u64>,
@@ -63,6 +65,7 @@ impl EptDataset {
         );
 
         let mut dataset = Self {
+            id: super::next_dataset_id(),
             base_path,
             info,
             hierarchy: HashMap::new(),
@@ -131,52 +134,23 @@ impl EptDataset {
             .join(format!("{}.{}", key.to_string(), ext))
     }
 
-    /// Get root node
-    pub fn root_node(&self) -> OctreeNode {
-        let key = OctreeKey::root();
-        let point_count = self.hierarchy.get(&key).copied().unwrap_or(0);
-        let mut node = OctreeNode::new(key, self.root_bounds, point_count);
-
-        for octant in 0..8 {
-            let child_key = node.key.child(octant);
-            if self.hierarchy.contains_key(&child_key) {
-                node.children.push(child_key);
-            }
-        }
+    fn node(&self, key: OctreeKey) -> OctreeNode {
+        let count = self.hierarchy.get(&key).copied().unwrap_or(0);
+        let mut node = OctreeNode::new(key.clone(), self.root_bounds.for_key(&key), count);
+        node.children = key.children_in(&self.hierarchy).collect();
         node
     }
 
-    /// Get child nodes
-    pub fn children(&self, key: &OctreeKey) -> Vec<OctreeNode> {
-        let mut children = Vec::new();
-        for octant in 0..8 {
-            let child_key = key.child(octant);
-            if let Some(&point_count) = self.hierarchy.get(&child_key) {
-                let bounds = self.bounds_for_key(&child_key);
-                let mut node = OctreeNode::new(child_key, bounds, point_count);
-
-                for o in 0..8 {
-                    let grandchild = node.key.child(o);
-                    if self.hierarchy.contains_key(&grandchild) {
-                        node.children.push(grandchild);
-                    }
-                }
-                children.push(node);
-            }
-        }
-        children
+    /// Get root node.
+    pub fn root_node(&self) -> OctreeNode {
+        self.node(OctreeKey::root())
     }
 
-    fn bounds_for_key(&self, key: &OctreeKey) -> OctreeBounds {
-        let mut bounds = self.root_bounds;
-        for d in 0..key.depth {
-            let shift = key.depth - d - 1;
-            let octant = (((key.x >> shift) & 1)
-                | (((key.y >> shift) & 1) << 1)
-                | (((key.z >> shift) & 1) << 2)) as u8;
-            bounds = bounds.child_bounds(octant);
-        }
-        bounds
+    /// Get child nodes for a key.
+    pub fn children(&self, key: &OctreeKey) -> Vec<OctreeNode> {
+        key.children_in(&self.hierarchy)
+            .map(|child| self.node(child))
+            .collect()
     }
 
     /// Read points for a node
@@ -263,15 +237,6 @@ impl EptDataset {
     pub fn bounds(&self) -> OctreeBounds {
         self.root_bounds
     }
-}
-
-/// Decoded point data (shared with COPC)
-#[derive(Debug)]
-pub struct PointData {
-    pub positions: Vec<f64>,
-    pub colors: Option<Vec<u8>>,
-    pub intensities: Option<Vec<u16>>,
-    pub classifications: Option<Vec<u8>>,
 }
 
 fn read_dim_value(data: &[u8], dim: &EptDimension) -> f64 {

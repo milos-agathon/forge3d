@@ -105,10 +105,12 @@ tests complete.
 
 P1 typography support is explicit about what is available. Use
 `FontAtlas.default_latin` for the bundled Basic Latin atlas,
-`FontAtlas.from_font` for TTF/OTF atlas setup or typed asset diagnostics,
-`FontFallbackRange` for deterministic fallback declarations, and
+`FontAtlas.from_font` for the Unicode characters actually present in a TTF
+or OTF file, `FontFallbackRange` for fallback declarations, and
 `TypographySettings` for kerning, tracking, line-height, multiline, and callout
-layout metadata. Complex-script shaping uses the native LITTERA font-chain,
+layout metadata. Specifying a range restricts coverage. Declaring a fallback
+does not add glyphs to the primary font.
+Complex-script shaping uses the native LITTERA font-chain,
 bidi, positioned-outline, and analytic-coverage pipeline; unsupported Unicode coverage must be reported before
 render through typed diagnostics such as `unicode_coverage_gap` or
 `missing_glyphs`.
@@ -131,8 +133,16 @@ with f3d.open_viewer_async() as viewer:
 
 ### Module path
 
-`forge3d.pointcloud` covers data-side helpers such as `PointBuffer`,
-`copc_laz_enabled()`, and `read_laz_points_info()`.
+`forge3d.pointcloud.open_pointcloud(path)` reads LAS, LAZ, COPC or EPT
+hierarchy metadata. For a LAS or LAZ file, including COPC, use
+`forge3d.pointcloud.read_laz_point_attributes(path, sample_count)` for the
+first points in file order. It returns world coordinates, intensity,
+classification and RGB8 colours when present. A COPC dataset's
+`read_points(key)` reads just one node. Its root can be empty.
+
+The simple screen overlay normalises the file sample to the dataset bounds.
+This is a preview. It does not register the points to a terrain camera.
+An EPT hierarchy alone cannot supply points to that overlay.
 
 Example:
 

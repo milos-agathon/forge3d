@@ -66,6 +66,78 @@ def fake_renderer(monkeypatch, tmp_path) -> list[float]:
     return calls
 
 
+@pytest.mark.parametrize("sequence", [False, True])
+def test_temporal_history_never_replays_an_isolated_frame(fake_renderer, tmp_path, sequence):
+    from forge3d.anamnesis import render_sequence
+
+    scene = _scene(tmp_path / "temporal.png")
+    scene.recipe.lighting = f3d.LightingPreset(settings={"screen_space": {"taa": {"enabled": True}}})
+    cache = tmp_path / "cache"
+    reasons = []
+    for _ in range(2):
+        if sequence:
+            result = render_sequence(scene, frames=[0], cache=cache)
+            reasons.append(result.bypass_reason)
+        else:
+            scene.render(cache=cache)
+            reasons.append(scene.last_render_metadata["bypass_reason"])
+    assert len(fake_renderer) == 2, "temporal pixels depend on the previous draw"
+    assert reasons == ["scene_temporal_history"] * 2
+    assert not cache.exists()
+
+
+def test_uncached_frame_description_uses_the_same_snapshot_once(fake_renderer, tmp_path, monkeypatch):
+    import forge3d._anamnesis_scene as module
+
+    scene = _scene(tmp_path / "frame.png")
+    scene.recipe.output = replace(scene.recipe.output, bit_depth=16)
+    described = []
+    path_free = module._path_free
+
+    def describe(recipe):
+        described.append(recipe)
+        return path_free(recipe)
+
+    monkeypatch.setattr(module, "_path_free", describe)
+    adapter = module._SceneExecution({0: scene}, [0], tmp_path, cache_requested=True)
+    assert not adapter.cache_eligible
+    snapshot = adapter.scenes[0].recipe
+    assert snapshot is not scene.recipe
+    assert len(described) == 1 and described[0] is snapshot
+    assert adapter.to_dict()["frames"]["0"] == path_free(snapshot)
+
+
+def test_render_collects_features_in_one_detached_report(tmp_path, monkeypatch):
+    import forge3d.map_scene as ms
+
+    path = tmp_path / "frame.png"
+    scene = _scene(path)
+    compiled = scene.compile_plan()
+    before = compiled.validation_report.to_dict()
+    copies = []
+    deepcopy = ms.copy.deepcopy
+
+    def observe(value, *args, **kwargs):
+        if isinstance(value, ms.ValidationReport):
+            copies.append(value)
+        return deepcopy(value, *args, **kwargs)
+
+    monkeypatch.setattr(ms.copy, "deepcopy", observe)
+    rendered = ms._MapSceneNativeRenderResult(
+        rgba=np.zeros((8, 8, 4), dtype=np.uint8),
+        metadata={"native_pipeline": {"execution_report": {"passes": ["taa"]}},
+                  "screen_space_effects": ["taa"], "terrain_geometry_backend": "clipmap_indexed_pbr"},
+    )
+    report = scene._finalize_native_result(str(path), compiled, rendered)
+    assert report is scene.last_validation_report
+    assert report.supported_features["mapscene.taa"] == "underdeveloped"
+    for name in ("terrain.clipmap_indexed", "mapscene.render_backend", "mapscene.render_png"):
+        assert report.supported_features[name] == "supported"
+    report.supported_features.clear()
+    assert compiled.validation_report.to_dict() == before
+    assert len(copies) <= 1
+
+
 def test_output_destination_change_hits_and_writes_requested_target(
     fake_renderer, tmp_path
 ):

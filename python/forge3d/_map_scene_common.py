@@ -9,6 +9,11 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 
+def _terrain_render_size(output: Any) -> tuple[int, int]:
+    """Native terrain viewport before downsampling small outputs."""
+    return max(64, int(output.width)), max(64, int(output.height))
+
+
 def _json_safe(value: Any) -> Any:
     if value is None or type(value) in (str, int, float, bool):
         return value
@@ -39,12 +44,14 @@ def _metadata(value: Mapping[str, Any] | None) -> dict[str, Any]:
     return _json_safe(dict(value or {}))
 
 
-def _stable_json(value: Any) -> str:
-    return json.dumps(_json_safe(value), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+def _json_hash(payload: Any) -> str:
+    """Hash an already serialized payload without walking every cell again."""
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
 def _stable_hash(value: Any) -> str:
-    return hashlib.sha256(_stable_json(value).encode("utf-8")).hexdigest()
+    return _json_hash(_json_safe(value))
 
 
 def _sequence(value: Sequence[Any] | None) -> list[Any]:

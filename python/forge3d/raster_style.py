@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 
@@ -35,7 +36,8 @@ def _rgba(color: Sequence[int]) -> tuple[int, int, int, int]:
         valid = False
     if not valid:
         raise ValueError("invalid_argument: palette colors must be four integer RGBA bytes in [0, 255]")
-    return tuple(int(v) for v in color)
+    r, g, b, a = map(int, color)
+    return r, g, b, a
 
 
 def _nodata(value: float | None) -> float | None:
@@ -178,7 +180,7 @@ class CategoricalRasterStyle:
         if self.display_sampling not in ("nearest", "area_majority"):
             raise ValueError("invalid_argument: display_sampling must be nearest or area_majority")
         if self.display_sampling == "area_majority" and not (
-            -(1 << 63) <= min(palette) and max(palette) < (1 << 63)
+            min(palette) >= -(1 << 63) and max(palette) < (1 << 63)
         ):
             raise ValueError("invalid_argument: area-majority class IDs must fit signed int64")
         priority = tuple(self.priority_classes)
@@ -223,7 +225,7 @@ class CategoricalRasterStyle:
         values = arr[valid]
         if arr.dtype.kind == "f" and np.any(values != np.floor(values)):
             raise ValueError("invalid_argument: categorical raster must contain integer class IDs")
-        fits_i64 = (-(1 << 63) <= min(self.palette) and max(self.palette) < (1 << 63)
+        fits_i64 = (min(self.palette) >= -(1 << 63) and max(self.palette) < (1 << 63)
                     and (arr.dtype.kind == "i" or not np.any((values < -(1 << 63)) | (values >= (1 << 63)))))
         if self.display_sampling == "area_majority" and not fits_i64:
             raise ValueError("invalid_argument: categorical raster must contain signed int64 class IDs")
@@ -320,8 +322,8 @@ class BivariateRasterStyle:
         x, y = _single(x), _single(y)
         if x.shape != y.shape:
             raise ValueError("shape_mismatch: bivariate raster axes must have identical grids")
-        x_result = gis.classify_raster(x, bins=self.x_bins, labels=self.x_labels, right=self.right, nodata=self.x_nodata, valid_mask=valid_mask)
-        y_result = gis.classify_raster(y, bins=self.y_bins, labels=self.y_labels, right=self.right, nodata=self.y_nodata, valid_mask=valid_mask)
+        x_result = gis.classify_raster(x, bins=self.x_bins, labels=tuple(self.x_labels), right=self.right, nodata=self.x_nodata, valid_mask=valid_mask)
+        y_result = gis.classify_raster(y, bins=self.y_bins, labels=tuple(self.y_labels), right=self.right, nodata=self.y_nodata, valid_mask=valid_mask)
         xc, yc = x_result["array"][0], y_result["array"][0]
         valid = (xc != 0) & (yc != 0)
         if not valid.any():
@@ -390,15 +392,20 @@ def raster_values_to_dict(data: Any, *, exact_integers: bool = False) -> dict | 
             valid = None
     if arr.dtype.kind not in "iuf":
         raise ValueError("unsupported_dtype: thematic raster values must be numeric")
-    values = arr.astype(object)
-    values[arr == 0] = 0  # canonical negative zero
-    values[~np.isfinite(arr)] = None
-    if valid is not None:
-        values[~valid] = None
+    # Plain integer grids have no signed zero, nonfinite cells or holes.
+    # NumPy can emit their exact Python integers directly.
+    values = arr
+    if arr.dtype.kind == "f" or valid is not None:
+        values = arr.astype(object)
+        values[arr == 0] = 0  # canonical negative zero
+        values[~np.isfinite(arr)] = None
+        if valid is not None:
+            values[~valid] = None
     result = {"dtype": str(arr.dtype), "values": values.tolist()}
     info = data.get("info") if isinstance(data, Mapping) else None
     if isinstance(info, Mapping):
-        result["info"] = _raster_grid_payload(info)
+        from ._map_scene_common import _json_safe
+        result["info"] = _json_safe(_raster_grid_payload(info))
     return result
 
 

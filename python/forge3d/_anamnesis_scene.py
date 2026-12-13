@@ -13,12 +13,16 @@ from pathlib import Path
 import tempfile
 import threading
 import types
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping
 
 import numpy as np
 
 from ._canonical_json import canonical_json_bytes
 from ._map_scene_compiler import _FrozenLabelPlans
+
+if TYPE_CHECKING:
+    from .map_scene import OutputSpec, _MapSceneNativeRenderResult
 
 
 class _LazyScratch:
@@ -124,6 +128,7 @@ def _default_environment_identity(request):
     resources = ms._TerrainRenderResources(f3d)
     environment = resources.env_maps(str(path))
     context_future = getattr(_DEFAULT_ENVIRONMENT, "context_future", None)
+    fingerprint: bytes | Future[bytes | None] | None
     if context_future is None:
         fingerprint = resources.anamnesis_resource_fingerprint(environment)
     else:
@@ -162,18 +167,17 @@ def _scenes(recipe, frames):
     if isinstance(recipe, (str, os.PathLike)):
         payload = json.loads(Path(recipe).read_text(encoding="utf-8"))
         return _scenes(payload, frames)
-    if isinstance(recipe, MapScene):
-        return {frame: recipe for frame in frames}
     if isinstance(recipe, SceneRecipe):
-        scene = MapScene(recipe=recipe)
-        return {frame: scene for frame in frames}
+        recipe = MapScene(recipe=recipe)
+    if isinstance(recipe, MapScene):
+        return dict.fromkeys(frames, recipe)
     if isinstance(recipe, Mapping):
         if recipe and all(isinstance(value, MapScene) for value in recipe.values()):
             return {frame: recipe[frame] for frame in frames}
         payload = recipe.get("recipe", recipe)
         if isinstance(payload, Mapping) and payload.get("kind") == "scene_recipe":
             scene = MapScene(recipe=MapScene._recipe_from_dict(payload))
-            return {frame: scene for frame in frames}
+            return dict.fromkeys(frames, scene)
     return None
 
 
@@ -197,17 +201,15 @@ def _terrain_has_external_metadata(terrain):
 
 
 def _cache_bypass_reason(scene):
+    from ._cache_policy import scene_output_bypass_reason
     from .map_scene import LabelLayer, RasterOverlay, _mapscene_material_settings, _mapscene_vt_config, _mapscene_water_settings
 
     recipe, output = scene.recipe, scene.recipe.output
-    if output is None:
-        return "scene_output_missing"
+    reason = scene_output_bypass_reason(recipe)
+    if reason:
+        return reason
     for unsupported, reason in (
-        (str(output.format).lower() != "png", "scene_output_format"),
-        (output.bit_depth != 8, "scene_output_bit_depth"),
         (output.samples != 1, "scene_accumulation"),
-        (bool(output.hdr), "scene_hdr"),
-        (bool(output.aovs), "scene_aov"),
         (str(output.denoiser).lower() not in {"", "none", "off"}, "scene_denoiser"),
         (bool(recipe.pass_specs), "scene_render_passes"),
         (recipe.map_furniture is not None, "scene_furniture"),
@@ -240,10 +242,6 @@ def _cache_bypass_reason(scene):
     return None
 
 
-def _eligible(scene):
-    return _cache_bypass_reason(scene) is None
-
-
 def _has_accepted_labels(plans, layer_id=None):
     if type(plans) is dict and not plans:
         return False
@@ -269,9 +267,11 @@ def _path_free(recipe):
 
 def _plain_frame_methods():
     from . import map_scene as ms
+    atomic = getattr(copy, "_deepcopy_atomic", None)
+    dispatch = getattr(copy, "_deepcopy_dispatch", {})
     if (getattr(copy.deepcopy, "__code__", None) is None
             or copy.deepcopy.__code__.co_filename != copy.__file__
-            or copy._deepcopy_dispatch.get(type(None)) is not copy._deepcopy_atomic):
+            or atomic is None or dispatch.get(type(None)) is not atomic):
         return None
     methods = []
     for cls in (ms.SceneRecipe, ms.TerrainSource, ms.LightingPreset, ms.OutputSpec, ms.OrbitCamera):
@@ -329,7 +329,7 @@ def _plain_frame_key(recipe, render_policy, *, methods=None, dtype_names=None):
     data = recipe.terrain.data
     if data is not None and (type(data) is not np.ndarray or data.dtype.hasobject):
         return None
-    if type(recipe.output.path) not in (str, type(None)):
+    if recipe.output is None or (recipe.output.path is not None and type(recipe.output.path) is not str):
         return None
     terrain = {key: value for key, value in vars(recipe.terrain).items() if key != "data"}
     output = {key: value for key, value in vars(recipe.output).items()
@@ -352,12 +352,12 @@ def _gpu_error_epoch():
 
 
 def _reject_gpu_errors(start_epoch=None):
-    from ._native import get_native_module
+    from ._native import require_native_module
     changed = start_epoch is not None and _gpu_error_epoch() != start_epoch
     invalid = {"uncaptured_gpu_error", "validation_error"}
     if start_epoch is None or changed:
         invalid.add("device_lost")
-    errors = [entry for entry in get_native_module().native_degradations()
+    errors = [entry for entry in require_native_module().native_degradations()
               if entry["kind"] in invalid]
     if errors or changed:
         raise RuntimeError(f"ANAMNESIS refuses invalid native GPU output: {errors}")
@@ -426,7 +426,7 @@ def _snapshot_recipes(recipes, *, with_status=False):
         # bindings. Pixel execution still requires the real native renderer.
         owned = {frame: copy.deepcopy(recipe) for frame, recipe in recipes.items()}
         return (owned, False) if with_status else owned
-    if with_status and isinstance(copier, types.BuiltinFunctionType) and "return_preflight" in (copier.__text_signature__ or ""):
+    if with_status and isinstance(copier, types.BuiltinFunctionType) and "return_preflight" in (getattr(copier, "__text_signature__", "") or ""):
         return copier(recipes, ordinary, return_preflight=True)
     owned = copier(recipes, ordinary)
     return (owned, False) if with_status else owned
@@ -509,7 +509,6 @@ class _SceneExecution:
     def __init__(self, scenes, frames, scratch, *, cache_requested=False, capture_results=False):
         self._gpu_error_start = _gpu_error_epoch()
         from . import map_scene as ms
-        from .text_atlas import default_latin_atlas_paths
         from ._map_scene_compiler import _validate_scene_recipe
         from . import _map_scene_compiler as compiler
 
@@ -517,7 +516,7 @@ class _SceneExecution:
         snapshots, callback_free = (_snapshot_recipes(recipes, with_status=True) if cache_requested else
                                     ({frame: copy.deepcopy(recipe) for frame, recipe in recipes.items()}, False))
         self.frames, self.scratch = frames, scratch if isinstance(scratch, _LazyScratch) else Path(scratch)
-        self.render_results = {} if capture_results else None
+        self.render_results: dict[int, _MapSceneNativeRenderResult] | None = {} if capture_results else None
         self.cache_requested = cache_requested
         self._pinned_sources = {}
         self._atlas_bindings = {}
@@ -535,7 +534,7 @@ class _SceneExecution:
             for frame, recipe in snapshots.items()
         )
         methods = _plain_frame_methods() if callback_free and self.fast_uniforms else None
-        dtype_names = {}
+        dtype_names: dict[int, tuple[np.dtype, str]] = {}
         plain_keys = {frame: _plain_frame_key(recipe, scenes[frame].render_policy, methods=methods, dtype_names=dtype_names)
                       if methods is not None else None for frame, recipe in snapshots.items()}
         constructor = ms.MapScene.__init__
@@ -547,8 +546,7 @@ class _SceneExecution:
                        and ms.MapScene.__setattr__ is object.__setattr__
                        and not hasattr(ms.MapScene, "__del__")
                        and isinstance(plan_property, property)
-                       and all(getattr(fn, "__code__", None) is not None
-                               and fn.__code__.co_filename == ms.__file__
+                       and all(isinstance(fn, types.FunctionType) and fn.__code__.co_filename == ms.__file__
                                for fn in (plan_property.fget, plan_property.fset))
                        and getattr(constructor, "__code__", None) is not None
                        and constructor.__code__.co_filename == ms.__file__)
@@ -564,22 +562,21 @@ class _SceneExecution:
                 self.cache_bypass_reason = reason
                 break
         self.cache_eligible = self.cache_bypass_reason is None
-        self.compiled = {}
         self.base_recipes, self.base_states, self._base_inputs = {}, {}, {}
         self._pending_resources = {}
-        self._prepared_uniforms = {}
+        self._prepared_uniforms: dict[tuple[str, int], bytes | tuple[bytes, bytes]] = {}
         self._prepared_label_blob = None
-        self._semantic_passes = None
+        self._semantic_passes: list[tuple[str, int, Any, tuple[tuple[str, str], ...]]] | None = None
         self._pending_compositor = None
         self.label_plans, self.atlases, self.label_state = {}, {}, {}
         self.atlas_data = {}
-        self.payload = ({"kind": "native_scene_sequence"} if self.cache_eligible else
-                        {"frames": {str(frame): _path_free(scenes[frame].recipe) for frame in frames}})
         # Capture implementation bytes as well as the native engine identity.
         implementation_fingerprint = _implementation_fingerprint()
-        self.fingerprints = {name: implementation_fingerprint for name in self.executors}
-        self.contexts = {name: b"inputs-are-declared-per-pass/v1" for name in self.fingerprints}
-        environments, resources_by_environment, environment_requests = {}, {}, {}
+        self.fingerprints = dict.fromkeys(self.executors, implementation_fingerprint)
+        self.contexts = dict.fromkeys(self.fingerprints, b"inputs-are-declared-per-pass/v1")
+        environments: dict[bytes, Path] = {}
+        environment_requests: dict[tuple[Any, ...], bytes] = {}
+        resources_by_environment: dict[Path, bytes | Future[bytes] | None] = {}
         static_frame = None
         static_validation = (_validate_scene_recipe.__code__.co_filename == compiler.__file__
                              and compiler._validate_with_projection.__code__.co_filename == compiler.__file__)
@@ -588,6 +585,7 @@ class _SceneExecution:
             snapshot = self.scenes[frame]
             snapshot.render_policy = scene.render_policy
             recipe_state = None
+            label_plans: Mapping[str, Any]
             if cache_requested and self.cache_eligible and not snapshot.recipe.layers and scene.compiled_plan is None:
                 # Always perform the same safety/diagnostic validation before
                 # looking at the store. Blank scenes need no label/depth plan;
@@ -616,11 +614,10 @@ class _SceneExecution:
                 report = compiled.validation_report
             if report.render_blocked(scene.render_policy):
                 raise RuntimeError("MapScene.render blocked by diagnostics")
-            self.compiled[frame] = compiled
-            self.scenes[frame].compiled_plan = compiled
+            snapshot.compiled_plan = compiled
             if not self.cache_eligible:
                 continue
-            recipe = self.scenes[frame].recipe
+            recipe = snapshot.recipe
             # Preserve the fresh renderer's source representation and metadata.
             # Injecting decoded data or grid dimensions changes span and nodata
             # semantics. Pin path-backed sources before deriving any inputs.
@@ -661,10 +658,6 @@ class _SceneExecution:
                         if disposable:
                             Path(source).unlink(missing_ok=True)
                 environments[ibl_request] = environment
-            if plain_keys[frame] is None:
-                settings = dict(recipe.lighting.settings or {})
-                settings["ibl"] = dict(settings.get("ibl") or {}, path=str(environment))
-                lighting = replace(recipe.lighting, settings=settings)
             terrain_layers = []
             for layer in recipe.layers:
                 if isinstance(layer, ms.RasterOverlay):
@@ -685,8 +678,7 @@ class _SceneExecution:
             if plain_keys[frame] is not None:
                 self._base_inputs[frame] = (recipe, owned_terrain, environment, tuple(terrain_layers))
             else:
-                self.base_recipes[frame] = replace(
-                    recipe, terrain=owned_terrain, lighting=lighting, layers=tuple(terrain_layers))
+                self.base_recipes[frame] = _base_recipe(recipe, owned_terrain, environment, tuple(terrain_layers))
             resource_key = resources_by_environment.get(environment)
             if isinstance(resource_key, Future) and resource_key.done():
                 resource_key = resource_key.result()
@@ -736,13 +728,7 @@ class _SceneExecution:
             for layer in recipe.layers:
                 if not isinstance(layer, ms.LabelLayer):
                     continue
-                png, metrics = default_latin_atlas_paths()
-                atlas = dict(layer.glyph_atlas or {})
-                image_path = atlas.get("image_path")
-                metrics_path = atlas.get("metrics_path") or atlas.get("source_path")
-                custom = bool(image_path and metrics_path and Path(image_path).exists() and Path(metrics_path).exists())
-                if custom:
-                    png, metrics = Path(image_path), Path(metrics_path)
+                png, metrics, custom = ms._label_atlas_paths(layer)
                 if type(plans) is _FrozenLabelPlans:
                     bind_atlas = cache_requested and plans._has_accepted(layer.layer_id)
                 else:
@@ -750,11 +736,11 @@ class _SceneExecution:
                     plan = plans.get(layer.layer_id)
                     bind_atlas = cache_requested and plan is not None and plan.accepted
                 if bind_atlas:
-                    source, identity, decoded = self.atlas_binding(Path(png), Path(metrics), custom)
+                    source, identity, decoded = self.atlas_binding(png, metrics, custom)
                     sources[layer.layer_id], identities[layer.layer_id] = source, identity
                     decoded_atlases[layer.layer_id] = decoded
                 else:
-                    pinned_png, pinned_metrics = self.pin(Path(png)), self.pin(Path(metrics))
+                    pinned_png, pinned_metrics = self.pin(png), self.pin(metrics)
                     sources[layer.layer_id] = (pinned_png, pinned_metrics, custom)
                     identities[layer.layer_id] = [pinned_png.stem, pinned_metrics.stem, custom]
             self.atlas_data[frame] = decoded_atlases
@@ -764,17 +750,19 @@ class _SceneExecution:
                 "plans": {name: plan.to_dict() for name, plan in plans.items()},
                 "atlases": identities,
             }
+        self.payload: dict[str, Any]
         if self.cache_eligible:
+            self.payload = {"kind": "native_scene_sequence"}
             _reject_gpu_errors(self._gpu_error_start)
-            from ._native import get_native_module
-            native = get_native_module()
+            from ._native import require_native_module
+            native = require_native_module()
             if (self.fast_uniforms and self._pending_resources
                     and isinstance(native.capabilities, types.BuiltinFunctionType)
                     and isinstance(native.anamnesis_engine_fingerprint, types.BuiltinFunctionType)):
                 # CPU declarations do not depend on device creation. Prepare
                 # owned canonical fragments and graph descriptions while the
                 # ordinary device initializes; no key or cache hit is inferred.
-                self._semantic_passes = []
+                passes: list[tuple[str, int, Any, tuple[tuple[str, str], ...]]] = []
                 def prepare(label, frame, leaf, inputs):
                     if label == "terrain.render" and frame in self._pending_resources:
                         encoded = _uniform_resource_fragments(frame, leaf)
@@ -788,11 +776,12 @@ class _SceneExecution:
                         # The owned label plan is already canonical inside
                         # these uniforms. Preserve those exact payload bytes.
                         self._prepared_label_blob = (leaf, encoded[len(prefix):-1])
-                    self._semantic_passes.append((label, frame, leaf, inputs))
+                    passes.append((label, frame, leaf, inputs))
                     return f"{frame}:{label}"
                 self._declare_semantics(prepare, frames)
+                self._semantic_passes = passes
         else:
-            self.payload = {"frames": {str(frame): _path_free(scenes[frame].recipe) for frame in frames}}
+            self.payload = {"frames": {str(frame): _path_free(self.scenes[frame].recipe) for frame in frames}}
 
     def _base_recipe(self, frame):
         if frame not in self.base_recipes:
@@ -866,7 +855,7 @@ class _SceneExecution:
         if self.cache_eligible:
             _reject_gpu_errors(self._gpu_error_start)
         if self._semantic_passes is not None:
-            instances = {}
+            instances: dict[str, str] = {}
             outputs = []
             for label, frame, leaf, inputs in self._semantic_passes:
                 resolved_inputs = tuple((binding, instances[instance]) for binding, instance in inputs)
@@ -878,11 +867,9 @@ class _SceneExecution:
         return self._declare_semantics(declare, frames)
 
     def _declare_semantics(self, declare, frames):
-        outputs = []
         if not self.cache_eligible:
-            for frame in frames:
-                outputs.append(declare("frame.output", frame, self.payload["frames"][str(frame)], ()))
-            return outputs
+            return [declare("frame.output", frame, self.payload["frames"][str(frame)], ()) for frame in frames]
+        outputs = []
         label_compile = (declare("label.compile", -1, self.label_state, ()) if any(
             _has_accepted_labels(plans) for plans in self.label_plans.values()
         ) else None)
@@ -905,7 +892,7 @@ class _SceneExecution:
         for plan in predicted:
             if plan.label != "label.composite":
                 continue
-            output = self.scenes[plan.frame].recipe.output
+            output = self._output(plan.frame)
             scene_cls = ms._native_scene_class()
             identity = (scene_cls, output.width, output.height)
             entry = getattr(_LABEL_COMPOSITOR, "entry", None)
@@ -940,13 +927,12 @@ class _SceneExecution:
 
     def terrain(self, state, frame, inputs):
         from .map_scene import _render_native_offscreen_result, MapSceneNativeUnavailable, diagnostic_block
-        compiled = self.compiled[frame]
+        scene = self.scenes[frame]
+        compiled = scene.compiled_plan
         if compiled is None:
-            scene = self.scenes[frame]
             compiled = scene.compile_plan()
             if compiled.validation_report.render_blocked(scene.render_policy):
                 raise RuntimeError("MapScene.render blocked by diagnostics")
-            self.compiled[frame] = compiled
         result = _render_native_offscreen_result(self._base_recipe(frame), compiled)
         if result is None:
             raise MapSceneNativeUnavailable(diagnostic_block(layer="terrain", reason="native terrain rendering is unavailable", required_native="TerrainRenderer"))
@@ -961,9 +947,15 @@ class _SceneExecution:
             return prepared[1]
         return canonical_json_bytes(state, error_context="native ANAMNESIS frozen label plans")
 
+    def _output(self, frame: int) -> OutputSpec:
+        output = self.scenes[frame].recipe.output
+        if output is None:
+            raise RuntimeError("Cached frames require an output size")
+        return output
+
     def labels(self, state, frame, inputs):
         from .map_scene import _composite_native_label_layers, MapSceneNativeUnavailable, diagnostic_block
-        output = self.scenes[frame].recipe.output
+        output = self._output(frame)
         base = np.frombuffer(inputs[0], dtype=np.uint8).reshape(output.height, output.width, 4).copy()
         try:
             rgba, rendered = _composite_native_label_layers(
@@ -985,15 +977,15 @@ class _SceneExecution:
 
     def output(self, state, frame, inputs):
         from .helpers.offscreen import rgba_to_png_bytes
-        output = self.scenes[frame].recipe.output
-        suffix = "." + str(output.format).lower() if output is not None else ".png"
         if not self.cache_eligible:
+            output = self.scenes[frame].recipe.output
+            suffix = "." + str(output.format).lower() if output is not None else ".png"
             path = self.scratch / (str(frame) + suffix)
             self.scenes[frame].render(str(path), cache=None)
             return path.read_bytes()
-        else:
-            rgba = np.frombuffer(inputs[0], dtype=np.uint8).reshape(output.height, output.width, 4)
-            return rgba_to_png_bytes(rgba, bit_depth=output.bit_depth)
+        output = self._output(frame)
+        rgba = np.frombuffer(inputs[0], dtype=np.uint8).reshape(output.height, output.width, 4)
+        return rgba_to_png_bytes(rgba, bit_depth=output.bit_depth)
 
 
 def try_render_sequence(recipe, frames, cache, *, dry_run, max_bytes, verify_reads, capabilities):
@@ -1023,10 +1015,10 @@ def try_render_sequence(recipe, frames, cache, *, dry_run, max_bytes, verify_rea
             # Carry only one frame's result/diagnostics, never the adapter or
             # callbacks back to it; completed sequence snapshots must release.
             result._scene_native_results = adapter.render_results
+            frame, scene = next(iter(adapter.scenes.items()))
+            assert isinstance(scene, MapScene)
             result._scene_render_records = {
-                frame: (scene.last_render_backend, dict(scene.last_render_metadata or {}),
-                        scene.last_validation_report)
-                for frame, scene in adapter.scenes.items()
+                frame: (scene.last_render_backend, dict(scene.last_render_metadata or {}), scene.last_validation_report)
             }
         if cache is not None and not adapter.cache_eligible:
             result.bypass_reason = adapter.cache_bypass_reason

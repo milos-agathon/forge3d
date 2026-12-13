@@ -47,6 +47,37 @@ def _prepared_binding(tmp_path, raw):
                                           PALETTE, -9999, -99997)
 
 
+def test_relief_cannot_use_an_inset_only_colour(binding, tmp_path, monkeypatch, pro_license):
+    from forge3d._png import save_png
+
+    def visibility(recipe, frame, params):
+        size = recipe.output.height, recipe.output.width
+        return None, np.zeros((*size, 2), np.float32), np.ones(size, bool)
+
+    monkeypatch.setattr(f3d.value_faithful, "frame_visibility", visibility)
+
+    def render(scene, path, **kwargs):
+        output = scene.recipe.output
+        layer = scene.recipe.layers[0]
+        if scene.recipe.terrain.style is None:
+            data = layer.style.apply(layer.data).rgba
+            rows = (2 * np.arange(output.height) + 1) * len(data) // (2 * output.height)
+            cols = (2 * np.arange(output.width) + 1) * data.shape[1] // (2 * output.width)
+            pixels = data[rows[:, None], cols]
+        else:
+            # Withheld cells are holes in the relief. Only the inset may
+            # draw the withheld swatch, even though it appears in the key.
+            pixels = np.full((output.height, output.width, 4), PALETTE[0], np.uint8)
+            pixels[0, 0] = PALETTE[-2]
+        save_png(path, pixels)
+
+    monkeypatch.setattr(ms.MapScene, "render", render)
+    camera = f3d.OrbitCamera(distance=1200, elevation_deg=0, fov_deg=45, near=1000, far=1300)
+    with pytest.raises(ValueError, match="legend"):
+        binding.render_series({"top": camera}, tmp_path)
+    assert not (tmp_path / "top.png").exists()
+
+
 def test_measurement_units_states_and_canonical_bundle(binding, tmp_path):
     from forge3d.value_faithful import ValueFaithfulRasterBinding
 
@@ -128,6 +159,34 @@ def test_camera_rejects_far_plane_and_partial_viewport_clipping(binding, monkeyp
                     replace(camera, fov_deg=20), replace(camera, near=1150)):
         with pytest.raises(ValueError, match="Camera clips"):
             active._check_camera(active.scene(clipped, size), size)
+
+
+@pytest.mark.skipif(os.environ.get("FORGE3D_RUN_GPU_ANAMNESIS") != "1",
+                    reason="run in the physical publication GPU gate")
+def test_relief_rejects_a_valid_colour_on_the_wrong_visible_cell(
+    binding, tmp_path, monkeypatch, pro_license,
+):
+    from forge3d._png import load_png_rgba, save_png
+
+    camera = f3d.OrbitCamera(distance=1200, elevation_deg=24, fov_deg=50)
+    render = ms.MapScene.render
+
+    def mispaint(scene, path, **kwargs):
+        render(scene, path, **kwargs)
+        if scene.recipe.terrain.style is not None:
+            pixels = load_png_rgba(path)
+            # Exchange colours in the relief only. Both are legitimate,
+            # opaque keys and both are present in the source.
+            low = np.all(pixels == PALETTE[0], axis=-1)
+            high = np.all(pixels == PALETTE[3], axis=-1)
+            assert low.sum() > 100 and high.sum() > 100
+            pixels[low], pixels[high] = PALETTE[3], PALETTE[0]
+            save_png(path, pixels)
+
+    monkeypatch.setattr(ms.MapScene, "render", mispaint)
+    with pytest.raises(ValueError, match="legend"):
+        binding.render_series({"oblique": camera}, tmp_path)
+    assert not (tmp_path / "oblique.png").exists()
 
 
 def _check_nadir_depth(depth, pixels, raw, scale, camera, *, indices=None):

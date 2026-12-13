@@ -507,6 +507,37 @@ def test_native_label_facade_keeps_faint_runs_in_one_float_stack():
     assert np.all(half[covered] == (188, 188, 188, 255))
 
 
+def test_flat_fill_preserves_the_hole_without_reconstructing_depth(monkeypatch):
+    from forge3d import _map_scene_projection as projection
+    from forge3d._map_scene_native_inputs import vector_batches
+    from tests._concordia_scene import scene
+
+    recipe = scene(width=128, height=96, effects=("ssao",), cartography=False).recipe
+    recipe.terrain.data[:] = 0
+    recipe.output = OutputSpec(128, 96, compositing_mode="linear_light")
+
+    def square(r):
+        return [[-r, -r], [r, -r], [r, r], [-r, r], [-r, -r]]
+
+    recipe.layers = (VectorOverlay(
+        layer_id="area", crs="EPSG:32610",
+        features=[{"geometry": {"type": "Polygon", "coordinates": [square(9), square(3)]}}],
+        style={"layers": [{"type": "fill", "paint": {"fill-color": "#ffffff"}}]},
+    ),)
+    # This unit fixture isolates the already projected geometry. A flat
+    # ground fill needs terrain depth for occlusion, never its inverse.
+    projector = projection.TerrainProjector(recipe)
+    projected = projection.project_vector_recipe(recipe, projector=projector)
+    depth = projector.depth_image(include_buildings=False)
+    monkeypatch.setattr(projector, "depth_image", lambda **kwargs: depth)
+    monkeypatch.setattr(projector, "params", None)
+    monkeypatch.setattr(projection, "TerrainProjector", lambda _: projector)
+    batch, = vector_batches(recipe, projected)
+    assert batch["rgba"][48, 64, 3] == 0
+    assert np.count_nonzero(batch["rgba"][..., 3]) > 50
+    np.testing.assert_array_equal(batch["depth"], depth)
+
+
 @pytest.mark.gpu_lane
 def test_concordia_vector_batches_keep_sub_byte_projected_coverage():
     import forge3d as f3d
@@ -587,6 +618,33 @@ def test_concordia_furniture_upload_matches_direct_float_composition():
     recipe.output.compositing_mode = "legacy"
     legacy, = furniture_batches(recipe)
     assert legacy["rgba"].dtype == np.uint8 and not legacy["linear_light"]
+
+
+@pytest.mark.parametrize("fault", ["image", "opacity", "geometry"])
+def test_screen_landmarks_do_not_disappear_or_stand_in_for_world_geometry(tmp_path, fault):
+    from forge3d import map_scene as ms
+    from forge3d._map_scene_native_inputs import landmark_batches
+    from tests.test_recipe_goldens import _textured_gltf_landmark
+
+    recipe = _textured_gltf_landmark(tmp_path).recipe
+    layer, = recipe.layers
+    material = layer.metadata["textured_materials"][0]
+    if fault == "image":
+        material["albedo_texture"] = str(tmp_path / "absent.png")
+    elif fault == "opacity":
+        material["opacity"] = 1.1
+    else:
+        layer.features = [{"geometry": {"type": "Point", "coordinates": [0, 0]}}]
+    base = np.zeros((recipe.output.height, recipe.output.width, 4), dtype=np.uint8)
+    if fault == "geometry":
+        # A world feature cannot turn into a floating screen emblem.
+        assert landmark_batches(recipe) == ([], {})
+        _, drawn, metadata = ms._composite_textured_landmark_layers(base, recipe)
+        assert not drawn and not metadata
+        return
+    for draw in (landmark_batches, lambda r: ms._composite_textured_landmark_layers(base, r)):
+        with pytest.raises((ValueError, OSError, RuntimeError), match="absent.png|opacity"):
+            draw(recipe)
 
 
 def test_concordia_landmark_upload_retains_unquantized_resized_coverage(tmp_path):
