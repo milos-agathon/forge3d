@@ -315,6 +315,40 @@ def test_generic_object_fog_shadow_uses_viewer_128_byte_model_abi_once():
     assert "Size: 112 bytes" in shared
 
 
+def _compact_rust(body: str) -> str:
+    # Ignore formatting, including rustfmt's trailing commas in calls and type arguments.
+    return re.sub(r",(?=[)}>])", "", re.sub(r"\s+", "", body))
+
+
+def test_uniform_layout_helpers_preserve_minimum_binding_size():
+    def implementation(name: str) -> str:
+        body = _function_body("src/core/gpu_types.rs", name)
+        return _compact_rust(body.split("{", 1)[1].rsplit("}", 1)[0])
+
+    assert implementation("uniform_with_size") == (
+        "buffer_with_options(binding,visibility,wgpu::BufferBindingType::Uniform,"
+        "false,min_binding_size)"
+    )
+    assert implementation("buffer_with_options") == (
+        "layout_entry(binding,visibility,wgpu::BindingType::Buffer{"
+        "ty,has_dynamic_offset,min_binding_size})"
+    )
+    assert implementation("layout_entry") == (
+        "wgpu::BindGroupLayoutEntry{binding,visibility,ty,count:None}"
+    )
+
+
+def _assert_uniform_binding(rel: str, function: str, expected: str) -> None:
+    # _function_body removes comments, strings and test modules. Only accept the
+    # first entry in the actual layout, never a matching size elsewhere in the file.
+    body = _compact_rust(_function_body(rel, function))
+    layouts = re.findall(r"\.bind_group_layout\([^,]*,&\[(.*?)\]", body)
+    assert len(layouts) == 1, (rel, function)
+    entries = layouts[0]
+    expected = _compact_rust(expected)
+    assert entries == expected or entries.startswith(expected + ","), (rel, entries[:len(expected) + 1])
+
+
 def test_terrain_uniform_wgsl_layouts_and_minimum_bindings_are_exact():
     rust = (ROOT / "src/viewer/terrain/render.rs").read_text(encoding="utf-8")
     simple = (ROOT / "src/viewer/terrain/shader.rs").read_text(encoding="utf-8")
@@ -324,16 +358,6 @@ def test_terrain_uniform_wgsl_layouts_and_minimum_bindings_are_exact():
     shadow = (
         ROOT / "src/viewer/terrain/shader_pbr/terrain_shadow_depth.wgsl"
     ).read_text(encoding="utf-8")
-    core = (ROOT / "src/viewer/terrain/scene/core.rs").read_text(encoding="utf-8")
-    pbr_layout = (ROOT / "src/viewer/terrain/scene/pbr_compute.rs").read_text(
-        encoding="utf-8"
-    )
-    shadow_layout = (ROOT / "src/viewer/terrain/scene/pipeline_init.rs").read_text(
-        encoding="utf-8"
-    )
-    viewer_shadow_layout = (ROOT / "src/viewer/init/viewer_new.rs").read_text(
-        encoding="utf-8"
-    )
 
     for name, size, origin, span in (
         ("TerrainUniforms", 160, 144, 152),
@@ -379,15 +403,29 @@ def test_terrain_uniform_wgsl_layouts_and_minimum_bindings_are_exact():
         ("render_origin_xz", "vec2<f32>"),
         ("render_span_xz", "vec2<f32>"),
     ]
-    assert "min_binding_size: wgpu::BufferSize::new(160)" in core
-    assert re.search(
-        r"min_binding_size: wgpu::BufferSize::new\(\s*"
-        r"std::mem::size_of::<crate::viewer::terrain::render::TerrainPbrUniforms>"
-        r"\(\) as u64,\s*\)",
-        pbr_layout,
+    _assert_uniform_binding(
+        "src/viewer/terrain/scene/core.rs",
+        "new",
+        "gpu_layout::uniform_with_size(0, wgpu::ShaderStages::VERTEX_FRAGMENT, "
+        "wgpu::BufferSize::new(160))",
     )
-    assert "min_binding_size: wgpu::BufferSize::new(128)" in shadow_layout
-    assert "min_binding_size: wgpu::BufferSize::new(128)" in viewer_shadow_layout
+    _assert_uniform_binding(
+        "src/viewer/terrain/scene/pbr_compute.rs",
+        "init_pbr_pipeline",
+        "gpu_layout::buffer_with_options(0, wgpu::ShaderStages::VERTEX_FRAGMENT, "
+        "wgpu::BufferBindingType::Uniform, false, wgpu::BufferSize::new("
+        "std::mem::size_of::<crate::viewer::terrain::render::TerrainPbrUniforms>() as u64))",
+    )
+    shadow_entry = (
+        "gpu_layout::uniform_with_size(0, wgpu::ShaderStages::VERTEX, "
+        "wgpu::BufferSize::new(128))"
+    )
+    _assert_uniform_binding(
+        "src/viewer/terrain/scene/pipeline_init.rs", "shadow_uniform_layout", shadow_entry
+    )
+    _assert_uniform_binding(
+        "src/viewer/init/viewer_new.rs", "create_csm_depth_resources", shadow_entry
+    )
 
     mutated = simple.replace(
         "render_origin_xz: vec2<f32>",
